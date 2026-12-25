@@ -104,8 +104,10 @@ fn notification_controls_share_the_card_trailing_edge() {
     };
     let mode = bounds("提醒方式", cpui::accesskit::Role::ComboBox);
     let badge = bounds("显示角标计数", cpui::accesskit::Role::Switch);
-    assert_eq!((mode.width(), mode.height()), (160., 28.));
-    assert_eq!((badge.width(), badge.height()), (34., 20.));
+    for (bounds, size) in [(mode, (160., 28.)), (badge, (34., 20.))] {
+        let near = |a: f64, b: f64| (a - b).abs() < 0.01;
+        assert!(near(bounds.width(), size.0) && near(bounds.height(), size.1));
+    }
     assert!((mode.x1 - badge.x1).abs() < 1.);
     assert!(mode.y0 > 48. && mode.y1 < badge.y0 && badge.y1 < 400.);
     let nav = bounds("提醒与通知", cpui::accesskit::Role::Link);
@@ -113,7 +115,8 @@ fn notification_controls_share_the_card_trailing_edge() {
     // Accessibility bounds use layout units, before interface zoom.
     // The centered column ends 16 px inside the card plus its border.
     let viewport = 1424. / f64::from(context.zoom());
-    let end = (viewport + 229. + 756.) * 0.5 - 26. - 17.;
+    let frame = f64::from(crate::surface::MARGIN + 1.);
+    let end = (viewport - frame + 229. + 756.) * 0.5 - 26. - 17.;
     assert!((mode.x1 - end).abs() < 1., "{mode:?}");
     save(&target, "notifications-reference-geometry");
 }

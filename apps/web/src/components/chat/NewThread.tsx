@@ -7,10 +7,9 @@ import { harnessName, lacks, takesServices } from "~/lib/agents";
 import { basename, samePath, shortVersion, tildePath } from "~/lib/format";
 import { cn } from "~/lib/utils";
 import { getPrefs, rememberAgentOption, resolveSavedAgentOptions, savePrefs, usePrefs } from "~/state/prefs";
-import { actions, useStore } from "~/state/store";
+import { actions, useReadOnlyHost, useStore } from "~/state/store";
 import { errorMessage, toast } from "~/state/toast";
 import { AgentIcon } from "../AgentIcon";
-import { ProjectMonogram } from "../ProjectMonogram";
 import { AgentSignIn } from "../AgentAccount";
 import { FolderBrowser } from "../FolderBrowser";
 import { MobileSidebarButton, useSidebarCollapsed } from "../Shell";
@@ -363,10 +362,11 @@ export function NewThread({ projectPath, agentId: routeAgent, parentId }: { proj
   };
 
   const needsSignIn = agent?.auth.state === "required";
-  const remoteClient = useStore((s) => s.app?.remoteClient ?? false);
-  const unknownFolder = remoteClient && !!effectiveCwd && !selectedProject;
-  // Creating a worktree is a desktop-only request, like adding a project.
-  const worktreeSource = !remoteClient && effectiveCwd && !missingFolder && worktrees?.isRepo ? effectiveCwd : null;
+  // A host with an older Arco starts conversations of other devices only in its known projects, and
+  // makes no worktrees for them.
+  const limited = useReadOnlyHost();
+  const unknownFolder = limited && !!effectiveCwd && !selectedProject;
+  const worktreeSource = !limited && effectiveCwd && !missingFolder && worktrees?.isRepo ? effectiveCwd : null;
   const sendBlocked = needsSignIn ? t(lacks(agent.id))
     : unknownFolder ? t("remote.knownProject")
       : missingFolder ? t("sidebar.missing")
@@ -401,17 +401,15 @@ export function NewThread({ projectPath, agentId: routeAgent, parentId }: { proj
               >
                 {selectedProject && !selectedProject.exists ? (
                   <FolderXIcon className="size-7 shrink-0 text-muted-foreground/70 max-sm:size-6" />
-                ) : (
-                  <ProjectMonogram name={selectedName} className="size-7 shrink-0 max-sm:size-6" />
-                )}
-                <span className="min-w-0 truncate">{selectedName}</span>
+                ) : null}
+                <span className="min-w-0 truncate">{t("new.askIn", { project: selectedName })}</span>
               </h1>
               {duplicateProjectName ? (
                 <p className="mt-1 truncate font-mono text-xs text-muted-foreground/75">{tildePath(effectiveCwd, home)}</p>
               ) : null}
             </>
           ) : (
-            <h1 className="text-2xl font-semibold tracking-tight text-foreground max-sm:text-xl">{t("new.title")}</h1>
+            <h1 className="text-2xl font-semibold tracking-tight text-foreground max-sm:text-xl">{t("new.ask")}</h1>
           )}
         </div>
         {needsSignIn && agent ? <SignInCard key={agent.id} agent={agent} /> : null}

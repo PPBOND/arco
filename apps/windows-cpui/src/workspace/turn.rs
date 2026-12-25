@@ -6,7 +6,7 @@ use crate::{
 };
 use arco_proto::{
     ToolContent,
-    rpc::{ReviewNote, ReviewSide},
+    rpc::{GitReviewRow, GitReviewRowKind, ReviewNote, ReviewSide},
 };
 use std::collections::BTreeSet;
 
@@ -124,30 +124,37 @@ fn start(range: Option<&str>, sign: char) -> Option<u32> {
     range?.strip_prefix(sign)?.split(',').next()?.parse().ok()
 }
 
-fn rows(content: &ToolContent) -> Vec<Value> {
+fn rows(content: &ToolContent) -> Vec<GitReviewRow> {
+    use GitReviewRowKind::*;
     let mut rows = Vec::new();
     let (mut old, mut new) = (1u32, 1u32);
     tool_diff::visit(content, |change, text| {
-        let mut row = match change {
+        let kind = match change {
             Change::Hunk => {
                 let mut fields = text.split_whitespace().skip(1);
                 old = start(fields.next(), '-').unwrap_or(old);
                 new = start(fields.next(), '+').unwrap_or(new);
-                json!({"kind":"hunk"})
+                Hunk
             }
-            Change::Context if text.starts_with("\\ No newline") => json!({"kind":"meta"}),
-            Change::Context => json!({"kind":"context","oldLine":old,"newLine":new}),
-            Change::Add => json!({"kind":"added","newLine":new}),
-            Change::Delete => json!({"kind":"removed","oldLine":old}),
+            Change::Context if text.starts_with("\\ No newline") => Meta,
+            Change::Context => Context,
+            Change::Add => Added,
+            Change::Delete => Removed,
         };
-        if row["oldLine"].is_number() {
+        let old_line = matches!(kind, Context | Removed).then_some(old);
+        let new_line = matches!(kind, Context | Added).then_some(new);
+        if old_line.is_some() {
             old = old.saturating_add(1);
         }
-        if row["newLine"].is_number() {
+        if new_line.is_some() {
             new = new.saturating_add(1);
         }
-        row["text"] = Value::String(text.into());
-        rows.push(row);
+        rows.push(GitReviewRow {
+            kind,
+            old_line,
+            new_line,
+            text: text.into(),
+        });
     });
     rows
 }
@@ -278,7 +285,7 @@ impl Conversation {
             return;
         };
         self.workspace.review = json!({"snapshot":snapshot});
-        self.workspace.review["rows"] = Value::Array(rows(content));
+        self.workspace.patch = super::Patch::new(rows(content));
         self.sync_turn_notes();
     }
 

@@ -256,7 +256,7 @@ impl Conversation {
         }
         self.product.settings["agents"][id] = Value::Object(current);
         self.product.sidebar.dirty = true;
-        self.restore_new_target();
+        self.each_pane(Self::restore_new_target);
         *self.product.revisions.entry("settings").or_default() += 1;
         self.fetch(
             "settings.update",

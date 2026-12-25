@@ -1,3 +1,4 @@
+use super::directory::{Place, archived_row, row_action};
 use super::*;
 
 fn summary_for<'a>(
@@ -19,9 +20,12 @@ struct DrawerAction {
     full: bool,
     retry: bool,
     older: bool,
-    navigate: Option<Navigation>,
+    child: Option<Action>,
+    archived: bool,
     editor: Option<String>,
+    picture: Option<crate::inline_images::Opening>,
     link: Option<String>,
+    grown: crate::inline_images::Grown,
     toggle: Option<u64>,
     requests: Vec<(String, u64, u64)>,
     responses: Vec<(String, arco_proto::RequestResolution)>,
@@ -138,18 +142,13 @@ impl Conversation {
                     }
                 }
                 if let Some(launch) = self.nested_launch(summary) {
-                    outcome_icon(
-                        ui,
-                        summary.and_then(crate::child::reported_status),
-                        None,
-                        false,
-                        launch.outcome,
-                    );
+                    outcome_icon(ui, summary, false, None, false, launch.outcome);
                 } else if self.child.list.is_none() && self.child.nested.is_none() {
-                    let (call, running) = self.child_launch(id);
+                    let (call, running, settled) = self.child_launch(id);
                     outcome_icon(
                         ui,
-                        summary.and_then(crate::child::reported_status),
+                        summary,
+                        settled,
                         call,
                         running,
                         self.timeline
@@ -158,6 +157,9 @@ impl Conversation {
                     );
                 }
                 if self.child.list.is_none() {
+                    if summary.is_some_and(stoppable) && stop_button(ui) {
+                        action.child = Some(Action::Stop(id.clone()));
+                    }
                     action.full = Self::open_full_button(ui);
                 }
                 action.close = assets::button(ui, "x", assets::t("common.close"));
@@ -238,19 +240,20 @@ impl Conversation {
         let loading = self.child.loading;
         let more = self.child.cursor.is_some();
         let count = directory.children.len();
-        ui.list(count + 1)
+        let unfolded = self.child.unfolded == self.child.list;
+        ui.list(directory.rows(unfolded))
             .estimated_row_height(40)
             .fill()
-            .row_key(|at| {
-                directory
-                    .children
-                    .get(at)
-                    .map(String::as_str)
-                    .unwrap_or("footer")
-            })
+            .row_key(|at| directory.key(at, unfolded))
             .show(|ui, at| {
                 ui.column().w_fill().px(8).children(|ui| {
-                    if at == count {
+                    let place = directory.place(at, unfolded);
+                    if matches!(place, Place::Archived) {
+                        let count = directory.archived();
+                        action.archived |= archived_row(ui, count, unfolded);
+                        return;
+                    }
+                    let Place::Child(at) = place else {
                         if loading {
                             crate::activity::loading(ui, 16.);
                         } else if self.child.error_kind == Some(ErrorKind::Directory) {
@@ -272,33 +275,34 @@ impl Conversation {
                             });
                         }
                         return;
-                    }
-                    self.directory_entry(ui, at, now, action);
+                    };
+                    ui.row().w_fill().gap(2).items_center().children(|ui| {
+                        self.directory_entry(ui, at, now, action);
+                    });
                 });
             });
     }
-    fn child_launch(&self, id: &str) -> (Option<&ToolCall>, bool) {
+    /// The step that started a child, whether it runs, and whether it is of a turn that ended
+    /// where nobody watched.
+    fn child_launch(&self, id: &str) -> (Option<&ToolCall>, bool, bool) {
         let call = self
             .child
             .directory
             .calls
             .get(id)
             .and_then(|(ordinal, id)| self.timeline.tools.get(id).map(|tool| (*ordinal, tool)));
-        let running = call.is_some_and(|(ordinal, tool)| {
-            work_log::is_running(
-                tool.call.status,
-                ordinal,
-                work_log::cutoff(self.product.thread.as_ref(), self.timeline.last_end),
-            )
-        });
-        (call.map(|(_, tool)| &tool.call), running)
+        let cutoff = work_log::cutoff(self.product.thread.as_ref(), self.timeline.last_end);
+        let running = call
+            .is_some_and(|(ordinal, tool)| work_log::is_running(tool.call.status, ordinal, cutoff));
+        let settled = call.is_some_and(|(at, _)| cutoff.is_some_and(|end| at <= end));
+        (call.map(|(_, tool)| &tool.call), running, settled)
     }
     fn directory_entry(&self, ui: &mut Ui<'_>, at: usize, now: i64, action: &mut DrawerAction) {
         let id = &self.child.directory.children[at];
         let Some(child) = summary_for(&self.product, &self.catalog, id) else {
             return;
         };
-        let (call, running) = self.child_launch(id);
+        let (call, running, settled) = self.child_launch(id);
         let title = task_title(Some(child), call);
         let mut state = None;
         let row = ui.action_row(title, None, |ui, response| {
@@ -317,17 +321,26 @@ impl Conversation {
                 })
                 .children(|ui| {
                     Self::child_label(ui, child, title);
+                    if let Some(folder) = self.worktree_of(child) {
+                        let mark = theme.muted_foreground;
+                        let mark = assets::icon_color_at(ui, "folder-git-2", false, mark, 14.);
+                        ui.image(&mark).size(14, 14).tooltip(folder);
+                    }
                     state = outcome_icon(
                         ui,
-                        crate::child::reported_status(child),
+                        Some(child),
+                        settled,
                         call,
                         running,
                         self.timeline
                             .projection
                             .latest_child_outcome(&child.id, &self.selected),
                     );
+                    // Wide enough for a date, so that the marks before it stand in one line.
                     ui.text(relative_time(child.updated_at, now, &self.product.prefs))
-                        .w(32.)
+                        .w(52.)
+                        .text_align(cpui::Align::End)
+                        .truncate()
                         .text_size(12.)
                         .tabular_nums(true)
                         .muted();
@@ -337,7 +350,10 @@ impl Conversation {
             ui.aria_description(&row, label);
         }
         if row.clicked() {
-            action.navigate = Some(Navigation::Preview(child.id.clone()));
+            action.child = Some(Action::Preview(child.id.clone()));
+        }
+        if let Some(chosen) = row_action(ui, child) {
+            action.child = Some(chosen);
         }
     }
     fn child_label(ui: &mut Ui<'_>, child: &arco_proto::ThreadSummary, title: &str) {
@@ -381,19 +397,16 @@ impl Conversation {
             let call = &timeline.tools.get(key)?.call;
             call.child_thread_ids.contains(&id).then_some((*at, call))
         });
-        let running = launch.is_some_and(|(at, call)| {
-            work_log::is_running(
-                call.status,
-                at,
-                work_log::cutoff(
-                    summary_for(&self.product, &self.catalog, &parent),
-                    timeline.last_end,
-                ),
-            )
-        });
+        let cutoff = work_log::cutoff(
+            summary_for(&self.product, &self.catalog, &parent),
+            timeline.last_end,
+        );
+        let running =
+            launch.is_some_and(|(at, call)| work_log::is_running(call.status, at, cutoff));
+        let settled = launch.is_some_and(|(at, _)| cutoff.is_some_and(|end| at <= end));
         let call = launch.map(|(_, call)| call);
         let outcome = resolved_outcome(
-            None,
+            settled.then_some(ThreadStatus::Idle),
             call,
             running,
             timeline.projection.latest_child_outcome(&id, &parent),
@@ -412,15 +425,23 @@ impl Conversation {
             close,
             full,
             back,
-            navigate,
+            child,
             retry,
             toggle,
             older,
+            archived,
             requests,
             responses,
             link,
+            picture: _,
+            grown: _,
             editor,
         } = action;
+        if archived {
+            let shown = self.child.unfolded == self.child.list;
+            self.child.unfolded = self.child.list.clone().filter(|_| !shown);
+            return;
+        }
         if close {
             self.close_child();
             return;
@@ -435,10 +456,12 @@ impl Conversation {
             self.open_children(parent);
             return;
         }
-        if let Some(next) = navigate {
-            match next {
-                Navigation::Open(id) => self.open(id),
-                Navigation::Preview(id) => self.preview_from_drawer(id),
+        if let Some(child) = child {
+            match child {
+                Action::Open(id) => self.open(id),
+                Action::Preview(id) => self.preview_from_drawer(id),
+                Action::Stop(id) => self.stop_child(&id),
+                Action::Archive(id, away) => self.archive_child(&id, away),
             }
             return;
         }

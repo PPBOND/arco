@@ -17,8 +17,8 @@ impl Conversation {
         };
         ui.row()
             .w_fill()
-            .pl(12)
-            .pr(18)
+            .pl(grid::START + 2.)
+            .pr(grid::EDGE)
             .h(36)
             .items_center()
             .gap(0)
@@ -67,8 +67,13 @@ impl Conversation {
                     if open != menu_open {
                         ui.local_mut("project-menu", || false, |v| *v = open);
                     }
-                } else if *count > 0 {
-                    ui.text(count).text_sm().tabular_nums(true).muted();
+                } else {
+                    let slot = ui.row().pr(grid::END - grid::EDGE);
+                    slot.children(|ui| {
+                        if *count > 0 {
+                            count_slot(ui, *count);
+                        }
+                    });
                 }
                 if response.clicked() || arrow.clicked() {
                     #[cfg(windows)]
@@ -211,17 +216,18 @@ impl Conversation {
         nested: bool,
         colors: RowColors,
     ) {
-        let RowColors {
-            selection,
-            item_hover,
-            ..
-        } = colors;
+        let RowColors { item_hover, .. } = colors;
         let stable = self.product.continuity.logical.root(&thread.id);
         let root = (stable != thread.id).then(|| stable.to_owned());
         let stable = root.as_deref().unwrap_or(&thread.id);
         let active = stable == self.product.continuity.logical.root(&self.selected);
         #[cfg(windows)]
         let active = active && !self.remote_active();
+        let standing = match active {
+            true => Standing::Focused,
+            false if self.cards() && self.is_open(stable) => Standing::Beside,
+            false => Standing::Closed,
+        };
         ui.key(stable, |ui| {
             let icon = assets::sidebar_agent_icon(ui, &thread.agent_id);
             let current = self.selected.as_str();
@@ -230,34 +236,49 @@ impl Conversation {
             let mut selected = current;
             let mut theme = ui.theme();
             // Project threads use one extra indent. Recent and pinned copies stay flush.
-            theme.radius_sm = 8.;
-            theme.spacing = 9.5;
-            theme.muted = if active { selection } else { item_hover };
+            theme.radius_sm = ROUND;
+            theme.spacing = grid::PAD;
+            // The item fills its line with this color, which is the card's for the open conversation.
+            theme.muted = if active {
+                assets::color(&assets::current_palette()["sidebarRowActive"])
+            } else {
+                item_hover
+            };
             let indent = thread_indent(ui, nested, depth);
             let (response, toggle) = self.thread_content(
                 ui,
                 thread,
                 context,
-                active,
+                standing,
                 (&icon, theme, indent),
                 &mut selected,
             );
-            let chose = selected != current;
+            let moved = self.product.sidebar.places.slid(&response);
+            // Enter opens the row that has the focus, wherever it is.
+            let slid = moved && ui.input().released;
+            let chose = selected != current && !slid;
             if toggle {
                 self.toggle_children(&thread.id);
             }
-            if response.clicked() {
+            if response.clicked() && !slid {
                 #[cfg(windows)]
                 self.return_local();
                 self.product.settings_page = None;
                 self.product.workflows.page = None;
             }
             if chose {
-                let target = self.product.continuity.logical.active(&thread.id);
-                self.open(target.to_owned());
+                let target = self
+                    .product
+                    .continuity
+                    .logical
+                    .active(&thread.id)
+                    .to_owned();
+                self.open_from(ui, target);
             }
-            ui.context_menu(&response)
-                .children(|ui| self.thread_context(ui, thread));
+            if !(moved && ui.input().secondary) {
+                ui.context_menu(&response)
+                    .children(|ui| self.thread_context(ui, thread));
+            }
         });
     }
 
@@ -266,7 +287,7 @@ impl Conversation {
         ui: &mut Ui<'_>,
         thread: &'a ThreadSummary,
         context: Option<&str>,
-        active: bool,
+        standing: Standing,
         (icon, theme, indent): (&cpui::Bitmap, cpui::Theme, f32),
         selected: &mut &'a str,
     ) -> (cpui::Response, bool) {
@@ -276,15 +297,9 @@ impl Conversation {
             .w_fill()
             .h(34)
             .pl(indent)
-            .pr(9)
+            .pr(grid::EDGE)
             .items_center()
             .children(|ui| {
-                // The mark at its end lines up with the counts of the projects.
-                let mut row = ui.row().w_fill().h(32).pr(6).rounded(8);
-                row = row.items_center().gap(2);
-                if active {
-                    row = row.bg(theme.muted);
-                }
                 let mut state = model::mark(thread, &self.product.prefs);
                 // A folded parent stands for the sessions below it.
                 let sidebar = &self.product.sidebar;
@@ -295,6 +310,27 @@ impl Conversation {
                 if below.is_some() && matches!(state, None | Some(model::Mark::Unread)) {
                     state = Some(model::Mark::Running);
                 }
+                let saving = self.sidebar_pending("threadId", &thread.id);
+                // A button at the end has its own room around the icon.
+                let button_last = thread.child_count > 0 && state.is_none() && !saving;
+                // The title needs the room where the row has more to show than its time.
+                let aged =
+                    thread.child_count == 0 && state.is_none() && !saving && context.is_none();
+                let end = if button_last {
+                    0.
+                } else {
+                    grid::END - grid::EDGE
+                };
+                let row = ui.row().w_fill().h(32).pr(end).rounded(ROUND);
+                let mut row = row.items_center().gap(2);
+                row = match standing {
+                    Standing::Focused => open_row(row, &theme),
+                    Standing::Beside => {
+                        let card = assets::color(&assets::current_palette()["sidebarRowActive"]);
+                        row.bg(card.alpha(card.a * 0.5))
+                    }
+                    Standing::Closed => row,
+                };
                 row.children(|ui| {
                     ui.with_theme(theme, |ui| {
                         let title = &self.title_owner(thread).title;
@@ -307,10 +343,11 @@ impl Conversation {
                         }
                         .response();
                         if let Some(context) = context {
-                            ui.text(context).text_size(12.).muted().truncate().w(84);
+                            ui.row().max_w(88).pr(4).children(|ui| {
+                                ui.text(context).text_size(12.).muted().truncate();
+                            });
                         }
                         toggle = self.child_toggle(ui, thread);
-                        let saving = self.sidebar_pending("threadId", &thread.id);
                         let running = state == Some(model::Mark::Running);
                         let own = (saving || thread.status == arco_proto::ThreadStatus::Running)
                             .then_some(&thread.id);
@@ -322,6 +359,9 @@ impl Conversation {
                         } else if let Some(mark) = state.filter(|_| moves || !running) {
                             thread_mark(ui, mark);
                         }
+                        if aged {
+                            age(ui, thread.updated_at, &self.product.prefs);
+                        }
                         response
                     })
                 })
@@ -331,6 +371,7 @@ impl Conversation {
 
     fn thread_context(&mut self, ui: &mut Ui<'_>, thread: &ThreadSummary) {
         use assets::context_action as item;
+        self.split_menu(ui, thread);
         let available = !self.sidebar_pending("threadId", &thread.id);
         let owner = self.title_owner(thread);
         let rename =
@@ -376,6 +417,31 @@ impl Conversation {
             );
         }
         self.thread_actions(ui, thread, available);
+    }
+    /// Shows the conversation beside those on the screen, or takes it off again.
+    fn split_menu(&mut self, ui: &mut Ui<'_>, thread: &ThreadSummary) {
+        use assets::context_action as item;
+        let open = self.is_open(&thread.id);
+        if open && !self.split.many() {
+            return;
+        }
+        if open {
+            if item(ui, "columns-2", assets::t("split.close"), true, false) {
+                self.close_split_of(&thread.id);
+            }
+        } else if item(
+            ui,
+            "columns-2",
+            assets::t("split.open"),
+            !self.split.full(),
+            false,
+        ) {
+            #[cfg(windows)]
+            self.return_local();
+            let target = self.product.continuity.logical.active(&thread.id);
+            self.open_beside(target.to_owned());
+        }
+        ui.menu_separator();
     }
     fn thread_actions(&mut self, ui: &mut Ui<'_>, thread: &ThreadSummary, available: bool) {
         use assets::context_action as item;
@@ -466,8 +532,17 @@ impl Conversation {
     }
 }
 
+/// Where a conversation is on the screen.
+#[derive(Clone, Copy)]
+enum Standing {
+    Focused,
+    /// In another pane of a split window.
+    Beside,
+    Closed,
+}
+
 fn thread_indent(ui: &mut Ui<'_>, nested: bool, depth: usize) -> f32 {
-    let left = if nested { 25. } else { 9. };
+    let left = if nested { grid::OPENED } else { grid::START } - grid::PAD;
     if depth == 0 {
         return left;
     }

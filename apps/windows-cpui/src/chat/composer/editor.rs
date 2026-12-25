@@ -84,7 +84,11 @@ impl Conversation {
             .px(16)
             .pt(15)
             .pb(3)
-            .min_h(if frame.switching { 50 } else { 76 })
+            .min_h(if frame.switching || self.low_pane() {
+                50
+            } else {
+                76
+            })
             .children(|ui| {
                 self.route_panel(ui, &mut frame.draft, &mut frame.draft_changed);
                 let (enter, alternate) = self.editor_enter(ui, &frame.draft);

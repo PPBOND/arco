@@ -1,61 +1,116 @@
+//! Changes on their way to the core. Keys go first, because a server that starts without its key
+//! fails, and nothing here is sent twice.
 use super::*;
+
+/// The servers that agents have after a change, and what follows it.
+#[derive(Clone, Default, PartialEq)]
+pub(super) struct Change {
+    /// The page that it was made on.
+    pub from: String,
+    pub servers: BTreeMap<String, Vec<McpServer>>,
+    pub keys: Vec<Keys>,
+    /// The page to show once the change is made.
+    pub open: Option<String>,
+    /// A server to connect to once then.
+    pub check: Option<McpServer>,
+}
+
+/// Values for the variables of a server. An empty one is forgotten.
+#[derive(Clone, Default, PartialEq)]
+pub(super) struct Keys {
+    pub server: String,
+    pub values: BTreeMap<String, String>,
+    /// They belong to a server that this change removes, so they go after it.
+    pub last: bool,
+}
 
 #[derive(Default)]
 pub(super) enum Save {
     #[default]
     Idle,
-    Pending(Vec<McpServer>),
-    Unknown(Vec<McpServer>),
+    /// Its keys are on their way.
+    Keys(Change),
+    Pending(Change),
+    /// The connection broke before the core answered.
+    Unknown(Change),
+}
+
+/// Why a change was not made.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Notice {
+    pub title: String,
+    pub detail: String,
+}
+
+impl Notice {
+    pub fn new(key: &'static str) -> Self {
+        Self {
+            title: assets::t(key).to_owned(),
+            detail: String::new(),
+        }
+    }
 }
 
 impl Center {
-    fn confirm(&mut self, settings: &Value, expected: Vec<McpServer>) -> bool {
-        let actual = &settings["agents"][&self.agent]["mcpServers"];
-        if Vec::<McpServer>::deserialize(actual).is_ok_and(|v| v == expected) {
-            self.servers = expected;
-            self.browsing = false;
-            self.editor = None;
-            self.remove = None;
-            self.checked = None;
-            self.notice = None;
-            true
+    pub(super) fn saving(&self) -> bool {
+        !matches!(self.save, Save::Idle)
+    }
+
+    /// Whether the core has what the change wanted.
+    fn confirm(&mut self, settings: &Value, change: Change) -> bool {
+        let made = change.servers.iter().all(|(agent, servers)| {
+            let actual = &settings["agents"][agent]["mcpServers"];
+            Vec::<McpServer>::deserialize(actual).is_ok_and(|actual| actual == *servers)
+        });
+        if made {
+            self.finished(change);
         } else {
-            self.notice = Some("Server settings changed. Review before retrying.".into());
-            false
+            self.notice = Some(Notice::new("mcp.changed"));
+        }
+        made
+    }
+
+    fn finished(&mut self, change: Change) {
+        self.notice = None;
+        self.wanted = change.check;
+        if self.page.route == change.from {
+            self.page.typed.clear();
+            self.page.leave_to = change.open;
         }
     }
 
-    pub(crate) fn reconcile(&mut self, settings: &Value) -> Option<String> {
+    /// The agents whose servers can differ from what Arco showed, after settings were read again.
+    pub(crate) fn reconcile(&mut self, settings: &Value) -> Vec<String> {
         self.revision = None;
-        if matches!(self.save, Save::Unknown(_))
-            && let Save::Unknown(expected) = std::mem::take(&mut self.save)
-        {
-            self.confirm(settings, expected);
-            return Some(self.agent.clone());
+        if !matches!(self.save, Save::Unknown(_)) {
+            return Vec::new();
         }
-        None
+        let Save::Unknown(change) = std::mem::take(&mut self.save) else {
+            return Vec::new();
+        };
+        let agents = change.servers.keys().cloned().collect();
+        self.confirm(settings, change);
+        agents
     }
 
-    fn check_save(&self, next: &[McpServer]) -> Result<(), &'static str> {
-        arco_core::mcp::validate(next)?;
-        for server in next {
-            if !server.enabled || self.servers.contains(server) {
-                continue;
+    /// What keeps a change from being sent.
+    fn check(&self, change: &Change) -> Result<(), Notice> {
+        for (agent, servers) in &change.servers {
+            let target = self.targets.iter().find(|target| target.id == *agent);
+            for server in servers {
+                let namesakes = servers.iter();
+                let named = |other: &&McpServer| other.name.eq_ignore_ascii_case(&server.name);
+                if let Some(target) = target {
+                    if namesakes.filter(named).count() > 1 {
+                        return Err(target.taken(server));
+                    }
+                    if server.enabled && !target.servers.contains(server) {
+                        target.takes(server, servers)?;
+                    }
+                }
             }
-            match &self.native {
-                Some(Ok(native))
-                    if native
-                        .names
-                        .iter()
-                        .any(|name| name.eq_ignore_ascii_case(&server.name)) =>
-                {
-                    return Err("Name already used by agent");
-                }
-                Some(Ok(_)) => {}
-                Some(Err(_)) => {
-                    return Err("Cannot verify agent configuration. Rescan before enabling.");
-                }
-                None => return Err("Wait for the agent configuration scan to finish."),
+            if let Err(reason) = arco_core::mcp::validate(servers) {
+                return Err(Notice::new(invalid(reason)));
             }
         }
         Ok(())
@@ -70,64 +125,132 @@ impl Conversation {
         }
         self.supersede_fetch("settings");
         self.supersede_fetch("mcp-save");
-        if let Some(center) = self.product.mcp.as_mut()
-            && let Save::Pending(_) = center.save
-            && let Save::Pending(expected) = std::mem::take(&mut center.save)
-        {
-            center.save = Save::Unknown(expected);
+        self.supersede_fetch("mcp-keys");
+        self.supersede_fetch("mcp-keys-save");
+        if let Some(center) = self.product.mcp.as_mut() {
+            center.keys_asked = false;
+            center.look = true;
+            center.save = match std::mem::take(&mut center.save) {
+                Save::Pending(change) => Save::Unknown(change),
+                // The servers were not sent yet, and keys can be typed again.
+                Save::Keys(_) => {
+                    center.notice = Some(Notice::new("mcp.saveFailed"));
+                    Save::Idle
+                }
+                other => other,
+            };
         }
     }
 
-    pub(super) fn save_mcp(&mut self, servers: Vec<McpServer>) {
-        if !self.product.connected || !self.product.settings_loaded || !self.local_mcp_allowed() {
+    /// Checks a change and sends its first part.
+    pub(super) fn save_mcp(&mut self, change: Change) {
+        if !self.product.connected || !self.product.settings_loaded || self.settings_read_only() {
             return;
         }
         let Some(state) = self.product.mcp.as_mut() else {
             return;
         };
-        if !matches!(state.save, Save::Idle) {
+        if state.saving() {
             return;
         }
-        if let Err(message) = state.check_save(&servers) {
-            state.notice = Some(message.into());
+        if let Err(notice) = state.check(&change) {
+            state.notice = Some(notice);
             return;
         }
-        let id = &state.agent;
-        let mut edit = json!({"mcpServers":servers});
-        if self.product.settings["agents"][id].is_null() {
-            edit["enabled"] = json!(true)
-        }
-        let mut params = json!({"patch":{"agents":{}}});
-        params["patch"]["agents"][id] = edit;
         state.notice = None;
-        state.save = Save::Pending(servers);
+        self.send_mcp_change(change);
+    }
+
+    /// Sends the next part of a change: keys, one server at a time, and then the servers.
+    fn send_mcp_change(&mut self, change: Change) {
+        if change.keys.first().is_some_and(|keys| !keys.last) {
+            self.send_mcp_keys(change);
+        } else if !change.servers.is_empty() {
+            self.send_mcp_servers(change);
+        } else if let Some(state) = self.product.mcp.as_mut() {
+            state.finished(change);
+        }
+    }
+
+    fn send_mcp_keys(&mut self, change: Change) {
+        let (Some(state), Some(keys)) = (self.product.mcp.as_mut(), change.keys.first()) else {
+            return;
+        };
+        let params = json!({"server": keys.server, "keys": keys.values});
+        state.save = Save::Keys(change);
+        self.fetch("agents.setMcpKeys", params, "mcp-keys-save");
+    }
+
+    fn send_mcp_servers(&mut self, change: Change) {
+        let mut params = json!({"patch": {"agents": {}}});
+        for (agent, servers) in &change.servers {
+            let mut edit = json!({"mcpServers": servers});
+            if self.product.settings["agents"][agent].is_null() {
+                edit["enabled"] = json!(true);
+            }
+            params["patch"]["agents"][agent] = edit;
+        }
+        let Some(state) = self.product.mcp.as_mut() else {
+            return;
+        };
+        state.save = Save::Pending(change);
         self.supersede_fetch("settings");
         self.fetch("settings.update", params, "mcp-save");
+    }
+
+    /// The core names the variables it has keys for, and never the keys.
+    pub(crate) fn mcp_keys(&mut self, mut value: Value, saved: bool) {
+        let Some(state) = self.product.mcp.as_mut() else {
+            return;
+        };
+        state.stored = serde_json::from_value(value["stored"].take()).unwrap_or_default();
+        state.revision = None;
+        if !saved || !matches!(state.save, Save::Keys(_)) {
+            return;
+        }
+        let Save::Keys(mut change) = std::mem::take(&mut state.save) else {
+            return;
+        };
+        change.keys.remove(0);
+        self.send_mcp_change(change);
     }
 
     pub(crate) fn mcp_saved(&mut self, mut settings: Value) {
         let Some(state) = self.product.mcp.as_mut() else {
             return;
         };
-        let Save::Pending(expected) = std::mem::take(&mut state.save) else {
+        let Save::Pending(change) = std::mem::take(&mut state.save) else {
             return;
         };
-        if !state.confirm(&settings, expected) {
+        let agents: Vec<_> = change.servers.keys().cloned().collect();
+        let keys = change.keys.clone();
+        if !state.confirm(&settings, change) {
             self.product.settings_loaded = false;
             self.fetch("settings.get", json!({}), "settings");
             return;
         }
         // A concurrent edit to another settings category is not ours to replace.
-        let id = &state.agent;
-        let config = &mut self.product.settings["agents"][id];
-        if config.is_null() {
-            *config = settings["agents"][id].take()
-        } else {
-            config["mcpServers"] = settings["agents"][id]["mcpServers"].take()
+        for id in &agents {
+            let config = &mut self.product.settings["agents"][id];
+            if config.is_null() {
+                *config = settings["agents"][id].take()
+            } else {
+                config["mcpServers"] = settings["agents"][id]["mcpServers"].take()
+            }
         }
-        let id = id.clone();
         self.supersede_fetch("settings");
-        self.invalidate_mcp_commands(&id);
+        for id in &agents {
+            self.invalidate_mcp_commands(id);
+        }
+        if let Some(state) = self.product.mcp.as_mut() {
+            state.revision = None;
+        }
+        if !keys.is_empty() {
+            self.send_mcp_keys(Change {
+                keys,
+                ..Change::default()
+            });
+        }
     }
 
     pub(crate) fn invalidate_mcp_commands(&mut self, id: &str) {
@@ -146,26 +269,51 @@ impl Conversation {
         self.product.completions = Default::default();
         self.product.completions.epoch = epoch;
         self.product.new_options = Default::default();
-        self.product.replace_options(Vec::new());
+        if self.selected.is_empty() {
+            self.product.replace_options(Vec::new());
+        }
         self.supersede_fetch("options");
         if self.product.connected && self.product.settings["agents"][id]["enabled"] != false {
             self.load_options(false);
         }
     }
 
-    pub(crate) fn mcp_failed(&mut self, code: &str, message: String) {
+    /// `key` says which of the requests here failed.
+    pub(crate) fn mcp_failed(&mut self, key: &str, code: &str, message: String) {
         let Some(state) = self.product.mcp.as_mut() else {
             return;
         };
-        let Save::Pending(expected) = std::mem::take(&mut state.save) else {
+        if matches!(key, "mcp-keys" | "mcp-restart") {
+            // Without the list, a key shows as missing. An agent that works now takes up a new
+            // account when it starts next.
             return;
-        };
-        state.notice = Some(message);
-        if code == "bad_request" {
-            state.native = None
         }
-        if !matches!(code, "busy" | "bad_request" | "unauthorized") {
-            state.save = Save::Unknown(expected);
+        let change = match std::mem::take(&mut state.save) {
+            Save::Pending(change) | Save::Keys(change) => change,
+            other => {
+                state.save = other;
+                return;
+            }
+        };
+        let notice = if code == "busy" {
+            Notice::new("mcp.busy")
+        } else {
+            Notice {
+                detail: message,
+                ..Notice::new("mcp.saveFailed")
+            }
+        };
+        let page = self.product.settings_page.as_deref().unwrap_or_default();
+        if !page.starts_with("mcp") {
+            // The user left, so the page cannot tell them.
+            self.status = [notice.title.as_str(), &notice.detail].join(" ");
+        }
+        state.notice = Some(notice);
+        if code == "bad_request" {
+            state.scan_again();
+        }
+        if key == "mcp-save" && !matches!(code, "busy" | "bad_request" | "unauthorized") {
+            state.save = Save::Unknown(change);
             self.product.settings_loaded = false;
             if self.product.connected {
                 self.fetch("settings.get", json!({}), "settings");
@@ -176,23 +324,55 @@ impl Conversation {
 
 #[cfg(test)]
 impl Conversation {
+    fn mcp_request(&self, key: &str) -> u64 {
+        let mut pending = self.product.pending.iter();
+        let asked = pending.find(|(_, pending)| {
+            matches!(pending, crate::application::Pending::Data(asked, ..) if *asked == key)
+        });
+        *asked.expect("a request under way").0
+    }
+
+    /// The core's answer to the change under way: its keys, then its servers.
     pub(crate) fn confirm_mcp_fixture(&mut self) {
         let center = self.product.mcp.as_ref().unwrap();
-        let Save::Pending(expected) = &center.save else {
-            panic!("No pending MCP edit: {:?}", center.notice)
+        if let Save::Keys(change) = &center.save {
+            let keys = &change.keys[0];
+            let mut stored = center.stored.clone();
+            let known = stored.entry(keys.server.to_lowercase()).or_default();
+            for (name, value) in &keys.values {
+                known.retain(|known| known != name);
+                if !value.is_empty() {
+                    known.push(name.clone());
+                }
+            }
+            let request = self.mcp_request("mcp-keys-save");
+            self.receive_reply(request, json!({"stored": stored}));
+        }
+        let center = self.product.mcp.as_ref().unwrap();
+        let change = match &center.save {
+            Save::Pending(change) => change,
+            Save::Keys(_) => return self.confirm_mcp_fixture(),
+            Save::Idle if center.notice.is_none() => return,
+            _ => panic!("No pending MCP edit: {:?}", center.notice),
         };
         let mut value = self.product.settings.clone();
-        value["agents"][&center.agent]["mcpServers"] = json!(expected);
-        self.receive_reply(self.product.next, value);
+        for (agent, servers) in &change.servers {
+            value["agents"][agent]["mcpServers"] = json!(servers);
+        }
+        self.receive_reply(self.mcp_request("mcp-save"), value);
+        // A server that is gone takes its keys along.
+        if matches!(self.product.mcp.as_ref().unwrap().save, Save::Keys(_)) {
+            self.confirm_mcp_fixture();
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::backend::Backend;
+    use crate::backend::{Backend, Command};
 
-    fn fixture() -> (Conversation, Vec<McpServer>) {
+    fn fixture() -> (Conversation, Change) {
         let mut app = crate::settings::gallery_tests::app("en", false, 1.);
         app.backend = Some(Backend::recording().0);
         let server = McpServer {
@@ -201,34 +381,44 @@ mod tests {
             command: "example".into(),
             ..Default::default()
         };
+        let target = |id: &str| Target {
+            id: id.into(),
+            name: id.into(),
+            native: Some(Ok(vec![])),
+            ..Target::default()
+        };
         app.product.mcp = Some(Box::new(Center {
-            agent: "codex".into(),
-            native: Some(Ok(Native {
-                names: vec![],
-                labels: String::new(),
-            })),
-            editor: Some(Editor::new(server.clone())),
+            targets: vec![target("codex"), target("claude")],
             ..Default::default()
         }));
-        (app, vec![server])
+        let change = Change {
+            servers: [("codex".to_owned(), vec![server])].into(),
+            open: Some("mcp/server/codex/demo".into()),
+            ..Change::default()
+        };
+        (app, change)
+    }
+
+    fn center(app: &mut Conversation) -> &mut Center {
+        app.product.mcp.as_mut().unwrap()
     }
 
     #[test]
     fn new_and_reenabled_services_require_a_current_scan() {
         let (mut app, mut next) = fixture();
-        let state = app.product.mcp.as_mut().unwrap();
-        state.native = None;
-        assert!(state.check_save(&next).is_err());
-        state.native = Some(Ok(Native {
-            names: vec!["Demo".into()],
-            labels: "Demo".into(),
-        }));
-        assert!(state.check_save(&next).is_err());
-        next[0].enabled = false;
-        assert!(state.check_save(&next).is_ok());
+        let state = center(&mut app);
+        state.targets[0].native = None;
+        assert!(state.check(&next).is_err());
+        state.targets[0].native = Some(Ok(vec!["Demo".into()]));
+        assert!(state.check(&next).is_err());
+        state.targets[0].native = Some(Err("unreadable"));
+        assert!(state.check(&next).is_err());
+        next.servers.get_mut("codex").unwrap()[0].enabled = false;
+        assert!(state.check(&next).is_ok());
     }
+
     #[test]
-    fn mcp_write_waits_for_load_and_confirmation() {
+    fn a_write_waits_for_load_and_confirmation() {
         let (mut app, next) = fixture();
         let (backend, mut commands) = Backend::recording();
         app.backend = Some(backend);
@@ -239,27 +429,81 @@ mod tests {
         app.product.settings = json!({"agents":{"codex":{"enabled":false}}});
         app.save_mcp(next.clone());
         let id = app.product.next;
-        app.save_mcp(vec![]);
+        app.save_mcp(Change::default());
         assert_eq!(id, app.product.next);
         assert!(app.product.settings["agents"]["codex"]["mcpServers"].is_null());
         app.reject_reply(id, "busy".into(), "busy".into());
-        assert!(app.product.mcp.as_ref().unwrap().editor.is_some());
+        assert!(center(&mut app).notice.is_some() && !center(&mut app).saving());
+        assert_eq!(center(&mut app).page.leave_to, None);
         app.save_mcp(next);
         let before = app.product.next;
         app.confirm_mcp_fixture();
         assert_eq!(before, app.product.next);
         assert_eq!(app.product.settings["agents"]["codex"]["enabled"], false);
-        assert!(app.product.mcp.as_ref().unwrap().editor.is_none());
+        let open = center(&mut app).page.leave_to.take();
+        assert_eq!(open.as_deref(), Some("mcp/server/codex/demo"));
     }
+
     #[test]
-    fn ssh_and_remote_settings_cannot_launch_local_probes_or_save() {
-        let (mut app, next) = fixture();
-        app.product.host.app_info.as_mut().unwrap().remote_client = true;
-        let before = app.product.next;
-        assert!(!app.local_mcp_allowed());
+    fn keys_go_before_the_server_that_reads_them_and_never_into_the_settings() {
+        let (mut app, mut next) = fixture();
+        let (backend, mut commands) = Backend::recording();
+        app.backend = Some(backend);
+        app.product.settings = json!({"agents":{"codex":{"enabled":true}}});
+        next.servers.get_mut("codex").unwrap()[0].env_vars = vec!["DEMO_KEY".into()];
+        next.keys = vec![Keys {
+            server: "demo".into(),
+            values: [("DEMO_KEY".to_owned(), "typed".to_owned())].into(),
+            last: false,
+        }];
         app.save_mcp(next);
-        assert_eq!(app.product.next, before);
+        app.confirm_mcp_fixture();
+        let mut sent = Vec::new();
+        while let Ok(command) = commands.try_recv() {
+            if let Command::Rpc(_, method, params) = command
+                && matches!(method, "agents.setMcpKeys" | "settings.update")
+            {
+                sent.push((method, params.to_string()));
+            }
+        }
+        let methods: Vec<_> = sent.iter().map(|(method, _)| *method).collect();
+        assert_eq!(methods, ["agents.setMcpKeys", "settings.update"]);
+        assert!(sent[0].1.contains("typed") && !sent[1].1.contains("typed"));
+        assert!(!app.product.settings.to_string().contains("typed"));
+        assert_eq!(center(&mut app).stored["demo"], ["DEMO_KEY"]);
     }
+
+    #[test]
+    fn a_refused_key_keeps_the_server_from_being_added() {
+        let (mut app, mut next) = fixture();
+        next.keys = vec![Keys {
+            server: "demo".into(),
+            values: [("DEMO_KEY".to_owned(), "a\nb".to_owned())].into(),
+            last: false,
+        }];
+        app.save_mcp(next);
+        let id = app.product.next;
+        app.reject_reply(id, "bad_request".into(), "Paste the whole key".into());
+        assert_eq!(app.product.next, id);
+        let state = center(&mut app);
+        assert_eq!(state.notice.as_ref().unwrap().detail, "Paste the whole key");
+        assert!(!state.saving());
+    }
+
+    #[test]
+    fn another_computer_is_only_changed_when_it_allows_that() {
+        let (mut app, next) = fixture();
+        let info = app.product.host.app_info.as_mut().unwrap();
+        info.remote_client = true;
+        info.full_access = false;
+        let before = app.product.next;
+        app.save_mcp(next.clone());
+        assert_eq!(app.product.next, before);
+        app.product.host.app_info.as_mut().unwrap().full_access = true;
+        app.save_mcp(next);
+        assert_eq!(app.product.next, before + 1);
+    }
+
     #[test]
     fn only_active_agent_changes_invalidate_completion_generation() {
         let (mut app, _) = fixture();
@@ -272,6 +516,7 @@ mod tests {
         assert_eq!(app.product.completions.epoch, 18);
         assert!(app.product.completions.commands.is_none());
     }
+
     #[test]
     fn unknown_delivery_is_reconciled_without_a_second_write() {
         let (mut app, next) = fixture();
@@ -284,11 +529,13 @@ mod tests {
         assert!(!app.product.settings_loaded);
         app.save_mcp(next.clone());
         assert_eq!(app.product.next, read);
+        let servers = &next.servers["codex"];
         app.receive_reply(
             read,
-            json!({"agents":{"codex":{"enabled":true,"mcpServers":next}}}),
+            json!({"agents":{"codex":{"enabled":true,"mcpServers":servers}}}),
         );
         assert!(app.product.settings_loaded);
-        assert!(app.product.mcp.as_ref().unwrap().editor.is_none());
+        assert!(!center(&mut app).saving() && center(&mut app).notice.is_none());
+        assert!(center(&mut app).page.leave_to.is_some());
     }
 }

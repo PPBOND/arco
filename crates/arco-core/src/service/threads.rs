@@ -129,6 +129,9 @@ impl Core {
                 "Finish the active turn before deleting the conversation",
             ));
         }
+        if params.deleted {
+            self.put_child_away(&id);
+        }
         self.home.change_state(|state| {
             let overlay = state.threads.entry(id.clone()).or_default();
             if overlay.purged {
@@ -145,6 +148,11 @@ impl Core {
             }
             Ok(())
         })??;
+        if params.deleted
+            && let Some(thread) = self.sessions.get(&id)
+        {
+            thread.forget_resting_queue();
+        }
         let event = if params.deleted {
             ServerEvent::ThreadsRemoved {
                 thread_ids: vec![id],
@@ -161,12 +169,18 @@ impl Core {
 
     pub(crate) fn update_thread(&self, params: ThreadUpdateParams) -> Result<ThreadSummary> {
         self.check_thread_visible(&params.thread_id)?;
+        if params.archived == Some(true) {
+            self.forget_failure(&params.thread_id)?;
+        }
         let existing = self.store.get(&params.thread_id)?;
         let actor = self.sessions.get(&params.thread_id);
         if existing.is_none() && actor.is_none() {
             return Err(not_found("Unknown thread"));
         }
         let archive_changed = params.archived.is_some();
+        if params.archived == Some(true) {
+            self.put_child_away(&params.thread_id);
+        }
         let title_changed = params.title.is_some();
         let current_updated_at = match (&existing, &actor) {
             (Some(thread), Some(live)) => thread.updated_at.max(live.updated_at()),
@@ -211,10 +225,23 @@ impl Core {
         if let Some(thread) = self.sessions.get(&params.thread_id) {
             return Ok(thread.acknowledge_failure(&params.failure_id));
         }
-        self.store
-            .get(&params.thread_id)?
-            .map(|thread| self.overlay_with_live(thread))
-            .ok_or_else(|| not_found("Unknown thread"))
+        let (id, failure) = (&params.thread_id, &params.failure_id);
+        let news = self.store.acknowledge_failure(id, failure)?;
+        // The click that shows a failure also opens the conversation, which can be ready by now.
+        if let Some(thread) = self.sessions.get(id) {
+            return Ok(thread.acknowledge_failure(failure));
+        }
+        let thread = self
+            .store
+            .get(id)?
+            .map(|thread| self.overlay_with_live(thread));
+        let thread = thread.ok_or_else(|| not_found("Unknown thread"))?;
+        if news {
+            self.publish(ServerEvent::ThreadsUpserted {
+                threads: vec![thread.clone()],
+            });
+        }
+        Ok(thread)
     }
 
     pub(crate) fn archive_project_threads(
@@ -246,6 +273,14 @@ impl Core {
                     && !thread.pinned
             })
             .collect();
+        self.archive_threads(candidates)
+    }
+
+    /// Archives those of these threads that are neither pinned nor archived by now.
+    pub(crate) fn archive_threads(
+        &self,
+        candidates: Vec<ThreadSummary>,
+    ) -> Result<ProjectArchiveResult> {
         if candidates.is_empty() {
             return Ok(ProjectArchiveResult {
                 archived_count: 0,
@@ -278,6 +313,9 @@ impl Core {
     ) -> Result<ProjectArchiveResult> {
         let archived_count = ids.len().try_into().unwrap_or(u32::MAX);
         let archived_thread_ids: Vec<String> = ids.iter().map(|thread| thread.id.clone()).collect();
+        for id in &archived_thread_ids {
+            self.put_child_away(id);
+        }
         if archived_count != 0 {
             self.request_project_refresh();
             for threads in ids.chunks(32) {
@@ -378,15 +416,18 @@ impl Core {
     }
 
     pub(crate) fn active_threads(&self) -> Result<ThreadsListResult> {
-        let ids = self.sessions.active_ids();
+        let mut ids = self.sessions.active_ids();
+        // A failure is still news once its session is gone. A summary that cannot be read must not
+        // hide what works.
+        ids.extend(self.store.unseen_failures().unwrap_or_default());
         let threads = self
             .store
             .lookup_catalog(&ids)?
             .into_iter()
-            .filter(|thread| thread.parent.is_none() && !self.thread_deleted(&thread.id))
+            .filter(|thread| !self.thread_deleted(&thread.id))
             // Overlay first: it adds the workflow run as parent of step sessions.
             .map(|thread| self.overlay_with_live(thread))
-            .filter(|thread| thread.parent.is_none())
+            .filter(|thread| thread.parent.is_none() || crate::sessions::needs_user(thread))
             .filter(crate::sessions::is_active_summary)
             .collect();
         Ok(ThreadsListResult {

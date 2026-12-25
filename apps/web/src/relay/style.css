@@ -564,6 +564,29 @@ aside {
     flex: none;
     margin-left: auto;
 }
+/* The turning galaxy of the app: an agent works here. */
+.works {
+    flex: none;
+    width: 20px;
+    height: 20px;
+    margin: -2px -6px -2px auto;
+    background: url(../assets/galaxy-light.webp) center / contain no-repeat;
+}
+@media (prefers-color-scheme: dark) {
+    .works {
+        background-image: url(../assets/galaxy-dark.webp);
+    }
+}
+@media (prefers-reduced-motion: no-preference) {
+    .works {
+        animation: works 4.8s steps(75) infinite;
+    }
+}
+@keyframes works {
+    to {
+        transform: rotate(1turn);
+    }
+}
 .online {
     background: #22a475;
     margin-right: 6px;

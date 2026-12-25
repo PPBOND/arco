@@ -129,6 +129,79 @@ fn child_outcomes_follow_replacements_and_resume_results() {
 }
 
 #[test]
+fn a_child_that_codex_runs_itself_is_one_line_and_its_end_needs_none() {
+    let step = |title: &str, name: Option<&str>| {
+        let mut call = tool(ToolStatus::Completed);
+        call.title = title.into();
+        call.name = name.map(str::to_owned);
+        call.output = Some(json!({"agentThreadId":"child"}));
+        call
+    };
+    let started = step("started", None);
+    assert!(is_start(&started) && !is_end(&started));
+    assert!(!is_start(&step("interacted", None)));
+    for (title, hidden) in [
+        ("interacted", false),
+        ("completed", true),
+        ("interrupted", true),
+    ] {
+        let mut item: Item = answer("report", 2, "");
+        item.kind = ItemKind::ToolCall(step(title, None));
+        assert_eq!(is_end(&step(title, None)), hidden, "{title}");
+        let shown = crate::work_projection::Metadata::new(&item);
+        assert_eq!(shown.is_hidden(), hidden, "{title}");
+    }
+    let mut own = step("completed", None);
+    own.output = Some(json!({}));
+    assert!(!is_end(&own), "a step of its own");
+    crate::assets::set_current(&json!({"language":"en"}), false);
+    assert_eq!(
+        tool_title(&step("wait", Some("wait"))).as_deref(),
+        Some("Waiting for child sessions")
+    );
+    assert_eq!(
+        tool_title(&step("interacted", None)).as_deref(),
+        Some("Message child session")
+    );
+    assert_eq!(tool_title(&started), None);
+
+    // Nobody saw how it ended once its parent's session was gone, so it does not run for ever.
+    let stored = summary("child", Some("parent"));
+    let shown = |settled, latest| {
+        let status = known_status(Some(&stored), settled);
+        resolved_outcome(status, Some(&started), false, Some(latest))
+    };
+    assert_eq!(shown(false, Outcome::Running), Some(Outcome::Running));
+    assert_eq!(shown(true, Outcome::Running), None);
+    assert_eq!(shown(true, Outcome::Completed), Some(Outcome::Completed));
+}
+
+#[test]
+fn the_clock_of_a_child_begins_with_its_first_step() {
+    let mut timeline = Timeline::default();
+    let mut item = |ordinal: u64, ts: Option<i64>, kind: Value| {
+        let mut value = json!({"id":format!("i{ordinal}"),"ordinal":ordinal,"ts":ts,"turnId":null});
+        value
+            .as_object_mut()
+            .unwrap()
+            .extend(kind.as_object().unwrap().clone());
+        timeline.set_live(serde_json::from_value(value).unwrap());
+        (timeline.turn_began(true), timeline.turn_began(false))
+    };
+    let thought = |text: &str| json!({"type":"reasoning","text":text,"streaming":false});
+    let said = json!({"type":"user_message","content":[{"type":"text","text":"Hurry"}]});
+    assert_eq!(item(1, None, thought("a")), (None, None));
+    assert_eq!(item(2, Some(20), thought("b")), (Some(20), Some(20)));
+    // What the user says to a child comes in the middle of its turn, and begins any other.
+    assert_eq!(item(3, Some(30), said.clone()), (Some(20), Some(30)));
+    assert_eq!(item(4, Some(40), thought("c")), (Some(20), Some(30)));
+    let end = json!({"type":"turn_end","stopReason":"end_turn","usage":null,"durationMs":1});
+    assert_eq!(item(5, Some(50), end), (None, None));
+    assert_eq!(item(6, Some(60), said), (Some(60), Some(60)));
+    assert_eq!(item(7, Some(70), thought("d")), (Some(70), Some(60)));
+}
+
+#[test]
 fn outcome_precedence_never_infers_completion_from_idle() {
     let mut spawn = tool(ToolStatus::Completed);
     spawn.name = Some("spawnAgent".into());
@@ -197,16 +270,6 @@ fn outcome_precedence_never_infers_completion_from_idle() {
         ),
         Some(Outcome::Waiting)
     );
-    // A child that Arco hosts outlives the parent's wait for it.
-    let mut hosted = tool(ToolStatus::Failed);
-    hosted.name = Some("arco_start_child".into());
-    for (status, expected) in [
-        (ThreadStatus::Running, Outcome::Running),
-        (ThreadStatus::AwaitingInput, Outcome::Waiting),
-        (ThreadStatus::Idle, Outcome::Failed),
-    ] {
-        assert_eq!(outcome(Some(status), Some(&hosted), false), Some(expected));
-    }
     assert_eq!(
         outcome(
             Some(ThreadStatus::Idle),
@@ -224,6 +287,79 @@ fn outcome_precedence_never_infers_completion_from_idle() {
         Some(Outcome::Completed)
     );
 }
+/// The step that started a child only says that it did. What became of it is up to the child.
+#[test]
+fn a_child_that_arco_runs_is_done_only_if_it_ended_well() {
+    use arco_proto::{LastTurn, StopReason};
+    let step = |status| {
+        let mut call = tool(status);
+        call.name = Some(arco_proto::START_CHILD_TOOL.into());
+        call
+    };
+    let child = |status, end: Option<StopReason>, reply: Option<&str>| {
+        let mut child = summary("child", Some("parent"));
+        child.parent.as_mut().unwrap().delegated = true;
+        (child.status, child.live) = (status, true);
+        child.preview = reply.map(str::to_owned);
+        child.last_turn = end.map(|stop_reason| LastTurn {
+            stop_reason,
+            ended_at: 1,
+            error: None,
+            for_user: false,
+        });
+        child
+    };
+    let shown = |child: Option<&ThreadSummary>, call: Option<&ToolCall>| {
+        child_outcome(child, true, call, false, None)
+    };
+    use ThreadStatus::{AwaitingInput, Error, Idle, Running};
+    let started = step(ToolStatus::Completed);
+    for (status, end, expected) in [
+        (Idle, Some(StopReason::EndTurn), Some(Outcome::Completed)),
+        (Idle, Some(StopReason::Cancelled), Some(Outcome::Cancelled)),
+        (Error, Some(StopReason::Error), Some(Outcome::ChildError)),
+        (Idle, Some(StopReason::MaxTokens), Some(Outcome::CutShort)),
+        (Idle, Some(StopReason::Refusal), Some(Outcome::Refused)),
+        (Error, None, Some(Outcome::ChildError)),
+        (Running, None, Some(Outcome::Running)),
+        (AwaitingInput, None, Some(Outcome::Waiting)),
+        (Idle, None, None),
+    ] {
+        // An earlier turn can have left a reply.
+        let reply = end.is_some().then_some("### Done");
+        let child = child(status, end, reply);
+        assert_eq!(shown(Some(&child), Some(&started)), expected, "{status:?}");
+        // The user started this one, so there is no step.
+        assert_eq!(shown(Some(&child), None), expected, "{status:?}");
+    }
+    assert_eq!(shown(None, Some(&started)), None, "nobody knows yet");
+    // The agent did not get the next message.
+    let mut unreachable = child(Error, Some(StopReason::EndTurn), Some("### Done"));
+    unreachable.last_turn.as_mut().unwrap().error = Some("The agent is gone".into());
+    assert_eq!(
+        shown(Some(&unreachable), Some(&started)),
+        Some(Outcome::ChildError)
+    );
+
+    // Before Arco kept how a turn ended, a complete reply was all that it had.
+    let earlier = child(Idle, None, Some("### Done"));
+    assert_eq!(
+        shown(Some(&earlier), Some(&started)),
+        Some(Outcome::Completed)
+    );
+    // Whoever stopped the parent or its step did not stop the child.
+    let done = child(Idle, Some(StopReason::EndTurn), None);
+    let works = child(Running, None, None);
+    for status in [ToolStatus::Cancelled, ToolStatus::Failed] {
+        let step = step(status);
+        assert_eq!(shown(Some(&done), Some(&step)), Some(Outcome::Completed));
+        assert_eq!(shown(Some(&works), Some(&step)), Some(Outcome::Running));
+    }
+    let never = child(Idle, None, None);
+    let failed = step(ToolStatus::Failed);
+    assert_eq!(shown(Some(&never), Some(&failed)), Some(Outcome::Failed));
+}
+
 #[test]
 fn qualified_activity_and_actual_execution_time_are_child_specific() {
     let mut c = tool(ToolStatus::Completed);
@@ -552,6 +688,64 @@ fn inspector_width_uses_the_original_independent_drawer_preference() {
     assert_eq!(drawer_width(1280., 1024., Some(f32::NAN)), 480.);
     assert_eq!(drawer_width(1280., 1024., Some(10000.)), 921.);
     assert_eq!(drawer_width(1280., 1024., Some(10.)), 340.);
+}
+
+#[test]
+fn secondary_history_matches_json_after_late_opens_and_pages() {
+    use crate::backend::{HistoryReply, Update};
+    let mut direct = app();
+    let mut wire = app();
+    let mut seed = 11u32;
+    for turn in 0..24 {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        let name = format!("child-{turn}");
+        for target in [&mut direct, &mut wire] {
+            target.open_child(name.clone(), None);
+        }
+        let id = direct.product.next;
+        let snapshot = opened(&name, turn, json!([answer("tail", 100, "中文🏡")]), true);
+        if seed.is_multiple_of(3) {
+            for target in [&mut direct, &mut wire] {
+                target.close_child();
+            }
+        }
+        direct.update_model(Update::History(
+            id,
+            HistoryReply::Opened(Box::new(serde_json::from_value(snapshot.clone()).unwrap())),
+        ));
+        wire.receive_reply(id, snapshot);
+        for target in [&mut direct, &mut wire] {
+            target.finish_history_for_test();
+        }
+        assert_eq!(direct.child.id, wire.child.id);
+        assert_eq!(direct.child.seq, wire.child.seq);
+        assert_eq!(direct.child.history_before, wire.child.history_before);
+        for i in 0..3 {
+            let ordinal = 90 - i * 10;
+            let value =
+                json!({"items":[answer(&format!("item-{i}"),ordinal,"before")],"hasMore":i<2});
+            let epoch = direct
+                .child
+                .epoch
+                .saturating_sub(u64::from(seed & (1 << i) != 0));
+            direct.child_reply(
+                epoch,
+                Read::Earlier,
+                HistoryReply::Items(serde_json::from_value(value.clone()).unwrap()),
+            );
+            wire.child_reply(epoch, Read::Earlier, value);
+            for target in [&mut direct, &mut wire] {
+                target.finish_history_for_test();
+            }
+            assert_eq!(
+                direct.child.timeline.item_count(),
+                wire.child.timeline.item_count()
+            );
+            assert_eq!(direct.child.timeline.oldest, wire.child.timeline.oldest);
+            assert_eq!(direct.child.history_before, wire.child.history_before);
+            assert_eq!(direct.child.has_more, wire.child.has_more);
+        }
+    }
 }
 
 #[test]

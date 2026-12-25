@@ -17,8 +17,10 @@ pub enum Event {
     Show,
     Quit,
     EndSession,
-    InstallUpdate(crate::native_updater::Installer),
-    LaunchUpdate(crate::native_updater::Installer),
+    Update(
+        crate::native_updater::Installer,
+        crate::native_updater::Step,
+    ),
 }
 thread_local! {
     static MAIN_HWND: std::cell::Cell<isize> = const {std::cell::Cell::new(0)};
@@ -187,7 +189,7 @@ impl Shell {
     pub fn drain(&self) -> Vec<Event> {
         self.events.try_iter().collect()
     }
-    pub(crate) fn register_updater(&mut self, core: &Arc<arco_core::Core>, version: &str) {
+    pub(crate) fn attach(&mut self, core: &Arc<arco_core::Core>, version: &str) {
         if self
             .updater_core
             .upgrade()
@@ -200,18 +202,18 @@ impl Shell {
         core.set_updater(Arc::new(crate::native_updater::NativeUpdater::new(
             core,
             version,
-            Arc::new(move |installer, prepared| {
+            Arc::new(move |installer, step| {
                 sender
-                    .send(if prepared {
-                        Event::LaunchUpdate(installer)
-                    } else {
-                        Event::InstallUpdate(installer)
-                    })
+                    .send(Event::Update(installer, step))
                     .map_err(|_| "The desktop window is no longer available".to_owned())?;
                 waker.wake();
                 Ok(())
             }),
         )));
+        core.set_login_item(Arc::new(|change| match change {
+            None => crate::autostart::is_enabled(),
+            Some(enabled) => crate::autostart::set_enabled(enabled),
+        }));
         self.updater_core = Arc::downgrade(core);
     }
     pub fn notify(&mut self, notification: arco_proto::rpc::NotifyParams) -> Result<(), String> {

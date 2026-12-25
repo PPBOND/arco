@@ -5,7 +5,6 @@ mod entries;
 #[derive(Clone, Copy)]
 struct RowColors {
     hover: cpui::Color,
-    selection: cpui::Color,
     item_hover: cpui::Color,
 }
 
@@ -36,6 +35,7 @@ impl Conversation {
         self.product.sidebar.peers = built.peers;
         self.product.sidebar.rows = built.rows;
         self.product.sidebar.busy_children = built.busy_children;
+        self.product.sidebar.lifted = built.lifted;
         self.product.sidebar.selected.clone_from(&self.selected);
         self.product.sidebar.expires = built.expiry;
         self.product.sidebar.dirty = false;
@@ -73,182 +73,168 @@ impl Conversation {
                 expiry.saturating_sub(now).clamp(1, 86_400_000) as u64,
             ));
         }
-        let (base, colors) = self.row_colors(ui);
+        let colors = Self::row_colors();
         let hover = colors.hover;
-        ui.column().fill().bg(base).gap(0).children(|ui| {
-            self.sidebar_header(ui, collapsed);
-            if collapsed {
-                if assets::button(ui, "search", crate::assets::t("sidebar.search")) {
-                    #[cfg(windows)]
-                    self.return_local();
-                    ui.open_dialog("search");
-                }
-                if assets::button(ui, "square-pen", crate::assets::t("sidebar.newThread")) {
-                    #[cfg(windows)]
-                    self.return_local();
-                    self.new_thread(None);
-                }
-                if assets::button(ui, "git-fork", assets::t("workflow.sidebar")) {
-                    self.open_workflows(crate::workflows::Page::List);
-                }
-                #[cfg(windows)]
-                self.browser_button(ui);
-                ui.spacer();
-            } else {
-                self.sidebar_search(ui, hover);
-                self.workflow_sidebar(ui, hover);
-                #[cfg(windows)]
-                self.computer_actions(ui);
-                self.sidebar_entries(ui, colors);
-            }
-            ui.row()
-                .w_fill()
-                .h(48)
-                .px(12)
-                .items_center()
-                .children(|ui| {
-                    #[cfg(windows)]
-                    if !collapsed {
-                        self.browser_button(ui);
-                    }
-                    if assets::button(ui, "settings", crate::assets::t("sidebar.settings")) {
-                        self.product.settings_page = Some("general".into());
-                        self.product.host.autostart = None;
-                    }
+        ui.column()
+            .fill()
+            .bg(crate::surface::chrome())
+            .gap(0)
+            .children(|ui| {
+                self.sidebar_header(ui, collapsed);
+                if collapsed {
+                    self.folded_actions(ui);
                     ui.spacer();
-                });
-        });
+                } else {
+                    self.sidebar_search(ui, hover);
+                    self.workflow_sidebar(ui, hover);
+                    #[cfg(windows)]
+                    self.computer_actions(ui);
+                    self.sidebar_entries(ui, colors);
+                }
+                self.sidebar_footer(ui, collapsed, hover);
+            });
         self.search_dialog(ui);
         self.filters_dialog(ui);
         self.rename_dialog(ui);
     }
 
-    fn row_colors(&self, ui: &Ui<'_>) -> (cpui::Color, RowColors) {
-        let p = assets::current_palette();
-        // Compute shared row colors once per frame, outside the virtual list.
-        let default = self.product.prefs["themeId"].as_str().unwrap_or("default") == "default";
-        let (base, hover, selection) = if !default {
-            (
-                assets::color(&p["sidebar"]),
-                assets::color(&p["sidebarRowHover"]),
-                assets::color(&p["sidebarRowActive"]),
-            )
-        } else if ui.theme().is_dark() {
-            (
-                cpui::Color::hex(0x161616),
-                cpui::Color::hex(0x222222),
-                cpui::Color::hex(0x313131),
-            )
-        } else {
-            (
-                cpui::Color::hex(0xf6f6f6),
-                cpui::Color::hex(0xeeeeee),
-                cpui::Color::hex(0xe5e5e5),
-            )
+    fn sidebar_footer(&mut self, ui: &mut Ui<'_>, collapsed: bool, hover: cpui::Color) {
+        let label = assets::t("sidebar.settings");
+        let open = |app: &mut Self| {
+            app.product.settings_page = Some("general".into());
+            app.product.host.autostart = None;
         };
-        // CPUI sidebar items apply half the muted fill on hover.
-        let item_hover = extend(base, hover, 2.);
-        (
-            base,
-            RowColors {
-                selection,
-                item_hover,
-                hover,
-            },
-        )
-    }
-    fn sidebar_header(&mut self, ui: &mut Ui<'_>, collapsed: bool) {
+        if collapsed {
+            ui.row()
+                .w_fill()
+                .h(48)
+                .items_center()
+                .justify_center()
+                .children(|ui| {
+                    if assets::button(ui, "settings", label) {
+                        open(self);
+                    }
+                });
+            return;
+        }
         ui.row()
             .w_fill()
-            .h(48)
-            .pl(16)
-            .pr(8)
-            .gap(8)
-            .items_center()
-            .drag_window()
-            .children(|ui| {
-                if !collapsed {
-                    assets::arco_mark(ui, 20.);
-                    ui.text("Arco").text_size(16.).font_semibold();
-                    #[cfg(windows)]
-                    if let Some(target) = crate::remote_project::link::target() {
-                        ui.text(format_args!("SSH · {}", target.host))
-                            .text_size(12.)
-                            .muted()
-                            .w_fill()
-                            .truncate()
-                            .tooltip(&target.path);
-                    }
-                    // Every view of a paired computer names it where the local view says Arco.
-                    #[cfg(windows)]
-                    if let Some(name) = self.computer_name() {
-                        ui.text(name)
-                            .text_size(12.)
-                            .muted()
-                            .w_fill()
-                            .truncate()
-                            .tooltip(name);
-                    }
-                    ui.spacer();
-                }
-                if assets::button(
-                    ui,
-                    if collapsed {
-                        "panel-left-open"
-                    } else {
-                        "panel-left-close"
-                    },
-                    crate::assets::t("sidebar.collapse"),
-                ) {
-                    self.toggle_sidebar(ui, collapsed);
-                }
-            });
-    }
-    fn sidebar_search(&mut self, ui: &mut Ui<'_>, hover: cpui::Color) {
-        // The new-thread button ends 16 px from the edge, above the projects' add button.
-        ui.row()
-            .w_fill()
-            .pl(8)
-            .pr(16)
-            .h(40)
+            .px(grid::EDGE)
+            .pt(6)
+            .pb(10)
             .gap(4)
             .items_center()
             .children(|ui| {
-                let label = assets::text(&self.product.prefs, "sidebar.search");
-                let search = ui.action_row(&label, None, |ui, response| {
-                    ui.row()
+                let row = ui
+                    .column()
+                    .w_fill()
+                    .children(|ui| nav_row(ui, "settings", label, hover, |_| {}).clicked());
+                if row {
+                    open(self);
+                }
+                #[cfg(windows)]
+                self.browser_button(ui);
+            });
+    }
+
+    fn row_colors() -> RowColors {
+        let p = assets::current_palette();
+        // Compute shared row colors once per frame, outside the virtual list.
+        let [base, hover] = ["sidebar", "sidebarRowHover"].map(|token| assets::color(&p[token]));
+        RowColors {
+            // CPUI sidebar items apply half the muted fill on hover.
+            item_hover: extend(base, hover, 2.),
+            hover,
+        }
+    }
+    /// Folded, the sidebar is as wide as one button, and all of them stand in its middle.
+    fn folded_actions(&mut self, ui: &mut Ui<'_>) {
+        let column = ui.column().w_fill().gap(4).items_center();
+        column.children(|ui| {
+            if assets::button(ui, "search", crate::assets::t("sidebar.search")) {
+                #[cfg(windows)]
+                self.return_local();
+                ui.open_dialog("search");
+            }
+            if assets::button(ui, "square-pen", crate::assets::t("sidebar.newThread")) {
+                #[cfg(windows)]
+                self.return_local();
+                self.new_thread(None);
+            }
+            if assets::button(ui, "git-fork", assets::t("workflow.sidebar")) {
+                self.open_workflows(crate::workflows::Page::List);
+            }
+            #[cfg(windows)]
+            self.browser_button(ui);
+        });
+    }
+
+    fn sidebar_header(&mut self, ui: &mut Ui<'_>, collapsed: bool) {
+        let header = ui.row().w_fill().h(48).gap(8).items_center().drag_window();
+        let header = if collapsed {
+            header.justify_center()
+        } else {
+            header.pl(grid::START).pr(grid::EDGE)
+        };
+        header.children(|ui| {
+            if !collapsed {
+                assets::arco_mark(ui, 22.);
+                ui.text("Arco").text_size(15.).font_semibold();
+                #[cfg(windows)]
+                if let Some(target) = crate::remote_project::link::target() {
+                    ui.text(format_args!("SSH · {}", target.host))
+                        .text_size(12.)
+                        .muted()
                         .w_fill()
-                        .h(32)
-                        .px(10)
-                        .gap(8)
-                        .items_center()
-                        .rounded(9)
-                        .bg(if response.hovered() {
-                            hover
-                        } else {
-                            hover.alpha(0.65)
-                        })
-                        .children(|ui| {
-                            let icon = assets::icon_color_at(
-                                ui,
-                                "search",
-                                false,
-                                ui.theme().muted_foreground,
-                                16.,
-                            );
-                            ui.image(&icon).size(16, 16);
-                            ui.text(&label).text_size(13.).muted().truncate().w_fill();
-                        });
+                        .truncate()
+                        .tooltip(&target.path);
+                }
+                // Every view of a paired computer names it where the local view says Arco.
+                #[cfg(windows)]
+                if let Some(name) = self.computer_name() {
+                    ui.text(name)
+                        .text_size(12.)
+                        .muted()
+                        .w_fill()
+                        .truncate()
+                        .tooltip(name);
+                }
+                ui.spacer();
+            }
+            if assets::button(
+                ui,
+                if collapsed {
+                    "panel-left-open"
+                } else {
+                    "panel-left-close"
+                },
+                crate::assets::t("sidebar.collapse"),
+            ) {
+                self.toggle_sidebar(ui, collapsed);
+            }
+        });
+    }
+    /// What the sidebar is opened for most: a new conversation, then the search.
+    fn sidebar_search(&mut self, ui: &mut Ui<'_>, hover: cpui::Color) {
+        ui.column()
+            .w_fill()
+            .px(grid::EDGE)
+            .pt(2)
+            .gap(6)
+            .children(|ui| {
+                if new_thread_button(ui).clicked() {
+                    #[cfg(windows)]
+                    self.return_local();
+                    self.new_thread(None);
+                }
+                let label = assets::t("sidebar.search");
+                let search = nav_row(ui, "search", label, hover, |ui| {
+                    shortcut_hint(ui, 'k');
                 });
                 if search.clicked() {
                     #[cfg(windows)]
                     self.return_local();
                     ui.open_dialog("search");
-                }
-                if assets::button(ui, "square-pen", crate::assets::t("sidebar.newThread")) {
-                    #[cfg(windows)]
-                    self.return_local();
-                    self.new_thread(None);
                 }
             });
     }
@@ -266,6 +252,7 @@ impl Conversation {
         let (folded, remote) = (false, Vec::<(u64, ())>::new());
         let first = remote.len();
         self.product.sidebar.marks.begin();
+        self.product.sidebar.places.begin(ui.input());
         let list = ui
             .list(first + if folded { 0 } else { rows.len() })
             .estimated_row_height(34)
@@ -308,7 +295,7 @@ impl Conversation {
                     Row::Empty(_, text, nested) => {
                         ui.row()
                             .w_fill()
-                            .pl(if *nested { 44. } else { 20. })
+                            .pl(if *nested { grid::OPENED } else { grid::START })
                             .h(30)
                             .items_center()
                             .children(|ui| {
@@ -325,12 +312,17 @@ impl Conversation {
         ui.row()
             .w_fill()
             .h(32)
-            .pl(18)
-            .pr(16)
+            .pl(grid::START)
+            .pr(grid::EDGE)
             .items_center()
             .children(|ui| {
                 ui.text(title).text_size(12.).font_medium().muted();
                 ui.spacer();
+                if title == assets::text(&self.product.prefs, "sidebar.finished")
+                    && assets::button(ui, "check-check", assets::t("sidebar.readAll"))
+                {
+                    self.read_finished();
+                }
                 if title == assets::text(&self.product.prefs, "sidebar.projects") {
                     if assets::button(ui, "list-filter", crate::assets::t("sidebar.filter")) {
                         ui.open_dialog("filters");
@@ -344,6 +336,19 @@ impl Conversation {
                 }
             });
     }
+    /// All that this list shows goes back to its project, also what is open.
+    fn read_finished(&mut self) {
+        let sidebar = &mut self.product.sidebar;
+        let finished = |part: &u8| *part == model::part::FINISHED;
+        let lifted = sidebar.lifted.iter().filter(|(_, part)| finished(part));
+        let read: Vec<_> = lifted.map(|(id, _)| id.clone()).collect();
+        sidebar.lifted.retain(|_, part| !finished(part));
+        sidebar.dirty = true;
+        for id in read {
+            let id = self.product.continuity.logical.active(&id).to_owned();
+            self.clear_unread(&id);
+        }
+    }
     fn sidebar_section(
         &mut self,
         ui: &mut Ui<'_>,
@@ -352,7 +357,8 @@ impl Conversation {
         count: usize,
         open: bool,
     ) {
-        ui.row().w_fill().px(2).h(40).items_center().children(|ui| {
+        let row = ui.row().w_fill().px(grid::EDGE).h(40);
+        row.items_center().children(|ui| {
             let mut theme = ui.theme();
             theme.font_size = 12.;
             theme.foreground = theme.muted_foreground;

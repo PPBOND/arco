@@ -20,6 +20,8 @@ pub(crate) struct Thought {
     pub expanded: bool,
     pub streaming: bool,
     pub preview: String,
+    /// The line in bold that a finished thought starts with, and where what follows it begins.
+    title: Option<(String, usize)>,
     clock: Option<String>,
     tail: String,
     viewport: f32,
@@ -102,7 +104,35 @@ fn preview(text: &str, streaming: bool) -> String {
         last.into()
     }
 }
+/// The line in bold, or the heading, that `text` starts with, and where the text goes on.
+fn title(text: &str) -> Option<(String, usize)> {
+    let start = text.len() - text.trim_start().len();
+    let line = text[start..].split('\n').next()?;
+    let bare = line.trim();
+    let name = bare
+        .strip_prefix("**")
+        .and_then(|name| name.strip_suffix("**"))
+        .or_else(|| {
+            bare.strip_prefix('#')
+                .map(|name| name.trim_start_matches('#'))
+        })?;
+    let name = flat(name);
+    let fits = !name.is_empty() && !name.contains("**") && name.chars().nth(120).is_none();
+    let next = (start + line.len() + 1).min(text.len());
+    let next = next + text[next..].len() - text[next..].trim_start().len();
+    fits.then_some((name, next))
+}
 impl Thought {
+    /// Where the body starts: after the name, which the row already shows.
+    fn body(&self) -> usize {
+        self.title.as_ref().map_or(0, |(_, next)| *next)
+    }
+
+    /// Whether there is more to read than the name.
+    fn can_expand(&self) -> bool {
+        self.first_text.is_some() && self.body() < self.source.len()
+    }
+
     pub(crate) fn cache_text_bytes(&self, limit: usize) -> Option<usize> {
         let mut budget = crate::hot_sessions::Budget::new(limit);
         budget.add(std::mem::size_of::<Self>())?;
@@ -111,6 +141,9 @@ impl Thought {
         }
         if let Some(clock) = &self.clock {
             budget.string(clock)?;
+        }
+        if let Some((title, _)) = &self.title {
+            budget.string(title)?;
         }
         Some(budget.finish())
     }
@@ -130,7 +163,14 @@ impl Thought {
             streaming,
         );
         let clock = ts.filter(|ts| *ts != 0).map(crate::tool_log::clock);
+        let title = if streaming { None } else { title(&text) };
+        // The row shows the name, then how the body starts.
+        let preview = match &title {
+            Some((_, next)) => flat(prefix(&text[*next..])),
+            None => preview,
+        };
         Self {
+            title,
             content: None,
             source: text,
             first_text,
@@ -152,6 +192,7 @@ impl Thought {
         *self = fresh;
     }
     fn parse(&mut self) {
+        let start = self.body();
         if let Some(content) = &mut self.content {
             if self.consumed >= self.source.len() {
                 return;
@@ -163,7 +204,7 @@ impl Thought {
                     ts: None,
                     turn_id: None,
                     kind: ItemKind::AgentMessage {
-                        text: self.source[..self.consumed].to_owned(),
+                        text: self.source[start..self.consumed].to_owned(),
                         streaming: true,
                     },
                 });
@@ -178,7 +219,7 @@ impl Thought {
                 ts: None,
                 turn_id: None,
                 kind: ItemKind::AgentMessage {
-                    text: self.source.clone(),
+                    text: self.source[start..].to_owned(),
                     streaming: self.streaming,
                 },
             });
@@ -263,7 +304,7 @@ impl Thought {
         place: Place,
     ) -> Option<PaintAction> {
         let scale = ui.theme().text_scale;
-        let can_expand = self.first_text.is_some();
+        let can_expand = self.can_expand();
         let streaming = self.streaming && place.current;
         self.show_header(ui, can_expand, streaming, place.step);
         if !self.expanded || !can_expand {
@@ -278,14 +319,21 @@ impl Thought {
             (content.rows.len() as f32 * 28. * scale).clamp(28. * scale, limit)
         };
         let mut action = None;
+        let inset = if place.step {
+            crate::work_header::STEP_INSET
+        } else {
+            0.
+        };
         ui.column()
             .w_fill()
-            .pl(crate::work_header::TEXT * scale)
+            .pl(crate::work_header::TEXT * scale + inset)
             .pr(6. * scale)
             .pt(2)
             .pb(8)
             .children(|ui| {
-                crate::work_header::rail(ui, false, false, false);
+                if !place.step {
+                    crate::work_header::rail(ui);
+                }
                 let mut theme = ui.theme();
                 theme.foreground = theme.foreground.mix(theme.muted_foreground, 0.65);
                 ui.with_theme(theme, |ui| {
@@ -313,18 +361,24 @@ impl Thought {
 
     /// Shows its text, as a click on its row does.
     pub(crate) fn open(&mut self) {
-        if !self.expanded {
+        if !self.expanded && self.can_expand() {
             self.expanded = true;
             self.disclosure_epoch = self.disclosure_epoch.wrapping_add(1);
         }
     }
 
     fn show_header(&mut self, ui: &mut Ui<'_>, can_expand: bool, streaming: bool, step: bool) {
-        let caption = assets::t(if streaming {
-            "item.thinking"
-        } else {
-            "item.thought"
-        });
+        let named = self.title.as_ref().filter(|_| !streaming);
+        let caption = named.map_or_else(
+            || {
+                assets::t(if streaming {
+                    "item.thinking"
+                } else {
+                    "item.thought"
+                })
+            },
+            |(name, _)| name.as_str(),
+        );
         let label = if self.expanded || !can_expand {
             std::borrow::Cow::Borrowed(caption)
         } else {

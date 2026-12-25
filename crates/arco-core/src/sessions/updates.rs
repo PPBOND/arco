@@ -71,6 +71,12 @@ impl Timeline {
             kind: draft.kind,
         };
         self.apply_turn_status(&item, from_history, index);
+        if emit
+            && !from_history
+            && let ItemKind::TurnEnd { stop_reason, .. } = &item.kind
+        {
+            self.turn_ended(index, *stop_reason);
+        }
         if let ItemKind::Request(request) = &item.kind {
             if request.resolution.is_none() {
                 if emit && !from_history {
@@ -129,20 +135,26 @@ impl Timeline {
 
     pub(super) fn delta(&mut self, item_id: String, delta: String) -> Option<ThreadEvent> {
         let index = *self.by_id.get(&item_id)?;
-        match &mut Arc::make_mut(&mut self.items)[index].kind {
+        let checkpoint = match &mut Arc::make_mut(&mut self.items)[index].kind {
             ItemKind::AgentMessage { text, .. } => {
                 let previous_size = text.len().max(32).ilog2();
                 text.push_str(&delta);
                 // Checkpoint at doubling sizes while text is arriving, then flush its final tail.
-                self.index_pending
-                    .item(index, text.len().max(32).ilog2() != previous_size);
+                Some(text.len().max(32).ilog2() != previous_size)
             }
-            ItemKind::Reasoning { text, .. } => text.push_str(&delta),
+            ItemKind::Reasoning { text, .. } => {
+                text.push_str(&delta);
+                None
+            }
             ItemKind::ToolCall(call) => {
                 call.append_output(&delta);
-                self.index_pending.item(index, false);
+                Some(false)
             }
             _ => return None,
+        };
+        // A child without a session of its own is indexed from its files.
+        if let Some(immediate) = checkpoint.filter(|_| self.following.is_none()) {
+            self.index_pending.item(index, immediate);
         }
         Some(ThreadEvent::TextDelta { item_id, delta })
     }
@@ -152,10 +164,10 @@ impl Timeline {
             return false;
         };
         self.queue_ops.remove(queue_id);
-        self.queue_owners.remove(queue_id);
         let _ = self.queue.remove(index);
         self.queue_held &= !self.queue.is_empty();
         self.queue_stopped &= self.queue_held;
+        self.queue_rests &= self.queue_held;
         self.emit_queue(core);
         true
     }
@@ -174,10 +186,13 @@ impl Timeline {
         }
         self.queue_seq += 1;
         let id = format!("q:{}", self.queue_seq);
-        if let Some((owner, _)) = &attempt {
-            self.queue_owners.insert(id.clone(), owner.clone());
+        let entry = QueuedMessage { id, content };
+        if std::mem::take(&mut self.queue_rests) {
+            // They may have stopped the turn to say this. What they had queued follows it.
+            self.queue.push_front(entry);
+        } else {
+            self.queue.push_back(entry);
         }
-        self.queue.push_back(QueuedMessage { id, content });
         self.queue_held = false;
         self.record_send(attempt);
         self.emit_queue(core);
@@ -187,9 +202,9 @@ impl Timeline {
     pub(super) fn clear_queue(&mut self, core: &Core) {
         self.queue_held = false;
         self.queue_stopped = false;
+        self.queue_rests = false;
         if !self.queue.is_empty() {
             self.queue_ops.clear();
-            self.queue_owners.clear();
             self.queue.clear();
             self.emit_queue(core);
         }
@@ -221,6 +236,7 @@ impl Timeline {
     /// Options the agent's session reported; they are remembered for the thread.
     pub(super) fn set_options(&mut self, options: &[ConfigOption]) {
         self.show_options(options);
+        arco_agent_api::children::mark(&mut self.options, self.child_tools.allowed);
         self.options_live = true;
         self.index_pending.options();
     }
@@ -228,6 +244,11 @@ impl Timeline {
     /// Options shown until the session reports its own.
     pub(super) fn show_options(&mut self, options: &[ConfigOption]) {
         self.options = options.to_vec();
+        if self.summary.parent.is_some() {
+            // A child leaves new tasks to its parent, so there is nothing to choose.
+            let choice = arco_proto::CHILD_SESSIONS_OPTION;
+            self.options.retain(|option| option.id != choice);
+        }
         if let Some(model) = options
             .iter()
             .find(|option| option.category == ConfigCategory::Model)
@@ -281,6 +302,7 @@ impl Timeline {
 
     pub(super) fn update_status(&mut self) {
         self.wake_route_if_ready();
+        self.settle_last_turn();
         if self.status != ThreadStatus::Error {
             self.summary.unseen_failure_id = None;
         }
@@ -292,10 +314,26 @@ impl Timeline {
         } else {
             ThreadStatus::AwaitingInput
         };
+        if self.summary.status != ThreadStatus::Running {
+            self.summary.after_answer = None;
+        }
+    }
+
+    /// What still runs once the agent has answered. Clients then show the answer as complete, so
+    /// there has to be one, and nothing after it that the agent has yet to take up.
+    pub(super) fn set_after_answer(&mut self, runs: Option<String>) {
+        let last = self.items.iter().rev();
+        let last = last
+            .map(|item| &item.kind)
+            .find(|kind| !matches!(kind, ItemKind::Notice { .. }));
+        let answered = matches!(last, Some(ItemKind::AgentMessage { text, streaming: false })
+            if !text.trim().is_empty());
+        self.summary.after_answer = runs.filter(|_| answered);
     }
 
     pub(super) fn update_live_status(&mut self, previous: ThreadStatus) {
         if self.status == ThreadStatus::Error && previous != ThreadStatus::Error {
+            self.note_failure();
             self.summary.unseen_failure_id = Some(crate::home::secret(16).unwrap_or_else(|_| {
                 let next = NEXT_FAILURE.fetch_add(1, Ordering::Relaxed);
                 format!("{}:{next}", now())

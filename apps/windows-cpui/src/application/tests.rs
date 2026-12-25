@@ -52,11 +52,11 @@ fn a_send_receipt_removes_only_the_attachments_it_carried() {
             thread: "a".into(),
             text: String::new(),
             cleared_text: false,
-            attachments: vec![image("A")],
+            attachments: 1,
             reviews: vec![],
             replies: vec![],
             method: "threads.send",
-            params: json!({"threadId":"a"}),
+            params: json!({"threadId":"a","content":[image("A")]}).into(),
             generation: app.generation,
         },
     );
@@ -429,7 +429,7 @@ fn an_outgoing_message_tells_images_and_files_apart() {
     };
     let text = |text: &str| ContentBlock::Text { text: text.into() };
     let message = |blocks: Vec<ContentBlock>, drops_files: bool| super::state::Outgoing {
-        blocks,
+        params: json!({"content":blocks}).into(),
         drops_files,
         preview: String::new(),
         attachments: 1,
@@ -472,11 +472,11 @@ fn pending(thread: &str) -> Pending {
         thread: thread.into(),
         text: format!("draft {thread}"),
         cleared_text: false,
-        attachments: Vec::new(),
+        attachments: 0,
         reviews: Vec::new(),
         replies: Vec::new(),
         method: "threads.send",
-        params: json!({"threadId":thread,"clientMessageId":format!("receipt-{thread}")}),
+        params: json!({"threadId":thread,"clientMessageId":format!("receipt-{thread}")}).into(),
         generation: 0,
     }
 }

@@ -25,11 +25,9 @@ fn state(items: usize) -> State {
             ordinal,
             ts: None,
             turn_id: None,
-            kind: ItemKind::UserMessage {
-                content: vec![ContentBlock::Text {
-                    text: format!("Prepared 中文 item {ordinal}"),
-                }],
-            },
+            kind: ItemKind::user(vec![ContentBlock::Text {
+                text: format!("Prepared 中文 item {ordinal}"),
+            }]),
         });
     }
     state

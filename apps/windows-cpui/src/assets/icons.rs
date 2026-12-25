@@ -73,10 +73,11 @@ pub(crate) fn arco_mark(ui: &mut Ui<'_>, size: f32) {
     });
 }
 
-pub fn project_folder(ui: &mut Ui<'_>, size: f32) {
+/// A project: a folder in the accent color. No conversation has a mark like it.
+pub(crate) fn project_folder(ui: &mut Ui<'_>, size: f32) {
     let theme = ui.theme();
-    let ink = theme.muted_foreground.mix(theme.foreground, 0.22);
-    let icon = icon_color_at(ui, "folder", false, ink, size);
+    let ink = theme.accent.mix(theme.background, 0.1);
+    let icon = icon_color_at(ui, "project-folder", false, ink, size);
     ui.image(&icon).size(size, size);
 }
 

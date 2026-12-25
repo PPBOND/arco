@@ -653,6 +653,7 @@ impl Browser {
 impl Tab {
     /// Shows where the page is: a preview's file on its host, or the web address.
     pub(super) fn show_url(&mut self, url: &str, previews: &Previews) {
+        self.picking = None;
         if let Some(shown) = previews.shown(url) {
             self.address.clone_from(&shown.path);
             self.page = Some(shown);

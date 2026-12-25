@@ -96,7 +96,7 @@ impl Conversation {
         } else {
             self.timeline.rail.show(ui, reading, wheeling)
         };
-        let jump = !at_end && jump_latest_button(ui, inset + 24., unseen);
+        let jump = !at_end && jump_latest_button(ui, inset + super::ROW_PAD, unseen);
         if let Some(ordinal) = rail_jump {
             self.find_reveal = None;
             self.pinned = None;

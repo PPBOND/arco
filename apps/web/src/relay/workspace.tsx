@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { steerableThread, turnRunning } from "~/lib/turnRunning";
+import { hasUnseenFailure } from "~/lib/sidebarPlaces";
+import { atWork, guidedChild, steerableThread, turnRunning } from "~/lib/turnRunning";
 import {
   ArrowUp,
   Check,
@@ -59,13 +60,15 @@ export function Workspace({
   const [page, setPage] = useState<Result<"threads.list">>();
   const [thread, setThread] = useState("");
   const [snapshot, setSnapshot] = useState<Snapshot>();
+  const [checking, setChecking] = useState(false);
   const [path, setPath] = useState("");
   const [preview, setPreview] = useState<FilePreviewContent>();
   const [text, setText] = useState("");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
-  const [revision, refresh] = useState(0);
+  const [, refresh] = useState(0);
   const active = useRef(false);
+  const seenFailures = useRef(new Set<string>());
   const epoch = client.epoch;
   const journal = client.journal();
   const scope = JSON.stringify([client.card(), client.device, project, thread]);
@@ -119,10 +122,14 @@ export function Workspace({
     const live = new ThreadStream(
       thread,
       () => client.rpc("threads.open", { threadId: thread, limit: 40, deferTerminalOutput: true, deferImages: true }),
-      (result) => {
-        if (valid()) setSnapshot(result);
+      (result, pending) => {
+        if (!valid()) return;
+        setChecking(!!pending);
+        setSnapshot(result);
+        if (result) seeFailure(result.thread);
       },
       () => setError(t("刷新失败，请重新打开会话。", "Refresh failed. Reopen the conversation.")),
+      () => client.rpc("threads.relayActions", { threadId: thread }),
     );
     stream.current = live;
     void live.reopen();
@@ -130,7 +137,15 @@ export function Workspace({
       live.close();
       stream.current = null;
     };
-  }, [thread, revision]);
+  }, [thread]);
+
+  /** Nothing has to remind of a failure once the conversation is open. */
+  function seeFailure({ id, unseenFailureId: failureId }: Snapshot["thread"]) {
+    if (!failureId || seenFailures.current.has(failureId)) return;
+    seenFailures.current.add(failureId);
+    void client.rpc("threads.acknowledgeFailure", { threadId: id, failureId }).catch(() => undefined);
+    setPage((list) => list && { ...list, threads: list.threads.map((s) => (s.id === id ? { ...s, unseenFailureId: null } : s)) });
+  }
 
   async function select(path: string, id = "") {
     if (thread && thread !== id) await client.rpc("threads.close", { threadId: thread });
@@ -163,13 +178,13 @@ export function Workspace({
       await select(attempt.project, id);
       if (valid()) setPage(await client.rpc("threads.list", { projectPath: attempt.project, limit: 40 }));
     } else if (thread === id) {
-      await stream.current?.reopen();
+      await stream.current?.refreshActions();
     }
   }
 
   function submit(steer: boolean) {
     void run(async () => {
-      if (!text.trim() || (thread && !snapshot?.thread.resumable)) return;
+      if (!text.trim() || (thread && !takesInput)) return;
       const params = { content: [{ type: "text" as const, text }], clientMessageId: crypto.randomUUID() };
       await deliver(thread
         ? { scope, project, method: "threads.send", params: { ...params, threadId: thread, mode: steer ? "steer" : "queue" } }
@@ -182,6 +197,7 @@ export function Workspace({
   const [collapsed, setCollapsed] = useState(false);
   const scroller = useRef<HTMLDivElement>(null);
   const atBottom = useRef(true);
+  const prependOffset = useRef<number | undefined>(undefined);
   const projectName = projects.find((p) => p.path === project)?.name || project;
   const title =
     snapshot?.thread.title ||
@@ -191,9 +207,16 @@ export function Workspace({
   const activeAgent = agents.find((a) => a.id === snapshot?.thread.agentId);
   const name = activeAgent?.name || snapshot?.thread.agentId;
   const running = turnRunning(snapshot?.thread.status, snapshot?.pendingRequests);
-  const canSteer = running && steerableThread(snapshot?.thread) && !!activeAgent?.capabilities.midTurnInput;
+  // Its parent's session passes messages on to such a child while it works.
+  const guided = guidedChild(snapshot?.thread);
+  const takesInput = guided || !!snapshot?.thread.resumable;
+  const canSteer = guided || (running && steerableThread(snapshot?.thread) && !!activeAgent?.capabilities.midTurnInput);
   useLayoutEffect(() => {
-    if (atBottom.current && scroller.current) scroller.current.scrollTop = scroller.current.scrollHeight;
+    const el = scroller.current;
+    if (el && prependOffset.current !== undefined) {
+      el.scrollTop = el.scrollHeight - prependOffset.current;
+    } else if (el && atBottom.current) el.scrollTop = el.scrollHeight;
+    prependOffset.current = undefined;
   }, [snapshot]);
   function navigate(path: string, id = "") {
     if (id && id === thread) return;
@@ -259,9 +282,9 @@ export function Workspace({
         >
           <MessageSquare />
           <span>{s.title || t("未命名会话", "Untitled")}</span>
-          {s.status !== "idle" && (
+          {(hasUnseenFailure(s) || atWork(s)) && (
             <i
-              className={"dot " + s.status}
+              className={s.status === "running" ? "works" : "dot " + s.status}
               title={
                 s.status === "running"
                   ? t("进行中", "Running")
@@ -453,8 +476,13 @@ export function Workspace({
                               deferTerminalOutput: true,
                               deferImages: true,
                             });
-                            live.prepend(old, snapshotSeq);
-                          } catch {
+                            const el = scroller.current;
+                            if (live.prepend(old, snapshotSeq) && el) {
+                              prependOffset.current = el.scrollHeight - el.scrollTop;
+                              atBottom.current = false;
+                            }
+                          } catch (e) {
+                            if (!(e instanceof Error && e.message === "history_changed")) throw e;
                             await live.reopen();
                           }
                         })
@@ -478,18 +506,28 @@ export function Workspace({
                               threadId: thread, queueId: q.id, stopAndSend: !canSteer,
                               turnId: snapshot.turnId!, incarnation: snapshot.incarnation!,
                             });
-                            await stream.current?.reopen();
+                            await stream.current?.refreshActions();
                           });
                         }}>
                           {canSteer ? t("引导", "Steer") : t("停止并发送", "Stop and send")}
                         </button>
                       )}
+                      {snapshot.thread.resumable && ["idle", "error"].includes(snapshot.thread.status) && (
+                        <button onClick={() => void run(async () => {
+                          await client.rpc("threads.steerQueued", { threadId: thread, queueId: q.id });
+                          await stream.current?.refreshActions();
+                        })}>{t("发送", "Send")}</button>
+                      )}
+                      <button onClick={() => void run(async () => {
+                        await client.rpc("threads.cancelQueued", { threadId: thread, queueId: q.id });
+                      })}>{t("取消", "Cancel")}</button>
                     </p>
                   ))}
                   {snapshot?.incarnation &&
                     snapshot.pendingActions?.map((a) => (
                       <Decision
                         key={a.actionId}
+                        checking={checking}
                         action={a}
                         host={host + " · " + projectName}
                         respond={(resolution) =>
@@ -501,7 +539,7 @@ export function Workspace({
                               requestId: a.requestId,
                               resolution,
                             });
-                            await stream.current?.reopen();
+                            await stream.current?.refreshActions();
                           })
                         }
                       />
@@ -512,10 +550,11 @@ export function Workspace({
                 <div className="measure">
                   <div className="composer">
                     <textarea
-                      readOnly={!!thread && !snapshot?.thread.resumable}
+                      readOnly={!!thread && !takesInput}
                       rows={2}
                       aria-label={t("消息", "Message")}
-                      placeholder={t("发消息，或描述一个任务…", "Send a message or describe a task…")}
+                      placeholder={guided ? t("引导这个子会话，它会在下一步之前读到…", "Guide this child. It reads this before its next step…")
+                        : t("发消息，或描述一个任务…", "Send a message or describe a task…")}
                       value={text}
                       onChange={(e) => {
                         drafts.set(scope, e.target.value);
@@ -556,12 +595,12 @@ export function Workspace({
                           ))}
                         </select>
                       ) : (
-                        <small>{name}{running && t(" · 处理中", " · Working")}</small>
+                        <small>{name}{running && atWork(snapshot?.thread) && t(" · 处理中", " · Working")}</small>
                       )}
                       <span className="spacer" />
                       {snapshot?.turnId && snapshot.incarnation && (
                         <>
-                          {text.trim() && canSteer && (
+                          {text.trim() && canSteer && !guided && (
                             <button onClick={() => submit(false)}>{t("排队", "Queue")}</button>
                           )}
                           <button
@@ -579,7 +618,7 @@ export function Workspace({
                                     turnId: snapshot.turnId!,
                                     incarnation: snapshot.incarnation!,
                                   });
-                                  await stream.current?.reopen();
+                                  await stream.current?.refreshActions();
                                 }
                               })
                             }
@@ -591,7 +630,7 @@ export function Workspace({
                       <button
                         className="icon primary"
                         aria-label={canSteer ? t("引导", "Steer") : running || snapshot?.thread.status === "awaiting_input" ? t("排队", "Queue") : t("发送", "Send")}
-                        disabled={!text.trim() || (thread ? !snapshot?.thread.resumable : !agent)}
+                        disabled={!text.trim() || (thread ? !takesInput : !agent)}
                         onClick={() => submit(canSteer)}
                       >
                         <ArrowUp />
@@ -706,7 +745,7 @@ function Message({ item }: { item: Item }) {
       return <article>{item.text}</article>;
     case "user_message":
       return (
-        <article className="bubble">
+        <article className={item.from ? "quiet" : "bubble"}>
           {item.content.map((c) => (c.type === "text" ? c.text : t("[附件]", "[Attachment]"))).join("")}
         </article>
       );
@@ -779,17 +818,19 @@ function QuestionField({ question, name }: { question: Question; name: string })
 
 function Decision({
   action,
+  checking,
   host,
   respond,
 }: {
   action: RelayPendingAction;
+  checking: boolean;
   host: string;
   respond(r: RequestResolution): void;
 }) {
   const { title, detail, body } = action.request;
   const suggested = action.requestId.startsWith("arco:suggested-reply:") && body.type === "questions";
   return (
-    <section className="decision">
+    <section className="decision" inert={checking}>
       <div className="caption">
         {suggested ? <MessageSquare /> : <ShieldAlert />}
         {suggested ? t("从正文识别 · 可选回复", "Suggested replies") : t("等待确认", "Needs review")}

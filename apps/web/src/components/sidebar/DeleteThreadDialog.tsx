@@ -1,7 +1,7 @@
 import { useState } from "react";
 import type { ThreadSummary } from "~/api/types";
 import { useT } from "~/i18n";
-import { actions, useIsLocalDesktop, useStore } from "~/state/store";
+import { actions, useFullAccess, useStore } from "~/state/store";
 import { toast } from "~/state/toast";
 import { Button } from "../ui/button";
 import { LeftoverWarning } from "../LeftoverWarning";
@@ -9,7 +9,7 @@ import { Dialog, DialogDescription, DialogPopup, DialogTitle } from "../ui/overl
 
 export function DeleteThreadDialog({ thread, onClose }: { thread: ThreadSummary; onClose: () => void }) {
   const t = useT();
-  const local = useIsLocalDesktop();
+  const local = useFullAccess();
   const canPurge = useStore((s) => s.agents.some((agent) =>
     agent.id === thread.agentId && agent.installed && agent.capabilities.historyEdit?.deleteConversation,
   )) && local;

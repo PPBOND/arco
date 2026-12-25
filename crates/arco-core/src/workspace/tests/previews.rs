@@ -20,7 +20,7 @@ fn large_local_tool_and_markdown_images_have_bounded_previews() {
     fs::write(&image, &original).unwrap();
     let raw = image.to_str().unwrap();
     for content in [
-        read_file(None, raw, false).unwrap().content,
+        read_file(None, raw).unwrap().content,
         read_inline_image(&project, raw).unwrap(),
     ] {
         let FilePreviewContent::Image {
@@ -41,11 +41,28 @@ fn large_local_tool_and_markdown_images_have_bounded_previews() {
         assert!(local_picture(&project, "missing.png", named_by_tool).is_none());
     }
     assert_eq!(fs::read(&image).unwrap(), original);
-    let private = Private::new(vec![], vec![]);
-    assert!(matches!(
-        read_shared(None, raw, &private).unwrap().content,
-        FilePreviewContent::Unsupported { .. }
-    ));
+}
+
+#[test]
+fn the_size_of_a_picture_is_read_from_its_header_alone() {
+    let root = tempfile::tempdir_in(files::normalize(&std::env::temp_dir())).unwrap();
+    let picture = image::RgbImage::from_fn(900, 700, |x, y| {
+        image::Rgb([(x * y) as u8, (x * 7) as u8, (y * 5) as u8])
+    });
+    for name in ["a.png", "a.jpg", "a.webp", "a.gif"] {
+        let file = root.path().join(name);
+        picture.save(&file).unwrap();
+        let shown = Some((900, 700));
+        assert_eq!(image_size(root.path(), name, false), shown, "{name}");
+        // What follows the header does not matter, so a large file costs no more than a small one.
+        let data = fs::read(&file).unwrap();
+        fs::write(&file, &data[..4096]).unwrap();
+        assert_eq!(image_size(root.path(), name, false), shown, "{name}");
+        let format = image_format(&file_extension(&file)).unwrap();
+        assert_eq!(embedded_size(format.0, &data[..4096]), shown, "{name}");
+    }
+    fs::write(root.path().join("words.png"), "no picture at all").unwrap();
+    assert_eq!(image_size(root.path(), "words.png", false), None);
 }
 
 #[test]
@@ -62,40 +79,37 @@ fn a_thumbnail_carries_only_the_size_that_is_shown() {
     }
     let icon = image::RgbaImage::from_pixel(48, 32, image::Rgba([9, 8, 7, 255]));
     icon.save(root.path().join("icon.png")).unwrap();
-    let private = Private::new(vec![], vec![]);
-    let content = |name: &str, edge: u32, private: Option<&Private>| {
+    let content = |name: &str, edge: u32| {
         let path = root.path().join(name);
-        read_scaled(None, path.to_str().unwrap(), private, edge)
+        read_scaled(None, path.to_str().unwrap(), edge)
             .unwrap()
             .content
     };
-    for private in [None, Some(&private)] {
-        let FilePreviewContent::Image {
-            mime_type,
-            base64,
-            full_size,
-        } = content("photo.png", 192, private)
-        else {
-            panic!("missing thumbnail")
-        };
-        assert_eq!(
-            (mime_type.as_str(), full_size),
-            ("image/jpeg", Some((1536, 1024)))
-        );
-        let bytes = STANDARD.decode(base64).unwrap();
-        let shown = image::load_from_memory(&bytes).unwrap();
-        assert_eq!((shown.width(), shown.height()), (192, 128));
-        let whole = fs::metadata(root.path().join("photo.png")).unwrap().len();
-        assert!(bytes.len() < 24 * 1024 && bytes.len() as u64 * 20 < whole);
-    }
+    let FilePreviewContent::Image {
+        mime_type,
+        base64,
+        full_size,
+    } = content("photo.png", 192)
+    else {
+        panic!("missing thumbnail")
+    };
+    assert_eq!(
+        (mime_type.as_str(), full_size),
+        ("image/jpeg", Some((1536, 1024)))
+    );
+    let bytes = STANDARD.decode(base64).unwrap();
+    let shown = image::load_from_memory(&bytes).unwrap();
+    assert_eq!((shown.width(), shown.height()), (192, 128));
+    let whole = fs::metadata(root.path().join("photo.png")).unwrap().len();
+    assert!(bytes.len() < 24 * 1024 && bytes.len() as u64 * 20 < whole);
     // Transparency survives, and a small picture is sent as it is.
-    let FilePreviewContent::Image { mime_type, .. } = content("glass.png", 192, None) else {
+    let FilePreviewContent::Image { mime_type, .. } = content("glass.png", 192) else {
         panic!("missing thumbnail")
     };
     assert_eq!(mime_type, "image/png");
     let original = fs::read(root.path().join("icon.png")).unwrap();
     assert_eq!(
-        content("icon.png", 192, None),
+        content("icon.png", 192),
         FilePreviewContent::Image {
             mime_type: "image/png".into(),
             base64: STANDARD.encode(original),
@@ -104,11 +118,11 @@ fn a_thumbnail_carries_only_the_size_that_is_shown() {
     );
     assert_eq!(
         inline_image(root.path(), "photo.png", Some(192)).unwrap(),
-        content("photo.png", 192, None)
+        content("photo.png", 192)
     );
     fs::write(root.path().join("broken.png"), b"\x89PNG\r\n\x1a\ndata").unwrap();
     assert!(matches!(
-        content("broken.png", 192, None),
+        content("broken.png", 192),
         FilePreviewContent::Unsupported { .. }
     ));
     // A photo that a phone saved on its side stands upright in the copy.
@@ -122,17 +136,21 @@ fn a_thumbnail_carries_only_the_size_that_is_shown() {
     fs::write(root.path().join("phone.jpg"), &sideways).unwrap();
     let FilePreviewContent::Image {
         base64, full_size, ..
-    } = content("phone.jpg", 96, None)
+    } = content("phone.jpg", 96)
     else {
         panic!("missing thumbnail")
     };
     assert_eq!(full_size, Some((320, 640)));
+    // The size known in front is that of the copy, and of the bytes where these are sent.
+    let size = |name: &str, copies| image_size(root.path(), name, copies);
+    assert_eq!(size("phone.jpg", true), full_size);
+    assert_eq!(size("phone.jpg", false), Some((640, 320)));
     let upright = image::load_from_memory(&STANDARD.decode(base64).unwrap()).unwrap();
     assert_eq!((upright.width(), upright.height()), (48, 96));
     // A size changes nothing for a text file.
     fs::write(root.path().join("notes.md"), "words").unwrap();
     assert!(matches!(
-        content("notes.md", 192, None),
+        content("notes.md", 192),
         FilePreviewContent::Text { .. }
     ));
 }
@@ -186,9 +204,12 @@ fn previews_utf8_source_images_and_unsupported_files() {
     let mut source = "x".repeat(TEXT_LIMIT - 1);
     source.push_str("🙂\n");
     fs::write(cwd.join("source.rs"), &source).unwrap();
-    let result = read_file(Some(&cwd), "./source.rs", true).unwrap();
+    let result = read_file(Some(&cwd), "source.rs").unwrap();
     assert_eq!(result.path, "source.rs");
-    assert_eq!(result.resolved_path, "source.rs");
+    assert_eq!(
+        result.resolved_path,
+        cwd.join("source.rs").to_string_lossy()
+    );
     assert_eq!(result.size_bytes, source.len() as u64);
     assert_eq!(
         result.content,
@@ -201,7 +222,7 @@ fn previews_utf8_source_images_and_unsupported_files() {
     let svg = "<svg><script>example()</script></svg>";
     fs::write(cwd.join("sample.svg"), svg).unwrap();
     assert_eq!(
-        read_file(Some(&cwd), "sample.svg", false).unwrap().content,
+        read_file(Some(&cwd), "sample.svg").unwrap().content,
         FilePreviewContent::Text {
             text: svg.into(),
             language: Some("xml".into()),
@@ -211,7 +232,7 @@ fn previews_utf8_source_images_and_unsupported_files() {
     let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a1X8AAAAASUVORK5CYII=";
     fs::write(cwd.join("image.png"), STANDARD.decode(png).unwrap()).unwrap();
     assert_eq!(
-        read_file(Some(&cwd), "image.png", true).unwrap().content,
+        read_file(Some(&cwd), "image.png").unwrap().content,
         FilePreviewContent::Image {
             mime_type: "image/png".into(),
             base64: png.into(),
@@ -225,20 +246,10 @@ fn previews_utf8_source_images_and_unsupported_files() {
     ] {
         fs::write(cwd.join(name), data).unwrap();
         assert_eq!(
-            read_file(Some(&cwd), name, true).unwrap().content,
+            read_file(Some(&cwd), name).unwrap().content,
             unsupported("Binary file cannot be previewed"),
         );
     }
-    let image = fs::OpenOptions::new()
-        .write(true)
-        .open(cwd.join("image.png"))
-        .unwrap();
-    image.set_len(IMAGE_LIMIT as u64 + 1).unwrap();
-    drop(image);
-    assert_eq!(
-        read_file(Some(&cwd), "image.png", true).unwrap().content,
-        unsupported("Image exceeds 4 MB preview limit"),
-    );
 }
 
 #[test]
@@ -259,23 +270,15 @@ fn preview_requires_an_allowed_regular_file() {
         ".",
         "missing",
     ] {
-        for remote in [false, true] {
-            assert_eq!(
-                read_file(Some(&cwd), path, remote).unwrap_err().code,
-                ErrorCode::BadRequest
-            );
-        }
+        assert_eq!(
+            read_file(Some(&cwd), path).unwrap_err().code,
+            ErrorCode::BadRequest
+        );
     }
     let absolute = cwd.join("sample.txt");
     let absolute = absolute.to_str().unwrap();
     assert_eq!(
-        read_file(Some(&cwd), absolute, true).unwrap_err().code,
-        ErrorCode::BadRequest
-    );
-    assert_eq!(
-        read_file(Some(&cwd), absolute, false)
-            .unwrap()
-            .resolved_path,
+        read_file(Some(&cwd), absolute).unwrap().resolved_path,
         absolute
     );
     check_preview_access(outside, cwd)
@@ -283,19 +286,19 @@ fn preview_requires_an_allowed_regular_file() {
 
 fn check_preview_access(outside: PathBuf, cwd: PathBuf) {
     assert_eq!(
-        read_file(None, outside.to_str().unwrap(), false)
+        read_file(None, outside.to_str().unwrap())
             .unwrap()
             .size_bytes,
         7
     );
     assert_eq!(
-        read_file(None, cwd.join(".git/config").to_str().unwrap(), false)
+        read_file(None, cwd.join(".git/config").to_str().unwrap())
             .unwrap_err()
             .code,
         ErrorCode::BadRequest
     );
     assert_eq!(
-        read_file(None, "sample.txt", true).unwrap_err().code,
+        read_file(None, "sample.txt").unwrap_err().code,
         ErrorCode::BadRequest
     );
 
@@ -309,7 +312,7 @@ fn check_preview_access(outside: PathBuf, cwd: PathBuf) {
         ".git./config",
     ] {
         assert_eq!(
-            read_file(Some(&cwd), path, false).unwrap_err().code,
+            read_file(Some(&cwd), path).unwrap_err().code,
             ErrorCode::BadRequest
         );
     }
@@ -323,78 +326,46 @@ fn check_preview_access(outside: PathBuf, cwd: PathBuf) {
         symlink(cwd.join("sample.txt"), cwd.join("alias")).unwrap();
         for path in ["escape", "metadata"] {
             assert_eq!(
-                read_file(Some(&cwd), path, true).unwrap_err().code,
+                read_file(Some(&cwd), path).unwrap_err().code,
                 ErrorCode::BadRequest
             );
         }
         assert_eq!(
-            read_file(Some(&cwd), "alias", true).unwrap().resolved_path,
-            "sample.txt"
+            read_file(Some(&cwd), "alias").unwrap().resolved_path,
+            cwd.join("sample.txt").to_string_lossy()
         );
     }
 }
 
 #[test]
-fn paired_previews_read_anywhere_except_what_stays_on_the_host() {
+fn a_file_is_named_by_its_place_or_inside_the_workspace() {
     let temp = tempfile::tempdir().unwrap();
     let root = files::normalize(temp.path());
     let cwd = root.join("project");
-    let state = root.join(".arco");
-    let agent = root.join("agent");
-    for dir in [&cwd, &state, &agent] {
-        fs::create_dir(dir).unwrap();
-    }
+    fs::create_dir(&cwd).unwrap();
     fs::write(cwd.join("notes.md"), "inside").unwrap();
-    fs::write(root.join("report.html"), "<p>report</p>").unwrap();
-    fs::write(state.join("state.json"), "{}").unwrap();
-    fs::write(agent.join("auth.json"), "{}").unwrap();
+    let (notes, report) = (cwd.join("notes.md"), root.join("report.html"));
+    fs::write(&report, "<p>report</p>").unwrap();
+    let (notes, report) = (notes.to_str().unwrap(), report.to_str().unwrap());
+    assert!(names_location(report) && names_location("~/report.html"));
+    assert!(!names_location("notes.md"));
+    assert_eq!(inside(&cwd, notes).as_deref(), Some("notes.md"));
+    assert_eq!(inside(&cwd, report), None);
+}
+
+#[test]
+fn a_page_reads_no_sign_ins_however_it_names_them() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = files::normalize(temp.path());
+    let (state, agent) = (root.join(".arco"), root.join("agent"));
+    for dir in [&state, &agent] {
+        fs::create_dir(dir).unwrap();
+        fs::write(dir.join("auth.json"), "{}").unwrap();
+    }
+    fs::write(agent.join("notes.json"), "{}").unwrap();
     let private = Private::new(
         vec![state.clone(), root.join("missing")],
         vec![agent.join("auth.json"), root.join("missing.json")],
-    );
-
-    // Anywhere else reads as it does on the desktop, by its absolute path.
-    let report = root.join("report.html");
-    let report = report.to_str().unwrap();
-    let shared = read_shared(None, report, &private).unwrap();
-    assert_eq!(shared.resolved_path, report);
-    assert_eq!(
-        shared.content,
-        read_file(None, report, false).unwrap().content
-    );
-    assert!(names_location(report) && names_location("~/report.html"));
-    assert!(!names_location("notes.md"));
-    // A file inside the workspace keeps the relative name a paired device always used.
-    let notes = cwd.join("notes.md");
-    assert_eq!(
-        inside(&cwd, notes.to_str().unwrap()).as_deref(),
-        Some("notes.md")
-    );
-    assert_eq!(inside(&cwd, report), None);
-    assert_eq!(
-        read_shared(Some(&cwd), "notes.md", &private)
-            .unwrap()
-            .resolved_path,
-        "notes.md"
-    );
-
-    for path in [state.join("state.json"), agent.join("auth.json")] {
-        let path = path.to_str().unwrap();
-        assert_eq!(
-            read_shared(None, path, &private).unwrap_err().code,
-            ErrorCode::Unauthorized
-        );
-        assert!(
-            read_file(None, path, false).is_ok(),
-            "the desktop reads {path}"
-        );
-    }
-    // However a request names it: relative to a workspace that contains it, or through a link.
-    assert_eq!(
-        read_shared(Some(&root), ".arco/state.json", &private)
-            .unwrap_err()
-            .code,
-        ErrorCode::Unauthorized
     );
     let link = root.join("linked");
     #[cfg(unix)]
@@ -403,15 +374,23 @@ fn paired_previews_read_anywhere_except_what_stays_on_the_host() {
     let linked = std::os::windows::fs::symlink_dir(&state, &link);
     #[cfg(unix)]
     linked.as_ref().unwrap();
+    let mut folders = vec![&state, &agent];
     if linked.is_ok() {
-        let through = link.join("state.json");
+        folders.push(&link);
+    }
+    for folder in folders {
         assert_eq!(
-            read_shared(None, through.to_str().unwrap(), &private)
+            read_asset(folder, "auth.json", 0, &private)
                 .unwrap_err()
                 .code,
-            ErrorCode::Unauthorized
+            ErrorCode::Unauthorized,
+            "{folder:?}"
         );
+        // Its user opens the same file by hand.
+        let path = folder.join("auth.json");
+        assert!(read_file(None, path.to_str().unwrap()).is_ok());
     }
+    assert!(read_asset(&agent, "notes.json", 0, &private).is_ok());
 }
 
 /// A page folder that nothing on the host keeps private.

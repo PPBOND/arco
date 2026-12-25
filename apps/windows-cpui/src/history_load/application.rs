@@ -67,7 +67,7 @@ impl Conversation {
             t.id != open.thread.id || t.cwd != open.thread.cwd || t.parent != open.thread.parent
         });
         self.product.thread = Some(open.thread);
-        self.replace_session_options(open.options);
+        self.report_options(open.options);
         self.product.commands = open.commands;
         self.invalidate_completions();
         self.product.queue = open.queue;
@@ -82,7 +82,7 @@ impl Conversation {
             let mut staged = timeline::Timeline::default();
             staged
                 .projection
-                .set_running(crate::work_projection::running(
+                .set_running(crate::work_projection::at_work(
                     self.product.thread.as_ref(),
                 ));
             self.history.lanes[Lane::Main.index()]
@@ -327,7 +327,7 @@ impl Conversation {
             .unwrap_or(&mut self.timeline);
         target
             .projection
-            .set_running(crate::work_projection::running(
+            .set_running(crate::work_projection::at_work(
                 self.product.thread.as_ref(),
             ));
         target.set_history(item, prepared);

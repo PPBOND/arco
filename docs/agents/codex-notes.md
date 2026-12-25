@@ -57,46 +57,106 @@ Trimmed handshake and history probe from the installed server:
 
 ## Child sessions
 
-In a new Codex conversation, select **Start child sessions → Allow** to give that
-thread four native dynamic tools. They act only on children that the same
-conversation started, and a child cannot start children of its own.
+A new Codex conversation gets seven native dynamic tools, unless the user turned
+child sessions off in the settings or for this conversation. They act only on
+children that the same conversation started, and a child cannot start children of
+its own. Other agents get the same tools in [another way](../ARCHITECTURE.md#child-sessions).
 
 | Tool | What it does |
 | --- | --- |
-| `arco_start_child` | Starts a child with a task, a short `title` in the user's language and optional `agent`, `model`, `effort` and `mode` |
-| `arco_read_child` | Returns the latest reply in parts of up to 8,000 characters, with `next_offset` when more follows |
-| `arco_message_child` | Starts another turn of the same child, after the running one |
-| `arco_stop_child` | Stops the child's turn |
+| `arco_start_child` | Starts a child with a task, a short `title` in the user's language and optional `agent`, `model`, `effort`, `speed` and `mode`. `worktree` (`changes` or `clean`) gives it a folder of its own. `replaces` names children to archive once it has started |
+| `arco_read_child` | Returns the oldest turn that the parent has not read, or the one that `turn` names, in parts of up to 8,000 characters, with `next_offset` when more follows |
+| `arco_message_child` | Joins the running turn of the child or begins one. `interrupt` stops the running turn first |
+| `arco_stop_child` | Stops the child's turn, its own agents and what it has not got from the parent. `end_background` also ends the processes that it left running |
+| `arco_list_children` | Lists the children of the conversation, with `archived` also those that were put away |
+| `arco_archive_children` | Archives the children in `ids`, or with `all_read` all whose answers the parent has read, except for those in `except` |
+| `arco_list_agents` | Lists the agents with their models, efforts and speeds, or only the one that `agent` names |
 
 The default agent is Codex in the parent's profile, with the parent's effective
-sandbox, approval settings and workspace roots. `agent=antigravity` (or `agy`),
-`model=gemini-4-neon`, `effort=xhigh` starts an interactive AGY child in the
-parent's project, and `dario` works the same way over ACP. The target agent
-handles its own account and approvals. Cross-agent children support `default`
-and `plan` only. The adapter checks the requested settings before writing the
-first prompt. When an agent refuses a model, the error lists those it offers.
+sandbox, approval settings and workspace roots. `agent=agy`, `model=neon`,
+`effort=Extra` starts an interactive AGY child in the parent's project, and
+`dario` works the same way over ACP. Names are those that the user sees in Arco or
+those of the agent. The target agent
+handles its own account and approvals. A child of another agent gets the mode that
+comes closest to the parent's access without going beyond it, and `mode=plan`
+lowers it to reading. The adapter checks the requested settings before writing the
+first prompt. When a name fits nothing or an agent refuses a model, the error
+lists those it offers.
 
-**Results.** Every tool answers with the child's `id`, a `status` (`running`,
-`waiting_for_user`, `completed`, `stopped` or `failed`) and, once the turn has
-ended, its `reply`. With `wait: true` the call returns when the turn ends. With
-`wait: false` it returns at once, and Arco later sends the parent one message
-that names the children that ended and says how. That message enters the
-conversation as a user message, so it never quotes a child. It is not sent when
-the parent has read the reply, when the user stopped the parent, or after 20 of
-them without a message from the user. The code is in
+**Results.** Every tool that concerns a child answers with JSON:
+
+| Field | Meaning |
+| --- | --- |
+| `id`, `status` | The child, and `running`, `waiting_for_user`, `completed`, `stopped` or `failed` |
+| `turn`, `turns` | The turn that this is about, counted from 1, and how many have ended |
+| `reply`, `earlier` | The last text of the turn, and the longer ones before it |
+| `next_offset`, `remaining_chars` | Where the rest begins, and how much it is |
+| `unread_turns` | Other turns that the parent has not read |
+| `message` | What became of `arco_message_child`: `joined_running_turn`, `started_new_turn`, `waiting` or `not_confirmed` |
+| `model`, `effort`, `context_used`, `context_window` | What the child runs on, and how full its context is |
+| `error`, `note` | Why the turn failed, and what the parent should know or do next |
+| `worktree` | After a start: its `path` and `commit`, how many `uncommitted_files` came along, and what was left out |
+| `replaced` | After a start: which children were `archived`, and which were `skipped` for which reason |
+| `ended`, `still_there` | After a stop: what it ended, and what goes on or waits |
+
+A child that has yet to start has an `id` that begins with `starting:` and the
+status `starting`. `arco_list_children` gives each child with its title, agent,
+model, status, number of turns, unread turns, use of its context and worktree.
+At rest the status is that of the last turn as Arco saw it end, also after a
+restart. `idle` means that Arco has no record of that end.
+
+With `wait: true` the call returns when the turn ends. With `wait: false` it
+returns at once, and Arco tells the parent later. [Architecture](../ARCHITECTURE.md#child-sessions)
+describes when and how. The code is in
 [hosted_children.rs](../../crates/arco-core/src/sessions/hosted_children.rs) and
 [child_reports.rs](../../crates/arco-core/src/sessions/child_reports.rs).
 
+**Messages during a turn.** Checked with Codex 0.179.0 and a model fixture on
+this computer. While a tool runs, Codex takes a `turn/steer` up after it, in the
+same turn. While it writes a reply, it drops that reply and begins anew. So news
+about a child waits until a tool runs, and what a parent or the user writes does
+not wait. Codex refuses a steer with `-32600` once the turn is over, or while it
+only compacts. It does not have the message then, so Arco can send it again. When
+a turn is stopped, Codex forgets what it had accepted and not taken up. The
+adapter reports such messages as `Unread`.
+
 **Access.** A parent writes to a child only while the child may do no more than
-the parent. A Codex child needs the parent's access settings. An ACP child needs
-`plan`, or `default` while the parent may edit. After the user gives the child
-more, only the user can write to it.
+the parent. After the user gives the child more, only the user can write to it.
+
+A Codex child with a worktree of its own gets only that folder as
+`runtimeWorkspaceRoots`. Codex 0.179.0 makes every folder named there writable, so
+with the parent's roots the child could write in the parent's checkout. Checked
+with `thread/start` alone: roots `[own]` answer with `writableRoots: []`, and
+`[parent]` with `writableRoots: [parent]`. The adapter compares the answer with the
+parent's access before it sends the task.
+
+**One program for several.** Conversations of a profile share an app server, so
+the processes that a child left running cannot be told from those of others. For
+such a child Arco counts the commands that are still open in its timeline, and
+only the user can end them.
 
 **Definitions stay.** Codex saves the tool definitions on the thread, and
 `thread/resume` cannot replace them. A conversation keeps the tools of the
-version that created it. Early ones have neither `agent` nor `wait`. For those,
+version that created it. Early ones have neither `agent` nor `wait`, and those
+before `turn` and `interrupt` read one unread turn after the other. For the early ones,
 a model that only another agent offers selects that agent, and its reply comes
 back with the call. Keep names and arguments of these tools compatible.
+
+A conversation that was created without the tools gets them from Arco's tool
+server. `thread/resume` and `thread/fork` take it as `mcp_servers.arco` in
+`config`, beside the servers of the user. Codex ignores the new `config` while
+another client follows the thread, so Arco uses one token per conversation.
+`dynamic_tools` on the first line of a rollout tells which tools a conversation
+was created with. A fork has those of its source.
+
+**Loading again.** When `thread/resume` brings another `config` for an idle
+thread, Codex 0.179.0 unloads that thread first and tells every connection so,
+with `thread/status/changed` and `notLoaded`, before it answers. That end
+belongs to the session before. Arco ignores it until the answer is there.
+
+**Order of settings.** Codex answers `thread/settings/update` before it reports
+the change with `thread/settings/updated`. A report ahead of the answer is about
+an earlier change, so Arco applies both in the order on the wire.
 
 `agy -p` run from a command is a separate CLI conversation. It cannot ask for
 permission: a tool that needs one is refused, and the run ends without a reply.
@@ -108,6 +168,32 @@ For a native worker, Arco checks the owning app-server's
 worker read-only. Explicit steering requires a confirmed active native turn. Arco follows their native IDs and
 activity notifications. Opening a worker can read its status and inference
 settings from the parent's existing app-server without resuming the worker.
+
+## Stored history
+
+Codex 0.179 keeps a conversation in `sessions/…/rollout-<time>-<conversation>.jsonl`
+and, when the user goes back in it, in further files
+`rollout-<time>-<conversation>_<file>.jsonl`. It compresses files to `.jsonl.zst`
+later. The first line (`session_meta`) says how to read a file:
+
+| Field | Meaning |
+| --- | --- |
+| `history_mode: paginated` | The file holds whole items (`item_completed`). Older ones hold only events |
+| `history_base` | The file before, by its own id, and the first line of it that does not count any more |
+| `forked_from_id`, `forked_from_ordinal_exclusive` | Where a fork left its source |
+| `attached_thread` | A side conversation. It does not show what it was started with |
+| `subagent_history_start_ordinal` | The first line of a child's own history. What its parent knew stands before it |
+
+`thread_history_<n>.sqlite` holds the same items for readers, by the id of the
+file, not of the conversation. `thread_history_projection_state` says how far
+Codex has gone through a file, and `thread_turns` how and when turns ended, with
+`error_json` for those that failed. Nothing there says which file is the newest.
+`rollout_path` in the state table does.
+
+Files and table write the same item in different styles: `CommandExecution` with
+a list of words and `aggregated_output` against `commandExecution` with one line
+and `aggregatedOutput`. Codex joins the words with the rules of a shell and
+hides what looks like a secret. Arco does the same when it reads a file.
 
 ## Validation
 

@@ -21,7 +21,7 @@
           let dark = pref === "dark" || (pref === "system" && matchMedia("(prefers-color-scheme: dark)").matches);
           const hex = /^#[0-9a-f]{6}$/i;
           const palettes = {
-            default: ["#fcfcfc", "#000000"],
+            default: ["#ffffff", "#1c1c1e"],
             paper: ["#faf7f0", "#1c1917"],
             parchment: ["#f5edd8", "#1f1b14"],
             solarized: ["#fdf6e3", "#002b36"],
@@ -32,7 +32,7 @@
             ember: ["#f9f6f3", "#241d18"],
             iris: ["#f7f6fa", "#1c1829"],
           };
-          let bg = dark ? "#000000" : "#fcfcfc";
+          let bg = dark ? "#1c1c1e" : "#ffffff";
           if (palette && Object.prototype.hasOwnProperty.call(palettes, palette)) {
             bg = palettes[palette][dark ? 1 : 0];
           } else {

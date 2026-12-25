@@ -169,7 +169,7 @@ async fn events_leave_out_the_images_that_the_client_reads_on_request() {
 }
 
 async fn browser_reply(
-    state: &HttpState,
+    state: &Arc<HttpState>,
     client: &auth::Client,
     id: u64,
     method: &str,
@@ -186,7 +186,7 @@ async fn browser_reply(
     serde_json::to_string(&response).unwrap()
 }
 async fn assert_earlier_page(
-    state: &HttpState,
+    state: &Arc<HttpState>,
     client: &auth::Client,
     connection: &mut DesktopConnection,
     snapshot: &arco_proto::rpc::ThreadOpenResult,
@@ -217,7 +217,7 @@ async fn assert_earlier_page(
     assert!(page.has_more);
 }
 async fn assert_invalid_page(
-    state: &HttpState,
+    state: &Arc<HttpState>,
     client: &auth::Client,
     connection: &mut DesktopConnection,
 ) {

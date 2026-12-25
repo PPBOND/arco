@@ -1,5 +1,13 @@
 use super::*;
 
+impl AcpSession {
+    /// Whether the agent was told to stop the running turn. What comes now waits for the end.
+    fn is_stopping(&self) -> bool {
+        let state = self.state.lock().unwrap();
+        state.turn.as_ref().is_some_and(|turn| turn.stopping)
+    }
+}
+
 #[async_trait]
 impl Session for AcpSession {
     fn native_id(&self) -> &str {
@@ -15,7 +23,7 @@ impl Session for AcpSession {
     }
 
     fn can_send_during_turn(&self, content: &[ContentBlock], awaiting_input: bool) -> bool {
-        if awaiting_input {
+        if awaiting_input || self.is_stopping() {
             false
         } else if self.kiro_steering {
             matches!(content, [ContentBlock::Text { .. }])
@@ -38,7 +46,7 @@ impl Session for AcpSession {
                 !state.closed
                     && !state.detaching
                     && state.interactions.is_empty()
-                    && !turn.autonomous
+                    && turn.takes_input()
                     && turn.pending > 0
             })
         };
@@ -80,8 +88,11 @@ impl Session for AcpSession {
     async fn interrupt(&self) -> Result<()> {
         let _outbound = self.outbound.lock().await;
         let (turn_id, autonomous) = {
-            let state = self.state.lock().unwrap();
+            let mut state = self.state.lock().unwrap();
             state.ensure_open()?;
+            if let Some(turn) = &mut state.turn {
+                turn.stopping = true;
+            }
             (
                 state.turn.as_ref().map(|turn| turn.id.clone()),
                 state
@@ -90,9 +101,16 @@ impl Session for AcpSession {
                     .is_some_and(|turn| turn.autonomous && turn.pending == 0),
             )
         };
-        self.connection
+        let told = self
+            .connection
             .notify("session/cancel", json!({ "sessionId": self.id }))
-            .await?;
+            .await;
+        if told.is_err()
+            && let Some(turn) = &mut self.state.lock().unwrap().turn
+        {
+            turn.stopping = false;
+        }
+        told?;
         if autonomous {
             if let Some(ref expected) = turn_id {
                 let mut state = self.state.lock().unwrap();
@@ -329,7 +347,7 @@ impl AcpSession {
                     || state
                         .turn
                         .as_ref()
-                        .is_none_or(|active| active.id != turn || active.autonomous)
+                        .is_none_or(|active| active.id != turn || !active.takes_input())
                 {
                     return Err(AgentError::new(
                         ErrorCode::Busy,
@@ -392,6 +410,7 @@ impl AcpSession {
                 pending: 1,
                 observed: false,
                 autonomous: false,
+                stopping: false,
                 reply_closed: false,
                 settle_gen: 0,
                 active_tools: HashSet::new(),

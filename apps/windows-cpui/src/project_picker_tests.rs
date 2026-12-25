@@ -77,6 +77,7 @@ fn configure_agent(app: &mut Conversation) {
         home_dir: HOME.into(),
         data_dir: format!("{HOME}/.arco"),
         remote_client: false,
+        full_access: true,
         content_connections: false,
         relay_actions_v1: false,
     });
@@ -131,8 +132,13 @@ fn driver(app: Conversation, width: f32, height: f32) -> Driver<Page> {
 fn rpcs(commands: &mut UnboundedReceiver<Command>) -> Vec<(u64, &'static str, Value)> {
     let mut out = Vec::new();
     while let Ok(command) = commands.try_recv() {
-        if let Command::Rpc(id, method, params) = command {
-            out.push((id, method, params));
+        match command {
+            Command::Rpc(id, method, params) => out.push((id, method, params)),
+            // A message with a picture.
+            Command::Submission(id, method, params) => {
+                out.push((id, method, std::sync::Arc::unwrap_or_clone(params)));
+            }
+            _ => {}
         }
     }
     out
@@ -194,6 +200,8 @@ mod composer;
 use composer::*;
 #[path = "project_picker_tests/approvals.rs"]
 mod approvals;
+#[path = "project_picker_tests/children.rs"]
+mod children;
 #[path = "project_picker_tests/questions.rs"]
 mod questions;
 #[path = "project_picker_tests/takeover.rs"]

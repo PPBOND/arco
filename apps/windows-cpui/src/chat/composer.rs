@@ -32,6 +32,8 @@ struct ComposerFrame {
 }
 
 mod layout;
+/// The corners of the message card.
+const CORNER: f32 = 22.;
 const STOP_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 
 impl Conversation {
@@ -77,6 +79,7 @@ impl Conversation {
                 .children(|ui| self.composer_inner(ui, inset, height));
         });
     }
+
     fn composer_inner(&mut self, ui: &mut Ui<'_>, inset: f32, height: f32) {
         let selected = self.draft_owner().to_owned();
         // The first message of a conversation waiting for its new worktree is sent as it was
@@ -121,7 +124,7 @@ impl Conversation {
                     && thread == &frame.selected
                     && params["recoverOnly"] != true
                 {
-                    frame.sent_attachments = attachments.len();
+                    frame.sent_attachments = *attachments;
                     frame.sent_reviews = reviews.len();
                     frame.sent_replies = replies.len();
                     break;
@@ -143,42 +146,41 @@ impl Conversation {
         };
         #[cfg(not(windows))]
         let bottom = 8;
-        // An opaque tray avoids blending or repainting a shadow on each keystroke.
         // Release both side insets when the compact Plan switch needs the last two pixels.
         let tray_width = ui.available_width() - 2. * inset;
         let compact_usage = (!self.selected.is_empty() && tray_width < 360.)
             || (tray_width < 540. * theme.text_scale && self.product.usage.output_speed.is_some());
-        let tray_padding = if tray_width < 360. { 0 } else { 1 };
-        let tray = theme
-            .background
-            .mix(theme.foreground, if theme.is_dark() { 0.05 } else { 0.035 });
-        let edge = if ui.files_hovering() && !frame.creating {
+        let dark = theme.is_dark();
+        // The edge is a hairline, or takes the accent color while the reader writes.
+        let edge = if ui.files_hovering() && !frame.creating && self.takes_drop(ui) {
             theme.accent
+        } else if self.product.composer.focused {
+            let share = if dark { 0.72 } else { 0.62 };
+            theme.surface.mix(theme.accent, share)
         } else {
-            theme.border_strong
+            let share = if dark { 0.14 } else { 0.1 };
+            theme.surface.mix(theme.foreground, share)
         };
+        // The shadow stays within the room above and beside the card, off the conversation.
+        let shade = cpui::Color::hex(0x14182b).alpha(if dark { 0.34 } else { 0.09 });
         ui.column()
             .w_fill()
             .mx(inset)
             .mt(if self.product.queue.is_empty() { 12 } else { 6 })
             .mb(bottom)
-            .bg(tray)
-            .py(1)
-            .px(tray_padding)
-            .rounded(18)
-            .gap(0)
+            .gap(2)
             .children(|ui| {
                 let (_, card) = ui
                     .column()
                     .w_fill()
                     .disabled(frame.creating)
-                    .border(1, edge)
-                    .rounded(16)
-                    .bg(theme.surface)
+                    .p(1)
                     .gap(0)
-                    .children_with_response(|ui| {
-                        self.composer_card(ui, frame, rows);
-                    });
+                    .rounded(CORNER)
+                    .border(1, edge)
+                    .bg(theme.surface)
+                    .shadow(11, 3, shade)
+                    .children_with_response(|ui| self.composer_card(ui, frame, rows));
                 // Child controls handle their own hits. The card receives only the empty
                 // space around the editor, including padding below a single line.
                 if card.clicked()
@@ -188,17 +190,13 @@ impl Conversation {
                     ui.focus(&input);
                     self.product.composer.focused = true;
                 }
-                self.tray_footer(
-                    ui,
-                    self.selected.is_empty(),
-                    compact_usage,
-                    tray_width - 2. * tray_padding as f32,
-                );
+                self.tray_footer(ui, self.selected.is_empty(), compact_usage, tray_width);
             });
     }
 
     fn tray_footer(&mut self, ui: &mut Ui<'_>, new_thread: bool, compact_usage: bool, width: f32) {
-        // Keep the project icon aligned with Add and center full-size controls vertically.
+        // What the message goes to and what it draws on, below the card. The project's icon
+        // stands below the button that adds files.
         ui.row()
             .w_fill()
             .min_h(layout::FOOTER_MIN_HEIGHT)

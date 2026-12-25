@@ -9,16 +9,22 @@ mod rows;
 mod scroll;
 mod width;
 
+/// What a row of the timeline keeps free on each side. The same on both, so that its words begin
+/// and end where the composer does.
+pub(crate) const ROW_PAD: f32 = 22.;
+
 #[derive(Default)]
 struct FrameActions {
     review: Option<crate::workspace::turn::Review>,
     clicked_link: Option<String>,
+    picture: Option<crate::inline_images::Opening>,
     editor_path: Option<String>,
     message_action: Option<history_actions::Action>,
     group_toggle: Option<u64>,
     tool_requests: Vec<(String, u64, u64)>,
-    child_navigation: Option<crate::child::Navigation>,
+    child_action: Option<crate::child::Action>,
     responses: Vec<(String, arco_proto::RequestResolution)>,
+    grown: crate::inline_images::Grown,
 }
 
 struct Viewport {
@@ -29,6 +35,34 @@ struct Viewport {
     items: usize,
     history_busy: bool,
     inset: f32,
+}
+
+/// How tall the line about a child is, and the gap below it.
+const CHILD_LINE: f32 = 36.;
+const CHILD_GAP: f32 = 6.;
+
+/// The line about a child leaves its room when it goes, so that the text above does not jump while
+/// somebody reads the end of it. New text and the reader's own scrolling take the room.
+fn keep_child_room(ui: &mut Ui<'_>, list: &cpui::Response, line: bool) {
+    let Some(now) = ui.scroll_metrics(list) else {
+        return;
+    };
+    let height = CHILD_LINE * ui.theme().text_scale + CHILD_GAP;
+    let below = now.max_offset() - now.offset;
+    let last = || (0_f32, now.extent);
+    let room = ui.local_mut("child-room", last, |(room, extent)| {
+        let grown = (now.extent - *extent).max(0.);
+        *room = if line {
+            height
+        } else {
+            (*room - grown - below).max(0.)
+        };
+        *extent = now.extent;
+        *room
+    });
+    if !line && room > 0. {
+        ui.column().h(room).children(|_| {});
+    }
 }
 
 impl Conversation {
@@ -43,15 +77,34 @@ impl Conversation {
     }
 
     fn conversation_pane(&mut self, ui: &mut Ui<'_>, right: f32) {
+        if self.cards() {
+            return self.panes(ui, right);
+        }
+        let size = (ui.available_width(), self.conversation_height(ui));
+        self.split.grid.set_size(size);
+        self.conversation_alone(ui, right);
+    }
+
+    /// The conversation in the view, in the place of one pane.
+    pub(crate) fn conversation_alone(&mut self, ui: &mut Ui<'_>, right: f32) {
         // The pane owns its width. A new thread resets focus and scroll state
         // but must not fall back to the whole window for its first layout.
-        let width = ui.available_width();
-        ui.scoped_key(("primary-conversation", self.generation), |ui| {
-            self.conversation_inner(ui, width, right);
-            if !self.selected.is_empty() || self.product.new_thread_open {
-                self.column_grips(ui, width);
-            }
+        let (width, drawn) = (ui.available_width(), self.generation);
+        crate::instance::within_pane(self.pane_scope(), || {
+            ui.scoped_key(("primary-conversation", drawn), |ui| {
+                self.show_again(ui);
+                self.conversation_inner(ui, width, right);
+                if !self.selected.is_empty() || self.product.new_thread_open {
+                    self.column_grips(ui, width);
+                }
+            });
         });
+        // Something in it started a new conversation. From the next frame on the message box has
+        // another key, and has to ask for the keyboard again.
+        if self.generation != drawn && self.product.new_thread_open {
+            self.product.composer.request_focus = true;
+            ui.request_repaint();
+        }
     }
 
     fn conversation_inner(&mut self, ui: &mut Ui<'_>, width: f32, right: f32) {
@@ -101,6 +154,7 @@ impl Conversation {
             // Wide rows must not increase the pane width used to center the next frame.
             ui.row().fill().overflow_hidden().children(|ui| {
                 let (list, previous) = self.conversation_rows(ui, &viewport, &mut actions);
+                crate::inline_images::hold_view(ui, &list, viewport.items, &actions.grown);
                 self.update_scroll(ui, &list, &viewport, previous);
                 list
             })
@@ -110,9 +164,12 @@ impl Conversation {
         if let Some(range) = ui.take_selection_copy(("conversation", &self.selected)) {
             ui.copy_text(self.timeline.selection_text(range));
         }
-        if !self.product.catalogue.latest_child.is_empty() {
-            self.child_report(ui, inset);
+        let child = self.child_in_hand().map(|child| child.id.clone());
+        if let Some(id) = &child {
+            // Another child can take the line over while the pointer is down on it.
+            ui.key(id, |ui| self.child_report(ui, inset, id));
         }
+        keep_child_room(ui, &response, child.is_some());
         if let Some(thread) = &self.product.thread
             && crate::child::refused(thread)
         {
@@ -125,51 +182,34 @@ impl Conversation {
         self.composer(ui, inset);
     }
 
-    fn child_report(&mut self, ui: &mut Ui<'_>, inset: f32) {
+    /// The line above the message box about a child session that works or needs the user.
+    fn child_report(&mut self, ui: &mut Ui<'_>, inset: f32, id: &str) {
         // The child is what runs when the conversation itself does not.
         let still = self.working_since().is_some();
-        let cat = &self.product.catalogue;
-        let Some(id) = cat.latest_child.get(&self.selected) else {
+        let at = self.product.catalogue.ids.get(id);
+        let Some(child) = at.and_then(|at| self.catalog.get(*at)) else {
             return;
         };
-        let Some(child) = cat.ids.get(id).and_then(|at| self.catalog.get(*at)) else {
-            return;
-        };
-        if child.archived
-            || !child
-                .parent
-                .as_ref()
-                .is_some_and(|p| p.delegated && p.thread_id == self.selected)
-        {
-            return;
-        }
-        let outcome = crate::child::Outcome::of(child.status).or(child
-            .preview
-            .is_some()
-            .then_some(crate::child::Outcome::Completed));
-        let report = child.preview.as_deref().filter(|text| {
-            child.status == arco_proto::ThreadStatus::Idle
-                && !text.is_empty()
-                && *text != child.title
-        });
+        let outcome = crate::child::Outcome::of(child.status);
         let theme = ui.theme();
-        let mut clicked = false;
-        ui.column().w_fill().px(inset).pb(6).children(|ui| {
+        let (mut clicked, mut stop) = (false, false);
+        let line = ui.row().w_fill().px(inset).pb(CHILD_GAP).gap(4);
+        let line = line.items_center();
+        line.children(|ui| {
             let mut state = None;
             let row = ui.action_row(&child.title, None, |ui, row| {
-                let name = (ui.available_width() * 0.5).max(96.);
+                // The state and the arrow stay beside a long name.
+                let name = (ui.available_width() - 200. * theme.text_scale).max(96.);
                 ui.row()
                     .w_fill()
                     .items_center()
                     .rounded(10)
                     .px(12)
-                    .min_h(36. * theme.text_scale)
+                    .min_h(CHILD_LINE * theme.text_scale)
                     .gap(8)
-                    .bg(if row.hovered() {
-                        theme.muted
-                    } else {
-                        theme.accent.alpha(0.065)
-                    })
+                    .bg(theme
+                        .foreground
+                        .alpha(if row.hovered() { 0.075 } else { 0.045 }))
                     .children(|ui| {
                         let icon = assets::icon_color_at(
                             ui,
@@ -187,9 +227,10 @@ impl Conversation {
                                 .text_size(13.);
                         });
                         state = outcome.and_then(|outcome| {
-                            crate::child::draw_outcome(ui, outcome, None, still)
+                            let why = crate::child::failure(Some(child));
+                            crate::child::draw_outcome(ui, outcome, None, why, still)
                         });
-                        ui.text(report.or(state).unwrap_or_default())
+                        ui.text(state.unwrap_or_default())
                             .muted()
                             .w_fill()
                             .truncate()
@@ -201,16 +242,19 @@ impl Conversation {
                 ui.aria_description(&row, state);
             }
             clicked = row.clicked();
+            stop = crate::child::stoppable(child) && crate::child::stop_button(ui);
         });
         if clicked {
-            self.open(id.clone());
+            self.open_from(ui, id.to_owned());
+        } else if stop {
+            self.stop_child(id);
         }
     }
 
     fn update_find_reveal(&mut self) {
         let working = self.working_since().is_some();
         let projection = &mut self.timeline.projection;
-        projection.set_running(work_projection::running(self.product.thread.as_ref()));
+        projection.set_running(work_projection::at_work(self.product.thread.as_ref()));
         projection.set_aside(working);
         if let Some(ordinal) = self.find_reveal {
             if self.timeline.projection.contains(ordinal) {
@@ -222,12 +266,11 @@ impl Conversation {
         }
     }
 
-    /// Timeline rows include 20 px on the left and 24 px on the right
-    /// for actions and the scroll rail. Count these inside the gutters.
-    /// Never let a selection drag end on the timeline rail or cover the
+    /// Timeline rows have room for actions and the scroll rail beside them.
+    /// Count it inside the gutters. Never let a selection drag end on the timeline rail or cover the
     /// jump button in a narrow split. The composer has no rail of its own.
     pub(super) fn rows_inset(column: f32) -> f32 {
-        (column - 22.).max(20.)
+        (column - ROW_PAD).max(20.)
     }
 
     fn timeline_viewport(&mut self, inset: f32) -> Viewport {
@@ -277,11 +320,18 @@ impl Conversation {
             self.open_turn_review(review);
             ui.request_repaint();
         }
+        if let Some(opening) = actions.picture {
+            let thread = self.product.thread.as_ref();
+            let cwd = thread.and_then(|thread| thread.cwd.as_deref());
+            let cwd = cwd.unwrap_or(&self.product.cwd);
+            let slides = crate::image_viewer::slides(&self.timeline, &self.selected, cwd);
+            self.viewer.open_among(ui, opening, slides);
+        }
         let FrameActions {
             message_action,
             group_toggle,
             tool_requests,
-            child_navigation,
+            child_action,
             clicked_link,
             editor_path,
             ..
@@ -309,13 +359,15 @@ impl Conversation {
                 },
             );
         }
-        if let Some(child) = child_navigation {
+        if let Some(child) = child_action {
             match child {
-                crate::child::Navigation::Open(id) => {
-                    self.open(id);
+                crate::child::Action::Open(id) => {
+                    self.open_from(ui, id);
                     return;
                 }
-                crate::child::Navigation::Preview(id) => self.open_child(id, None),
+                crate::child::Action::Preview(id) => self.open_child(id, None),
+                crate::child::Action::Stop(id) => self.stop_child(&id),
+                crate::child::Action::Archive(id, away) => self.archive_child(&id, away),
             }
         }
         if let Some(link) = clicked_link

@@ -54,13 +54,17 @@ impl Conversation {
     /// One frame of a shown computer, as the window renders the local view.
     pub(super) fn computer_frame(&mut self, ui: &mut Ui<'_>) {
         self.pump_backend();
-        if let Some(delay) = self.poll_history(ui.waker()) {
+        if let Some(delay) = self.poll_pages(ui.waker()) {
             ui.request_repaint_after(delay);
         }
         self.poll_drafts(ui.waker());
         self.sync_notices();
+        self.poll_codex_manager(ui);
+        self.poll_callback(ui);
+        self.leave_remote_page();
         if !self.computer_pending() {
             self.restore_last_thread();
+            self.return_split();
         }
         self.render(ui);
         self.draft_timer(ui);
@@ -81,11 +85,12 @@ impl Conversation {
             backend.defer_updates(now + HIDDEN_PAUSE);
         }
         self.expire_sessions();
-        self.poll_history(waker.clone());
+        self.poll_pages(waker.clone());
         self.poll_drafts(waker);
         self.sync_notices();
         if !self.computer_pending() {
             self.restore_last_thread();
+            self.return_split();
         }
     }
 
@@ -112,7 +117,7 @@ impl Conversation {
     pub(super) fn conceal_computer(&mut self, ui: &mut Ui<'_>) {
         self.hide_download(ui);
         self.hide_browser_pane(ui);
-        self.cancel_voice();
+        self.each_pane(Self::cancel_voice);
     }
 
     /// The view has not connected yet, or cannot.

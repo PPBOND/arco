@@ -27,9 +27,12 @@ pub type UpdateFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T>> + Send + '
 
 pub trait UpdateDriver: Send + Sync {
     fn check(&self) -> UpdateFuture<'_, UpdateCheckResult>;
+    /// `agreed` says that the user of another device agreed to the restart. Nobody may be at this
+    /// computer to confirm it, so the update then goes through without a question on its screen.
     fn install(
         &self,
         publish: Arc<dyn Fn(ServerEvent) + Send + Sync>,
+        agreed: bool,
     ) -> UpdateFuture<'_, UpdateInstallResult>;
 }
 
@@ -56,6 +59,7 @@ impl UpdateDriver for GithubReleasesUpdater {
     fn install(
         &self,
         _publish: Arc<dyn Fn(ServerEvent) + Send + Sync>,
+        _agreed: bool,
     ) -> UpdateFuture<'_, UpdateInstallResult> {
         Box::pin(async move {
             let check = check_github_latest().await?;

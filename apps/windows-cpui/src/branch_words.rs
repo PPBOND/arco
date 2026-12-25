@@ -1,4 +1,4 @@
-use super::Merge;
+use super::MergeState;
 
 // Desktop-only labels, in the same locale order as the bundled product.
 macro_rules! labels {
@@ -58,14 +58,14 @@ pub(super) fn get(language: &str) -> &'static Words {
 }
 
 impl Words {
-    pub(super) fn status(&self, merge: Merge) -> &'static str {
+    pub(super) fn status(&self, merge: MergeState) -> &'static str {
         match merge {
-            Merge::Open => self.active,
-            Merge::Draft => self.draft,
-            Merge::Ready => self.ready,
-            Merge::Conflict => self.conflict,
-            Merge::Closed => self.closed,
-            Merge::Merged => self.merged,
+            MergeState::Open => self.active,
+            MergeState::Draft => self.draft,
+            MergeState::Ready => self.ready,
+            MergeState::Conflict => self.conflict,
+            MergeState::Closed => self.closed,
+            MergeState::Merged => self.merged,
         }
     }
 }

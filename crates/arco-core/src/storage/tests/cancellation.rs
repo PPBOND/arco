@@ -298,8 +298,6 @@ fn wal_foreground_reads_use_the_committed_snapshot_during_a_write() {
             let children = index.children(id).unwrap();
             let options = index.thread_options(id).unwrap();
             let usage = index.history_usage(id).unwrap();
-            #[cfg(feature = "codex")]
-            assert_eq!(index.history_mark(id).unwrap().as_deref(), Some("initial"));
             assert_eq!(summary.title, "Committed needle");
             let _ = send.send((hits, children, options, usage));
         });

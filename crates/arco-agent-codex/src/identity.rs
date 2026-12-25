@@ -168,11 +168,15 @@ fn codex_child_task_labels_prefer_names_then_the_assigned_task() {
     });
     let child = mapping::record(&thread).unwrap();
     assert_eq!(child.parent_native_id.as_deref(), Some("parent"));
-    assert_eq!(child.title, "desktop_relay");
+    assert_eq!(child.title, "Desktop relay");
     assert!(!child.resumable);
     assert!(mapping::record(&json!({"id":"hosted","originator":"arco","source":"vscode","attachedThreadParentId":"parent"})).unwrap().resumable);
+    // The present app server mixes the spellings.
+    let mixed = json!({"id":"child","parentThreadId":"parent","agentNickname":"Ada","source":{
+        "subAgent":{"thread_spawn":{"parent_thread_id":"parent","agent_path":"/root/desktop_relay"}}}});
+    assert_eq!(mapping::record(&mixed).unwrap().title, "Desktop relay");
     thread["agentPath"] = json!("/root/default");
-    assert_eq!(mapping::record(&thread).unwrap().title, "desktop_relay");
+    assert_eq!(mapping::record(&thread).unwrap().title, "Desktop relay");
     thread["name"] = json!("desktop_relay");
     thread["preview"] = json!("任务：修复子会话状态刷新。补充覆盖测试。");
     assert_eq!(
@@ -184,7 +188,7 @@ fn codex_child_task_labels_prefer_names_then_the_assigned_task() {
     thread["name"] = json!(null);
     thread["preview"] = json!(null);
     thread["source"]["subAgent"]["threadSpawn"]["agentPath"] = json!(null);
-    assert_eq!(mapping::record(&thread).unwrap().title, "reviewer");
+    assert_eq!(mapping::record(&thread).unwrap().title, "Ada · reviewer");
 }
 
 #[test]

@@ -1,7 +1,7 @@
 use super::{Route, Target, ThreadOpenResult, access};
 use crate::history::is_codex;
 use arco_agent_api::is_access_option;
-use arco_proto::ConfigOption;
+use arco_proto::{ACCESS_OPTION, ConfigOption};
 
 impl super::Core {
     /// Composer hint only. Preview recomputes this from the actual source,
@@ -95,6 +95,11 @@ fn inherited_value<'a>(
         ":danger-full-access" => Some("danger-full-access"),
         _ => None,
     });
+    if to == "pi" && from != "pi" {
+        return (key == ACCESS_OPTION)
+            .then(|| pi_access(from, mode, sandbox, get("approvalPolicy")))
+            .flatten();
+    }
     if matches!(to, "goose" | "dario") && key == "mode" && is_codex(from) {
         // Dario's manual mode asks for approval. Never infer a bypass from Codex.
         if to == "dario"
@@ -178,6 +183,10 @@ fn inherited_value<'a>(
         };
     }
     if key == "mode" && matches!(to, "antigravity" | "claude") {
+        if from == "pi" {
+            // Pi never asks unless the user says so, which is no choice to carry over.
+            return (get(ACCESS_OPTION)? == "ask").then_some("default");
+        }
         if is_codex(from) {
             if mode == Some("plan") || sandbox == Some("read-only") {
                 return Some("plan");
@@ -201,9 +210,91 @@ fn inherited_value<'a>(
     None
 }
 
+/// What Pi may do without asking: never more than the agent before it could.
+fn pi_access(
+    from: &str,
+    mode: Option<&str>,
+    sandbox: Option<&str>,
+    approval: Option<&str>,
+) -> Option<&'static str> {
+    if is_codex(from) {
+        return Some(match (mode, sandbox?, approval?) {
+            (Some("plan"), ..) | (_, "read-only", _) => "ask",
+            (_, "danger-full-access", "never") => "never",
+            // Its commands had the sandbox around them, which Pi does not have.
+            (_, "workspace-write", "never") => "accept-edits",
+            (_, "workspace-write" | "danger-full-access", _) => "ask",
+            _ => return None,
+        });
+    }
+    Some(match (from, mode?) {
+        ("claude" | "dario", "bypassPermissions")
+        | ("antigravity", "turbo")
+        | ("goose", "auto") => "never",
+        ("claude" | "dario", "acceptEdits" | "auto") | ("antigravity", "accept-edits" | "auto") => {
+            "accept-edits"
+        }
+        ("claude" | "antigravity" | "dario", "default" | "plan")
+        | ("goose", "approve" | "smart_approve") => "ask",
+        _ => return None,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pi_may_do_no_more_than_the_agent_before_it() {
+        let controls = |values: &[(&str, &str)]| -> Vec<ConfigOption> {
+            let option = |(id, value): &(&str, &str)| {
+                serde_json::from_value(serde_json::json!({"id": id, "name": id, "category": "mode",
+                    "currentValue": value, "choices": [{"value": value, "name": value}]}))
+                .unwrap()
+            };
+            values.iter().map(option).collect()
+        };
+        for (sandbox, approval, expected) in [
+            ("danger-full-access", "never", Some("never")),
+            ("danger-full-access", "on-request", Some("ask")),
+            ("workspace-write", "never", Some("accept-edits")),
+            ("workspace-write", "on-request", Some("ask")),
+            ("read-only", "never", Some("ask")),
+        ] {
+            let source = controls(&[("sandbox", sandbox), ("approvalPolicy", approval)]);
+            assert_eq!(
+                inherited_value("codex", &source, "pi", ACCESS_OPTION),
+                expected
+            );
+        }
+        for (from, mode, expected) in [
+            (
+                "claude-0123456789abcdef",
+                "bypassPermissions",
+                Some("never"),
+            ),
+            ("claude", "acceptEdits", Some("accept-edits")),
+            ("claude", "plan", Some("ask")),
+            ("dario", "default", Some("ask")),
+            ("dario", "bypassPermissions", Some("never")),
+            ("antigravity", "turbo", Some("never")),
+            ("antigravity", "default", Some("ask")),
+            ("goose", "auto", Some("never")),
+            ("devin", "anything", None),
+        ] {
+            let source = controls(&[("mode", mode)]);
+            assert_eq!(
+                inherited_value(from, &source, "pi", ACCESS_OPTION),
+                expected
+            );
+            assert_eq!(inherited_value(from, &source, "pi", "mode"), None);
+        }
+        for (access, expected) in [("ask", Some("default")), ("never", None)] {
+            let source = controls(&[(ACCESS_OPTION, access)]);
+            assert_eq!(inherited_value("pi", &source, "claude", "mode"), expected);
+            assert_eq!(inherited_value("pi", &source, "codex", "sandbox"), None);
+        }
+    }
 
     #[test]
     fn preserves_independent_access_controls_and_restricted_modes() {

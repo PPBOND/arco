@@ -1,4 +1,4 @@
-use super::{CacheKey, ConfigCategory, Connection, Core, Target, ThreadSummary};
+use super::{CacheKey, ConfigCategory, Connection, Core, Target};
 use arco_proto::{ConfigOption, conversation::ModelTarget};
 
 pub(super) fn inference_option(o: &ConfigOption) -> bool {
@@ -147,28 +147,6 @@ impl Core {
         targets
     }
 
-    pub(crate) fn private_candidate(&self, id: &str) -> bool {
-        self.home.read_state(|state| {
-            state
-                .provisional
-                .values()
-                .any(|(agent, target)| match target {
-                    Some(exact) => id == exact,
-                    None => id
-                        .strip_prefix(agent)
-                        .is_some_and(|tail| tail.starts_with(':')),
-                })
-        })
-    }
-
-    pub(crate) fn private_summary(&self, thread: &ThreadSummary) -> bool {
-        self.private_candidate(&thread.id)
-            || thread
-                .parent
-                .as_ref()
-                .is_some_and(|parent| self.private_candidate(&parent.thread_id))
-    }
-
     pub(super) fn reconcile_candidates(&self, db: &Connection) {
         let changes = self.home.read_state(|state| {
             state.provisional.iter().filter_map(|(key, (_, old))| {
@@ -184,36 +162,18 @@ impl Core {
         if changes.is_empty() {
             return;
         }
-        let released: Vec<_> = changes
-            .iter()
-            .filter_map(|(_, target, release)| if *release { target.clone() } else { None })
-            .collect();
-        if self
-            .home
-            .change_state(|state| {
-                for (key, target, release) in changes {
-                    if release {
-                        state.provisional.remove(&key);
-                    } else if let Some(v) = state.provisional.get_mut(&key) {
-                        v.1 = target;
-                    }
-                }
-            })
-            .is_ok()
-        {
-            // Neither transition invalidates unrelated sessions or the current
-            // navigation generation. Re-advertise only an authorized candidate.
-            for id in released {
-                if !self.private_candidate(&id)
-                    && !self.thread_deleted(&id)
-                    && let Ok(Some(thread)) = self.store.get_catalog(&id)
-                {
-                    self.publish_thread_change(self.overlay_with_live(thread));
+        let saved = self.home.change_state(|state| {
+            for (key, target, release) in changes {
+                if release {
+                    state.provisional.remove(&key);
+                } else if let Some(v) = state.provisional.get_mut(&key) {
+                    v.1 = target;
                 }
             }
-        } else {
+        });
+        if let Err(error) = saved {
             self.home
-                .log("Candidate visibility remains restricted until reconciliation");
+                .log(&format!("Could not save reconciled switches: {error}"));
         }
     }
 }

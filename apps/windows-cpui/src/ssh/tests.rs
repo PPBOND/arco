@@ -59,7 +59,7 @@ fn terminal_footer_keeps_the_original_right_hand_entry_and_first_connection_flow
     assert_eq!(d.node(Role::Button, &label).is_expanded(), Some(false));
     assert_eq!(
         (bounds.x0, bounds.y0, bounds.width(), bounds.height()),
-        (1116., 720. - (f64::from(FOOTER) + 28.) / 2., 28., 28.)
+        (1107., 711. - (f64::from(FOOTER) + 28.) / 2., 28., 28.)
     );
     d.click(Role::Button, &label);
     d.frame();

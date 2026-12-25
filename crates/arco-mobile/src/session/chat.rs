@@ -126,6 +126,13 @@ impl Session {
             {
                 self.mutate("threads.send",json!({"threadId":self.view.thread,"mode":if steer{"steer"}else{"queue"},"content":[ContentBlock::Text{text}]})).await?;
             }
+            CancelQueued { id } if self.view.queue.iter().any(|q| q.id == id) => {
+                self.rpc::<Value>(
+                    "threads.cancelQueued",
+                    json!({"threadId":self.view.thread,"queueId":id}),
+                )
+                .await?;
+            }
             Recover { id } => {
                 let attempt = self
                     .card
@@ -348,15 +355,18 @@ impl Session {
         self.view.items = page.items.into_iter().filter_map(row).collect();
         self.view.seq = page.seq;
         self.snapshot_seq = page.seq;
-        self.view.queue = page.queue.into_iter().map(|m| message(m.content)).collect();
+        self.view.queue = queued(page.queue);
         Ok(())
     }
 
     fn update_input_capability(&mut self, summary: &arco_proto::ThreadSummary) {
+        let running = summary.status == arco_proto::ThreadStatus::Running;
+        // Its parent's session passes messages on to such a child while it works.
+        let guided = summary.parent_led && running;
         self.thread_accepts_input =
-            summary.resumable && summary.can_accept_direct_input != Some(false);
-        self.observed_worker_steer = summary.can_accept_direct_input == Some(true)
-            && summary.status == arco_proto::ThreadStatus::Running;
+            guided || (summary.resumable && summary.can_accept_direct_input != Some(false));
+        self.observed_worker_steer =
+            guided || (summary.can_accept_direct_input == Some(true) && running);
     }
 
     pub(super) fn actions(&mut self, guards: RelayActions) {
@@ -443,7 +453,8 @@ impl Session {
                             }
                             return Ok(());
                         }
-                        self.dirty = true;
+                        // A command that still runs can be older than the loaded page.
+                        self.dirty |= !self.view.older;
                         return Ok(());
                     }
                     ThreadEvent::ItemAdded { item } | ThreadEvent::ItemUpdated { item } => {
@@ -469,9 +480,7 @@ impl Session {
                         self.view.title = thread.title;
                         guards = true
                     }
-                    ThreadEvent::Queue { messages } => {
-                        self.view.queue = messages.into_iter().map(|m| message(m.content)).collect()
-                    }
+                    ThreadEvent::Queue { messages } => self.view.queue = queued(messages),
                     _ => (),
                 }
                 self.flush().await?;

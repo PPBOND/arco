@@ -12,11 +12,9 @@ fn user(n: u64, turn: &str) -> Item {
     item(
         n,
         turn,
-        ItemKind::UserMessage {
-            content: vec![ContentBlock::Text {
-                text: format!("prompt {n}"),
-            }],
-        },
+        ItemKind::user(vec![ContentBlock::Text {
+            text: format!("prompt {n}"),
+        }]),
     )
 }
 fn answer(n: u64, turn: &str) -> Item {
@@ -656,7 +654,7 @@ fn an_edit_reads_its_images_first_and_asks_before_ending_what_the_agent_left_run
     app.product.agents = vec![agent];
     let message = |data: &str| {
         let mut item = user(900, "turn");
-        let ItemKind::UserMessage { content } = &mut item.kind else {
+        let ItemKind::UserMessage { content, .. } = &mut item.kind else {
             unreachable!()
         };
         content.push(ContentBlock::Image {

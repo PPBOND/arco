@@ -2,195 +2,101 @@
 use crate::{Conversation, assets, sidebar::Row, single_line};
 use cpui::{Color, Ui};
 
-fn words(lang: &str, returning: bool) -> (&'static str, &'static str, &'static str) {
-    let (first, back, recent, restoring) = match lang {
-        "zh" => ("欢迎使用 Arco", "欢迎回来", "最近会话", "正在恢复上次会话"),
-        "zh-Hant" => (
-            "歡迎使用 Arco",
-            "歡迎回來",
-            "最近的對話",
-            "正在還原上次對話",
-        ),
-        "ja" => (
-            "Arco へようこそ",
-            "おかえりなさい",
-            "最近の会話",
-            "前回の会話を復元中",
-        ),
-        "ko" => (
-            "Arco에 오신 것을 환영합니다",
-            "다시 오신 것을 환영합니다",
-            "최근 대화",
-            "이전 대화 복원 중",
-        ),
-        "de" => (
-            "Willkommen bei Arco",
-            "Willkommen zurück",
-            "Letzte Chats",
-            "Letzter Chat wird geladen",
-        ),
-        "es" => (
-            "Bienvenido a Arco",
-            "Bienvenido de nuevo",
-            "Conversaciones recientes",
-            "Restaurando la última conversación",
-        ),
-        "fr" => (
-            "Bienvenue sur Arco",
-            "Bon retour",
-            "Conversations récentes",
-            "Restauration de la dernière conversation",
-        ),
-        _ => (
-            "Welcome to Arco",
-            "Welcome back",
-            "Recent conversations",
-            "Restoring your last conversation",
-        ),
-    };
-    (if returning { back } else { first }, recent, restoring)
-}
-
-// One transparent illustration for light and dark palettes, decoded once and
-// only if the welcome page is actually needed. Preserve the original app icon.
-fn masthead(ui: &mut Ui<'_>, compact: bool) {
-    if compact {
-        assets::arco_mark(ui, 38.);
-        return;
-    }
-    const ART: &str = r##"<svg viewBox="0 0 360 96" width="360" height="96" xmlns="http://www.w3.org/2000/svg">
-    <defs>
-    <linearGradient id="line"><stop stop-color="#5CA5FF" stop-opacity="0"/><stop offset=".23" stop-color="#5CA5FF" stop-opacity=".62"/><stop offset=".76" stop-color="#9984FF" stop-opacity=".67"/><stop offset="1" stop-color="#9984FF" stop-opacity="0"/></linearGradient>
-    <radialGradient id="halo"><stop stop-color="#8496FF" stop-opacity=".25"/><stop offset="1" stop-color="#8496FF" stop-opacity="0"/></radialGradient>
-    </defs>
-    <ellipse cx="180" cy="48" rx="135" ry="48" fill="url(#halo)"/>
-    <g stroke="url(#line)" fill="none">
-    <path d="M2 54C72 94 104 17 177 46S282 86 358 31" opacity=".42"/>
-    <path d="M5 60C85 44 92 12 180 47S282 38 355 42" opacity=".45"/>
-    <path d="M10 46C62 50 80 83 180 48S297 24 350 61" opacity=".78"/>
-    <path d="M22 68C83 94 126 60 180 48S285 12 334 51" opacity=".3"/>
-    </g>
-    <g fill="#679AF7"><circle cx="94" cy="60" r="2.4"/><circle cx="129" cy="19" r="1.7"/><circle cx="48" cy="41" r="1.4"/>
-    <path d="M80 17Q80 24 87 24Q80 24 80 31Q80 24 73 24Q80 24 80 17"/></g>
-    <g fill="#9980F5"><circle cx="278" cy="33" r="2.3"/><circle cx="245" cy="72" r="1.7"/><circle cx="309" cy="63" r="1.5"/>
-    <path d="M239 10Q239 17 246 17Q239 17 239 24Q239 17 232 17Q239 17 239 10"/></g>
-    </svg>"##;
-    thread_local! {static WAVE:Option<cpui::Bitmap>=assets::svg_bitmap(ART,720,192);}
-    ui.column().w(360).h(96).center().children(|ui| {
-        WAVE.with(|wave| {
-            if let Some(b) = wave {
-                ui.row().absolute().left(0).top(0).children(|ui| {
-                    ui.image(b).size(360, 96);
-                });
-            }
-        });
-        assets::arco_mark(ui, 54.);
-    });
-}
-
-fn tile(
-    ui: &mut Ui<'_>,
-    label: &str,
-    icon: &str,
-    tint: Color,
-    compact: bool,
-    search: bool,
-) -> bool {
-    let t = ui.theme();
-    let tint = if t.is_dark() {
-        tint.mix(Color::hex(0xffffff), 0.33)
-    } else {
-        tint
-    };
-    ui.column().w_fill().children(|ui| {
-        ui.action_row(label, None, |ui, r| {
-            let over = r.hovered() || r.focused();
-            let (surface, border) = tile_colors(t, tint, over);
-            if compact {
-                ui.row()
-                    .w_fill()
-                    .h(50)
-                    .px(12)
-                    .items_center()
-                    .gap(12)
-                    .rounded(12)
-                    .bg(surface)
-                    .border(1, border)
-                    .children(|ui| {
-                        tile_icon(ui, icon, tint, t.is_dark());
-                        tile_text(ui, label);
-                        if search {
-                            ui.kbd(cpui::Shortcut::command('k'));
-                        }
-                    });
-            } else {
-                ui.column()
-                    .w_fill()
-                    .h(98)
-                    .px(16)
-                    .py(14)
-                    .gap(13)
-                    .rounded(15)
-                    .bg(surface)
-                    .border(1, border)
-                    .children(|ui| {
-                        ui.row().w_fill().items_center().children(|ui| {
-                            tile_icon(ui, icon, tint, t.is_dark());
-                            ui.spacer();
-                            tile_hint(ui, search, over, tint);
-                        });
-                        tile_text(ui, label);
-                    });
-            }
-        })
-        .clicked()
+fn greeting(hour: u32) -> &'static str {
+    assets::t(match hour {
+        5..=10 => "empty.morning",
+        11..=12 => "empty.noon",
+        13..=17 => "empty.afternoon",
+        _ => "empty.evening",
     })
 }
 
-fn tile_colors(t: cpui::Theme, tint: Color, over: bool) -> (Color, Color) {
-    let surface = t.background.mix(
-        tint,
-        if over {
-            0.085
-        } else if t.is_dark() {
-            0.043
-        } else {
-            0.021
-        },
-    );
-    let border = if over {
-        tint.alpha(0.54)
-    } else {
-        t.foreground.alpha(0.12)
-    };
-    (surface, border)
+fn hour() -> u32 {
+    let clock = crate::tool_log::clock(crate::wall_time::now_ms());
+    let hour = clock.split(':').next().and_then(|hour| hour.parse().ok());
+    hour.unwrap_or(12)
 }
 
-fn tile_hint(ui: &mut Ui<'_>, search: bool, over: bool, tint: Color) {
-    if search {
-        ui.kbd(cpui::Shortcut::command('k'));
-    } else if over {
-        let mark = assets::icon_color_at(ui, "arrow-right", false, tint, 15.);
-        ui.image(&mark).size(15, 15);
-    }
+/// The start of a new conversation: it looks like the message card, and opens one. So the page
+/// starts no agent by itself.
+fn ask_card(ui: &mut Ui<'_>, ask: &str) -> bool {
+    let theme = ui.theme();
+    let dark = theme.is_dark();
+    let label = assets::t("sidebar.newThread");
+    let row = ui.action_row(label, None, |ui, response| {
+        let hot = response.hovered() || response.focused();
+        let edge = if hot {
+            theme.surface.mix(theme.accent, 0.62)
+        } else {
+            let share = if dark { 0.14 } else { 0.1 };
+            theme.surface.mix(theme.foreground, share)
+        };
+        let shade = Color::hex(0x14182b).alpha(if dark { 0.34 } else { 0.1 });
+        ui.column()
+            .w_fill()
+            .p(1)
+            .rounded(24)
+            .bg(edge)
+            .shadow(26, 9, shade)
+            .children(|ui| {
+                ui.row()
+                    .w_fill()
+                    .h(62)
+                    .pl(20)
+                    .pr(12)
+                    .gap(12)
+                    .items_center()
+                    .rounded(23)
+                    .bg(theme.surface)
+                    .children(|ui| {
+                        ui.text(ask).text_size(15.).muted().w_fill().truncate();
+                        ui.row()
+                            .w(36)
+                            .h(36)
+                            .rounded(18)
+                            .center()
+                            .bg(theme.accent)
+                            .children(|ui| {
+                                let ink = theme.accent_foreground;
+                                let up =
+                                    assets::icon_color_at(ui, "composer-send", false, ink, 18.);
+                                ui.image(&up).size(18, 18);
+                            });
+                    });
+            });
+    });
+    row.clicked()
 }
-fn tile_icon(ui: &mut Ui<'_>, icon: &str, tint: Color, dark: bool) {
-    ui.column()
-        .size(32, 32)
-        .rounded(10)
-        .center()
-        .bg(tint.alpha(if dark { 0.16 } else { 0.10 }))
+
+/// A smaller thing to start with.
+fn pill(ui: &mut Ui<'_>, icon: &str, label: &str, folder: bool) -> bool {
+    let theme = ui.theme();
+    ui.row()
         .children(|ui| {
-            let image = assets::icon_color_at(ui, icon, false, tint, 18.);
-            ui.image(&image).size(18, 18);
-        });
-}
-fn tile_text(ui: &mut Ui<'_>, label: &str) {
-    ui.text(label)
-        .w_fill()
-        .font_medium()
-        .text_size(14.)
-        .truncate();
+            ui.action_row(label, None, |ui, response| {
+                let hot = response.hovered() || response.focused();
+                let share = if hot { 0.075 } else { 0.035 };
+                ui.row()
+                    .h(34)
+                    .px(14)
+                    .gap(8)
+                    .items_center()
+                    .rounded(17)
+                    .border(1, theme.foreground.alpha(0.07))
+                    .bg(theme.surface.mix(theme.foreground, share).alpha(0.8))
+                    .children(|ui| {
+                        if folder {
+                            assets::project_folder(ui, 15.);
+                        } else {
+                            let ink = theme.muted_foreground.mix(theme.foreground, 0.25);
+                            let icon = assets::icon_color_at(ui, icon, false, ink, 15.);
+                            ui.image(&icon).size(15, 15);
+                        }
+                        ui.text(label).text_size(13.);
+                    });
+            })
+        })
+        .clicked()
 }
 
 impl Conversation {
@@ -223,7 +129,7 @@ impl Conversation {
             }
         }
         let label = if restoring {
-            words(assets::language(&self.product.prefs), true).2
+            assets::t("native.restoring")
         } else {
             assets::t("common.loading")
         };
@@ -251,37 +157,48 @@ impl Conversation {
 
     pub(crate) fn welcome(&mut self, ui: &mut Ui<'_>) {
         let recent = self.recent_threads();
-        let lang = assets::language(&self.product.prefs);
-        let (title, heading, _) = words(lang, !recent.is_empty());
-        let width = (ui.available_width() - 48.).clamp(160., 540.);
-        let compact = width < 432.;
+        let width = (ui.available_width() - 48.).clamp(160., 620.);
         let height = ui.window_size().1;
         let short = height < 560.;
+        let title = if recent.is_empty() {
+            assets::t("empty.welcome")
+        } else {
+            greeting(hour())
+        };
         let mut actions = (false, false, false);
         let mut chosen = None;
-        ui.column().fill().center().px(12).children(|ui| {
-            ui.column()
-                .w(width)
-                .gap(if short { 14 } else { 24 })
-                .children(|ui| {
-                    ui.column().w_fill().gap(2).items_center().children(|ui| {
-                        masthead(ui, short || width < 360.);
-                        ui.text(title)
-                            .font_semibold()
-                            .text_size(if short { 21. } else { 26. });
+        let theme = ui.theme();
+        ui.column().fill().children(|ui| {
+            ui.column().fill().center().px(12).children(|ui| {
+                let column = ui.column().w(width).gap(if short { 14 } else { 20 });
+                column.items_center().children(|ui| {
+                    assets::arco_mark(ui, if short { 40. } else { 56. });
+                    ui.text(title)
+                        .font_semibold()
+                        .text_size(if short { 22. } else { 30. })
+                        .text_align(cpui::Align::Center);
+                    actions.0 = ui
+                        .column()
+                        .w_fill()
+                        .pt(if short { 0 } else { 8 })
+                        .children(|ui| ask_card(ui, assets::t("empty.ask")));
+                    let row = ui.row().w_fill().gap(8).flex_wrap().justify_center();
+                    row.children(|ui| {
+                        actions.1 = pill(ui, "", assets::t("sidebar.addProject"), true);
+                        actions.2 = pill(ui, "search", assets::t("sidebar.search"), false);
                     });
-                    actions = Self::welcome_tiles(ui, compact);
                     if !self.status.is_empty() {
                         ui.text(&self.status)
                             .w_fill()
                             .text_sm()
-                            .muted()
+                            .text_color(theme.muted_foreground)
                             .selectable();
                     }
                     if !recent.is_empty() && height >= 430. {
-                        chosen = self.recent_list(ui, &recent, short, compact, heading);
+                        chosen = self.recent_list(ui, &recent, short, assets::t("empty.recent"));
                     }
                 });
+            });
         });
         let (create, project, search) = actions;
         if create {
@@ -321,84 +238,42 @@ impl Conversation {
         recent
     }
 
-    fn welcome_tiles(ui: &mut Ui<'_>, compact: bool) -> (bool, bool, bool) {
-        let mut create = false;
-        let mut project = false;
-        let mut search = false;
-        let actions = |ui: &mut Ui<'_>| {
-            create = tile(
-                ui,
-                assets::t("sidebar.newThread"),
-                "square-pen",
-                Color::hex(0x3266dc),
-                compact,
-                false,
-            );
-            project = tile(
-                ui,
-                assets::t("sidebar.addProject"),
-                "folder-plus",
-                Color::hex(0x0c9181),
-                compact,
-                false,
-            );
-            search = tile(
-                ui,
-                assets::t("sidebar.search"),
-                "search",
-                Color::hex(0x8054d4),
-                compact,
-                true,
-            );
-        };
-        if compact {
-            ui.column().w_fill().gap(8).children(actions);
-        } else {
-            ui.row().w_fill().gap(12).children(actions);
-        }
-        (create, project, search)
-    }
-
+    /// The conversations that moved last, on one card.
     fn recent_list(
         &self,
         ui: &mut Ui<'_>,
         recent: &[&arco_proto::ThreadSummary],
         short: bool,
-        compact: bool,
         heading: &str,
     ) -> Option<String> {
         let mut chosen = None;
-        let t = ui.theme();
-        let now = (!compact).then(crate::wall_time::now_ms);
+        let theme = ui.theme();
+        let now = (ui.available_width() >= 432.).then(crate::wall_time::now_ms);
         let limit = if short { 2 } else { 3 };
-        ui.column().w_fill().gap(2).children(|ui| {
-            ui.row()
+        let line = theme.foreground.alpha(0.07);
+        ui.column().w_fill().pt(6).gap(8).children(|ui| {
+            ui.row().px(14).children(|ui| {
+                ui.text(heading).text_size(12.).font_medium().muted();
+            });
+            ui.column()
                 .w_fill()
-                .px(9)
-                .h(28)
-                .gap(7)
-                .items_center()
+                .gap(0)
+                .p(5)
+                .rounded(18)
+                .border(1, line)
+                .bg(theme.surface.alpha(0.72))
                 .children(|ui| {
-                    let clock =
-                        assets::icon_color_at(ui, "history", false, t.muted_foreground, 14.);
-                    ui.image(&clock).size(14, 14);
-                    ui.text(heading).text_size(12.).font_medium().muted();
+                    for thread in recent.iter().take(limit) {
+                        if self.recent_thread(ui, thread, now).clicked() {
+                            let logical = &self.product.continuity.logical;
+                            chosen = Some(logical.active(&thread.id).to_owned());
+                        }
+                    }
                 });
-            for thread in recent.iter().take(limit) {
-                let r = self.recent_thread(ui, thread, now);
-                if r.clicked() {
-                    chosen = Some(
-                        self.product
-                            .continuity
-                            .logical
-                            .active(&thread.id)
-                            .to_owned(),
-                    );
-                }
-            }
         });
         chosen
     }
+
     fn recent_thread(
         &self,
         ui: &mut Ui<'_>,
@@ -414,12 +289,12 @@ impl Conversation {
             ui.action_row(&title, None, |ui, r| {
                 let over = r.hovered() || r.focused();
                 ui.row()
-                    .h(48)
+                    .h(46)
                     .w_fill()
-                    .px(10)
-                    .gap(11)
+                    .px(12)
+                    .gap(12)
                     .items_center()
-                    .rounded(11)
+                    .rounded(13)
                     .bg(t.foreground.alpha(if over { 0.055 } else { 0. }))
                     .children(|ui| {
                         let mark =
@@ -465,7 +340,7 @@ fn startup_progress_skips_fast_opens_but_shows_slow_reads_and_errors() {
             .iter()
             .any(|(_, n)| n.value() == Some(text) || n.label() == Some(text))
     };
-    let label = words(assets::language(&d.app.0.product.prefs), true).2;
+    let label = assets::t("native.restoring");
     assert!(!visible(&d, label));
     d.app.0.launch_began = Some(std::time::Instant::now() - std::time::Duration::from_secs(1));
     d.frame();

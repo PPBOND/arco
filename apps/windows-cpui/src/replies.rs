@@ -478,9 +478,7 @@ mod tests {
         assert!(!state.open && state.text.is_empty() && state.range.is_none());
         state.refresh(&timeline, Some(selected()));
         timeline.set(arco_proto::Item {
-            kind: arco_proto::ItemKind::UserMessage {
-                content: Vec::new(),
-            },
+            kind: arco_proto::ItemKind::user(Vec::new()),
             ..answer("", false)
         });
         state.refresh(&timeline, Some(selected()));

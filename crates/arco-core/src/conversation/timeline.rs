@@ -291,7 +291,7 @@ has_previous:row.get(8)?,
         rows: &mut Vec<arco_proto::conversation::Row>,
     ) -> Result<()> {
         match item.kind {
-            ItemKind::UserMessage { content } => {
+            ItemKind::UserMessage { content, .. } => {
                 for (index, block) in content.into_iter().enumerate() {
                     if let ContentBlock::Text { text } = block {
                         let mut body = text.as_str();

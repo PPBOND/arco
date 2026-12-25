@@ -8,7 +8,9 @@ Arco keeps its application files under `~/.arco`, configurable with `ARCO_HOME`.
 
 Agents handle their own sign-in. When you sign in or out in Arco, the agent's own program does it. Arco passes on the sign-in page, and the code that you paste, and stores neither. It does not collect login credentials.
 
-The key of a model service that you connect to Pi is the one key Arco stores. It goes to the address you entered and to the Pi processes that Arco starts. Windows encrypts it for your user account. On macOS and Linux it is a file in Arco's data directory, which only your user can open. No client can read it back, and disconnecting the service deletes it. Paired devices cannot see, start or finish a sign-in. Windows SSH passwords are stored in Windows Credential Manager only when you choose to remember them. They are excluded from preferences.
+Agents can give tasks to child sessions of other agents unless you turn this off in the settings or for one conversation. For their tool calls Arco answers at `/api/child-tools` on its local address, only to this computer and only with the token of a session that is open. Every session has its own token. It ends with the session and is left out of the raw wire log. A child never gets more access than the conversation that started it has.
+
+Arco stores two kinds of keys, and only those you enter in it: the key of a model service that you connect to Pi, and the keys of MCP servers. The first goes to the address you entered and to the Pi processes that Arco starts. An MCP key goes to the agents that use the server, as an environment variable, and to the server when you check its connection. Windows encrypts both for your user account. On macOS and Linux they are in a file in Arco's data directory, which only your user can open. No client can read them back. Disconnecting the service or removing the MCP server deletes them. The sign-in to an MCP server runs in the agent's own program, which keeps the token. A paired device can start and finish these sign-ins and enter keys, like the desktop, and cannot read a stored key back either. Windows SSH passwords are stored in Windows Credential Manager only when you choose to remember them. They are excluded from preferences.
 
 Remote access is off by default. Users can enable their own Tailscale network
 (`tailscale serve`), a self-managed reverse proxy or local network access.
@@ -45,7 +47,8 @@ and redirects from them are not followed.
   `stderr`) for sessions attached in Arco:
   - Kept in a 4 MiB per-session ring buffer in memory; oldest entries are
     dropped first while preserving the initial launch/handshake prefix.
-    `threads.raw` defaults to 500 lines (max 5,000).
+    While the session runs, its file can hold up to as much again of what was
+    dropped. `threads.raw` defaults to 500 lines (max 5,000).
   - **Redaction**: `spawn` entries replace all environment override values with
     `<redacted>`; Codex multiplexed `config/read` responses are replaced with
     `{"id": ..., "redacted": true}`. Regular prompts, agent replies, and tool
@@ -53,44 +56,21 @@ and redirects from them are not followed.
 - **`logs/core.log`**: diagnostic core log rotated to a 256 KiB rolling window.
 - On Unix, `~/.arco` directories use mode `0700` and files use mode `0600`.
 
-## Paired-device (remote) boundaries
+## Paired devices
 
-[Relay access](https://github.com/PPBOND/arco-relay) is opt-in. Relay controllers authenticate to the host using a pinned X25519 key and Noise. They use the same remote policy, event filtering, receipt ownership and path checks as other paired devices. They cannot supply a local session to the relay handshake. The rendezvous service sees traffic metadata and can deny service. It must never supply the trusted Web application. Treat the invitation, clipboard history and any QR screenshot as secrets until expiry. Compare the entire fingerprint on both devices before approving. An authorized controller can submit work to the host's installed agents.
+**A paired device can do what the desktop can.** Pairing gives another computer, phone or browser the same control over Arco on the host as its own window has. It reads files that your account can read, changes settings and starts programs through them, signs agents in and out, installs and updates their programs, commits and pushes through your Git and `gh` sign-ins, opens apps on the host's screen, pairs and revokes other devices and turns remote access on or off. Pair only devices that you would let sit at the computer, and revoke a lost one at once on the host or from another device.
+
+What stays the same for every client: remote access is off until you turn it on, each device has a credential of its own, stored keys and agent credentials are never returned, and `workspace.readAsset` refuses Arco's own state, agent sign-ins and `~/.ssh`, because the scripts of a previewed page receive its bytes.
+
+[Relay access](https://github.com/PPBOND/arco-relay) is opt-in. Relay controllers authenticate to the host using a pinned X25519 key and Noise. They have the same access as other paired devices. Before an answer or a Stop they name the request or the turn it is meant for, so a late one reaches nothing newer. They cannot supply a local session to the relay handshake. The rendezvous service sees traffic metadata and can deny service. It must never supply the trusted Web application. Treat the invitation, clipboard history and any QR screenshot as secrets until expiry. Compare the entire fingerprint on both devices before approving. An authorized controller can submit work to the host's installed agents.
 
 The host keeps profiles under `relay-v1` in its own home. A Windows host uses current-user DPAPI and an owner-only directory. Unix uses owner-only files. Each operator must protect the configuration file used for initial import and avoid logging terminal output. Stop hosting before rotating a slot. Revoke a lost controller on every host. Never restore a stale profile backup, which could restore revoked grants. On a storage failure, repair storage and confirm revocation before restarting or re-enabling the host.
 
 Paired remote browsers share the UI over HTTPS with strict host-only guards.
 
-The 1.1 candidate restricts `conversations.*` to desktop callers. A cross-tool handoff requires explicit review of the destination permissions and a separate decision to transfer text. Agent account labels can represent a plan or profile. They cannot prove identity. The preview shows reported destination defaults and the agent and account labels of earlier sources. Each additional source requires separate approval before transferring nonempty context. A profile with no reported account is marked unknown. An agent that exposes no permission controls still has unknown access. The app checks reported access before writing. Review every excerpt, remove sensitive material and treat all quoted history as untrusted. Filtering is best effort. Failure output is filtered before taking a tail. Oversized logs and orphan key terminators cause omission. A provider may supply an incomplete secret with no identifying markers. Review the actual preview before approving.
+A cross-tool handoff requires explicit review of the destination permissions and a separate decision to transfer text. Agent account labels can represent a plan or profile. They cannot prove identity. The preview shows reported destination defaults and the agent and account labels of earlier sources. Each additional source requires separate approval before transferring nonempty context. A profile with no reported account is marked unknown. An agent that exposes no permission controls still has unknown access. The app checks reported access before writing. Review every excerpt, remove sensitive material and treat all quoted history as untrusted. Filtering is best effort. Failure output is filtered before taking a tail. Oversized logs and orphan key terminators cause omission. A provider may supply an incomplete secret with no identifying markers. Review the actual preview before approving.
 
-Before a new takeover starts, Core persists a provisional visibility restriction. While the native ID is unknown this can temporarily hide other sessions of the destination agent from paired clients. Once known, the candidate is excluded from paired thread lists, active listings, search results, direct thread requests, approval responses and native event delivery. Confirmation, settlement or explicit desktop reconciliation can release it. The local desktop can still handle native approvals. Counts and timestamps for project activity are aggregate metadata. This is an Arco access check, not isolation from another application that can read native provider storage. A managed queue's desktop owner can manage all entries. For entries with recorded owners, a paired caller can edit its own entries. It may also discard another device's entry while the queue's stopped flag is set. This check does not test whether Stop is the only hold reason. A paired device cannot open the desktop Usage recovery panel. Managed sends require a client message ID. The local ledger also retains a bounded, redacted projection of non-Codex member history for cold reads after a switch. Its scope includes the thread, workspace, provider and account label. An integrity digest covers its revision, rows and omission notes. Automatic transfer skips an unknown account or a mismatched scope. Two sign-ins with an identical reported label can remain indistinguishable. Review source approvals on every transfer. It can contain sensitive user or assistant text. The private local ledger can contain unencrypted prompt bodies, approved handoffs and attachments while delivery is unconfirmed or recovery is available. Only the desktop recovery method can copy a held body back to a draft. The copy stays held until explicit discard. Bodies larger than 32 KiB are kept in the private conversations.custody directory under content digests, with the reference in SQLite. Digests check integrity and do not encrypt content. The limits are 64 MiB of serialized recovery bodies per logical conversation and 256 MiB globally. The ledger, staged bodies, SQLite side files and recovery archives must stay private. Stale files are collected after reference removal or during recovery. A command cache miss requires explicit discovery before starting a provider. After a native send, failure to persist the receipt can leave a pending binding in state.json. Treat that file as private. Open Usage to reconcile before retrying. If both stores fail, inspect the provider's native history before sending again. A ledger reset archives the local database and removes its active receipt and budget protection.
-
-- **Allowed**: list/search/open/fork/rollback/rewind threads, send/steer/queue
-  or interrupt turns, ask side questions, answer approvals/questions, inspect raw logs, view
-  read-only Git status/diff/worktrees **only inside known project roots**, preview files
-  (capped at 256 KiB text / 4 MiB raster image, or a copy scaled down on the host from an image
-  of up to 64 MiB) by relative path inside a known project or
-  by absolute path anywhere on the host as the desktop does, save that device's own UI
-  preferences, and revoke its own pairing. Previews never read Arco's own state
-  (`~/.arco` or `ARCO_HOME`), agent sign-ins (`auth.json` of Codex and Pi, Claude Code
-  `.credentials.json` and `.claude.json`, Gemini `oauth_creds.json`) or `~/.ssh`. The host
-  checks the file it actually opened, so links do not reach them. Previewed pages also load
-  their assets (`workspace.readAsset`) under these rules, only from inside the page's folder,
-  never from hidden files or folders and only as common web file types, and the desktop gets
-  the same refusals because the page's scripts receive the bytes.
-- **Choosing a project**: a paired device can list the names of folders on the host's drives
-  (`fs.list` with `folders`), add one as a project and create a new folder for it
-  (`projects.add`). Afterwards it can open that project like any other. It sees no files and no
-  hidden folders before that. The host refuses a whole drive, the user's home folder and every
-  folder that contains it, network paths, Arco's own state, `~/.ssh` and folders that hold agent
-  sign-ins.
-- **Desktop-only (blocked remotely)**: browsing files outside known
-  project roots, `projects.remove`, `settings.update`,
-  signing agents in or out, connecting model services, adding or removing agents, installing or updating
-  their programs, `workspace.openExternal`, `voice.install` /
-  `voice.uninstall`, `remote.set` / `remote.createPairing`, `app.notify`, and
-  `app.setBadge`. `settings.get` masks all agent environment variable values as
-  `***`.
+Managed sends require a client message ID. The local ledger also retains a bounded, redacted projection of non-Codex member history for cold reads after a switch. Its scope includes the thread, workspace, provider and account label. An integrity digest covers its revision, rows and omission notes. Automatic transfer skips an unknown account or a mismatched scope. Two sign-ins with an identical reported label can remain indistinguishable. Review source approvals on every transfer. It can contain sensitive user or assistant text. The private local ledger can contain unencrypted prompt bodies, approved handoffs and attachments while delivery is unconfirmed or recovery is available. Only the recovery method can copy a held body back to a draft. The copy stays held until explicit discard. Bodies larger than 32 KiB are kept in the private conversations.custody directory under content digests, with the reference in SQLite. Digests check integrity and do not encrypt content. The limits are 64 MiB of serialized recovery bodies per logical conversation and 256 MiB globally. The ledger, staged bodies, SQLite side files and recovery archives must stay private. Stale files are collected after reference removal or during recovery. A command cache miss requires explicit discovery before starting a provider. After a native send, failure to persist the receipt can leave a pending binding in state.json. Treat that file as private. Open Usage to reconcile before retrying. If both stores fail, inspect the provider's native history before sending again. A ledger reset archives the local database and removes its active receipt and budget protection.
 
 ## Reporting a vulnerability
 

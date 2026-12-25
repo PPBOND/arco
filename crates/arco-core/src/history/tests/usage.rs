@@ -254,6 +254,7 @@ async fn old_state_options_are_normalized_in_agent_options_and_thread_open() {
             cwd: None,
             selected: None,
             prepare: None,
+            thread_id: None,
         })
         .await
         .unwrap();

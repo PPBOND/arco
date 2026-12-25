@@ -102,7 +102,7 @@ fn default_secondary_caption_and_icon_tokens_keep_stylesheet_defaults() {
         .unwrap();
     assert_eq!(
         theme["dark"]["secondaryLabel"],
-        serde_json::json!([143, 143, 143, 255])
+        serde_json::json!([142, 142, 147, 255])
     );
     assert_eq!(theme["dark"]["iconMuted"], theme["dark"]["mutedForeground"]);
     assert_eq!(

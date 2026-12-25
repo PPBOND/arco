@@ -59,6 +59,15 @@ export function Spinner({ className, ...props }: React.ComponentProps<"span">) {
   );
 }
 
+/** The filled square of every Stop. */
+export function StopMark() {
+  return (
+    <svg width="12" height="12" viewBox="0 0 12 12" fill="currentColor" aria-hidden="true">
+      <rect x="2" y="2" width="8" height="8" rx="1.5" />
+    </svg>
+  );
+}
+
 export function Switch({ className, ...props }: SwitchPrimitive.Root.Props) {
   return (
     <SwitchPrimitive.Root

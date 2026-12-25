@@ -1,5 +1,7 @@
 # Arco 1.1.0 design for conversation takeover, handoff and token budgets
 
+> Paired devices now have the same access as the desktop. The restrictions that this design puts on them, such as desktop-only destinations and queue ownership, no longer apply.
+
 Revision D4 following independent review of D3. Proposed behavior unless explicitly labeled as baseline.
 
 ## Scope and baseline

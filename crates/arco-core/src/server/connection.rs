@@ -28,7 +28,7 @@ pub(super) fn supersede_open(
 /// Keep history pages typed through dispatch. The native connection consumes
 /// them directly and the web socket serializes the envelope and page together.
 pub(super) async fn dispatch_reply(
-    state: &HttpState,
+    state: &Arc<HttpState>,
     client: &auth::Client,
     connection: &mut rpc::Connection,
     request: RpcRequest,
@@ -40,12 +40,6 @@ pub(super) async fn dispatch_reply(
         return DesktopReply::Json(JsonReply(
             rpc::dispatch(state, client, connection, request).await,
         ));
-    }
-    if client.remote() && rpc::restricted(&state.core, &request.params) {
-        return DesktopReply::Json(JsonReply(rpc::Response::new(
-            id,
-            Err(crate::not_found("Unknown thread")),
-        )));
     }
     if request.method == "threads.open" && matches!(client, auth::Client::Relay(_)) {
         let budget = state.auth.relay.memory.device(client.device_key());
@@ -60,7 +54,7 @@ pub(super) async fn dispatch_reply(
             .await
             .map(|snapshot| DesktopReply::Opened(id, Box::new(snapshot)))
     } else {
-        rpc::thread_items(&state.core, request.params)
+        rpc::thread_items(&state.core, connection, request.params)
             .await
             .map(|page| DesktopReply::Items(id, page))
     };
@@ -454,6 +448,7 @@ impl SocketSession<'_> {
         };
         let read_only = request.method == "threads.open";
         let request_id = request.id;
+        let tool_summaries = self.connection.tool_summaries;
         let subscription = opened.clone();
         let state = self.state.clone();
         let client = self.client.clone();
@@ -461,11 +456,8 @@ impl SocketSession<'_> {
             && request.params["interactive"] == true)
             .then(|| self.interactive_search.replace());
         let side_chat = (request.method == "threads.sideChat").then(|| {
-            self.connection.prepare_side_chat(
-                &self.state.core,
-                &client,
-                std::mem::take(&mut request.params),
-            )
+            self.connection
+                .prepare_side_chat(std::mem::take(&mut request.params))
         });
         let trace = self.trace;
         let tasks = if matches!(client, auth::Client::Relay(_))
@@ -489,6 +481,7 @@ impl SocketSession<'_> {
             }
             let mut request_connection = rpc::Connection::default();
             request_connection.hello = true;
+            request_connection.tool_summaries = tool_summaries;
             request_connection.search_cancel = search_cancel;
             if let Some(trace) = trace {
                 trace.request("dispatch", &request);
@@ -565,9 +558,7 @@ impl SocketSession<'_> {
         match self.connection.merge(completed) {
             Some(events) => {
                 for event in events {
-                    if (!self.client.remote() || rpc::paired_event(&self.state.core, &event))
-                        && self.connection.accepts(&event)
-                    {
+                    if self.connection.accepts(&event) {
                         let event = self.connection.event(event);
                         self.outgoing.push_back(DesktopFrame::Event(event));
                     }
@@ -582,26 +573,6 @@ impl SocketSession<'_> {
             return false;
         }
         let frame = match event {
-            Ok(event)
-                if self.client.remote()
-                    && matches!(&*event, ServerEvent::WorkflowUpdated { .. }) =>
-            {
-                let core = self.state.core.clone();
-                let checked = tokio::task::spawn_blocking(move || {
-                    rpc::paired_event(&core, &event).then_some(event)
-                })
-                .await;
-                let Ok(Some(event)) = checked else {
-                    return true;
-                };
-                if !self.client.valid(self.state) || !self.connection.accepts(&event) {
-                    return true;
-                }
-                DesktopFrame::Event(event)
-            }
-            Ok(event) if self.client.remote() && !rpc::paired_event(&self.state.core, &event) => {
-                return true;
-            }
             Ok(event) if !self.connection.accepts(&event) => return true,
             Ok(event) if matches!(&*event, ServerEvent::RemoteUpdated { .. }) => {
                 DesktopFrame::Event(Arc::new(ServerEvent::RemoteUpdated {

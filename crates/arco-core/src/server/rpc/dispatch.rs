@@ -1,19 +1,15 @@
 use super::*;
 
 pub(super) async fn call(
-    state: &HttpState,
+    state: &Arc<HttpState>,
     client: &Client,
     connection: &mut Connection,
     request: RpcRequest,
 ) -> Result<Output> {
-    let core = &state.core;
     let params = request.params;
     let method = request.method.as_str();
     if !connection.hello && method != "app.hello" {
         return Err(bad_request("Call app.hello first"));
-    }
-    if client.remote() && restricted(core, &params) {
-        return Err(crate::not_found("Unknown thread"));
     }
     let rpc = RpcCall {
         state,
@@ -35,9 +31,9 @@ pub(super) async fn call(
     }
 }
 
-/// Request-local data after the handshake and remote visibility checks.
+/// Request-local data after the handshake.
 struct RpcCall<'a> {
-    state: &'a HttpState,
+    state: &'a Arc<HttpState>,
     client: &'a Client,
     connection: &'a mut Connection,
     method: &'a str,

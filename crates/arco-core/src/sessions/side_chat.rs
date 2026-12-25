@@ -419,7 +419,7 @@ impl Cursor {
 
 fn excerpt(item: &Item) -> Option<(&'static str, Cow<'_, str>, bool)> {
     match &item.kind {
-        ItemKind::UserMessage { content } => content.iter().rev().find_map(|block| {
+        ItemKind::UserMessage { content, .. } => content.iter().rev().find_map(|block| {
             if let ContentBlock::Text { text } = block {
                 Some(("User", Cow::Borrowed(text.as_str()), false))
             } else {

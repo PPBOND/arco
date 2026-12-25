@@ -568,12 +568,7 @@ impl Conversation {
         if editor.cwd.is_empty() {
             editor.cwd = projects.first().map(|p| p.0.clone()).unwrap_or_default();
         }
-        let remote = self
-            .product
-            .host
-            .app_info
-            .as_ref()
-            .is_none_or(|info| info.remote_client);
+        let isolates = self.full_access();
         let mut acts = Vec::new();
         let theme = ui.theme();
         ui.column()
@@ -613,7 +608,7 @@ impl Conversation {
                         });
                 }
                 if editor.start_open {
-                    start_form(ui, &mut editor, &projects, remote, &mut acts);
+                    start_form(ui, &mut editor, &projects, isolates, &mut acts);
                 }
                 ui.row().fill().gap(0).children(|ui| {
                     let mut hits = Vec::new();
@@ -731,7 +726,7 @@ impl Conversation {
                         "templateId":editor.template.id,
                         "cwd":editor.cwd,
                         "task":editor.task,
-                        "isolateParallel": !remote && editor.isolate && !editor.parallel_titles().is_empty()
+                        "isolateParallel": isolates && editor.isolate && !editor.parallel_titles().is_empty()
                     }));
                     let params = json!({ "template": editor.template });
                     self.rpc(
@@ -838,7 +833,7 @@ fn start_form(
     ui: &mut Ui<'_>,
     editor: &mut Editor,
     projects: &[(String, String)],
-    remote: bool,
+    isolates: bool,
     acts: &mut Vec<Act>,
 ) {
     let parallel = editor.parallel_titles();
@@ -871,7 +866,7 @@ fn start_form(
                     .muted()
                     .w_fill();
             });
-            if !parallel.is_empty() && !remote {
+            if !parallel.is_empty() && isolates {
                 ui.switch(&mut editor.isolate, assets::t("workflow.isolate"));
                 ui.text(parallel.join(", "))
                     .text_size(11.)

@@ -32,6 +32,93 @@ async fn opening_an_old_conversation_keeps_its_place_until_it_has_new_activity()
     assert!(updated() > 1_000, "a turn starting is activity");
 }
 
+/// Codex ends a turn only after the user's Stop hooks, which can take half a minute. The answer is
+/// complete before that, and every client hears of it. The turn itself is not over.
+#[tokio::test]
+async fn an_answer_is_complete_while_only_a_hook_of_the_user_still_runs() {
+    let root = tempfile::tempdir().unwrap();
+    let home = crate::home::Home::open(root.path().join(".arco"), root.path().into()).unwrap();
+    let agent: Arc<dyn arco_agent_api::Agent> = Arc::new(ResumeAgent(None));
+    let core = Core::new(home, crate::registry::Registry::new([agent]).unwrap());
+    let state = Timeline::new(new_summary("resume-fixture", "live", "Old".into(), None));
+    let thread = core.sessions.insert(Arc::new(Thread::new(&core, state)));
+    thread.attach(None).await.unwrap();
+    let item = |id: &str, kind: ItemKind| {
+        SessionEvent::Item(ItemDraft {
+            id: id.into(),
+            ts: None,
+            turn_id: Some("turn".into()),
+            kind,
+        })
+    };
+    let answer = |id: &str, streaming: bool| {
+        let text = "The answer".into();
+        item(id, ItemKind::AgentMessage { text, streaming })
+    };
+    let command = |status: &str| {
+        let call = serde_json::json!({"callId":"tool","kind":"execute","title":"serve",
+            "status":status,"content":[],"locations":[],"childThreadIds":[]});
+        item(
+            "tool",
+            ItemKind::ToolCall(serde_json::from_value(call).unwrap()),
+        )
+    };
+    let runs = || SessionEvent::AfterAnswer(Some("Stop hook".into()));
+    let mut events = core.events.subscribe();
+    // What the last summary that clients got says.
+    let mut told = move |event: SessionEvent| {
+        assert!(thread.handle(0, event));
+        let mut last = None;
+        while let Ok(event) = events.try_recv() {
+            if let ServerEvent::Thread {
+                event: ThreadEvent::Summary { thread },
+                ..
+            } = &*event
+            {
+                last = Some((thread.status, thread.after_answer.clone()));
+            }
+        }
+        let now = thread.state.lock().unwrap().summary.clone();
+        if let Some(last) = last {
+            assert_eq!(last, (now.status, now.after_answer.clone()));
+        }
+        (now.status, now.after_answer)
+    };
+    let hook = Some("Stop hook".to_owned());
+    let (running, idle) = (ThreadStatus::Running, ThreadStatus::Idle);
+
+    told(SessionEvent::Status(running));
+    told(command("in_progress"));
+    assert_eq!(told(runs()), (running, None), "there is no answer yet");
+    told(answer("first", true));
+    assert_eq!(told(runs()), (running, None), "it is still being written");
+    told(answer("first", false));
+    assert_eq!(told(runs()), (running, hook.clone()));
+    // Output of the hook, and a command left behind that ends now, change nothing.
+    let notice = ItemKind::Notice {
+        level: NoticeLevel::Info,
+        text: "Codex hook stop: completed".into(),
+        detail: None,
+    };
+    assert_eq!(told(item("notice", notice)), (running, hook.clone()));
+    assert_eq!(told(command("completed")), (running, hook.clone()));
+    // The hook sends the agent back to work.
+    assert_eq!(told(SessionEvent::AfterAnswer(None)), (running, None));
+    told(answer("second", false));
+    assert_eq!(told(runs()), (running, hook.clone()));
+    // The user writes the next message meanwhile, and the agent has yet to take it up.
+    let content = vec![ContentBlock::Text {
+        text: "And now".into(),
+    }];
+    let next = item("next", ItemKind::user(content));
+    assert_eq!(told(next), (running, None));
+    assert_eq!(told(runs()), (running, None));
+    told(answer("third", false));
+    assert_eq!(told(runs()), (running, hook));
+    let end = ItemDraft::turn_end("turn", StopReason::EndTurn, None, None, None);
+    assert_eq!(told(SessionEvent::Item(end)), (idle, None));
+}
+
 /// An agent whose sessions resume, for opening an existing conversation.
 struct ResumeAgent(Option<Arc<RunningWorker>>);
 
@@ -113,7 +200,7 @@ impl Session for RunningWorker {
         assert_eq!(id, "worker");
         Some(arco_agent_api::ChildThreadState {
             status: Some(ThreadStatus::Running),
-            direct_input: Some(true),
+            input: Some(arco_agent_api::ChildInput::Direct),
             ..Default::default()
         })
     }

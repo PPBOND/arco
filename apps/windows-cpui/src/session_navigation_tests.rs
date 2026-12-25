@@ -8,9 +8,7 @@ fn item(ordinal: u64, text: &str) -> Item {
         ordinal,
         ts: None,
         turn_id: None,
-        kind: ItemKind::UserMessage {
-            content: vec![arco_proto::ContentBlock::Text { text: text.into() }],
-        },
+        kind: ItemKind::user(vec![arco_proto::ContentBlock::Text { text: text.into() }]),
     }
 }
 
@@ -293,6 +291,7 @@ fn reconnecting_to_the_same_core_keeps_replicas_and_the_view_usable() {
         home_dir: "C:/Users/host".into(),
         data_dir: "C:/Users/host/.arco".into(),
         remote_client: true,
+        full_access: true,
         relay_actions_v1: true,
         content_connections: false,
     };
@@ -303,9 +302,15 @@ fn reconnecting_to_the_same_core_keeps_replicas_and_the_view_usable() {
         app.product.ready = true;
         load(&mut app, "a", "A");
         load(&mut app, "b", "B");
+        // The host was installing an update when the connection ended.
+        app.product.updates.status =
+            serde_json::json!({"available": true, "progress": {"stage": "installing"}});
         app.update_model(Update::Disconnected("relay closed".into()));
         app.update_model(Update::Connected(info(version)));
         assert_eq!(app.product.ready, same, "{version}");
+        let updates = &app.product.updates.status;
+        assert_eq!(updates["available"] == true, same, "{version}");
+        assert!(updates["progress"].is_null(), "{version}");
         drain(&mut commands);
         app.open("a".into());
         // A kept replica shows at once and is reopened behind it; another core starts empty.
@@ -398,4 +403,40 @@ fn switching_or_starting_a_conversation_closes_the_files_and_git_panel() {
     app.workspace.open = true;
     app.new_thread(None);
     assert!(!app.workspace.open, "a new conversation closes the panel");
+}
+
+/// The core tells only once that a child has ended. A lost connection can take the news with it.
+#[test]
+fn opening_a_conversation_again_asks_for_a_child_that_seems_to_work() {
+    let (mut app, mut commands) = fixture();
+    load(&mut app, "a", "A");
+    let mut child = app.catalog[0].clone();
+    child.id = "child".into();
+    child.status = arco_proto::ThreadStatus::Running;
+    child.parent = Some(arco_proto::ThreadParent::delegated("a".into()));
+    app.upsert(vec![child.clone()]);
+    let mut open_again = |app: &mut Conversation| {
+        app.reopen();
+        let result = snapshot(app, vec![item(201, "A")], 41);
+        app.update_model(Update::opened(app.generation, result));
+        app.finish_history_for_test();
+        let asked = drain(&mut commands).into_iter().filter_map(|command| {
+            let Command::Rpc(id, "threads.list", params) = command else {
+                return None;
+            };
+            Some((id, params["parentId"].clone()))
+        });
+        asked.collect::<Vec<_>>()
+    };
+    let asked = open_again(&mut app);
+    let [(request, parent)] = &asked[..] else {
+        panic!("{asked:?}");
+    };
+    assert_eq!(*parent, "a");
+    assert_eq!(app.child_in_hand().unwrap().id, "child");
+    child.status = arco_proto::ThreadStatus::Idle;
+    let page = serde_json::json!({"threads":[child],"nextCursor":null});
+    app.receive_reply(*request, page);
+    assert!(app.child_in_hand().is_none());
+    assert_eq!(open_again(&mut app), [], "there is nothing left to ask");
 }

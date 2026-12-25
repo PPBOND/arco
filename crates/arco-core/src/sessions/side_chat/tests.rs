@@ -67,11 +67,9 @@ fn progress_cursor_keeps_growth_at_the_same_ordinal_and_the_turn_end() {
     ));
     let user = item(
         1,
-        ItemKind::UserMessage {
-            content: vec![ContentBlock::Text {
-                text: "The native fork already has this user prompt".into(),
-            }],
-        },
+        ItemKind::user(vec![ContentBlock::Text {
+            text: "The native fork already has this user prompt".into(),
+        }]),
     );
     state.items = Arc::new(vec![user.clone(), answer(2, "Partial", true)]);
     let (first, cursor, boundary) = Cursor::capture(&state, None);

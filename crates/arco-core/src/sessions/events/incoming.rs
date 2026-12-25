@@ -6,14 +6,14 @@ const MAX_BYTES: usize = 64 * 1024;
 
 /// Merge only adjacent fragments that are already available. A control
 /// message or a different item always ends the run, with no flush timer.
-pub(super) struct Events {
+pub(in crate::sessions) struct Events {
     rx: mpsc::UnboundedReceiver<SessionEvent>,
     consumer: Option<EventConsumer>,
     next: Option<SessionEvent>,
 }
 
 impl Events {
-    pub(super) fn new(
+    pub(in crate::sessions) fn new(
         rx: mpsc::UnboundedReceiver<SessionEvent>,
         consumer: Option<EventConsumer>,
     ) -> Self {
@@ -24,7 +24,7 @@ impl Events {
         }
     }
 
-    pub(super) async fn recv(&mut self) -> Option<SessionEvent> {
+    pub(in crate::sessions) async fn recv(&mut self) -> Option<SessionEvent> {
         let mut first = match self.next.take() {
             Some(event) => event,
             None => self.rx.recv().await?,

@@ -14,6 +14,12 @@ pub(crate) fn running(thread: Option<&arco_proto::ThreadSummary>) -> bool {
     })
 }
 
+/// Whether the agent itself is at work. Once it has answered, its turn can go on without it, for a
+/// hook of the user.
+pub(crate) fn at_work(thread: Option<&arco_proto::ThreadSummary>) -> bool {
+    running(thread) && thread.is_some_and(|t| t.after_answer.is_none())
+}
+
 #[derive(Clone, PartialEq)]
 pub(crate) struct Metadata {
     stats: Totals,
@@ -38,6 +44,10 @@ impl Metadata {
     #[cfg(test)]
     pub fn new(item: &Item) -> Self {
         Self::with_requests(item, false, None)
+    }
+    #[cfg(test)]
+    pub fn is_hidden(&self) -> bool {
+        self.hidden
     }
     pub fn with_requests(item: &Item, inline: bool, summary: Option<(u64, u64)>) -> Self {
         let (ordinal, mut r) = Self::initial_metadata(item);
@@ -126,6 +136,10 @@ impl Metadata {
         ordinal: u64,
         summary: &Option<(u64, u64)>,
     ) {
+        if crate::child::is_end(call) {
+            r.hidden = true;
+            return;
+        }
         r.base = call.child_thread_ids.is_empty();
         r.busy = call.status == ToolStatus::InProgress && r.base;
         r.stats.work = Some(ordinal);

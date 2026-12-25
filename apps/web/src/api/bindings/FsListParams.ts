@@ -6,7 +6,6 @@ export type FsListParams = {
  */
 path?: string, 
 /**
- * Only folders, without the hidden ones, for choosing a project. A paired device then sees the
- * folders on every drive of the host except its private places.
+ * Only folders, without the hidden ones, for choosing a project.
  */
 folders?: boolean, };

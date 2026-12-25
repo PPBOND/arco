@@ -107,7 +107,7 @@ pub(crate) fn answered_card(ui: &mut Ui<'_>, rows: &[Answer], owner: Option<(&st
         .gap(9)
         .bg(bg)
         .border(1, theme.border)
-        .rounded(11)
+        .rounded(crate::CARD)
         .clip_children()
         .children(|ui| {
             ui.column().pt(2).children(|ui| {
@@ -379,8 +379,8 @@ pub(crate) fn outgoing(
     };
     ui.column()
         .w(cpui::Sizing::Percent(1.))
-        .pl(inset + 20.)
-        .pr(inset + 24.)
+        .pl(inset + crate::conversation_view::ROW_PAD)
+        .pr(inset + crate::conversation_view::ROW_PAD)
         .pt(24.)
         .gap(4)
         .children(|ui| {
@@ -406,15 +406,37 @@ pub(crate) fn outgoing(
         });
 }
 
+/// The surface of a bubble. Only what the user wrote is filled.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Look {
+    Filled,
+    Outlined,
+}
+
 pub(crate) fn bubble(
     ui: &mut Ui<'_>,
     text: &str,
     size: f32,
     font: FontKind,
+    folds: Option<(&mut Folds, (u64, usize))>,
+) -> Option<String> {
+    bubble_of(ui, text, size, font, folds, Look::Filled)
+}
+
+pub(crate) fn bubble_of(
+    ui: &mut Ui<'_>,
+    text: &str,
+    size: f32,
+    font: FontKind,
     mut folds: Option<(&mut Folds, (u64, usize))>,
+    look: Look,
 ) -> Option<String> {
     let palette = assets::current_palette();
-    let surface = assets::color(&palette["messageSurface"]);
+    let theme = ui.theme();
+    let surface = match look {
+        Look::Filled => assets::color(&palette["messageSurface"]),
+        Look::Outlined => theme.background,
+    };
     let maximum = ui.available_width() * 0.8;
     let line = crate::typography::bubble(size, text);
     let padding = size.clamp(13., 18.);
@@ -432,14 +454,20 @@ pub(crate) fn bubble(
             .py((size * 0.6).round().clamp(7., 12.))
             .gap(0)
             .rounded((padding + 1.).min(18.))
+            // The corner beside the actions is tighter: the bubble comes from this side.
+            .rounded_br(6)
             .bg(surface)
+            .when(look == Look::Outlined, |bubble| {
+                bubble.border(1, theme.border_strong)
+            })
             .children(|ui| {
                 // The outer bubble fits short messages. Once it has been capped,
                 // every inner column and text node must wrap at the padded width.
                 // A fit-sized child can otherwise grow back to a path's min-content width.
                 let mut body = |ui: &mut Ui<'_>| {
                     if !styled.is_empty() {
-                        let code = assets::color(&palette["muted"]);
+                        let ink = ui.theme().foreground;
+                        let code = ink.alpha(if ui.theme().is_dark() { 0.14 } else { 0.08 });
                         return rich_bubble(
                             ui,
                             text,
@@ -528,8 +556,7 @@ fn rich_bubble(
                                     .text_color(crate::work_header::token("infoForeground"));
                             }
                         } else {
-                            rich.text(raw)
-                                .mono()
+                            rich.code(raw)
                                 .text_size(size * crate::typography::INLINE_SCALE)
                                 .bg(code);
                         }
@@ -608,8 +635,8 @@ impl Folds {
     }
 }
 
-/// A file attached to the message as the original's chip: a small file icon and the name in
-/// muted monospace on the bubble's surface, right-aligned with the bubble.
+/// A file attached to the message: its type's icon and its name in a chip on the bubble's surface,
+/// right-aligned with the bubble.
 pub(crate) fn attachment(ui: &mut Ui<'_>, name: &str) {
     let palette = assets::current_palette();
     let surface = assets::color(&palette["messageSurface"]);
@@ -617,21 +644,18 @@ pub(crate) fn attachment(ui: &mut Ui<'_>, name: &str) {
     ui.row().w_fill().justify_end().children(|ui| {
         ui.row()
             .max_w(maximum)
-            .h(22)
-            .px(6)
-            .gap(4)
+            .h(30)
+            .px(10)
+            .gap(7)
             .items_center()
-            .rounded(6)
+            .rounded(10)
             .bg(surface)
             .children(|ui| {
                 let muted = ui.theme().muted_foreground;
-                let icon = assets::icon_color_at(ui, "file", false, muted, 12.);
-                ui.image(&icon).size(12, 12);
-                ui.text(name)
-                    .mono()
-                    .text_size(12.)
-                    .text_color(muted)
-                    .truncate();
+                let icon = assets::file_icon(ui, name, 15., 0.)
+                    .unwrap_or_else(|| assets::icon_color_at(ui, "file", false, muted, 15.));
+                ui.image(&icon).size(15, 15);
+                ui.text(name).text_size(12.5).truncate();
             });
     });
 }

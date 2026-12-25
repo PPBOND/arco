@@ -5,6 +5,12 @@ use super::{
 
 use super::{ConfigOption, Core, ThreadSummary};
 use crate::registry::Registry;
+use arco_agent_api::children::ToolServer;
+
+/// Whether an option of an agent applies only to a session that starts with it.
+pub(super) fn needs_restart(agent: &dyn arco_agent_api::Agent, option: &str) -> bool {
+    option == arco_proto::CHILD_SESSIONS_OPTION || agent.resume_option_requires_detach(option)
+}
 
 enum Attachment {
     Existing(Arc<dyn Session>),
@@ -25,17 +31,54 @@ struct Restoration<'a> {
     strict: bool,
 }
 impl Restoration<'_> {
-    async fn apply(
-        &self,
-        mut choices: Vec<(String, String)>,
-        mode: RestoreMode<'_>,
-    ) -> Result<Option<Vec<ConfigOption>>> {
+    /// The user can go on with a conversation in another program and choose something else there.
+    /// What the session resumed with, and never reported to Arco, is then newer than the choice
+    /// made here. Access stays as the user set it in Arco.
+    async fn drop_outdated(&self, choices: &mut Vec<(String, String)>) {
+        let options = self.session.current_options().unwrap_or_default();
+        let resumed = |id: &str| {
+            let mut options = options.iter();
+            let option = options.find(|option| option.id == id)?;
+            (!option.current_value.is_empty() && !arco_agent_api::is_access_option(option))
+                .then_some(&option.current_value)
+        };
+        if (choices.iter()).all(|(id, value)| resumed(id).is_none_or(|resumed| resumed == value)) {
+            return;
+        }
+        let (core, id) = (self.core.clone(), self.summary.id.clone());
+        let stored = tokio::task::spawn_blocking(move || core.store.thread_options(&id)).await;
+        let seen = stored.ok().and_then(Result::ok).flatten();
+        let seen = seen.map(|stored| stored.options).unwrap_or_default();
+        let mut newer = Vec::new();
+        choices.retain(|(id, value)| {
+            let Some(resumed) = resumed(id).filter(|resumed| *resumed != value) else {
+                return true;
+            };
+            let known = |o: &ConfigOption| o.id == *id && o.current_value == *resumed;
+            if seen.iter().any(known) {
+                return true;
+            }
+            newer.push((id.clone(), resumed.clone()));
+            false
+        });
+        let saved = self.core.home.change_state(|state| {
+            let overlay = state.threads.entry(self.summary.id.clone()).or_default();
+            overlay.options.extend(newer);
+        });
+        if let Err(error) = saved {
+            let id = &self.summary.id;
+            (self.core.home).log(&format!(
+                "Could not save the newer choices of {id}: {error}"
+            ));
+        }
+    }
+
+    async fn apply(&self, mut choices: Vec<(String, String)>, mode: RestoreMode<'_>) -> Result<()> {
         choices.sort_by_key(|(id, _)| match id.as_str() {
             "model" => 0,
-            "mode" | "permissions" | "approvalPolicy" | "sandbox" => 1,
+            "mode" | "permissions" | "approvalPolicy" | "sandbox" | arco_proto::ACCESS_OPTION => 1,
             _ => 2,
         });
-        let mut restored = None;
         for (id, value) in choices {
             // A deliberate replacement must still be possible when the old
             // model has disappeared. Never relax restoration of other options.
@@ -55,7 +98,12 @@ impl Restoration<'_> {
             let critical = self.strict
                 && (matches!(
                     id.as_str(),
-                    "model" | "mode" | "permissions" | "approvalPolicy" | "sandbox"
+                    "model"
+                        | "mode"
+                        | "permissions"
+                        | "approvalPolicy"
+                        | "sandbox"
+                        | arco_proto::ACCESS_OPTION
                 ) || options.as_ref().is_some_and(|values| {
                     values
                         .iter()
@@ -78,19 +126,12 @@ impl Restoration<'_> {
                 ));
                 continue;
             }
-            if let Some(applied) = self.apply_option(id, value, critical).await? {
-                restored = Some(applied);
-            }
+            self.apply_option(id, value, critical).await?;
         }
-        Ok(restored)
+        Ok(())
     }
 
-    async fn apply_option(
-        &self,
-        id: String,
-        value: String,
-        critical: bool,
-    ) -> Result<Option<Vec<ConfigOption>>> {
+    async fn apply_option(&self, id: String, value: String, critical: bool) -> Result<()> {
         match self
             .core
             .user_agent_call_on(self.registry, &self.summary.agent_id, || {
@@ -104,7 +145,7 @@ impl Restoration<'_> {
                         .iter()
                         .any(|o| o.id == id && o.current_value == value) =>
             {
-                Ok(Some(options))
+                Ok(())
             }
             Ok(_) => {
                 self.session.detach().await;
@@ -123,7 +164,7 @@ impl Restoration<'_> {
                     "Skipping unavailable saved option {id}={value} on {}: {error}",
                     self.summary.id
                 ));
-                Ok(None)
+                Ok(())
             }
         }
     }
@@ -167,22 +208,25 @@ impl Thread {
         let (sink, events) = mpsc::unbounded_channel();
         let registry = core.registry();
         let agent = registry.get(&summary.agent_id)?;
-        if change.is_some_and(|(id, _)| agent.resume_option_requires_detach(id)) {
+        if change.is_some_and(|(id, _)| needs_restart(agent.as_ref(), id)) {
             self.release(false, Some(Duration::ZERO)).await?;
         }
-        let saved = Self::resume_options(&core, &summary, change);
+        let mut saved = Self::resume_options(&core, &summary, change);
+        let tools = core.tools_for_resume(&summary, &saved).await?;
+        saved.remove(arco_proto::CHILD_SESSIONS_OPTION);
         let (launch, choices): (BTreeMap<_, _>, BTreeMap<_, _>) = saved
             .into_iter()
             .partition(|(id, _)| agent.resume_option_at_launch(id));
-        let choices = choices.into_iter().collect();
+        let mut choices: Vec<_> = choices.into_iter().collect();
         let result = core
             .user_agent_call_on(&registry, &summary.agent_id, || {
-                agent.attach_with_options(
+                let attach = agent.attach_with_options(
                     &summary.native_id,
                     summary.cwd.as_deref().map(Path::new),
                     launch.clone(),
                     sink.clone(),
-                )
+                );
+                ToolServer::offer(tools.server(), attach)
             })
             .await;
         if let Err(error) = &result
@@ -195,8 +239,7 @@ impl Thread {
             state.changed_without_bump(&core);
         }
         let session = result?;
-        let requested_options =
-            Self::verify_attachment(&core, &summary, session.as_ref(), change, persist).await?;
+        Self::verify_attachment(&core, &summary, session.as_ref(), change, persist).await?;
         let restoration = Restoration {
             core: &core,
             registry: &registry,
@@ -204,12 +247,13 @@ impl Thread {
             session: session.as_ref(),
             strict: core.managed_thread(&summary.id) && change.is_none(),
         };
-        let restored = restoration.apply(choices, mode).await?;
-        if let Some(options) = restored {
-            let _ = sink.send(SessionEvent::Options(options));
+        if agent.keeps_settings() && !restoration.strict {
+            restoration.drop_outdated(&mut choices).await;
         }
+        restoration.apply(choices, mode).await?;
         drop(sink);
-        self.activate_session(&core, &summary.id, session, events, requested_options)
+        self.state.lock().unwrap().child_tools = tools;
+        self.activate_session(&core, &summary.id, session, events)
             .await
     }
 
@@ -250,10 +294,6 @@ impl Thread {
         change: Option<(&str, &str)>,
     ) -> BTreeMap<String, String> {
         let mut saved = core.home.saved_thread_options(&summary.id);
-        // This is a per-thread host grant. Codex persists the dynamic tool on the native thread.
-        if crate::history::is_codex(&summary.agent_id) {
-            saved.remove(arco_proto::CHILD_SESSIONS_OPTION);
-        }
         if crate::history::is_codex(&summary.agent_id) && saved.contains_key("permissions") {
             saved.remove("sandbox");
         }
@@ -270,13 +310,17 @@ impl Thread {
         session: &dyn Session,
         change: Option<(&str, &str)>,
         persist: bool,
-    ) -> Result<Option<Vec<ConfigOption>>> {
+    ) -> Result<()> {
         if session.native_id() != summary.native_id {
             session.detach().await;
             return Err(internal("Agent attached to a different native session"));
         }
-        let requested_options = if let Some((id, value)) = change {
-            let options = session.current_options().unwrap_or_default();
+        if let Some((id, value)) = change {
+            let mut options = session.current_options().unwrap_or_default();
+            if id == arco_proto::CHILD_SESSIONS_OPTION {
+                // An agent that offers this choice took what Arco gave it.
+                arco_agent_api::children::mark(&mut options, value == "enabled");
+            }
             if !options
                 .iter()
                 .any(|option| option.id == id && option.current_value == value)
@@ -288,11 +332,8 @@ impl Thread {
                 session.detach().await;
                 return Err(error);
             }
-            Some(options)
-        } else {
-            None
-        };
-        Ok(requested_options)
+        }
+        Ok(())
     }
 
     async fn activate_session(
@@ -301,21 +342,27 @@ impl Thread {
         id: &str,
         session: Arc<dyn Session>,
         events: mpsc::UnboundedReceiver<SessionEvent>,
-        requested_options: Option<Vec<ConfigOption>>,
     ) -> Result<Arc<dyn Session>> {
+        // What holds now, with the restored choices. The queued reports are of the steps to it.
+        let options = session.current_options().filter(|o| !o.is_empty());
         let (previous, previous_generation) = {
             let mut state = self.state.lock().unwrap();
             let previous_generation = state.generation;
             state.dismiss_choices(core);
             let previous = state.session.replace(session.clone());
+            state.following = None;
             let running = state.active();
             state.relay.attach(running);
             if previous.is_some() {
                 state.generation += 1;
             }
-            if let Some(options) = requested_options {
+            if let Some(options) = options {
+                let shown = std::mem::take(&mut state.options);
                 state.set_options(&options);
-                state.emit(core, ThreadEvent::Options { options });
+                if state.options != shown {
+                    let options = state.options.clone();
+                    state.emit(core, ThreadEvent::Options { options });
+                }
             }
             state.summary.live = true;
             state.last_activity = Instant::now();

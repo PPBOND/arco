@@ -1,12 +1,14 @@
 # Remote access
 
-The computer running Arco hosts every agent session. Open **Settings → Remote access** on the host and pick a connection method. Paired browsers can browse threads, send or steer prompts, answer approval requests, and view read-only diffs and files inside known project folders. They can also add a project: **Add project** shows the folders of the host, where you choose one or create a new one.
+The computer running Arco hosts every agent session. Open **Settings → Remote access** on the host and pick a connection method. A paired computer, phone or browser can then do what the host's own window can: work in its conversations and projects, change its settings, sign agents in and out, install and update their programs, undo and commit changes, and manage other devices. Pair only devices that you would let sit at the computer. See [SECURITY.md](../SECURITY.md).
 
-Host-only actions (removing projects, changing settings, running agent sign-in, opening external apps, voice model setup, and managing pairings) stay restricted to the computer running Arco. See [SECURITY.md](../SECURITY.md) for the full boundary list.
+Some of it happens on the host's screen, and Arco says so: **Open folder**, **Open in editor** and **Open terminal** open there, and so do the terminal windows of some sign-ins and installations. A host with an older Arco still keeps its settings and programs to itself. Update it to manage it from another device.
+
+An update of the host asks its question on the device that starts it, because nobody may be at the host. Arco there then downloads the update, restarts and turns remote access on again, also when it does not resume at launch.
 
 ## Basics
 
-- **Host sign-in:** if an agent asks for sign-in, complete it on the host and click **Check now** in the remote browser.
+- **Signing in agents:** the sign-in page opens on the device you are using. On another Windows computer the page can come back to that computer, and Arco passes the result on to the host. In a paired browser Codex offers its device code instead, because the page cannot come back there. Claude Code shows a code to paste. Agents that open their page or a terminal themselves do so on the host.
 - **Persistent vs. one-tab pairing:** leave **Remember this browser** checked to reconnect from new tabs, or uncheck it on a shared device to keep the session in the current tab only. Give each device its own pairing so you can revoke one without affecting others.
 - **Disconnect resilience:** drafts, file mentions, and pending send receipts stay intact across page reloads; images remain in the current page. If a send cannot be confirmed after a host restart or drop, Arco avoids duplicate sends and offers **Send anyway**.
 - **Background host:** in the desktop app, under **Settings → General**, enable **Keep running when the window closes** so closing the window keeps the core online for paired devices, and **Start at sign-in** to have Arco waiting in the tray after the computer starts. Use **Quit** in the tray or menu bar to shut down.
@@ -83,6 +85,6 @@ To keep the desktop app on a fixed loopback port across restarts, set `"port": 4
 
 ## Disconnecting devices
 
-- **Stop remote access** closes active remote sessions and invalidates the current pairing code, while keeping paired devices registered.
-- **Revoke** deletes a device's session token so it must pair again (a remote browser can also revoke itself).
+- **Stop remote access** closes active remote sessions, also that of a device you stop it from, and invalidates the current pairing code, while keeping paired devices registered.
+- **Revoke** deletes a device's session token so it must pair again. Every paired device can revoke itself and others.
 - Arco binds `127.0.0.1`, plus the private LAN address only while local network access is on; reachability otherwise stays bounded by your tailnet or private proxy ACLs.

@@ -121,6 +121,8 @@ pub enum Block<I = Rc<RefCell<Picture>>> {
     },
     Paragraph(ParagraphRuns, f32),
     User(String),
+    /// Who wrote the message, if it was not the user.
+    From(crate::message_source::Source),
     Answered(Vec<crate::user_message::Answer>),
     CodeHeader(String, String),
     Highlighted(Vec<Run>),
@@ -266,6 +268,7 @@ fn repeats_image_path(label: &str, path: &str) -> bool {
 }
 
 pub(crate) fn block_gap<I>(previous: &Block<I>, current: &Block<I>) -> f32 {
+    use crate::typography::ITEM_GAP;
     if let Some(markup) = current.markup()
         && let Some(marker) = markup.markers.last()
         && let Some(Indent::List { id, .. }) = markup.path.get(marker.path)
@@ -276,7 +279,7 @@ pub(crate) fn block_gap<I>(previous: &Block<I>, current: &Block<I>) -> f32 {
                 .iter()
                 .any(|entry| matches!(entry, Indent::List { id: previous, .. } if previous == id))
         }) {
-            return 4.;
+            return ITEM_GAP;
         }
         if previous.markup().is_some_and(|previous| {
             previous
@@ -286,53 +289,48 @@ pub(crate) fn block_gap<I>(previous: &Block<I>, current: &Block<I>) -> f32 {
                 && markup.path.len() > previous.path.len()
                 && markup.path.starts_with(&previous.path)
         }) {
-            return 4.;
+            return ITEM_GAP;
         }
     }
     adjacent_margin(previous, current)
 }
 
+/// The room above and below a heading. `None` for any other block.
+fn heading_room<I>(block: &Block<I>) -> Option<(f32, f32)> {
+    match block.content() {
+        Block::Paragraph(runs, size) if runs.iter().any(|run| run.heading) => {
+            Some(crate::typography::heading_room(*size))
+        }
+        _ => None,
+    }
+}
+
 fn adjacent_margin<I>(previous: &Block<I>, current: &Block<I>) -> f32 {
-    let margin = |block: &Block<I>, top| match block.content() {
-        Block::Paragraph(runs, _) if runs.iter().any(|run| run.heading) => {
-            if top {
-                20.
-            } else {
-                8.
-            }
-        }
+    use crate::typography::GAP;
+    // What follows a heading belongs to it.
+    if let Some((above, _)) = heading_room(current) {
+        return above;
+    }
+    if let Some((_, below)) = heading_room(previous) {
+        return below;
+    }
+    let edge = |shown: bool| if shown { GAP } else { 0. };
+    let margin = |block: &Block<I>, top: bool| match block.content() {
         Block::Highlighted(_) | Block::CodeFold(_) => 0.,
-        // The original's `hr { margin: 1rem 0 }`.
-        Block::Rule => 16.,
-        Block::CodeHeader(..) => {
-            if top {
-                10.4
-            } else {
-                0.
-            }
-        }
-        Block::CodeEnd => {
-            if top {
-                0.
-            } else {
-                10.4
-            }
-        }
-        Block::Table(..) => block
-            .markup()
-            .and_then(|layout| layout.table.as_ref())
-            .map_or(0., |table| {
-                if if top {
+        Block::Rule => 20.,
+        Block::CodeHeader(..) => edge(top),
+        Block::CodeEnd => edge(!top),
+        Block::Table(..) => {
+            let table = block.markup().and_then(|layout| layout.table.as_ref());
+            edge(table.is_some_and(|table| {
+                if top {
                     table.is_first()
                 } else {
                     table.is_last()
-                } {
-                    10.4
-                } else {
-                    0.
                 }
-            }),
-        _ => 10.4,
+            }))
+        }
+        _ => GAP,
     };
     f32::max(margin(previous, false), margin(current, true))
 }

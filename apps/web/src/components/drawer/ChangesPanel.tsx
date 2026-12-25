@@ -1,4 +1,4 @@
-import { ChevronRightIcon, FileDiffIcon, PanelRightCloseIcon, PanelRightOpenIcon, XIcon } from "~/components/icons";
+import { ChevronRightIcon, FileDiffIcon, FileIcon, PanelRightCloseIcon, PanelRightOpenIcon, XIcon } from "~/components/icons";
 import { useMemo, useRef, useState } from "react";
 import type { Item, ToolContent } from "~/api/types";
 import { useT } from "~/i18n";
@@ -73,23 +73,26 @@ export function TurnChangesCard({ files, turnId, onUndo }: { files: EditedFile[]
   const additions = files.reduce((count, file) => count + file.additions, 0);
   const deletions = files.reduce((count, file) => count + file.deletions, 0);
   return (
-    <div className="mt-2 overflow-hidden rounded-lg border bg-muted/35 text-xs">
+    <div className="mt-3 overflow-hidden rounded-[10px] border bg-(--card-surface) text-xs">
       <details className="group/turn-changes" open>
-        <summary className="flex min-h-8 cursor-pointer list-none flex-wrap items-center gap-x-2 gap-y-1 px-2 py-1 [&::-webkit-details-marker]:hidden">
-          <ChevronRightIcon className="size-3.5 shrink-0 text-muted-foreground group-open/turn-changes:rotate-90" />
-          <span className="font-medium">{t("changes.pill", { n: files.length })}</span>
+        <summary className="flex min-h-9 cursor-pointer list-none flex-wrap items-center gap-x-1.5 gap-y-1 ps-3 pe-1.5 py-1 [&::-webkit-details-marker]:hidden">
+          <FileDiffIcon className="size-3.5 shrink-0 text-muted-foreground" />
+          <span className="font-medium text-[13px]">{t("changes.pill", { n: files.length })}</span>
+          <ChevronRightIcon className="me-1.5 size-3 shrink-0 text-muted-foreground group-open/turn-changes:rotate-90" />
           <Counts additions={additions} deletions={deletions} />
           <span className="flex-1" />
           {onUndo ? <Button size="xs" variant="ghost-muted" onClick={(event) => { event.preventDefault(); onUndo(); }}>{t("changes.undo")}</Button> : null}
           <Button size="xs" variant="ghost-muted" onClick={(event) => { event.preventDefault(); actions.openChangesDrawer(turnId); }}>{t("changes.view")}</Button>
         </summary>
-        <ul className="max-h-48 overflow-auto border-t p-1">
+        <ul className="max-h-48 overflow-auto px-1.5 pb-1.5">
           {files.map((file) => (
             <li key={file.path}>
               <button type="button" title={file.path} onClick={() => actions.openChangesDrawer(turnId, file.path)}
-                className="flex min-h-7 w-full min-w-0 items-center gap-2 rounded-md px-2 text-start hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring">
-                <FileDiffIcon className="size-3.5 shrink-0 text-muted-foreground" />
-                <span className="min-w-0 flex-1 truncate font-mono"><span className="max-sm:hidden">{splitPath(file.path).dir}</span>{basename(file.path)}</span>
+                className="flex min-h-7.5 w-full min-w-0 items-center gap-1.5 rounded-md px-1.5 text-start hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring">
+                <FileIcon className="size-3.5 shrink-0 text-muted-foreground" />
+                <span className="shrink-0 truncate text-[13px] max-sm:shrink">{basename(file.path)}</span>
+                <span className="min-w-0 flex-1 truncate text-muted-foreground max-sm:hidden">{splitPath(file.path).dir.replace(/[\\/]$/, "")}</span>
+                <span className="flex-1 sm:hidden" />
                 <Counts additions={file.additions} deletions={file.deletions} />
               </button>
             </li>

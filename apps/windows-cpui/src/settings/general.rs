@@ -76,23 +76,28 @@ impl Conversation {
         group(ui, |ui| {
             #[cfg(windows)]
             {
-                let mut enabled = match self.product.host.autostart {
-                    Some(enabled) => enabled,
-                    None => {
-                        let enabled = crate::autostart::is_enabled().unwrap_or(false);
-                        self.product.host.autostart = Some(enabled);
-                        enabled
-                    }
-                };
-
-                let hint = Some("settings.launchAtLoginHint");
-                if switch_row(ui, "settings.launchAtLogin", hint, &mut enabled) {
-                    match crate::autostart::set_enabled(enabled) {
-                        Ok(now) => self.product.host.autostart = Some(now),
-                        Err(error) => self.report(error),
-                    }
+                // The host's desktop answers, which can be another computer.
+                let known = self.product.host.autostart;
+                if known.is_none() && self.full_access() && !self.pairing_busy("autostart") {
+                    self.fetch("app.launchAtLogin", json!({}), "autostart");
                 }
-                row_divider(ui);
+                let hint = Some(if self.remote_files() {
+                    "settings.launchAtLoginThere"
+                } else {
+                    "settings.launchAtLoginHint"
+                });
+                if known != Some(None) && self.full_access() {
+                    let mut enabled = known.flatten().unwrap_or_default();
+                    let row = ui.column().w_fill().gap(0).disabled(known.is_none());
+                    row.children(|ui| {
+                        if switch_row(ui, "settings.launchAtLogin", hint, &mut enabled) {
+                            let params = json!({"enabled": enabled});
+                            self.product.host.autostart = Some(Some(enabled));
+                            self.fetch("app.launchAtLogin", params, "autostart");
+                        }
+                    });
+                    row_divider(ui);
+                }
             }
             self.bool_setting(ui, "closeToTray", "settings.keepRunning");
         });
@@ -154,6 +159,9 @@ impl Conversation {
                 "steer",
                 &[("queue", "composer.queue"), ("steer", "composer.steer")],
             );
+            row_divider(ui);
+            self.bool_setting(ui, "childSessions", "settings.childSessions");
+            self.child_limits(ui);
         });
         sub_title(ui, assets::t("settings.usageLimits"), false);
         self.composer_indicators(ui);
@@ -192,6 +200,39 @@ impl Conversation {
                 ],
             );
         });
+    }
+
+    /// How far agents go with child sessions before the user has to step in. 0 sets no limit.
+    fn child_limits(&mut self, ui: &mut Ui<'_>) {
+        use arco_proto::rpc::ChildLimits;
+        let saved = &self.product.settings["childLimits"];
+        let saved: ChildLimits = serde_json::from_value(saved.clone()).unwrap_or_default();
+        let mut limits = saved;
+        for (label, hint, limit) in [
+            (
+                "settings.childWorking",
+                "settings.childWorkingHint",
+                &mut limits.working,
+            ),
+            (
+                "settings.childWakes",
+                "settings.childWakesHint",
+                &mut limits.wakes,
+            ),
+            (
+                "settings.childOpen",
+                "settings.childOpenHint",
+                &mut limits.open,
+            ),
+        ] {
+            row_divider(ui);
+            row(ui, label, Some(hint), |ui| {
+                number_control(ui, limit, 0..=ChildLimits::MOST, None, assets::t(label));
+            });
+        }
+        if limits != saved {
+            self.setting("childLimits", json!(limits));
+        }
     }
 
     fn composer_indicators(&mut self, ui: &mut Ui<'_>) {

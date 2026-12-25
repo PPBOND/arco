@@ -140,6 +140,12 @@ impl Worker {
                             }
                             continue;
                         }
+                        Command::RememberSplit(layout) => {
+                            if let Err(error) = save_split(&root, layout.as_ref()) {
+                                eprintln!("Unable to remember the split window: {error}");
+                            }
+                            continue;
+                        }
                         Command::Claim(keys) => journal.claim(keys),
                         Command::Retry => reload = true,
                         Command::Barrier(id) => barrier = Some(id),

@@ -83,8 +83,12 @@ pub(super) fn tool(item_type: &str, id: &str, raw: &Value, streaming: bool) -> O
     Some(tool)
 }
 
+/// Whether a saved call is one of Arco's own child tools.
+pub fn is_child_call(raw: &Value) -> bool {
+    crate::session::is_child_tool(raw)
+}
+
 /// A saved call of Arco's own child tools, which gives a reopened parent its child rows.
-/// Other dynamic tools belong to their hosts and stay out of saved history.
 pub fn recorded_child_call(id: &str, raw: &Value) -> Option<ToolCall> {
     if !crate::session::is_child_tool(raw) {
         return None;
@@ -303,11 +307,14 @@ pub fn recorded_file_change(
                 let (old_text, new_text, unified) = match change["type"].as_str()? {
                     "add" => (None, Some(change["content"].as_str()?.to_owned()), None),
                     "delete" => (Some(change["content"].as_str()?.to_owned()), None, None),
-                    "update" => (
-                        None,
-                        None,
-                        Some(change["unified_diff"].as_str()?.to_owned()),
-                    ),
+                    "update" => {
+                        let mut diff = change["unified_diff"].as_str()?.to_owned();
+                        if let Some(name) = change["move_path"].as_str() {
+                            diff.push_str("\n\nMoved to: ");
+                            diff.push_str(name);
+                        }
+                        (None, None, Some(diff))
+                    }
                     _ => return None,
                 };
                 Some(ToolContent::Diff {

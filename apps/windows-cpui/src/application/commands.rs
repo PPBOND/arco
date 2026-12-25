@@ -32,7 +32,10 @@ impl Conversation {
     pub(crate) fn window_focus(&mut self, ui: &mut Ui<'_>) {
         let focused = ui.window_focused();
         #[cfg(windows)]
-        self.watch_workspace(ui, focused && !self.product.focused);
+        {
+            let regained = focused && !self.product.focused;
+            self.with_panel(|view| view.watch_workspace(ui, regained));
+        }
         self.product.focused = focused;
     }
     pub(crate) fn native_has_work(&self) -> bool {
@@ -110,10 +113,41 @@ impl Conversation {
         self.workspace.note_jump = line.map(|line| ("source".into(), line));
     }
     pub(crate) fn rpc(&mut self, method: &'static str, params: Value, pending: Pending) {
+        self.queue_rpc(pending, |id| {
+            crate::backend::Command::Rpc(id, method, params)
+        });
+    }
+
+    pub(super) fn send_rpc(&mut self, pending: Pending) {
+        let Pending::Sent { method, params, .. } = &pending else {
+            unreachable!()
+        };
+        let method = *method;
+        let params = params.clone();
+        self.queue_rpc(pending, |id| {
+            if matches!(
+                method,
+                "threads.start" | "threads.send" | "conversations.submit"
+            ) && params["content"]
+                .as_array()
+                .is_some_and(|blocks| blocks.iter().any(|part| part["type"] == "image"))
+            {
+                crate::backend::Command::Submission(id, method, params)
+            } else {
+                crate::backend::Command::Rpc(id, method, (*params).clone())
+            }
+        });
+    }
+
+    fn queue_rpc(
+        &mut self,
+        pending: Pending,
+        command: impl FnOnce(u64) -> crate::backend::Command,
+    ) {
         self.product.next += 1;
         let id = self.product.next;
         self.product.pending.insert(id, pending);
-        self.dispatch_draft_rpc(id, method, params);
+        self.dispatch_draft_rpc(id, command(id));
     }
     pub(crate) fn fetch(&mut self, method: &'static str, params: Value, key: &'static str) {
         if method == "app.checkUpdate" {

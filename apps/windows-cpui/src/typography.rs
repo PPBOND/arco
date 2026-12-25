@@ -5,6 +5,9 @@ use cpui::{FontKind, FontWeight};
 pub(crate) const BODY: f32 = 14.;
 pub(crate) const LATIN_LEADING: f32 = 1.625;
 pub(crate) const INLINE_SCALE: f32 = 0.92;
+/// The room between two blocks of a reply, and between two items of a list.
+pub(crate) const GAP: f32 = 12.;
+pub(crate) const ITEM_GAP: f32 = 5.;
 
 #[derive(Clone, Copy)]
 pub struct ParagraphMetrics {
@@ -25,9 +28,13 @@ impl ParagraphMetrics {
         }
     }
 
+    pub(crate) fn heading(self) -> bool {
+        self.heading
+    }
+
     pub(crate) fn line(self, size: f32, font: FontKind) -> f32 {
         size * if self.heading {
-            1.4
+            HEADING_LEADING
         } else if self.cjk && font != FontKind::Mono {
             1.75
         } else {
@@ -36,12 +43,27 @@ impl ParagraphMetrics {
     }
 }
 
+const HEADING_LEADING: f32 = 1.38;
+
 pub(crate) fn heading_size(level: u8) -> f32 {
-    BODY * match level {
-        1 => 1.36,
-        2 => 1.21,
-        3 => 1.1,
-        _ => 1.,
+    match level {
+        1 => 20.,
+        2 => 17.,
+        3 => 15.,
+        _ => BODY,
+    }
+}
+
+/// The room above and below a heading of `size`. It belongs to what follows it.
+pub(crate) fn heading_room(size: f32) -> (f32, f32) {
+    if size >= heading_size(1) {
+        (28., 10.)
+    } else if size >= heading_size(2) {
+        (24., 8.)
+    } else if size > BODY {
+        (20., 6.)
+    } else {
+        (16., 4.)
     }
 }
 
@@ -55,7 +77,7 @@ pub(crate) fn weight(run: &Run, header: bool) -> FontWeight {
 
 pub(crate) fn line(size: f32, font: FontKind, runs: &[Run]) -> f32 {
     if runs.iter().any(|run| run.heading) {
-        return size * 1.4;
+        return size * HEADING_LEADING;
     }
     if let Some(first) = runs.first() {
         let bytes = first.text.as_bytes();

@@ -2,6 +2,7 @@ use super::{
     Arc, Core, Result, Session, Thread, ThreadRawParams, ThreadRawResult, page_limit,
     raw_prefix_len,
 };
+use crate::home::RawSave;
 
 impl Thread {
     pub(super) fn raw_page(
@@ -51,17 +52,17 @@ impl Thread {
     ) -> bool {
         let core = core.clone();
         let id = id.to_owned();
-        let order = self.raw_generation.clone();
+        let saved = self.raw_save.clone();
         tokio::task::spawn_blocking(move || {
-            let mut previous = if periodic {
-                let Ok(previous) = order.try_lock() else {
+            let mut saved = if periodic {
+                let Ok(saved) = saved.try_lock() else {
                     return false;
                 };
-                previous
+                saved
             } else {
-                order.lock().unwrap()
+                saved.lock().unwrap()
             };
-            Self::write_log(&core, &id, &session, generation, &mut previous)
+            Self::write_log(&core, &id, &session, generation, &mut saved, !periodic)
         })
         .await
         .unwrap_or(false)
@@ -71,16 +72,17 @@ impl Thread {
         id: &str,
         session: &Arc<dyn Session>,
         generation: u64,
-        previous: &mut u64,
+        saved: &mut RawSave,
+        end: bool,
     ) -> bool {
-        if generation < *previous {
+        if generation < saved.generation {
             return true;
         }
-        if let Err(error) = core.home.write_raw(id, &session.wire_log().snapshot()) {
+        if let Err(error) = core.home.save_raw(id, &session.wire_log(), saved, end) {
             core.home.log(&format!("Wire log write failed: {error}"));
             return false;
         }
-        *previous = generation;
+        saved.generation = generation;
         true
     }
 }

@@ -26,6 +26,65 @@ pub(crate) fn color(role: u8, dark: bool) -> Option<cpui::Color> {
     })
 }
 
+/// What a code block calls its language, and a file whose icon stands for it.
+pub(crate) fn named(language: &str) -> (&str, Option<&'static str>) {
+    #[rustfmt::skip]
+    const NAMES: &[(&[&str], &str, &str)] = &[
+        (&["rust", "rs"], "Rust", "a.rs"),
+        (&["typescript", "ts", "mts", "cts"], "TypeScript", "a.ts"),
+        (&["tsx"], "TSX", "a.tsx"),
+        (&["javascript", "js", "mjs", "cjs"], "JavaScript", "a.js"),
+        (&["jsx"], "JSX", "a.jsx"),
+        (&["python", "py"], "Python", "a.py"),
+        (&["bash"], "Bash", "a.sh"),
+        (&["shell", "sh", "zsh", "console", "shellsession"], "Shell", "a.sh"),
+        (&["powershell", "ps1", "pwsh"], "PowerShell", "a.ps1"),
+        (&["bat", "cmd", "batch"], "Batch", "a.bat"),
+        (&["json", "jsonc", "json5"], "JSON", "a.json"),
+        (&["yaml", "yml"], "YAML", "a.yaml"),
+        (&["toml"], "TOML", "a.toml"),
+        (&["ini", "cfg", "conf"], "INI", "a.ini"),
+        (&["xml"], "XML", "a.xml"),
+        (&["html", "htm"], "HTML", "a.html"),
+        (&["css"], "CSS", "a.css"),
+        (&["scss", "sass"], "SCSS", "a.scss"),
+        (&["vue"], "Vue", "a.vue"),
+        (&["svelte"], "Svelte", "a.svelte"),
+        (&["sql"], "SQL", "a.sql"),
+        (&["go", "golang"], "Go", "a.go"),
+        (&["java"], "Java", "a.java"),
+        (&["kotlin", "kt"], "Kotlin", "a.kt"),
+        (&["swift"], "Swift", "a.swift"),
+        (&["c", "h"], "C", "a.c"),
+        (&["cpp", "c++", "cc", "cxx", "hpp"], "C++", "a.cpp"),
+        (&["csharp", "cs", "c#"], "C#", "a.cs"),
+        (&["ruby", "rb"], "Ruby", "a.rb"),
+        (&["php"], "PHP", "a.php"),
+        (&["lua"], "Lua", "a.lua"),
+        (&["dart"], "Dart", "a.dart"),
+        (&["scala"], "Scala", "a.scala"),
+        (&["r"], "R", "a.r"),
+        (&["zig"], "Zig", "a.zig"),
+        (&["elixir", "ex", "exs"], "Elixir", "a.ex"),
+        (&["haskell", "hs"], "Haskell", "a.hs"),
+        (&["markdown", "md", "mdx"], "Markdown", "a.md"),
+        (&["latex", "tex"], "LaTeX", "a.tex"),
+        (&["protobuf", "proto"], "Protobuf", "a.proto"),
+        (&["dockerfile", "docker"], "Dockerfile", "dockerfile"),
+        (&["cmake"], "CMake", "a.cmake"),
+        (&["makefile", "make"], "Makefile", "makefile"),
+        (&["diff", "patch"], "Diff", "a.diff"),
+        (&["csv"], "CSV", "a.csv"),
+        (&["log"], "Log", "a.log"),
+        (&["", "text", "txt", "plain", "plaintext"], "Text", "a.txt"),
+    ];
+    let known = |names: &[&str]| names.iter().any(|name| name.eq_ignore_ascii_case(language));
+    NAMES
+        .iter()
+        .find(|(names, ..)| known(names))
+        .map_or((language, None), |(_, name, file)| (*name, Some(*file)))
+}
+
 fn grammar() -> &'static (SyntaxSet, Theme) {
     static GRAMMAR: OnceLock<(SyntaxSet, Theme)> = OnceLock::new();
     GRAMMAR.get_or_init(|| {

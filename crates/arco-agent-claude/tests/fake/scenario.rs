@@ -45,6 +45,7 @@ pub(super) async fn test() {
     check_interrupt(session.as_ref(), &mut receiver).await;
     verify_wire(session.as_ref());
     session.detach().await;
+    child_tools(&agent, temp.path()).await;
     assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 0);
 
     let project = temp.path().join("encoded-project");
@@ -141,6 +142,66 @@ async fn prepare_session(agent: &ClaudeAgent, temp: &tempfile::TempDir) -> (Stri
     fs::remove_file(&ready).unwrap();
     (reserved, initialization)
 }
+/// The fake checks how it was started.
+async fn child_tools(agent: &ClaudeAgent, root: &Path) {
+    let shown = |options: Vec<arco_proto::ConfigOption>| {
+        let mut options = options.into_iter();
+        let choice = options.find(|option| option.id == CHILD_SESSIONS_OPTION);
+        choice.unwrap().current_value
+    };
+    let allowed = BTreeMap::from([(CHILD_SESSIONS_OPTION.into(), "enabled".into())]);
+    let options = agent.options(Some(root), &allowed).await.unwrap().options;
+    assert_eq!(shown(options), "enabled");
+    for allow in [true, false] {
+        let request = StartRequest {
+            cwd: root.into(),
+            content: vec![text(PROMPT)],
+            options: if allow {
+                allowed.clone()
+            } else {
+                BTreeMap::new()
+            },
+        };
+        let server = ToolServer {
+            url: "http://127.0.0.1:4777/api/child-tools".into(),
+            token: TOKEN.into(),
+        };
+        let (sink, _events) = unbounded_channel();
+        let start = agent.start(request, sink);
+        let session = ToolServer::offer(allow.then_some(server), start);
+        let session = session.await.unwrap();
+        let options = session.current_options().unwrap();
+        assert_eq!(shown(options), if allow { "enabled" } else { "disabled" });
+        let log = session.wire_log().snapshot();
+        assert!(log.iter().all(|entry| !entry.text.contains(TOKEN)));
+        session.detach().await;
+    }
+    // What was prepared with the tools of a conversation serves this one, and no other.
+    let ready = root.join("warm-session-id");
+    fs::write(&ready, "").unwrap();
+    let server = Some(ToolServer {
+        url: "http://127.0.0.1:4777/api/child-tools".into(),
+        token: TOKEN.into(),
+    });
+    for same in [true, false] {
+        let warm = agent.warm_draft(Some(root), None, &allowed);
+        ToolServer::offer(server.clone(), warm).await.unwrap();
+        let prepared = fs::read_to_string(&ready).unwrap();
+        let request = StartRequest {
+            cwd: root.into(),
+            content: vec![text(PROMPT)],
+            options: BTreeMap::new(),
+        };
+        let (sink, _events) = unbounded_channel();
+        let start = agent.start(request, sink);
+        let session = ToolServer::offer(server.clone().filter(|_| same), start);
+        let session = session.await.unwrap();
+        assert_eq!(session.native_id() == prepared, same);
+        session.detach().await;
+    }
+    fs::remove_file(&ready).unwrap();
+}
+
 async fn check_rewind(session: &dyn Session, checkpoint: &str) {
     assert_eq!(
         session
@@ -199,15 +260,25 @@ async fn check_interrupt(session: &dyn Session, receiver: &mut Events) {
         .await
         .unwrap();
     assert_eq!(session.steerable_turn().as_deref(), Some(turn.as_str()));
+    arco_agent_api::ARCO_MESSAGE
+        .scope((), session.steer(&turn, vec![text(NEWS)]))
+        .await
+        .unwrap();
     session.interrupt().await.unwrap();
     assert!(session.steerable_turn().is_none());
     let mut steered = 0;
+    let (mut news, mut unread) = (None, None);
     let mut cumulative = None;
     loop {
         match next(receiver).await {
             SessionEvent::Usage(usage) => cumulative = usage.total,
+            SessionEvent::Unread { item_id } => unread = Some(item_id),
             SessionEvent::Item(item) => {
-                if matches!(&item.kind, ItemKind::UserMessage{content} if content == &[text("steer this turn")])
+                if matches!(&item.kind, ItemKind::UserMessage{content, ..} if content == &[text(NEWS)])
+                {
+                    news = Some(item.id.clone());
+                }
+                if matches!(&item.kind, ItemKind::UserMessage{content, ..} if content == &[text("steer this turn")])
                 {
                     assert_eq!(item.turn_id.as_deref(), Some(turn.as_str()));
                     steered += 1;
@@ -227,6 +298,7 @@ async fn check_interrupt(session: &dyn Session, receiver: &mut Events) {
         }
     }
     assert_eq!(steered, 1);
+    assert!(news.is_some() && news == unread);
     assert!(session.steerable_turn().is_none());
     let cumulative = cumulative.unwrap();
     assert_eq!(cumulative.input, Some(22));

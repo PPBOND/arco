@@ -10,6 +10,7 @@ export function demoClient(mode: string): Client {
       id: "first",
       title: t("为搜索添加快捷键", "Search keyboard shortcuts"),
       agentId: "codex",
+      resumable: true,
       status: "awaiting_input",
     },
     {
@@ -65,7 +66,7 @@ export function demoClient(mode: string): Client {
       },
     },
   ];
-  const messages: unknown[] = [
+  const messages: object[] = [
     {
       id: "a",
       type: "user_message",
@@ -94,6 +95,7 @@ export function demoClient(mode: string): Client {
       ),
     },
   ];
+  let seq = 1;
   const cards = [{ id: "demo", name: "Studio Mac", origin: "https://relay.example.org" }];
   const client = {
     notify: (_: string, _v: unknown) => {},
@@ -125,7 +127,9 @@ export function demoClient(mode: string): Client {
     },
     async deliver(a: { params: { content: unknown } }) {
       this.notify("event", {event:"projects.updated", data:{projects:[project]}});
-      messages.push({ id: crypto.randomUUID(), type: "user_message", content: a.params.content });
+      const item = { id: crypto.randomUUID(), type: "user_message", content: a.params.content, ordinal: messages.length + 1 };
+      messages.push(item);
+      this.notify("event", {event:"thread.event", data:{threadId:"first", seq:++seq, event:{type:"item_added",item}}});
       return "first";
     },
     async rpc(method: string, p: { threadId?: string }) {
@@ -145,15 +149,19 @@ export function demoClient(mode: string): Client {
         case "threads.open":
           return {
             thread: threads.find((s) => s.id === p.threadId),
-            seq: 1,
-            items: p.threadId === "first" ? messages : [],
+            seq,
+            items: p.threadId === "first" ? messages.map((item, i) => ({ ...item, ordinal: i + 1 })) : [],
+            pendingRequests: [],
             pendingActions: p.threadId === "first" ? actions : [],
             incarnation: "demo",
             queue: [],
           };
+        case "threads.relayActions":
+          return { incarnation: "demo", pendingActions: p.threadId === "first" ? actions.slice() : [] };
         case "threads.respond":
           actions.length = 0;
           threads[0]!.status = "idle";
+          this.notify("event", {event:"thread.event", data:{threadId:"first", seq:++seq, event:{type:"summary",thread:threads[0]}}});
           return {};
         case "workspace.readFile":
           return { content: { kind: "text", text: "export const shortcut = 'Ctrl+K'" } };

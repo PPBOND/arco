@@ -5,11 +5,11 @@ fn exit_send() -> Pending {
         thread: "owner".into(),
         text: "send intent".into(),
         cleared_text: false,
-        attachments: Vec::new(),
+        attachments: 0,
         reviews: Vec::new(),
         replies: Vec::new(),
         method: "threads.send",
-        params: serde_json::json!({"threadId":"owner","clientMessageId":"exit-receipt","content":[{"type":"text","text":"send intent"}]}),
+        params: serde_json::json!({"threadId":"owner","clientMessageId":"exit-receipt","content":[{"type":"text","text":"send intent"}]}).into(),
         generation: 0,
     }
 }

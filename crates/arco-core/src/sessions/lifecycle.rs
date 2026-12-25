@@ -1,6 +1,7 @@
+use super::child_reports::Look;
 use super::{
-    AgentError, Arc, Duration, ErrorCode, Result, Thread, ThreadSetDeletedParams, ThreadStatus,
-    internal,
+    AgentError, Arc, Duration, ErrorCode, Result, StopReason, Thread, ThreadSetDeletedParams,
+    ThreadStatus, internal,
 };
 struct ReleasedSession {
     session: Arc<dyn super::Session>,
@@ -57,8 +58,8 @@ impl Thread {
                 force: None,
             });
             let raw = {
-                let mut generation = actor.raw_generation.lock().unwrap();
-                *generation = u64::MAX;
+                let mut saved = actor.raw_save.lock().unwrap();
+                saved.generation = u64::MAX;
                 core.home.remove_raw(&id)
             };
             let removed = core.store.remove(vec![id.clone()]).map(|changes| {
@@ -150,6 +151,10 @@ impl Thread {
         session.detach().await;
         self.persist_log(&core, &id, session, generation, false)
             .await;
+        // Its events do not count any more, and a parent can wait for the turn that was cut off.
+        if let Some(actor) = core.sessions.get(&id) {
+            actor.settle_asks(Look::Settled);
+        }
         registry.request_release(&agent_id);
         Self::flush_detached(&core, &id, force).await
     }
@@ -199,12 +204,20 @@ impl Thread {
             return Ok(None);
         };
         let generation = state.generation;
+        let cut_off = state.turn_runs();
         state.generation += 1;
+        state.child_tools = Default::default();
         state.relay = Default::default();
-        state.clear_queue(core);
+        // What rests goes out in the next session.
+        if !state.queue_rests {
+            state.clear_queue(core);
+        }
         state.cancel_pending(core, |_| true);
         state.summary.live = false;
         state.status = ThreadStatus::Idle;
+        if cut_off {
+            state.note_end(StopReason::Cancelled);
+        }
         state.update_status();
         state.changed_without_bump(core);
         Ok(Some(ReleasedSession {
@@ -231,7 +244,9 @@ impl Thread {
         Ok(())
     }
 
-    pub(super) async fn maintain(&self, idle: Option<Duration>) {
+    pub(super) async fn maintain(self: &Arc<Self>, idle: Option<Duration>) {
+        // Not everything that a message can wait for comes with an event.
+        self.check_inbox();
         let Ok(_operation) = self.operations.try_lock() else {
             return;
         };

@@ -317,11 +317,9 @@ fn answered_questions_render_as_readable_history() {
     let message = item(
         1,
         1,
-        ItemKind::UserMessage {
-            content: vec![ContentBlock::Text {
-                text: envelope.clone(),
-            }],
-        },
+        ItemKind::user(vec![ContentBlock::Text {
+            text: envelope.clone(),
+        }]),
     );
     let reply = item(2, 1, ItemKind::AgentMessage {
         text: "已完成优化。**Codex、Claude Code、agy 现在共用一套个人技能库**，三个客户端均已识别全部 91 个技能。\n\n**一、提示词优化效果**\n\n| 优化对象 | 优化前 | 优化后 | 降幅 |\n| --- | ---: | ---: | ---: |\n| 91 个个人技能描述 | 7,334 | 1,528 | 79% |\n| 91 个个人技能入口 | 223,357 | 93,068 | 58% |\n| 36 个工程仓库技能入口 | 77,462 | 20,313 | 74% |\n| Codex 全局提示词 | 1,288 | 626 | 51% |\n\n迁移完成后，仍可在各客户端单独配置例外。".into(),streaming:false

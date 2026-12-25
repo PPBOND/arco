@@ -92,7 +92,8 @@ impl Core {
             return Ok(None);
         };
         let Some(summary) = self.store.get_catalog(id)?.filter(|summary| {
-            summary.status == ThreadStatus::Idle && !self.history_rolled_back(summary)
+            (summary.status == ThreadStatus::Idle || summary.failed())
+                && !self.history_rolled_back(summary)
         }) else {
             return Ok(None);
         };

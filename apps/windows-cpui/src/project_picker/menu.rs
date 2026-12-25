@@ -123,11 +123,10 @@ impl Conversation {
             .w_fill()
             .h(36)
             .px(12)
-            .gap(8)
+            .gap(10)
             .items_center()
             .children(|ui| {
-                let icon = assets::icon_color_at(ui, "search", false, look.muted, 14.);
-                ui.image(&icon).size(14, 14);
+                mark(ui, look, "search");
                 let input = ui
                     .text_input(&mut state.query)
                     .unframed()
@@ -281,7 +280,7 @@ impl Conversation {
                     .w_fill()
                     .h(32)
                     .px(8)
-                    .gap(8)
+                    .gap(10)
                     .items_center()
                     .rounded(4)
                     .bg(if response.hovered() {
@@ -290,8 +289,7 @@ impl Conversation {
                         look.hover.alpha(0.)
                     })
                     .children(|ui| {
-                        let icon = assets::icon_color_at(ui, "folder-plus", false, look.muted, 16.);
-                        ui.image(&icon).size(16, 16);
+                        mark(ui, look, "folder-plus");
                         ui.text(assets::t("composer.addFolder"))
                             .text_size(look.size)
                             .truncate()

@@ -143,66 +143,134 @@ pub fn codex_worker_title<'a>(
         .find_map(|s| child_task_title(s))
 }
 
-/// Native history and the app-server use different spellings for the same spawn metadata.
+/// What Codex keeps about how it started a child. Its files, its database and the app server spell
+/// the same fields differently, and the last one mixes both styles.
+pub fn codex_spawn_field<'a>(
+    source: &'a serde_json::Value,
+    snake: &str,
+    camel: &str,
+) -> Option<&'a str> {
+    ["subagent", "subAgent"]
+        .into_iter()
+        .flat_map(|kind| ["thread_spawn", "threadSpawn"].map(|spawn| &source[kind][spawn]))
+        .flat_map(|spawn| [&spawn[snake], &spawn[camel]])
+        .find_map(serde_json::Value::as_str)
+}
+
 pub fn codex_worker_names<'a>(
     source: &'a serde_json::Value,
     path: Option<&'a str>,
     role: Option<&'a str>,
     nickname: Option<&'a str>,
 ) -> impl Iterator<Item = &'a str> + Clone {
-    let spawn = &source["subagent"]["thread_spawn"];
-    let camel = &source["subAgent"]["threadSpawn"];
-    let paths = [
-        path,
-        spawn["agent_path"].as_str(),
-        camel["agentPath"].as_str(),
+    let paths = [path, codex_spawn_field(source, "agent_path", "agentPath")];
+    let names = [
+        role,
+        codex_spawn_field(source, "agent_role", "agentRole"),
+        nickname,
+        codex_spawn_field(source, "agent_nickname", "agentNickname"),
     ];
     paths
         .into_iter()
         .flatten()
         .filter_map(|p| p.trim_end_matches('/').rsplit('/').next())
-        .chain(
-            [
-                role,
-                spawn["agent_role"].as_str(),
-                camel["agentRole"].as_str(),
-                nickname,
-                spawn["agent_nickname"].as_str(),
-                camel["agentNickname"].as_str(),
-            ]
-            .into_iter()
-            .flatten(),
-        )
+        .chain(names.into_iter().flatten())
         .chain(paths.into_iter().flatten())
         .map(str::trim)
         .filter(|s| !s.is_empty())
 }
 
+/// The name that Codex gave a child. `codex_child_label` puts it into words, and it stays the same
+/// when these change.
+pub fn codex_given_name<'a>(
+    source: &'a serde_json::Value,
+    path: Option<&'a str>,
+    role: Option<&'a str>,
+    nickname: Option<&'a str>,
+) -> Option<&'a str> {
+    codex_worker_names(source, path, role, nickname)
+        .find(|name| !matches!(*name, "root" | "default") && !name.starts_with('/'))
+}
+
+/// What a child is called that nobody has named and whose task cannot be read: its task in plain
+/// words, as its parent speaks of it, or else the name that Codex gave it with its role.
 pub fn codex_child_label(
     source: &serde_json::Value,
     path: Option<&str>,
     role: Option<&str>,
     nickname: Option<&str>,
 ) -> Option<String> {
-    codex_worker_names(source, path, role, nickname)
-        .find(|s| !matches!(*s, "root" | "default") && !s.starts_with('/'))
-        .map(str::to_owned)
+    let words = |name: &str| {
+        let words = name.split(['_', '-']).filter(|word| !word.is_empty());
+        words.collect::<Vec<_>>().join(" ")
+    };
+    let title = |words: String| {
+        let mut letters = words.chars();
+        let first = letters.next()?;
+        Some(first.to_uppercase().chain(letters).collect())
+    };
+    if let Some(task) = codex_task_name(source, path).and_then(|task| title(words(task))) {
+        return Some(task);
+    }
+    let first = |given: Option<&str>, snake, camel| {
+        let given = [given, codex_spawn_field(source, snake, camel)];
+        let mut given = given.into_iter().flatten().map(str::trim);
+        let named = given.find(|name| !matches!(*name, "" | "default"));
+        named.map(str::to_owned)
+    };
+    let name = first(nickname, "agent_nickname", "agentNickname");
+    let role = first(role, "agent_role", "agentRole");
+    match (name, role.map(|role| words(&role))) {
+        (Some(name), Some(role)) if !role.is_empty() => Some([name, role].join(" · ")),
+        (Some(name), _) => Some(name),
+        (None, role) => title(role?),
+    }
+}
+
+#[test]
+fn a_child_goes_by_its_task_in_plain_words() {
+    let label = |path, role, nickname| {
+        codex_child_label(&serde_json::Value::Null, path, role, nickname).unwrap_or_default()
+    };
+    assert_eq!(
+        label(Some("/root/client_io"), Some("explorer"), Some("Kepler")),
+        "Client io"
+    );
+    assert_eq!(
+        label(Some("/root/outer/pt_control"), None, None),
+        "Pt control"
+    );
+    assert_eq!(label(Some("/root/检查"), None, Some("Ada")), "检查");
+    assert_eq!(
+        label(None, Some("code-reviewer"), Some("Ada")),
+        "Ada · code reviewer"
+    );
+    assert_eq!(label(None, Some("code-reviewer"), None), "Code reviewer");
+    assert_eq!(label(Some("/root"), Some("default"), Some("Ada")), "Ada");
+    assert_eq!(label(Some("/root"), Some("default"), None), "");
+    // The files, an older app server and the present one.
+    for source in [
+        serde_json::json!({"subagent":{"thread_spawn":{"agent_path":"/root/a_b","agent_nickname":"C"}}}),
+        serde_json::json!({"subAgent":{"threadSpawn":{"agentPath":"/root/a_b","agentNickname":"C"}}}),
+        serde_json::json!({"subAgent":{"thread_spawn":{"agent_path":"/root/a_b","agent_nickname":"C"}}}),
+    ] {
+        let label = codex_child_label(&source, None, None, None);
+        assert_eq!(label.as_deref(), Some("A b"), "{source}");
+        let names: Vec<_> = codex_worker_names(&source, None, None, None).collect();
+        assert_eq!(names, ["a_b", "C", "/root/a_b"], "{source}");
+    }
 }
 
 pub fn codex_task_name<'a>(
     source: &'a serde_json::Value,
     path: Option<&'a str>,
 ) -> Option<&'a str> {
-    [
-        path,
-        source["subagent"]["thread_spawn"]["agent_path"].as_str(),
-        source["subAgent"]["threadSpawn"]["agentPath"].as_str(),
-    ]
-    .into_iter()
-    .flatten()
-    .filter_map(|path| path.trim().trim_end_matches('/').rsplit('/').next())
-    .map(str::trim)
-    .find(|name| !matches!(*name, "" | "root" | "default"))
+    [path, codex_spawn_field(source, "agent_path", "agentPath")]
+        .into_iter()
+        .flatten()
+        .filter_map(|path| path.trim().trim_end_matches('/').rsplit('/').next())
+        .map(str::trim)
+        .find(|name| !matches!(*name, "" | "root" | "default"))
 }
 
 pub fn session_is_internal(

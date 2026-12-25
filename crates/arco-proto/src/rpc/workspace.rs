@@ -49,8 +49,7 @@ pub struct SearchResult {
 pub struct FsListParams {
     /// Absolute directory. Omitted: the home directory.
     pub path: Option<String>,
-    /// Only folders, without the hidden ones, for choosing a project. A paired device then sees the
-    /// folders on every drive of the host except its private places.
+    /// Only folders, without the hidden ones, for choosing a project.
     pub folders: Option<bool>,
 }
 
@@ -110,6 +109,26 @@ pub struct WorkspaceFileParams {
     /// The longest side in pixels that an image is shown at. A larger one is scaled down on the
     /// host, so that a thumbnail does not carry the whole picture.
     pub edge: Option<u32>,
+}
+
+/// `workspace.imageSizes`: how large the pictures that a reply names are, so that a client can keep
+/// their room before it reads them.
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct WorkspaceImageSizesParams {
+    pub cwd: String,
+    /// As in [`WorkspaceFileParams`], at most 64.
+    pub paths: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct WorkspaceImageSizesResult {
+    /// The width and height of each picture in pixels, in the order of `paths`. `null` for one that
+    /// the caller cannot read.
+    pub sizes: Vec<Option<(u32, u32)>>,
 }
 
 /// An explicit download from a paired computer. The destination is local to the caller.
@@ -423,4 +442,189 @@ pub struct GitReviewContextParams {
     pub old_line: u32,
     pub new_line: u32,
     pub count: u32,
+}
+
+// --- branch card -------------------------------------------------------------------------------
+
+/// Where a repository is kept, for the places Arco knows. The path is `owner/name`, on GitLab with
+/// every group before the name.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(tag = "kind", content = "path", rename_all = "lowercase")]
+#[ts(export)]
+pub enum Forge {
+    GitHub(String),
+    GitLab(String),
+}
+
+impl Forge {
+    /// The forge's own command.
+    pub fn cli(&self) -> &'static str {
+        match self {
+            Self::GitHub(_) => "gh",
+            Self::GitLab(_) => "glab",
+        }
+    }
+
+    /// The page of a pull request, or of all of them.
+    pub fn page(&self, number: Option<u64>) -> String {
+        let list = match self {
+            Self::GitHub(path) => format!("https://github.com/{path}/pull"),
+            Self::GitLab(path) => format!("https://gitlab.com/{path}/-/merge_requests"),
+        };
+        match number {
+            Some(id) => format!("{list}/{id}"),
+            None if matches!(self, Self::GitHub(_)) => format!("{list}s"),
+            None => list,
+        }
+    }
+}
+
+/// `workspace.branch`: the branch checked out at `cwd` beside its remote one. Nothing is fetched
+/// for it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct BranchOverview {
+    pub branch: String,
+    /// Files that differ from HEAD.
+    pub changed: u32,
+    pub conflicts: u32,
+    pub upstream: Option<String>,
+    /// The remote has a branch of this name.
+    pub published: bool,
+    /// Commits that only this branch has, and commits that only the remote one has.
+    pub counts: Option<(u32, u32)>,
+    /// When the repository last fetched.
+    #[ts(type = "number | null")]
+    pub fetched_at: Option<i64>,
+    pub forge: Option<Forge>,
+    /// The forge's own command is installed, so `workspace.branchRequest` can use it.
+    pub cli_available: bool,
+    /// What `workspace.branchCommits` lists as not pushed yet.
+    pub outgoing: Option<CommitRange>,
+}
+
+/// The commits that `tip` has and `base` has not, by their full IDs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct CommitRange {
+    pub tip: String,
+    pub base: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct BranchCommitsParams {
+    pub cwd: String,
+    pub range: CommitRange,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct BranchCommit {
+    pub id: String,
+    pub title: String,
+}
+
+/// Newest first, 100 at most.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct BranchCommitsResult {
+    pub commits: Vec<BranchCommit>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum MergeState {
+    Open,
+    Draft,
+    Ready,
+    Conflict,
+    Closed,
+    Merged,
+}
+
+/// A pull request on GitHub or a merge request on GitLab.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct PullRequest {
+    #[ts(type = "number")]
+    pub number: u64,
+    pub title: String,
+    pub merge: MergeState,
+}
+
+/// Why the forge's command did not answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum PullRequestFailure {
+    /// The command is not installed.
+    Missing,
+    Timeout,
+    Failed,
+}
+
+/// `workspace.branchRequest`: the newest request for the branch at `cwd`, an open one first. The
+/// host's own `gh` or `glab` is asked for it, with the account that is signed in there.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct BranchRequestResult {
+    pub request: Option<PullRequest>,
+    pub failure: Option<PullRequestFailure>,
+}
+
+// --- changes of a turn -------------------------------------------------------------------------
+
+/// `workspace.repository`: a repository as the user saw it. An action on a turn's changes names it
+/// and is refused once it is not like this anymore.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct RepositoryState {
+    pub cwd: String,
+    pub branch: String,
+    /// `owner/name` of the `origin` that pushes go to.
+    pub github: Option<String>,
+    /// Full ID of the commit that is checked out.
+    pub head: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum TurnChangesAction {
+    Undo,
+    Commit,
+    /// Commits on a new branch, pushes it and opens a pull request.
+    Publish,
+}
+
+/// `workspace.applyTurnChanges`: undoes or commits what one turn changed. Every file has to be what
+/// the turn's edits made of the commit that is checked out. Anything else refuses the whole action.
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct TurnChangesParams {
+    pub repository: RepositoryState,
+    pub action: TurnChangesAction,
+    /// The commit's title. Undoing needs none.
+    pub title: String,
+    /// The turn's edits in their order, by path relative to `cwd`.
+    pub edits: BTreeMap<String, Vec<ToolContent>>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct TurnChangesResult {
+    /// The commit's ID or the address of the pull request. Empty after undoing.
+    pub outcome: String,
 }

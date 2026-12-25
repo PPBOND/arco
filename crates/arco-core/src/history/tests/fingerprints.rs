@@ -144,33 +144,13 @@ async fn fingerprint_marks_share_failure_cache_and_indexed_equality_without_rein
     );
 }
 
-#[cfg(feature = "codex")]
-#[tokio::test]
-async fn compact_compressed_marks_keep_projection_fallback_and_status_tags() {
-    let root = tempfile::tempdir().unwrap();
-    let native = root.path().join("codex");
-    fs::create_dir(&native).unwrap();
-    let agent = CountingAgent::new("codex", Vec::new());
-    let registry = Registry::new([agent as Arc<dyn Agent>])
-        .unwrap()
-        .watch_history("codex", vec![native.clone()]);
-    let home = Home::open(root.path().join(".arco"), root.path().into()).unwrap();
-    let core = Core::new(home, registry);
-    let thread = summary("codex", record("compressed"));
-    let plain = native_mark("plain source");
-    core.store
-        .mark(&thread, None, &plain, &thread.title)
-        .unwrap();
-    assert_eq!(core.history_projection(&thread).await, Some((native, None)));
+#[test]
+fn compact_compressed_marks_keep_their_tags() {
     let compressed = combined_mark(
         &record_mark(&record("compressed")),
         &native_mark("source:compressed:spawn-activity"),
     );
     assert_eq!(compressed.strip_suffix(":compressed").unwrap().len(), 64);
-    core.store
-        .mark(&thread, None, &format!("{compressed}|arco"), &thread.title)
-        .unwrap();
-    assert!(core.history_projection(&thread).await.is_none());
     let unreadable = format!("unreadable:{compressed}|arco");
     assert!(unreadable.starts_with("unreadable:"));
     assert_eq!(
@@ -198,7 +178,6 @@ async fn compact_unreadable_native_marks_retry_only_after_source_change() {
     let registry = core.registry();
     let thread_id = format!("deepseek:{id}");
     core.remember_created_here(&thread_id);
-    // `history_mark` exists only with Codex support. Read the same column through the agent's marks.
     let stored_mark = |core: &Core| {
         let marks = core.store.marks("deepseek").unwrap();
         marks

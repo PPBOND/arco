@@ -101,6 +101,10 @@ fn insertion(draft: &str, range: Range<usize>, text: &str) -> (Range<usize>, Str
 }
 
 impl Voice {
+    pub(crate) fn in_use(&self) -> bool {
+        self.session.is_some()
+    }
+
     pub(crate) fn cancel(&mut self) {
         self.epoch += 1;
         self.hold = None;

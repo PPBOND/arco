@@ -1,12 +1,15 @@
 import { devicePlatform } from "../api/devicePlatform";
-import type { Method, Params, Result } from "../api/protocol";
+import type { Method as CommonMethod, Params, Result } from "../api/protocol";
+import type { RelayActions } from "../api/bindings/RelayActions";
 import type { RelayThreadOpenResult } from "../api/bindings/RelayThreadOpenResult";
 import type { RelayRespondParams } from "../api/bindings/RelayRespondParams";
 import type { RelayInterruptParams } from "../api/bindings/RelayInterruptParams";
 
+type Method = CommonMethod | "threads.relayActions";
 type Input<M extends Method> = M extends "threads.respond" ? RelayRespondParams :
-  M extends "threads.interrupt" ? RelayInterruptParams : Params<M>;
-type Output<M extends Method> = M extends "threads.open" ? RelayThreadOpenResult : Result<M>;
+  M extends "threads.interrupt" ? RelayInterruptParams : M extends CommonMethod ? Params<M> : { threadId: string };
+type Output<M extends Method> = M extends "threads.open" ? RelayThreadOpenResult :
+  M extends CommonMethod ? Result<M> : RelayActions;
 type Waiting = { resolve: (value: unknown) => void; reject: (error: Error) => void; timer: number };
 export type Host = { id: string; origin: string; name?: string; locked?: boolean; temporary?: boolean; pending?: boolean };
 export type Attempt = { scope: string; project: string } & ({ method: "threads.start"; params: Params<"threads.start"> } |
@@ -60,7 +63,10 @@ export class Client {
 
   private async hello(epoch: number) {
     try {
-      const info = await this.rpc("app.hello", { protocolVersion: 1, clientName: "Arco Web", devicePlatform: devicePlatform() });
+      const info = await this.rpc("app.hello", {
+        protocolVersion: 1, clientName: "Arco Web", devicePlatform: devicePlatform(),
+        deflate: true, toolSummaries: true, newEvents: true,
+      });
       if (!info.remoteClient || info.protocolVersion !== 1 || !info.relayActionsV1) throw Error();
       this.connected = true;
       this.worker.postMessage({type: "name", id: this.selected, name: info.hostname, initial: true, epoch});

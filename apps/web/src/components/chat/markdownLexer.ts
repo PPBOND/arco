@@ -259,3 +259,8 @@ export function tokensContainMath(tokens: readonly Token[]): boolean {
 export function lexMarkdown(text: string): Token[] {
   return markdownParser.lexer(text);
 }
+
+/** Visits every token, those in lists and tables too, in the order they are written. */
+export function walkTokens(tokens: Token[], visit: (token: Token) => void) {
+  markdownParser.walkTokens(tokens, visit);
+}

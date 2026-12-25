@@ -1,319 +1,526 @@
+//! The market: Arco's own catalogue by category, and behind it the public registry. Only the
+//! cards in view are built. Nothing is sent before the user asks for the registry, and opening a
+//! card never starts a server.
 use super::*;
-use catalog::Page;
+use catalog::Group;
 
-#[derive(Clone, Default)]
-struct Location {
-    query: String,
-    previous: Vec<Option<String>>,
-    cursor: Option<String>,
-}
-
-#[derive(Default)]
-enum Load {
-    #[default]
-    Idle,
-    Loading(Location, Receiver<Outcome<Page>>),
-    Failed(Location, &'static str),
-}
+const CARD: f32 = 82.;
+const GAP: f32 = 10.;
+/// How many of a category show while all of them are listed. An even number fills two columns.
+const FEW: usize = 6;
 
 #[derive(Default)]
 pub(super) struct Market {
-    input: String,
-    shown: Location,
-    page: Option<Page>,
-    load: Load,
+    group: Option<Group>,
+    pub registry: registry::Search,
+    lines: Vec<Line>,
+    /// What the lines were made for: the words, the category and the number of columns.
+    made: Option<(String, Option<Group>, usize)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Card {
+    /// By its place in the catalogue.
+    Known(usize),
+    /// By its place among what the registry found.
+    Found(usize),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Line {
+    Top,
+    /// A category, and how many it has when not all of them are here.
+    Group(Group, Option<usize>),
+    Cards(Card, Option<Card>),
+    Nothing,
+    /// An offer to look in the registry as well.
+    Ask,
+    Registry,
+    Loading,
+    Failed,
+    NoneFound,
+    More,
+    End,
 }
 
 impl Market {
-    #[cfg(test)]
-    pub(super) fn fixture(&mut self) {
-        self.page = Some(Page {
-            items: (0..12)
-                .map(|i| catalog::Listing {
-                    name: format!("Service {i}"),
-                    source: "example.org/demo".into(),
-                    detail: "Sample registry description".into(),
-                    options: vec![McpServer {
-                        name: format!("service-{i}"),
-                        url: format!("https://example.org/{i}"),
-                        ..Default::default()
-                    }],
-                })
-                .collect(),
-            cursor: None,
+    /// Makes the lines again before they are shown next.
+    pub fn stale(&mut self) {
+        self.made = None;
+    }
+
+    /// The categories.
+    pub fn groups(&mut self, ui: &mut Ui<'_>) {
+        ui.row().w_fill().pb(14).gap(6).flex_wrap().children(|ui| {
+            if chip(ui, assets::t("mcp.all"), self.group.is_none()) {
+                self.group = None;
+            }
+            for group in Group::ALL {
+                if chip(ui, group.title(), self.group == Some(group)) {
+                    self.group = Some(group);
+                }
+            }
         });
     }
-    pub fn busy(&self) -> bool {
-        matches!(self.load, Load::Loading(..))
-    }
-    fn load(&mut self, ui: &Ui<'_>, zh: bool, target: Location) {
-        if self.busy() {
-            return;
+
+    /// Lays out what fits the words. True when that is something else than before.
+    fn arrange(&mut self, words: &str, columns: usize, listings: &[Listing]) -> bool {
+        let made = (words.to_owned(), self.group, columns);
+        if self.made.as_ref() == Some(&made) {
+            return false;
         }
-        let q = target.query.clone();
-        let cursor = target.cursor.clone();
-        self.load = Load::Loading(
-            target,
-            worker(ui, move || {
-                if q.is_empty() {
-                    Ok(catalog::featured(zh))
-                } else {
-                    catalog::search(&q, cursor.as_deref()).map(|mut page| {
-                        if cursor.is_none() && q.eq_ignore_ascii_case("hindsight") {
-                            let local = catalog::featured(zh)
-                                .items
-                                .into_iter()
-                                .filter(|item| item.name.starts_with("Hindsight"))
-                                .map(|mut item| {
-                                    item.source = format!(
-                                        "{}  ·  {}",
-                                        if zh { "本机模板" } else { "Local template" },
-                                        item.source
-                                    );
-                                    item
-                                });
-                            page.items.splice(0..0, local);
-                        }
-                        page
-                    })
-                }
-            }),
-        );
-    }
-    pub(super) fn poll(&mut self) {
-        let Load::Loading(_, rx) = &self.load else {
-            return;
+        let moved = self
+            .made
+            .replace(made)
+            .is_some_and(|(before, group, _)| before != words || group != self.group);
+        self.lines.clear();
+        let of_group = |group: Group| {
+            let listings = listings.iter().enumerate();
+            listings.filter(move |(_, listing)| listing.group == Some(group))
         };
-        let Some(result) = ready(rx) else { return };
-        let Load::Loading(target, _) = std::mem::take(&mut self.load) else {
-            return;
-        };
-        match result {
-            Ok(page) => {
-                self.page = Some(page);
-                self.shown = target
+        if !words.is_empty() {
+            let mut found: Vec<_> = listings
+                .iter()
+                .enumerate()
+                .filter(|(_, listing)| self.group.is_none() || listing.group == self.group)
+                .filter_map(|(at, listing)| Some((listing.rank(words)?, at)))
+                .collect();
+            found.sort_by_key(|(rank, _)| *rank);
+            let found: Vec<_> = found.into_iter().map(|(_, at)| Card::Known(at)).collect();
+            if found.is_empty() {
+                self.lines.push(Line::Nothing);
             }
-            Err(e) => self.load = Load::Failed(target, e),
-        }
-    }
-    pub fn draw(
-        &mut self,
-        ui: &mut Ui<'_>,
-        zh: bool,
-        installed: &[McpServer],
-        native: Option<&[String]>,
-    ) -> Option<Editor> {
-        let t = |cn, en| if zh { cn } else { en };
-        if self.page.is_none() && matches!(self.load, Load::Idle) {
-            self.load(ui, zh, Location::default())
-        }
-        let mut submit = false;
-        let mut featured = false;
-        ui.row()
-            .w_fill()
-            .gap(6)
-            .items_center()
-            .pb(8)
-            .children(|ui| {
-                let field = ui
-                    .text_input(&mut self.input)
-                    .w_fill()
-                    .placeholder(t(
-                        "搜索 MCP 服务，例如 context7",
-                        "Search MCP servers, e.g. context7",
-                    ))
-                    .aria_label(t("搜索插件", "Search plugins"))
-                    .response();
-                submit = field.submitted();
-                ui.row().disabled(self.busy()).gap(6).children(|ui| {
-                    submit |= ui.button(t("搜索", "Search")).small().primary().clicked();
-                    featured = ui.button(t("精选", "Featured")).small().outline().clicked();
-                });
-            });
-        ui.text(t(
-            "搜索词会发送到 MCP Registry。浏览不会运行插件。",
-            "Search terms go to the MCP Registry. Browsing never starts a plugin.",
-        ))
-        .muted()
-        .text_sm()
-        .w_fill()
-        .mb(12);
-        if (submit || featured) && !self.busy() {
-            if featured {
-                self.input.clear()
-            }
-            self.load(
-                ui,
-                zh,
-                Location {
-                    query: self.input.trim().to_owned(),
-                    ..Default::default()
-                },
-            )
-        }
-        if self.busy() {
-            ui.text(t("正在加载…", "Loading…")).muted();
-        }
-        if let Load::Failed(target, e) = &self.load {
-            ui.text(format!("{} · {e}", t("加载失败", "Load failed")))
-                .w_fill();
-            if ui.button(t("重试", "Retry")).small().clicked() {
-                self.load(ui, zh, target.clone())
-            }
-        }
-        let page = self.page.as_ref()?;
-        ui.text(if self.shown.query.is_empty() {
-            t("精选连接模板", "Featured connections").to_owned()
+            self.cards(&found, columns);
+            self.registry_lines(words, columns);
+        } else if let Some(group) = self.group {
+            let cards: Vec<_> = of_group(group).map(|(at, _)| Card::Known(at)).collect();
+            self.cards(&cards, columns);
         } else {
-            format!(
-                "MCP Registry  /  {}  ·  {}",
-                self.shown.query,
-                self.shown.previous.len() + 1
-            )
-        })
-        .font_semibold()
-        .mb(10)
-        .w_fill();
-        if page.items.is_empty() {
-            ui.text(t(
-                "没有匹配的插件，请尝试英文名称。",
-                "No matches. Try another name.",
-            ))
-            .w_fill();
-        }
-        let mut pick = None;
-        for (i, item) in page.items.iter().enumerate() {
-            ui.key(i, |ui| {
-                card(ui, |ui| {
-                    ui.row().w_fill().gap(10).items_center().children(|ui| {
-                        let icon = assets::settings_icon(ui, "plug", 0x087f78, 30.);
-                        ui.image(&icon).size(30, 30);
-                        ui.column().gap(3).w_fill().children(|ui| {
-                            ui.text(&item.name)
-                                .font_semibold()
-                                .w_fill()
-                                .truncate()
-                                .tooltip(&item.name);
-                            ui.text(&item.source)
-                                .text_sm()
-                                .muted()
-                                .w_fill()
-                                .truncate()
-                                .tooltip(&item.source);
-                        });
-                    });
-                    if !item.detail.is_empty() {
-                        ui.text(&item.detail).text_sm().w_fill();
-                    }
-                    if item.options.is_empty() {
-                        ui.text(t(
-                            "需手动配置 · 暂不支持此安装格式",
-                            "Manual setup required for this format",
-                        ))
-                        .text_sm()
-                        .muted()
-                        .w_fill();
-                    }
-                    ui.row()
-                        .gap(6)
-                        .w_fill()
-                        .flex_wrap()
-                        .items_center()
-                        .children(|ui| {
-                            for s in &item.options {
-                                let same = installed.iter().any(|a| {
-                                    a.command == s.command && a.args == s.args && a.url == s.url
-                                });
-                                if same {
-                                    ui.badge(t("已安装", "Installed")).success();
-                                    continue;
-                                }
-                                let kind = if !s.url.is_empty() {
-                                    "HTTP"
-                                } else if s.command == "npx" {
-                                    "npm"
-                                } else if s.command == "uvx" {
-                                    "PyPI"
-                                } else {
-                                    "stdio"
-                                };
-                                let label =
-                                    format!("{} · {kind}", t("预览安装", "Preview install"));
-                                if ui.button(&label).small().outline().clicked() {
-                                    let mut editor = Editor::new(s.clone());
-                                    editor.original = None;
-                                    editor.listing =
-                                        Some(format!("{}  /  {}", item.name, item.source));
-                                    if installed
-                                        .iter()
-                                        .any(|a| a.name.eq_ignore_ascii_case(&s.name))
-                                        || native.is_some_and(|names| {
-                                            names.iter().any(|n| n.eq_ignore_ascii_case(&s.name))
-                                        })
-                                    {
-                                        editor.error = Some(t(
-                                            "已有同名配置，请修改名称。",
-                                            "Name in use. Choose another name.",
-                                        ));
-                                    }
-                                    pick = Some(editor);
-                                }
-                            }
-                        });
-                })
-            });
-        }
-        if !self.busy() {
-            let mut go = None;
-            ui.row().w_fill().gap(8).children(|ui| {
-                if !self.shown.previous.is_empty()
-                    && ui
-                        .button(t("上一页", "Previous"))
-                        .small()
-                        .outline()
-                        .clicked()
-                {
-                    let mut target = self.shown.clone();
-                    target.cursor = target.previous.pop().flatten();
-                    go = Some(target)
-                }
-                if let Some(next) = &page.cursor
-                    && self.shown.previous.len() < 100
-                    && ui.button(t("下一页", "Next")).small().outline().clicked()
-                {
-                    let mut target = self.shown.clone();
-                    target.previous.push(target.cursor.replace(next.clone()));
-                    go = Some(target)
-                }
-            });
-            if let Some(target) = go {
-                self.load(ui, zh, target)
+            let top = listings.iter().enumerate();
+            let top = top.filter(|(_, listing)| listing.top);
+            let top: Vec<_> = top.map(|(at, _)| Card::Known(at)).collect();
+            self.lines.push(Line::Top);
+            self.cards(&top[..top.len() - top.len() % columns], columns);
+            for group in Group::ALL {
+                // Those at the top were seen already.
+                let rest = of_group(group).filter(|(_, listing)| !listing.top);
+                let rest: Vec<_> = rest.map(|(at, _)| Card::Known(at)).take(FEW).collect();
+                let all = of_group(group).count();
+                self.lines
+                    .push(Line::Group(group, (all > rest.len()).then_some(all)));
+                self.cards(&rest, columns);
             }
         }
-        pick
+        self.lines.push(Line::End);
+        moved
+    }
+
+    fn cards(&mut self, cards: &[Card], columns: usize) {
+        let pairs = cards.chunks(columns);
+        self.lines
+            .extend(pairs.map(|pair| Line::Cards(pair[0], pair.get(1).copied())));
+    }
+
+    fn registry_lines(&mut self, words: &str, columns: usize) {
+        if self.registry.asked.as_deref() != Some(words) {
+            self.lines.push(Line::Ask);
+            return;
+        }
+        self.lines.push(Line::Registry);
+        let found: Vec<_> = (0..self.registry.found.len()).map(Card::Found).collect();
+        self.cards(&found, columns);
+        self.lines.push(match () {
+            () if self.registry.loading() => Line::Loading,
+            () if self.registry.failed => Line::Failed,
+            () if found.is_empty() => Line::NoneFound,
+            () if self.registry.has_more() => Line::More,
+            () => return,
+        });
     }
 }
 
-#[test]
-fn failed_market_page_keeps_the_previous_result() {
-    let mut market = Market {
-        page: Some(Page {
-            cursor: Some("next".into()),
-            ..Default::default()
-        }),
-        ..Default::default()
+/// A category. The chosen one is tinted and never as loud as a button that does something.
+fn chip(ui: &mut Ui<'_>, label: &str, chosen: bool) -> bool {
+    let mut theme = control_theme(ui);
+    theme.radius_sm = 14.;
+    theme.border = theme.border.alpha(0.);
+    if chosen {
+        theme.muted = theme
+            .surface
+            .mix(theme.accent, if theme.is_dark() { 0.32 } else { 0.13 });
+        theme.surface = theme.muted;
+        if !theme.is_dark() {
+            theme.foreground = theme.accent.mix(theme.foreground, 0.26);
+        }
+    } else {
+        theme.foreground = theme.muted_foreground.mix(theme.foreground, 0.3);
+    }
+    theme.border_strong = if chosen {
+        theme.surface
+    } else {
+        theme.border_strong.alpha(0.55)
     };
-    let (tx, rx) = mpsc::sync_channel(1);
-    market.load = Load::Loading(
-        Location {
-            cursor: Some("next".into()),
-            ..Default::default()
-        },
-        rx,
-    );
-    tx.send(Err("timeout")).unwrap();
-    market.poll();
-    assert!(matches!(market.load, Load::Failed(..)));
-    assert!(market.shown.cursor.is_none());
-    assert_eq!(market.page.unwrap().cursor.as_deref(), Some("next"));
+    ui.with_theme(theme, |ui| ui.button(label).outline().small().clicked())
+}
+
+/// What a line asks for when it is clicked.
+enum Picked {
+    Card(Card),
+    Group(Group),
+    Registry,
+}
+
+impl Center {
+    pub(super) fn browse(&mut self, ui: &mut Ui<'_>, gutter: f32, steps: &mut Vec<Step>) {
+        let room = content_width(ui, 0.);
+        let columns = if room >= 540. { 2 } else { 1 };
+        let words = self.search.trim().to_lowercase();
+        let moved = self.market.arrange(&words, columns, &self.listings);
+        let width = ((room - GAP * (columns - 1) as f32) / columns as f32).floor();
+        let mut picked = None;
+        let Self {
+            market,
+            listings,
+            servers,
+            logos,
+            search,
+            ..
+        } = self;
+        let (lines, registry) = (&market.lines, &market.registry);
+        let list = ui
+            .list(lines.len())
+            .estimated_row_height_px(CARD + GAP)
+            .fill()
+            .row_key(|index| lines[index])
+            .show(|ui, index| {
+                ui.column().w_fill().children(|ui| {
+                    column(ui, gutter, |ui| match lines[index] {
+                        Line::Cards(first, second) => {
+                            ui.row().w_fill().pb(GAP).gap(GAP).children(|ui| {
+                                for card in [Some(first), second].into_iter().flatten() {
+                                    let listing = match card {
+                                        Card::Known(at) => &listings[at],
+                                        Card::Found(at) => &registry.found[at],
+                                    };
+                                    let tile = logos.tile(ui, &listing.brand, 40.);
+                                    let added = added(servers, listing).is_some();
+                                    let clicked = ui.key(card, |ui| {
+                                        draw_card(ui, listing, &tile, added, width)
+                                    });
+                                    if clicked {
+                                        picked = Some(Picked::Card(card));
+                                    }
+                                }
+                            });
+                        }
+                        line => {
+                            let asked = other_line(ui, line, search.trim());
+                            picked = asked.or(picked.take());
+                        }
+                    });
+                });
+            });
+        if moved {
+            ui.set_top_row(&list, 0, 0.);
+        }
+        match picked {
+            Some(Picked::Card(Card::Known(at))) => {
+                let listing = &self.listings[at];
+                let installed = added(&self.servers, listing);
+                steps.push(Step::Open(match installed {
+                    Some(server) => server.route(&self.targets),
+                    None => format!("mcp/market/{}", listing.id),
+                }));
+            }
+            Some(Picked::Card(Card::Found(at))) => {
+                let id = &self.market.registry.found[at].id;
+                steps.push(Step::Open(format!("mcp/registry/{id}")));
+            }
+            Some(Picked::Group(group)) => {
+                self.market.group = Some(group);
+                ui.request_repaint();
+            }
+            Some(Picked::Registry) => {
+                self.market.registry.ask(ui, &words);
+                self.market.stale();
+                ui.request_repaint();
+            }
+            None => {}
+        }
+    }
+}
+
+/// The server that the user already has from this listing.
+pub(super) fn added<'a>(servers: &'a [Installed], listing: &Listing) -> Option<&'a Installed> {
+    let is_it = |server: &&Installed| {
+        let mut ways = listing.ways.iter();
+        ways.any(|way| catalog::matches(&way.server, &server.server))
+    };
+    servers.iter().find(is_it)
+}
+
+fn draw_card(ui: &mut Ui<'_>, listing: &Listing, tile: &Tile, added: bool, width: f32) -> bool {
+    let theme = ui.theme();
+    let label = [listing.name.as_str(), &listing.detail].join(" · ");
+    let mut clicked = false;
+    ui.column().w(width).children(|ui| {
+        let response = ui.action_row(label, None, |ui, response| {
+            let lift = if response.pressed() {
+                0.075
+            } else if response.hovered() {
+                0.04
+            } else {
+                0.
+            };
+            ui.row()
+                .w_fill()
+                .h(CARD)
+                .px(14)
+                .gap(12)
+                .items_center()
+                .rounded(12)
+                .bg(theme.surface.mix(theme.foreground, lift))
+                .children(|ui| {
+                    tile.draw(ui, 40.);
+                    ui.column().w_fill().gap(2).children(|ui| {
+                        ui.text(&listing.name)
+                            .text_size(14.)
+                            .font_semibold()
+                            .line_height(20)
+                            .truncate()
+                            .w_fill();
+                        ui.text(&listing.detail)
+                            .text_size(12.)
+                            .line_height(17)
+                            .muted()
+                            .line_clamp(2)
+                            .w_fill();
+                    });
+                    let (icon, ink) = if added {
+                        ("check", theme.accent)
+                    } else {
+                        ("plus", theme.muted_foreground)
+                    };
+                    let icon = assets::icon_color_at(ui, icon, false, ink, 15.);
+                    let ring = if added {
+                        theme.accent.alpha(0.12)
+                    } else {
+                        theme
+                            .foreground
+                            .alpha(if response.hovered() { 0.1 } else { 0.055 })
+                    };
+                    ui.row()
+                        .size(26, 26)
+                        .rounded(13)
+                        .bg(ring)
+                        .items_center()
+                        .justify_center()
+                        .children(|ui| drop(ui.image(&icon).size(15, 15)));
+                });
+        });
+        clicked = response.clicked();
+    });
+    clicked
+}
+
+fn other_line(ui: &mut Ui<'_>, line: Line, words: &str) -> Option<Picked> {
+    let mut picked = None;
+    let about = |key: &'static str| assets::t(key).replace("{query}", words);
+    let quiet = |ui: &mut Ui<'_>, text: &str| {
+        ui.row().w_fill().py(18).justify_center().children(|ui| {
+            ui.text(text).text_size(13.).line_height(20).muted();
+        });
+    };
+    match line {
+        Line::Top => section(ui, assets::t("mcp.top"), |_| {}),
+        Line::Group(group, all) => section(ui, group.title(), |ui| {
+            let Some(all) = all else { return };
+            let label = assets::t("mcp.seeAll").replace("{n}", &all.to_string());
+            let mut theme = control_theme(ui);
+            theme.control_height_sm = 24.;
+            theme.font_size_sm = 12.5;
+            theme.foreground = theme.muted_foreground;
+            theme.muted = theme.foreground.alpha(0.08);
+            let clicked = ui.with_theme(theme, |ui| {
+                let name = [group.title(), &label].join(" · ");
+                let button = ui.button(&label).ghost().small();
+                button.aria_label(name).clicked()
+            });
+            if clicked {
+                picked = Some(Picked::Group(group));
+            }
+        }),
+        Line::Registry => section(ui, "MCP Registry", |_| {}),
+        Line::Nothing => quiet(ui, &about("mcp.noMatch")),
+        Line::NoneFound => quiet(ui, &about("mcp.registryNone")),
+        Line::Loading => {
+            ui.row().w_fill().py(18).justify_center().children(|ui| {
+                crate::activity::loading(ui, 16.);
+            });
+        }
+        Line::Ask => {
+            if ask_card(ui, &about("mcp.ask"), assets::t("mcp.askHint")) {
+                picked = Some(Picked::Registry);
+            }
+        }
+        Line::Failed | Line::More => {
+            ui.row()
+                .w_fill()
+                .py(10)
+                .gap(10)
+                .items_center()
+                .justify_center()
+                .children(|ui| {
+                    if line == Line::Failed {
+                        ui.text(assets::t("mcp.registryFailed"))
+                            .text_size(13.)
+                            .muted();
+                    }
+                    let theme = control_theme(ui);
+                    let clicked = ui.with_theme(theme, |ui| {
+                        let label = if line == Line::Failed {
+                            "common.retry"
+                        } else {
+                            "mcp.more"
+                        };
+                        ui.button(assets::t(label)).outline().small().clicked()
+                    });
+                    if clicked {
+                        picked = Some(Picked::Registry);
+                    }
+                });
+        }
+        Line::End => {
+            ui.column().w_fill().h(34).children(|_| {});
+        }
+        Line::Cards(..) => {}
+    }
+    picked
+}
+
+/// The title of a category, larger than those within a page of settings.
+fn section(ui: &mut Ui<'_>, title: &str, end: impl FnOnce(&mut Ui<'_>)) {
+    ui.row()
+        .w_fill()
+        .h(38)
+        .pl(4)
+        .pt(6)
+        .gap(8)
+        .items_center()
+        .children(|ui| {
+            ui.text(title)
+                .text_size(15.)
+                .line_height(22)
+                .font_semibold()
+                .w_fill();
+            end(ui);
+        });
+}
+
+fn ask_card(ui: &mut Ui<'_>, title: &str, hint: &str) -> bool {
+    let theme = ui.theme();
+    let response = ui.action_row(title, None, |ui, response| {
+        let lift = if response.hovered() { 0.04 } else { 0. };
+        ui.row()
+            .w_fill()
+            .min_h(60)
+            .px(16)
+            .py(10)
+            .gap(13)
+            .items_center()
+            .rounded(12)
+            .bg(theme.surface.mix(theme.foreground, lift))
+            .children(|ui| {
+                let ink = theme.muted_foreground;
+                let icon = assets::icon_color_at(ui, "globe", false, ink, 18.);
+                ui.image(&icon).size(18, 18);
+                ui.column().w_fill().gap(1).children(|ui| {
+                    ui.text(title)
+                        .font_medium()
+                        .line_height(20)
+                        .truncate()
+                        .w_fill();
+                    ui.text(hint)
+                        .text_size(12.)
+                        .line_height(17)
+                        .muted()
+                        .w_fill();
+                });
+                let icon = assets::icon_color_at(ui, "chevron-right", false, ink, 14.);
+                ui.image(&icon).size(14, 14);
+            });
+    });
+    response.clicked()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn names(market: &Market, listings: &[Listing]) -> Vec<String> {
+        let mut names = Vec::new();
+        for line in &market.lines {
+            if let Line::Cards(first, second) = line {
+                for card in [Some(*first), *second].into_iter().flatten() {
+                    names.push(match card {
+                        Card::Known(at) => listings[at].id.clone(),
+                        Card::Found(at) => market.registry.found[at].id.clone(),
+                    });
+                }
+            }
+        }
+        names
+    }
+
+    #[test]
+    fn the_first_view_shows_every_category_once_and_nothing_twice() {
+        let listings = catalog::listings(true);
+        let mut market = Market::default();
+        assert!(!market.arrange("", 2, &listings));
+        let shown = names(&market, &listings);
+        let once: std::collections::HashSet<_> = shown.iter().collect();
+        assert_eq!(once.len(), shown.len());
+        assert!(shown.len() > 40, "{}", shown.len());
+        let titles = market.lines.iter();
+        let titles = titles.filter(|line| matches!(line, Line::Group(..)));
+        assert_eq!(titles.count(), Group::ALL.len());
+        // Rows are full in two columns, so nothing stands alone beside a gap.
+        let cards = market.lines.iter();
+        let mut cards = cards.filter(|line| matches!(line, Line::Cards(..)));
+        assert!(cards.all(|line| matches!(line, Line::Cards(_, Some(_)))));
+        market.group = Some(Group::Data);
+        assert!(market.arrange("", 2, &listings));
+        let of_group = |listing: &&Listing| listing.group == Some(Group::Data);
+        let all = listings.iter().filter(of_group).count();
+        assert_eq!(names(&market, &listings).len(), all);
+    }
+
+    #[test]
+    fn the_registry_is_offered_and_never_asked_by_itself() {
+        let listings = catalog::listings(true);
+        let mut market = Market::default();
+        market.arrange("github", 2, &listings);
+        assert_eq!(names(&market, &listings)[0], "github");
+        assert!(market.lines.contains(&Line::Ask));
+        assert!(market.registry.asked.is_none());
+        let found = Listing {
+            id: "io.example/github".into(),
+            ..Listing::default()
+        };
+        let page = registry::Page {
+            items: vec![found],
+            cursor: None,
+        };
+        market.registry.answer("github", Ok(page));
+        market.stale();
+        market.arrange("github", 1, &listings);
+        assert!(!market.lines.contains(&Line::Ask));
+        assert_eq!(
+            names(&market, &listings).last().unwrap(),
+            "io.example/github"
+        );
+        // Another word was not sent, so it is offered again.
+        market.arrange("githu", 1, &listings);
+        assert!(market.lines.contains(&Line::Ask));
+    }
 }

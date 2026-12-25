@@ -195,7 +195,7 @@ fn capitalized(text: &str) -> String {
 }
 
 mod usage;
-use usage::{quota_card, speed_meter, usage_meter};
+use usage::{quota_card, quota_words, speed_meter, usage_meter};
 
 fn append_path_hint(draft: &mut String, path: &str) {
     if !draft.is_empty() && !draft.chars().next_back().is_some_and(char::is_whitespace) {

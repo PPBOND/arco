@@ -117,7 +117,7 @@ impl Conversation {
     }
 
     fn delivery_dialog(&mut self, ui: &mut Ui<'_>) {
-        let key = (crate::instance::scope(), "recover-send");
+        let key = (crate::instance::view(), "recover-send");
         let recovery = &self.product.recovery;
         if recovery.is_empty() {
             self.product.dialogs.recovery_shown = false;
@@ -202,6 +202,7 @@ mod tests {
     ) -> Vec<(u64, &'static str, serde_json::Value)> {
         std::iter::from_fn(|| commands.try_recv().ok())
             .filter_map(|command| match command {
+                Command::Submission(id, method, params) => Some((id, method, (*params).clone())),
                 Command::Rpc(id, method, params)
                     if matches!(
                         method,
@@ -356,7 +357,7 @@ mod tests {
             };
             assert_eq!(owner, &thread);
             assert_eq!(pending_method, method);
-            assert_eq!(params, query_params);
+            assert_eq!(params.as_ref(), query_params);
             assert_eq!(params["clientMessageId"], receipt["clientMessageId"]);
             assert_eq!(
                 d.app

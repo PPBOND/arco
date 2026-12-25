@@ -1,7 +1,10 @@
-import { ArrowLeftIcon, CornerDownRightIcon, ExternalLinkIcon, XIcon } from "~/components/icons";
+import { ArchiveIcon, ArchiveRestoreIcon, ArrowLeftIcon, ChevronRightIcon, CornerDownRightIcon, ExternalLinkIcon, FolderGit2Icon, XIcon } from "~/components/icons";
 import { type CSSProperties, useEffect, useMemo, useState } from "react";
+import type { ItemOf, ThreadSummary } from "~/api/types";
 import { useT } from "~/i18n";
+import { arrangeChildren, ownWorktree } from "~/lib/childSessions";
 import { relativeTime } from "~/lib/format";
+import { stoppable } from "~/lib/turnRunning";
 import { cn } from "~/lib/utils";
 import { DRAWER_MIN, WORKSPACE_CHAT_MIN, clampDrawerWidth, setDrawerWidth, setWorkspaceChatWidth, usePrefs } from "~/state/prefs";
 import { actions, useStore } from "~/state/store";
@@ -20,7 +23,7 @@ import { useMediaQuery, useNow } from "./hooks";
 import { RawLogPanel } from "./RawLogPanel";
 import { Button } from "./ui/button";
 import { Tip } from "./ui/overlay";
-import { Spinner } from "./ui/primitives";
+import { Spinner, StopMark } from "./ui/primitives";
 
 const MAX_VIEWPORT_SHARE = 0.72;
 
@@ -108,10 +111,9 @@ function ChildSessionsList({ parentId }: { parentId: string }) {
   const [error, setError] = useState("");
   const [attempt, setAttempt] = useState(0);
   const epoch = useStore((s) => s.catalogEpoch);
-  const children = useMemo(
-    () => Object.values(threads).filter((thread) => thread.parent?.threadId === parentId).sort((a, b) => (a.createdAt ?? a.updatedAt) - (b.createdAt ?? b.updatedAt)),
-    [threads, parentId],
-  );
+  const [unfolded, setUnfolded] = useState(unfoldedParent === parentId);
+  const children = useMemo(() => Object.values(threads).filter((thread) => thread.parent?.threadId === parentId), [threads, parentId]);
+  const { kept, archived } = useMemo(() => arrangeChildren(children), [children]);
   const calls = useMemo(() => {
     const byChild = new Map<string, NonNullable<ReturnType<typeof callOfChild>>>();
     for (const item of items ?? []) {
@@ -152,30 +154,74 @@ function ChildSessionsList({ parentId }: { parentId: string }) {
           <Button size="sm" variant="ghost" onClick={() => setAttempt((n) => n + 1)}>{t("common.retry")}</Button>
         </div>}
         {children.length === 0 && !loading && !error ? <p className="px-2 py-6 text-center text-sm text-muted-foreground">{t("drawer.noChildren")}</p> : null}
-        {children.map((child) => (
+        {kept.map((child) => <ChildRow key={child.id} child={child} parent={parent} parentId={parentId} call={calls.get(child.id)} now={now} />)}
+        {archived.length > 0 ? (
           <button
-            key={child.id}
             type="button"
-            onClick={() => actions.openChildDrawer(child.id, parentId)}
-            className="flex h-10 w-full min-w-0 cursor-pointer items-center gap-2.5 rounded-md px-2 text-left outline-none hover:bg-accent/60 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+            aria-expanded={unfolded}
+            onClick={() => {
+              unfoldedParent = unfolded ? null : parentId;
+              setUnfolded(!unfolded);
+            }}
+            className="flex h-8.5 w-full cursor-pointer items-center gap-2.5 rounded-md px-2 text-left text-xs text-muted-foreground outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
           >
-            <AgentIcon agentId={child.agentId} className="size-4 shrink-0" />
-            <span className="min-w-0 flex-1 truncate text-sm">{childTaskTitle(child, calls.get(child.id))}</span>
-            {child.parent?.callId === null ? (
-              <span className="shrink-0 text-2xs text-muted-foreground/80">{t(`drawer.link.${child.parent.confidence}`)}</span>
-            ) : null}
-            <ChildOutcome
-              parentId={parentId}
-              childId={child.id}
-              child={child}
-              call={calls.get(child.id)}
-              callRunning={calls.get(child.id)?.status === "in_progress" && !!parent && (parent.live || parent.status !== "idle")}
-            />
-            <span className="w-8 shrink-0 text-right text-xs tabular-nums text-muted-foreground">{relativeTime(child.updatedAt, t, now)}</span>
+            <ChevronRightIcon className={cn("size-4 shrink-0 transition-transform", unfolded && "rotate-90")} />
+            {t("sidebar.archived")} {archived.length}
           </button>
-        ))}
+        ) : null}
+        {unfolded ? archived.map((child) => <ChildRow key={child.id} child={child} parent={parent} parentId={parentId} call={calls.get(child.id)} now={now} />) : null}
       </div>
     </>
+  );
+}
+
+/** The conversation whose archived children the list shows, also after a look at one of them. */
+let unfoldedParent: string | null = null;
+
+function ChildRow({ child, parent, parentId, call, now }: {
+  child: ThreadSummary; parent: ThreadSummary | undefined; parentId: string; call: ItemOf<"tool_call"> | undefined; now: number;
+}) {
+  const t = useT();
+  const dataDir = useStore((s) => s.app?.dataDir);
+  const worktree = ownWorktree(child, parent, dataDir);
+  const title = childTaskTitle(child, call);
+  const stops = stoppable(child);
+  const action = stops ? t("item.stopChild") : child.archived ? t("thread.unarchive") : t("thread.archive");
+  return (
+    <div className="flex min-w-0 items-center gap-0.5">
+      <button
+        type="button"
+        onClick={() => actions.openChildDrawer(child.id, parentId)}
+        className="flex h-10 min-w-0 flex-1 cursor-pointer items-center gap-2.5 rounded-md px-2 text-left outline-none hover:bg-accent/60 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+      >
+        <AgentIcon agentId={child.agentId} className="size-4 shrink-0" />
+        <span className="min-w-0 flex-1 truncate text-sm" title={title}>{title}</span>
+        {child.parent && !child.parent.callId ? (
+          <span className="shrink-0 text-2xs text-muted-foreground/80">
+            {child.parent.delegated ? t("drawer.child") : t(`drawer.link.${child.parent.confidence}`)}
+          </span>
+        ) : null}
+        {worktree ? <span title={worktree.path} className="shrink-0 text-muted-foreground"><FolderGit2Icon className="size-3.5" aria-label={t("worktree.badge")} /></span> : null}
+        <ChildOutcome
+          parentId={parentId}
+          childId={child.id}
+          child={child}
+          call={call}
+          callRunning={call?.status === "in_progress" && !!parent && (parent.live || parent.status !== "idle")}
+        />
+        <span className="w-13 shrink-0 truncate text-right text-xs tabular-nums text-muted-foreground">{relativeTime(child.updatedAt, t, now)}</span>
+      </button>
+      <Tip label={action}>
+        <Button
+          size="icon-sm"
+          variant="ghost-muted"
+          aria-label={`${action} · ${title}`}
+          onClick={() => void (stops ? actions.interrupt(child.id) : actions.updateThread(child.id, { archived: !child.archived }))}
+        >
+          {stops ? <StopMark /> : child.archived ? <ArchiveRestoreIcon className="size-4" /> : <ArchiveIcon className="size-4" />}
+        </Button>
+      </Tip>
+    </div>
   );
 }
 

@@ -6,6 +6,7 @@ use super::{
 };
 
 use super::option_cache::OptionKey;
+use arco_agent_api::children::ToolServer;
 type CatalogEntry<'a> = (bool, BTreeMap<String, String>, &'a AgentOptionsResult);
 
 struct OptionLookup<'a> {
@@ -338,16 +339,34 @@ impl Core {
             )
         };
         let _guard = registry.enter(agent_id, true).await?;
-        agent.warm_draft(dir.as_deref(), native_id, options).await
+        let server = match native_id {
+            None => self.tools_for_draft(agent_id, options)?,
+            Some(_) => None,
+        };
+        let warm = agent.warm_draft(dir.as_deref(), native_id, options);
+        ToolServer::offer(server, warm).await
     }
 
     pub(crate) async fn agent_options(
         &self,
-        params: AgentOptionsParams,
+        mut params: AgentOptionsParams,
     ) -> Result<AgentOptionsResult> {
+        // It changes nothing else about an agent, so it does not take another look at one.
+        let chosen = params.selected.clone().unwrap_or_default();
+        if let Some(selected) = &mut params.selected {
+            selected.remove(arco_proto::CHILD_SESSIONS_OPTION);
+        }
+        let server = self.tools_for_draft(&params.agent_id, &chosen)?;
+        let mut result = ToolServer::offer(server, self.read_agent_options(params)).await?;
+        self.show_child_sessions(&chosen, &mut result.options)?;
+        Ok(result)
+    }
+
+    async fn read_agent_options(&self, params: AgentOptionsParams) -> Result<AgentOptionsResult> {
         self.check_agent_enabled(&params.agent_id)?;
         let registry = self.registry();
         let agent = registry.get(&params.agent_id)?;
+        self.check_defaults(agent.as_ref());
         let cwd = Some(self.options_directory(params.cwd.as_deref())?);
         let cache_cwd = self.option_cache_cwd(agent.id(), cwd.as_deref());
         let info = self.agent_info(agent.id()).await?;
@@ -502,57 +521,145 @@ impl Core {
         options_version(info.version.as_deref())
     }
 
-    /// A dormant thread only reuses capabilities certified for the detected adapter version.
+    /// A dormant thread only reuses capabilities certified for the detected adapter version. Until
+    /// the agent is detected, its own last report stands in for them.
     /// A different model's catalog cannot supply its reasoning efforts or service tiers.
     /// The second value tells whether the options are the thread's own report.
     pub(crate) fn cached_thread_options(
         &self,
         summary: &ThreadSummary,
     ) -> (AgentOptionsResult, bool) {
-        let Some(version) = self.detected_options_version(&summary.agent_id) else {
-            return (
-                AgentOptionsResult {
-                    options: Vec::new(),
-                    commands: Vec::new(),
-                    needs_session: false,
-                },
-                false,
-            );
+        let (mut result, own) = self.known_thread_options(summary);
+        let chosen = self.home.saved_thread_options(&summary.id);
+        // Only a choice that this version does not know is an error. It shows as it was reported.
+        let _ = self.show_child_sessions(&chosen, &mut result.options);
+        (result, own)
+    }
+
+    fn known_thread_options(&self, summary: &ThreadSummary) -> (AgentOptionsResult, bool) {
+        let version = self.detected_options_version(&summary.agent_id);
+        let stored = self.store.thread_options(&summary.id).ok().flatten();
+        let values = self.thread_values(summary, stored.as_ref());
+        // Another model has other efforts and speeds.
+        let keeps_model = |options: &[arco_proto::ConfigOption]| {
+            let mut models = options.iter();
+            models.all(|o| {
+                o.category != ConfigCategory::Model
+                    || values.get(&o.id).is_none_or(|v| *v == o.current_value)
+            })
         };
-        let own = self
-            .store
-            .thread_options(&summary.id)
-            .ok()
-            .flatten()
-            .filter(|stored| stored.version.as_deref() == Some(version.as_str()));
+        let own = stored
+            .filter(|stored| version.is_none() || stored.version == version)
+            .filter(|stored| keeps_model(&stored.options));
         self.home.read_state(|state| {
-            let selected = state
-                .threads
-                .get(&summary.id)
-                .map(|overlay| &overlay.options);
-            let entries = Self::option_entries(&state.options, summary, &version);
+            let entries = match &version {
+                Some(version) => Self::option_entries(&state.options, summary, version),
+                None => Vec::new(),
+            };
             let commands = entries
                 .iter()
                 .filter(|(_, _, value)| !value.commands.is_empty())
                 .max_by_key(|(cwd, choices, _)| (*cwd, choices.is_empty()))
                 .map(|(_, _, value)| value.commands.clone())
                 .unwrap_or_default();
-            if let Some(stored) = own {
-                let result = AgentOptionsResult {
-                    options: stored.options,
-                    commands,
-                    needs_session: false,
-                };
-                return (result, true);
-            }
-            let options = Self::matched_options(&entries, summary, selected);
+            let (mut options, own) = match own {
+                Some(stored) => (stored.options, true),
+                None => (Self::matched_options(&entries, summary, &values), false),
+            };
+            self.show_thread_values(summary, &values, &mut options);
             let result = AgentOptionsResult {
                 options,
                 commands,
                 needs_session: false,
             };
-            (result, false)
+            (result, own)
         })
+    }
+
+    /// Puts the values of a conversation in place of those for new ones.
+    pub(crate) async fn with_thread_values(
+        self: &std::sync::Arc<Self>,
+        id: String,
+        mut result: AgentOptionsResult,
+    ) -> Result<AgentOptionsResult> {
+        self.check_thread_visible(&id)?;
+        let core = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let Some(mut summary) = core.store.get_catalog(&id)? else {
+                return Ok(result);
+            };
+            let live = core.sessions.get(&id).and_then(|t| t.live_options());
+            summary.live = live.is_some();
+            let values = match live {
+                Some(live) => (live.into_iter().map(|o| (o.id, o.current_value))).collect(),
+                None => core.thread_values(&summary, core.store.thread_options(&id)?.as_ref()),
+            };
+            core.show_thread_values(&summary, &values, &mut result.options);
+            core.show_child_sessions(&core.home.saved_thread_options(&id), &mut result.options)?;
+            Ok(result)
+        })
+        .await
+        .map_err(internal)?
+    }
+
+    fn show_thread_values(
+        &self,
+        summary: &ThreadSummary,
+        values: &BTreeMap<String, String>,
+        options: &mut [arco_proto::ConfigOption],
+    ) {
+        for option in options {
+            match values.get(&option.id) {
+                Some(value) if option.choices.iter().any(|c| c.value == *value) => {
+                    option.current_value.clone_from(value);
+                }
+                // The default is for new conversations. This one has a value of its own.
+                None if self.keeps_setting(&summary.agent_id, option) => {
+                    option.current_value.clear();
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// What a dormant thread goes on with, as far as that is known: what its session reported
+    /// last, what the user chose here, and what its agent has kept for it since.
+    fn thread_values(
+        &self,
+        summary: &ThreadSummary,
+        stored: Option<&crate::storage::StoredThreadOptions>,
+    ) -> BTreeMap<String, String> {
+        let mut values: BTreeMap<_, _> = stored
+            .into_iter()
+            .flat_map(|stored| &stored.options)
+            .map(|option| (option.id.clone(), option.current_value.clone()))
+            .collect();
+        let mut kept = self.kept_settings(summary);
+        // The user can go on in another program and choose something else there.
+        kept.retain(|id, value| values.get(id) != Some(value));
+        values.extend(self.home.saved_thread_options(&summary.id));
+        values.extend(kept);
+        values
+    }
+
+    fn kept_settings(&self, summary: &ThreadSummary) -> BTreeMap<String, String> {
+        #[cfg(feature = "codex")]
+        if !summary.live
+            && let Some(roots) = self.registry().history_paths.get(&summary.agent_id)
+            && crate::history::is_codex(&summary.agent_id)
+        {
+            return crate::history::kept_settings(roots, &summary.native_id).unwrap_or_default();
+        }
+        let _ = summary;
+        BTreeMap::new()
+    }
+
+    /// Whether an agent keeps this option itself with each conversation. The model shows anyway.
+    fn keeps_setting(&self, agent: &str, option: &arco_proto::ConfigOption) -> bool {
+        option.category != ConfigCategory::Model
+            && option.id != arco_proto::CHILD_SESSIONS_OPTION
+            && !arco_agent_api::is_access_option(option)
+            && (self.registry().get(agent)).is_ok_and(|agent| agent.keeps_settings())
     }
 
     fn option_entries<'a>(
@@ -574,11 +681,11 @@ impl Core {
     fn matched_options(
         entries: &[CatalogEntry<'_>],
         summary: &ThreadSummary,
-        selected: Option<&BTreeMap<String, String>>,
+        selected: &BTreeMap<String, String>,
     ) -> Vec<arco_proto::ConfigOption> {
         let chosen = |option: &arco_proto::ConfigOption| {
             selected
-                .and_then(|selected| selected.get(&option.id))
+                .get(&option.id)
                 .or_else(|| {
                     (option.category == ConfigCategory::Model)
                         .then_some(summary.model.as_ref())
@@ -596,7 +703,7 @@ impl Core {
                         .find(|option| option.category == ConfigCategory::Model)
                         .is_none_or(|model| {
                             selected
-                                .and_then(|selected| selected.get(&model.id))
+                                .get(&model.id)
                                 .or(summary.model.as_ref())
                                 .is_none_or(|wanted| wanted == &model.current_value)
                         })

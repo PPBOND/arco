@@ -25,7 +25,7 @@ pub(super) async fn devin_history_replay() {
     assert!(transcript.replayed);
     assert!(matches!(
         &transcript.items[0].kind,
-        ItemKind::UserMessage { content } if *content == [text("old prompt")]
+        ItemKind::UserMessage { content, .. } if *content == [text("old prompt")]
     ));
     assert!(transcript.items.iter().any(|item| {
         matches!(&item.kind, ItemKind::AgentMessage { text, streaming: false }
@@ -220,13 +220,15 @@ async fn assert_devin_replay(agent: &AcpAgent) {
     let [user, tool, shell, answer, end, _, interrupted] = transcript.items.as_slice() else {
         panic!("expected two historical turns, one completed");
     };
-    assert!(matches!(&user.kind, ItemKind::UserMessage { content } if
-        matches!(content.as_slice(), [
-            ContentBlock::Text { text },
-            ContentBlock::Image { data: Some(first), .. },
-            ContentBlock::Image { data: Some(second), .. },
-        ] if text == "two attachments" && first == "aW1hZ2Ux" && second == "aW1hZ2Uy")
-    ));
+    assert!(
+        matches!(&user.kind, ItemKind::UserMessage { content, .. } if
+            matches!(content.as_slice(), [
+                ContentBlock::Text { text },
+                ContentBlock::Image { data: Some(first), .. },
+                ContentBlock::Image { data: Some(second), .. },
+            ] if text == "two attachments" && first == "aW1hZ2Ux" && second == "aW1hZ2Uy")
+        )
+    );
     assert!(matches!(&tool.kind, ItemKind::ToolCall(tool) if
         tool.status == ToolStatus::Completed
             && matches!(tool.content.as_slice(),[arco_proto::ToolContent::Text { text }] if text.len()==OUTPUT_BYTES && text.bytes().all(|b|b==b'x'))
@@ -390,7 +392,7 @@ async fn check_restored_session(
         .iter()
         .filter_map(|event| match event {
             SessionEvent::Item(item) => match &item.kind {
-                ItemKind::UserMessage { content } => Some(content.clone()),
+                ItemKind::UserMessage { content, .. } => Some(content.clone()),
                 _ => None,
             },
             _ => None,

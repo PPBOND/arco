@@ -56,6 +56,7 @@ pub struct Core {
     notify_tx: broadcast::Sender<NotifyParams>,
     pub(crate) store: Arc<Index>,
     pub(crate) sessions: Sessions,
+    pub(crate) child_tools: crate::sessions::ChildTools,
     pub(crate) workflows: crate::workflows::Workflows,
     pub(crate) ledger_store: crate::conversation::Ledger,
     mention_cache: std::sync::Mutex<MentionCache>,
@@ -78,6 +79,8 @@ pub struct Core {
     detection: RwLock<Detection>,
     detection_refresh: Mutex<()>,
     sign_ins: accounts::SignIns,
+    #[cfg(all(feature = "claude", feature = "codex"))]
+    mcp_sign_ins: mcp::McpSignIns,
     harnesses: harnesses::Harnesses,
     dario_catalogues: std::sync::Mutex<BTreeMap<String, std::sync::Weak<CatalogueLoad>>>,
     pub(crate) history_requested: Notify,
@@ -89,8 +92,12 @@ pub struct Core {
     shutting_down: AtomicBool,
     voice: VoiceManager,
     updater: RwLock<Arc<dyn UpdateDriver>>,
+    login_item: RwLock<Option<Arc<LoginItem>>>,
     pub home: Home,
 }
+
+/// Reads or changes whether the desktop starts when the user signs in to the computer.
+pub type LoginItem = dyn Fn(Option<bool>) -> std::result::Result<bool, String> + Send + Sync;
 
 /// Serializes reads of one catalogue. `loaded` counts the reads that succeeded, so a waiter can
 /// tell a finished read from one that failed and left an older cache behind.
@@ -160,9 +167,13 @@ impl Drop for HistoryEdit<'_> {
 
 mod accounts;
 mod agents;
+mod callback;
+pub use callback::callback_port;
 mod catalogue;
 mod harnesses;
 mod maintenance;
+#[cfg(all(feature = "claude", feature = "codex"))]
+mod mcp;
 #[cfg(feature = "pi")]
 pub(crate) mod model_services;
 mod preferences;
@@ -197,6 +208,7 @@ impl Core {
             notify_tx: broadcast::channel(64).0,
             store: Arc::new(store),
             sessions: Sessions::default(),
+            child_tools: Default::default(),
             workflows: Default::default(),
             history_edits: tokio::sync::RwLock::default(),
             history_edit_generation: AtomicU64::new(0),
@@ -219,6 +231,8 @@ impl Core {
             }),
             detection_refresh: Mutex::new(()),
             sign_ins: Default::default(),
+            #[cfg(all(feature = "claude", feature = "codex"))]
+            mcp_sign_ins: Default::default(),
             harnesses: Default::default(),
             dario_catalogues: Default::default(),
             history_requested: Notify::new(),
@@ -228,8 +242,10 @@ impl Core {
             project_refresh_requested: AtomicBool::new(false),
             shutting_down: AtomicBool::new(false),
             voice: VoiceManager::default(),
+            login_item: Default::default(),
             updater: RwLock::new(Arc::new(GithubReleasesUpdater)),
         });
+        core.recover_children();
         core.start_ledger();
         core
     }
@@ -474,12 +490,14 @@ impl Core {
     }
 
     pub(crate) async fn session_worker(self: Arc<Self>) {
+        self.clear_unfinished_worktrees().await;
         loop {
             tokio::time::sleep(Duration::from_secs(5)).await;
             let minutes = self.home.settings_snapshot().idle_release_minutes;
             let idle = (minutes != 0).then(|| Duration::from_secs(u64::from(minutes) * 60));
             #[cfg(feature = "codex")]
             self.projections.expire();
+            self.native_reads.expire();
             if let Ok(mut finder) = self.file_finder.try_lock() {
                 finder.expire();
             }
@@ -555,10 +573,6 @@ impl Core {
                 }
             }
             ServerEvent::ThreadCompleted { thread } if self.thread_deleted(&thread.id) => return,
-            ServerEvent::ProjectsUpdated { projects } => {
-                self.workflow_projects_changed(Some(projects))
-            }
-            ServerEvent::ThreadsRemoved { .. } => self.workflow_projects_changed(None),
             _ => {}
         }
         self.broadcast(Arc::new(event));
@@ -586,6 +600,9 @@ pub(crate) fn summary(agent_id: &str, record: SessionRecord) -> ThreadSummary {
         status: ThreadStatus::Idle,
         unseen_failure_id: None,
         can_accept_direct_input: None,
+        parent_led: false,
+        after_answer: None,
+        last_turn: None,
         live: false,
         resumable: record.resumable,
         parent: None,
@@ -622,31 +639,6 @@ fn project_at(path: String) -> Project {
         root_thread_count: 0,
         last_root_activity_at: None,
     }
-}
-
-pub(crate) fn in_project(path: &Path, projects: &[Project]) -> bool {
-    let Ok(path) = std::fs::canonicalize(path) else {
-        return false;
-    };
-    // A request usually names a project root itself. A root spelled exactly like the resolved
-    // path resolves to it as well, so only a miss resolves every root.
-    let shown = files::display_path(path.clone());
-    projects
-        .iter()
-        .any(|project| Path::new(&project.path) == shown)
-        || projects.iter().any(|project| {
-            std::fs::canonicalize(&project.path).is_ok_and(|root| path.starts_with(root))
-        })
-}
-
-pub(crate) fn check_project_path(path: &Path, projects: &[Project]) -> Result<()> {
-    if in_project(path, projects) {
-        return Ok(());
-    }
-    Err(AgentError::new(
-        ErrorCode::Unauthorized,
-        "Path is outside known project roots",
-    ))
 }
 
 fn window_language(prefs: &Value) -> Option<String> {

@@ -35,7 +35,7 @@ fn reads_all_segments_of_a_compressed_rollout() {
         .items
         .into_iter()
         .filter_map(|item| {
-            let ItemKind::UserMessage { content } = item.kind else {
+            let ItemKind::UserMessage { content, .. } = item.kind else {
                 return None;
             };
             match content.into_iter().next() {
@@ -126,7 +126,7 @@ fn rollout_failure_is_a_terminal_error_not_a_successful_answer() {
     )
     .unwrap();
     let paths = std::slice::from_ref(&path);
-    let ended = |turn| StoreCache::default().usage(paths, Some(turn)).unwrap();
+    let ended = |turn| told(&StoreCache::default(), paths, Some(turn)).unwrap();
     let matching = ended("a");
     assert!(matches!(
         matching.items[0].kind,

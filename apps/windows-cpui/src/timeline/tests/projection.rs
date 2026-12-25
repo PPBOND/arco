@@ -136,11 +136,9 @@ fn streamed_tables_and_code_rows_render_incrementally_with_copy_and_highlighting
 fn prepared_user_markdown_copies_whole_source_and_partial_rendered_utf8() {
     let mut message = item(1, false, "");
     let source = "See [文档](https://example.com) and `代码`";
-    message.kind = ItemKind::UserMessage {
-        content: vec![arco_proto::ContentBlock::Text {
-            text: source.into(),
-        }],
-    };
+    message.kind = ItemKind::user(vec![arco_proto::ContentBlock::Text {
+        text: source.into(),
+    }]);
     let prepared = prepare_history(&message);
     assert_eq!(prepared.user_spans[0].2.len(), 2);
     let mut timeline = Timeline::default();

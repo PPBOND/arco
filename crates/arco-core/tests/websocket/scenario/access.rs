@@ -82,25 +82,68 @@ pub(super) async fn agent_catalogue(first: &mut Client, cwd: &Path, fake: &Fake)
     );
 }
 
-pub(super) async fn restricted_methods(
-    settings: &Value,
+/// A paired device may do whatever the desktop may: the same request gets the same answer, inside a
+/// project or anywhere else on the host.
+pub(super) async fn same_as_the_desktop(
     path: &Path,
     cwd: &Path,
+    first: &mut Client,
     remote: &mut Client,
 ) {
-    for (method, params) in denied_requests(settings, path, cwd) {
-        assert_eq!(
-            remote.request(method, params).await["error"]["code"],
-            "unauthorized"
-        );
+    for (method, params) in requests_of_the_desktop(path, cwd) {
+        let here = first.request(method, params.clone()).await;
+        let there = remote.request(method, params.clone()).await;
+        for part in ["result", "error"] {
+            assert_eq!(there[part], here[part], "{method} {params}");
+        }
+        assert_ne!(there["error"]["code"], "unauthorized", "{method} {params}");
     }
-    assert!(remote.call("fs.list", json!({"path": cwd})).await["parent"].is_null());
-    shared_previews(path, cwd, remote).await;
-    shared_assets(path, remote).await;
+    every_method(first, remote).await;
+    previews(path, cwd, remote).await;
+    page_assets(path, remote).await;
+    let changed = json!({"patch": {"idleReleaseMinutes": 7}});
+    remote.call("settings.update", changed).await;
+    let settings = first.call("settings.get", json!({})).await;
+    assert_eq!(settings["idleReleaseMinutes"], 7);
+    let restored = json!({"patch": {"idleReleaseMinutes": 0}});
+    first.call("settings.update", restored).await;
 }
 
-/// A paired device chooses a folder on any drive and makes it a project. It sees the names of
-/// folders only, and never a private place of the host.
+/// No method of the catalogue turns a paired device away, those above or any that is added later.
+async fn every_method(first: &mut Client, remote: &mut Client) {
+    let catalogue = include_str!("../../../../../docs/API.md");
+    let rows = catalogue.lines().filter(|line| line.starts_with("| `"));
+    let methods = rows.filter_map(|row| row.split('`').nth(1));
+    let mut asked = 0;
+    for method in methods.filter(|name| name.contains('.')) {
+        // The first was called on connecting, the second is for a relay, and the others do their
+        // work without parameters: they ask the agents or the internet again.
+        let skipped = [
+            "app.hello",
+            "threads.relayActions",
+            "agents.refresh",
+            "app.checkUpdate",
+            "harnesses.codexLatest",
+        ];
+        if skipped.contains(&method) {
+            continue;
+        }
+        // No method takes a string, so a request gets as far as the check of its parameters.
+        let here = first.request(method, json!("-")).await;
+        let there = remote.request(method, json!("-")).await;
+        let (here, there) = (&here["error"], &there["error"]);
+        assert_eq!(there["code"], here["code"], "{method}: {there}");
+        assert_ne!(there["code"], "unauthorized", "{method}: {there}");
+        let known = !there["message"]
+            .as_str()
+            .is_some_and(|text| text.starts_with("Unknown RPC"));
+        assert!(known, "{method}");
+        asked += 1;
+    }
+    assert!(asked > 140, "{asked}");
+}
+
+/// A project can be any folder that the desktop could choose, and a new one in it.
 pub(super) async fn chosen_projects(path: &Path, first: &mut Client, remote: &mut Client) {
     let outside = tempfile::tempdir().unwrap();
     let folder = outside.path().join("work");
@@ -114,46 +157,35 @@ pub(super) async fn chosen_projects(path: &Path, first: &mut Client, remote: &mu
     assert_eq!(listed["entries"][0]["name"], "app");
     assert!(listed["parent"].is_string());
 
-    let state = path.join(".arco");
-    for (method, params) in [
-        ("fs.list", json!({"path": folder})),
-        ("fs.list", json!({"path": state, "folders": true})),
-        ("projects.add", json!({"path": state})),
-        ("projects.add", json!({"path": state, "create": "inside"})),
-        ("projects.add", json!({"path": folder.ancestors().last()})),
-    ] {
-        let refused = remote.request(method, params.clone()).await;
-        assert_eq!(
-            refused["error"]["code"], "unauthorized",
-            "{method} {params}"
-        );
-    }
-    assert!(!state.join("inside").exists());
     let named = json!({"path": folder, "create": "../site"});
     let refused = remote.request("projects.add", named).await;
     assert_eq!(refused["error"]["code"], "bad_request");
-
-    let added = remote
-        .call("projects.add", json!({"path": folder, "create": "site"}))
-        .await;
-    assert_eq!(added["name"], "site");
-    assert_eq!(added["added"], true);
-    // Its files open as in any other project. The folder around it did not become one.
+    for (params, name) in [
+        (json!({"path": folder, "create": "site"}), "site"),
+        // The home folder is a project like any other once the user says so.
+        (json!({"path": path}), ""),
+    ] {
+        let added = remote.call("projects.add", params).await;
+        assert_eq!(added["added"], true);
+        assert!(name.is_empty() || added["name"] == name);
+        let project = json!({"path": added["path"]});
+        let listed = first.call("projects.list", json!({})).await;
+        let projects = listed["projects"].as_array().unwrap();
+        assert!(projects.iter().any(|one| one["path"] == added["path"]));
+        remote.call("projects.remove", project).await;
+    }
+    // Its files need no project around them.
     let site = folder.join("site");
     fs::write(site.join("index.html"), "<p>site</p>").unwrap();
-    let files = remote.call("fs.list", json!({"path": site})).await;
-    assert_eq!(files["entries"][0]["name"], "index.html");
-    let around = json!({"cwd": folder, "path": ""});
-    let refused = remote.request("workspace.listFiles", around).await;
-    assert_eq!(refused["error"]["code"], "unauthorized");
-    first
-        .call("projects.remove", json!({"path": added["path"]}))
+    let files = remote
+        .call("workspace.listFiles", json!({"cwd": site, "path": ""}))
         .await;
+    assert_eq!(files[0]["name"], "index.html");
 }
 
-/// A paired device loads a previewed page's assets from the page's folder anywhere on the host,
-/// except Arco's own state.
-async fn shared_assets(path: &Path, remote: &mut Client) {
+/// A previewed page loads its assets from its folder anywhere on the host. Its own scripts get the
+/// bytes, so Arco's state stays out of their reach, whoever looks at the page.
+async fn page_assets(path: &Path, remote: &mut Client) {
     let page = tempfile::tempdir().unwrap();
     fs::write(page.path().join("index.html"), "<p>page</p>").unwrap();
     let asset = remote
@@ -179,10 +211,9 @@ async fn shared_assets(path: &Path, remote: &mut Client) {
     fs::remove_file(state.join("probe.json")).unwrap();
 }
 
-/// A paired device previews a file anywhere on the host by its absolute path, as the desktop
-/// does, except Arco's own state. The outside file lives apart from the fixture, which the
-/// suite must leave unchanged.
-async fn shared_previews(path: &Path, cwd: &Path, remote: &mut Client) {
+/// A file opens by its absolute path, as on the desktop, and can be fetched. The outside file lives
+/// apart from the fixture, which the suite must leave unchanged.
+async fn previews(path: &Path, cwd: &Path, remote: &mut Client) {
     let outside = tempfile::Builder::new().suffix(".html").tempfile().unwrap();
     fs::write(outside.path(), "<p>report</p>").unwrap();
     let state = path.join(".arco").join("probe.json");
@@ -195,31 +226,28 @@ async fn shared_previews(path: &Path, cwd: &Path, remote: &mut Client) {
             "<p>report</p>",
         ),
         ("", cwd.join("file.rs"), "sentinel"),
+        ("", state.clone(), "{}"),
     ] {
         let preview = remote
             .call("workspace.readFile", json!({"cwd": folder, "path": file}))
             .await;
         assert_eq!(preview["content"]["text"], text, "{folder:?} {file:?}");
     }
-    assert_eq!(
-        remote
-            .request("workspace.readFile", json!({"cwd": "", "path": state}))
-            .await["error"]["code"],
-        "unauthorized"
-    );
+    let part = json!({"cwd": path.join(".arco"), "path": "probe.json", "offset": 0});
+    let part = remote.call("workspace.downloadFile", part).await;
+    assert_eq!(part["sizeBytes"], 2);
     fs::remove_file(&state).unwrap();
 }
 
-/// Whoever reads the page or code of a sign-in could finish it with another account.
-pub(super) async fn sign_ins_stay_on_the_computer(first: &mut Client, remote: &mut Client) {
+/// A sign-in can start on one device and end on another, and every one of them follows it.
+pub(super) async fn sign_ins_reach_every_device(first: &mut Client, remote: &mut Client) {
     let method = json!({"agentId": "fake", "methodId": "fake-device-code"});
-    let answer = first.call("agents.authenticate", method).await;
+    let answer = remote.call("agents.authenticate", method).await;
     assert_eq!(answer["code"], "TEST-CODE");
-    let local = first.call("agents.list", json!({})).await;
-    assert_eq!(local["signIns"][0]["code"], "TEST-CODE");
-    let seen = remote.call("agents.list", json!({})).await;
-    assert_eq!(seen["agents"], local["agents"]);
-    assert!(seen["signIns"].is_null());
+    for client in [&mut *first, &mut *remote] {
+        let listed = client.call("agents.list", json!({})).await;
+        assert_eq!(listed["signIns"][0]["code"], "TEST-CODE");
+    }
     first
         .call("agents.cancelSignIn", json!({"agentId": "fake"}))
         .await;
@@ -233,101 +261,134 @@ pub(super) async fn sign_ins_stay_on_the_computer(first: &mut Client, remote: &m
             .map(|frame| frame["data"]["signIn"]["code"].clone())
             .collect::<Vec<_>>()
     };
-    assert_eq!(told(first), [json!("TEST-CODE"), Value::Null]);
-    assert!(told(remote).is_empty());
+    for client in [first, remote] {
+        assert_eq!(told(client), [json!("TEST-CODE"), Value::Null]);
+    }
 }
 
-fn denied_requests(
-    settings: &Value,
-    path: &Path,
-    cwd: &Path,
-) -> impl Iterator<Item = (&'static str, Value)> {
-    [
-        ("remote.set", settings.clone()),
-        ("remote.createPairing", json!({})),
+/// Requests that leave nothing behind. Those that would start something name what does not exist.
+fn requests_of_the_desktop(path: &Path, cwd: &Path) -> Vec<(&'static str, Value)> {
+    let commit = "0000000000000000000000000000000000000000";
+    // Refused before anything connects to it.
+    let server = json!({"name": "demo", "enabled": true, "url": "http://example.test/mcp"});
+    let repository = json!({"cwd": path, "branch": "main", "github": null, "head": commit});
+    let mut requests = vec![
+        ("settings.get", json!({})),
         ("settings.update", json!({"patch": {}})),
-        ("fs.list", json!({"path": path})),
-        ("fs.find", json!({"cwd": path, "query": "sentinel"})),
+        ("app.setBadge", json!({"count": 0})),
+        ("app.notify", json!({"title": "Test", "body": "Test"})),
+        ("remote.set", json!({"enabled": true})),
+        ("remote.revokeDevice", json!({"deviceId": "missing"})),
         ("agents.mentions", json!({"agentId": "fake", "cwd": path})),
-    ]
-    .into_iter()
-    .chain(denied_workspace_requests(path, cwd))
-    .chain([
         ("agents.options", json!({"agentId": "fake", "cwd": path})),
-        ("agents.authenticate", json!({})),
+        (
+            "agents.authenticate",
+            json!({"agentId": "missing", "methodId": "x"}),
+        ),
         (
             "agents.sendSignInCode",
             json!({"agentId": "fake", "code": "x"}),
         ),
         ("agents.cancelSignIn", json!({"agentId": "fake"})),
-        ("agents.signOut", json!({"agentId": "fake"})),
+        ("agents.signOut", json!({"agentId": "missing"})),
         ("agents.accountFolders", json!({})),
-        ("agents.add", json!({"harness": "codex"})),
+        ("agents.add", json!({"harness": "missing"})),
         ("agents.remove", json!({"agentId": "fake"})),
-        ("harnesses.list", json!({"check": true})),
         (
             "harnesses.run",
-            json!({"harness": "codex", "action": "install"}),
+            json!({"harness": "missing", "action": "install"}),
         ),
-        ("harnesses.cancel", json!({"harness": "codex"})),
-        ("projects.add", json!({"path": path})),
-        ("projects.remove", json!({"path": cwd})),
+        ("harnesses.cancel", json!({"harness": "missing"})),
+        ("app.launchAtLogin", json!({})),
+        ("harnesses.codex", json!({})),
+        (
+            "harnesses.changeCodex",
+            json!({"expected": "missing", "change": {"kind": "refresh"}}),
+        ),
+        ("agents.mcpHost", json!({})),
+        ("agents.checkMcp", json!({"server": server})),
+        (
+            "agents.mcpAccount",
+            json!({"agentId": "claude", "server": server}),
+        ),
+        (
+            "agents.mcpSignIn",
+            json!({"agentId": "claude", "server": server}),
+        ),
+        ("agents.mcpSignInEnd", json!({"id": "missing"})),
+        ("agents.cancelMcpSignIn", json!({"id": "missing"})),
+        (
+            "agents.mcpSignOut",
+            json!({"agentId": "claude", "server": server}),
+        ),
+        ("projects.list", json!({})),
+        ("projects.remove", json!({"path": path.join("missing")})),
+        ("threads.lookup", json!({"threadIds": []})),
         (
             "threads.start",
-            json!({"agentId": "fake", "cwd": path, "content": [], "options": {}}),
+            json!({"agentId": "missing", "cwd": path, "content": [], "options": {}}),
         ),
-    ])
-}
-fn denied_workspace_requests(
-    path: &Path,
-    cwd: &Path,
-) -> impl Iterator<Item = (&'static str, Value)> {
-    [
-        ("workspace.gitStatus", json!({"cwd": path})),
-        ("workspace.worktrees", json!({"cwd": path})),
-        ("workspace.gitBranches", json!({"cwd": path})),
+        ("conversations.capabilities", json!({})),
+        ("conversations.targets", json!({"cwd": path})),
+        ("conversations.bindings", json!({"threadIds": []})),
+        ("conversations.usage", json!({"threadId": "missing"})),
+        ("fs.list", json!({})),
+        ("fs.list", json!({"path": path})),
+        ("fs.find", json!({"cwd": path, "query": "sentinel"})),
         ("workspace.createWorktree", json!({"cwd": cwd})),
         (
-            "workspace.readFile",
-            json!({"cwd": path, "path": "file.rs"}),
-        ),
-        (
-            "workspace.gitDiff",
-            json!({"cwd": path, "path": "sentinel"}),
-        ),
-        ("workspace.listFiles", json!({"cwd": path, "path": ""})),
-        (
-            "workspace.gitReview",
-            json!({"cwd": path, "path": "sentinel"}),
-        ),
-        (
-            "workspace.gitLog",
-            json!({"cwd": path, "start": 0, "count": 10}),
-        ),
-        (
-            "workspace.gitLog",
-            json!({"cwd": path, "path": "sentinel", "start": 0, "count": 10}),
-        ),
-        (
-            "workspace.gitCommit",
-            json!({"cwd": path, "id": "0000000000000000000000000000000000000000"}),
-        ),
-        (
-            "workspace.gitBlame",
-            json!({"cwd": path, "path": "sentinel", "startLine": 1, "endLine": 1}),
-        ),
-        (
-            "workspace.saveReview",
-            json!({"cwd": path, "path": "sentinel", "side": "source", "startLine": 1, "endLine": 1,
-                "id": "00000000000000000000000000000001", "snapshot": "unknown", "text": "review"}),
+            "workspace.applyTurnChanges",
+            json!({"repository": repository, "action": "undo", "title": "", "edits": {}}),
         ),
         (
             "workspace.openExternal",
-            json!({"cwd": cwd, "target": "folder"}),
+            json!({"cwd": cwd, "target": "folder", "path": "missing"}),
         ),
-        ("app.notify", json!({"title": "Test", "body": "Test"})),
-    ]
-    .into_iter()
+        (
+            "workspace.inlineImage",
+            json!({"cwd": cwd, "path": "missing.png"}),
+        ),
+        (
+            "workspace.readFile",
+            json!({"cwd": path, "path": "missing.rs"}),
+        ),
+        ("workspace.listFiles", json!({"cwd": path, "path": ""})),
+        (
+            "workspace.saveReview",
+            json!({"cwd": path, "path": "sentinel", "side": "source",
+            "startLine": 1, "endLine": 1, "id": "00000000000000000000000000000001",
+            "snapshot": "unknown", "text": "review"}),
+        ),
+    ];
+    for (method, rest) in [
+        ("workspace.gitStatus", json!({})),
+        ("workspace.worktrees", json!({})),
+        ("workspace.gitBranches", json!({})),
+        ("workspace.branch", json!({})),
+        ("workspace.branchRequest", json!({})),
+        (
+            "workspace.branchCommits",
+            json!({"range": {"tip": commit, "base": commit}}),
+        ),
+        ("workspace.repository", json!({})),
+        ("workspace.gitDiff", json!({"path": "sentinel"})),
+        ("workspace.gitReview", json!({"path": "sentinel"})),
+        ("workspace.gitLog", json!({"start": 0, "count": 10})),
+        (
+            "workspace.gitLog",
+            json!({"path": "sentinel", "start": 0, "count": 10}),
+        ),
+        ("workspace.gitCommit", json!({"id": commit})),
+        (
+            "workspace.gitBlame",
+            json!({"path": "sentinel", "startLine": 1, "endLine": 1}),
+        ),
+    ] {
+        let mut params = rest;
+        params["cwd"] = json!(path);
+        requests.push((method, params));
+    }
+    requests
 }
 
 pub(super) async fn revoke_device(
@@ -351,7 +412,8 @@ pub(super) async fn revoke_device(
         revoked.request("app.hello", hello()).await["error"]["code"],
         "unauthorized"
     );
-    for _ in 0..8 {
+    // The newest code came from the paired device (`every_method`), so the count began again.
+    for _ in 0..10 {
         assert_eq!(
             http(
                 addr,

@@ -4,6 +4,7 @@ use crate::{
     assets,
     document::{Block, Picture},
 };
+use arco_proto::rpc::{GitReviewResult, GitReviewRow};
 use cpui::{Color, Ui};
 use serde_json::{Value, json};
 use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
@@ -77,9 +78,8 @@ pub struct Workspace {
     pub status: Value,
     pub file: Value,
     pub review: Value,
-    recent_reviews: Vec<((String, Option<String>), Value)>,
-    // Keep base rows only while this view shows extra context.
-    unexpanded_rows: Option<(Value, Value)>,
+    pub(crate) patch: Patch,
+    recent_reviews: Vec<((String, Option<String>), Value, Patch)>,
     pub(crate) side_hidden: bool,
     // A split pane reports the whole panel as available, so the tree or history
     // pane sizes its rows from the width the divider gives it.
@@ -200,43 +200,116 @@ impl Workspace {
             _ => None,
         }
     }
+    pub(crate) fn set_review(&mut self, mut value: Value) {
+        let rows = value
+            .get_mut("rows")
+            .and_then(Value::as_array_mut)
+            .map(std::mem::take)
+            .unwrap_or_default();
+        let mut row_error = None;
+        self.patch = Patch::new(
+            rows.into_iter()
+                .map(|mut row| {
+                    let line =
+                        |field: &str| row[field].as_u64().and_then(|n| u32::try_from(n).ok());
+                    let old_line = line("oldLine");
+                    let new_line = line("newLine");
+                    let kind = serde::Deserialize::deserialize(&row["kind"]);
+                    // Keep legacy display tolerance, but a malformed row must still block expansion.
+                    if row_error.is_none()
+                        && (kind.is_err()
+                            || !row["text"].is_string()
+                            || (old_line.is_none() && !row["oldLine"].is_null())
+                            || (new_line.is_none() && !row["newLine"].is_null()))
+                    {
+                        row_error = serde_json::from_value::<GitReviewRow>(row.clone())
+                            .err()
+                            .map(|e| e.to_string());
+                    }
+                    GitReviewRow {
+                        old_line,
+                        new_line,
+                        kind: kind.unwrap_or(arco_proto::rpc::GitReviewRowKind::Context),
+                        text: match row.get_mut("text").map(Value::take) {
+                            Some(Value::String(text)) => text,
+                            _ => String::new(),
+                        },
+                    }
+                })
+                .collect(),
+        );
+        self.patch.row_error = row_error;
+        self.review = value;
+        self.index_gaps();
+    }
+
     fn cache_review(&mut self) {
         let mut review = self.review.take();
-        let base = self.unexpanded_rows.take();
+        let mut patch = std::mem::take(&mut self.patch);
         if self.detail != Detail::WorktreeReview || !review["snapshot"].is_string() {
             return;
         }
-        if let Some((rows, gaps)) = base {
-            review["rows"] = rows;
+        if let Some(gaps) = patch.base_gaps.take() {
+            // Each index refers to the state at insertion time, so undo in reverse.
+            for range in patch.insertions.drain(..).rev() {
+                patch.rows.drain(range);
+            }
+            patch.largest = largest_lines(&patch.rows);
             review["gaps"] = gaps;
         }
         // Move ownership on navigation. This keeps fresh notes and metadata without
         // cloning a large patch on every refresh or cache hit.
         let key = (std::mem::take(&mut self.path), self.old_path.take());
-        self.recent_reviews.retain(|(cached, _)| cached != &key);
+        self.recent_reviews.retain(|(cached, ..)| cached != &key);
         if self.recent_reviews.len() == 3 {
             self.recent_reviews.remove(0);
         }
-        self.recent_reviews.push((key, review));
+        self.recent_reviews.push((key, review, patch));
     }
 
     fn restore_review(&mut self) -> Option<Value> {
         let at = self
             .recent_reviews
             .iter()
-            .position(|((path, old), _)| path == &self.path && old == &self.old_path)?;
-        self.review = self.recent_reviews.remove(at).1;
+            .position(|((path, old), ..)| path == &self.path && old == &self.old_path)?;
+        (_, self.review, self.patch) = self.recent_reviews.remove(at);
         self.index_gaps();
         Some(self.review["snapshot"].clone())
     }
 
-    pub(crate) fn install_expanded_review(&mut self, review: Value, count: usize) {
-        if self.unexpanded_rows.is_none() {
-            self.unexpanded_rows = Some((self.review["rows"].take(), self.review["gaps"].take()));
+    pub(crate) fn insert_context(
+        &mut self,
+        old: u32,
+        new: u32,
+        count: u32,
+        value: Value,
+    ) -> Result<(), String> {
+        // The metadata has an empty row array. Validate it before lending the patch.
+        let mut review: GitReviewResult =
+            serde_json::from_value(self.review.clone()).map_err(|e| e.to_string())?;
+        if let Some(error) = &self.patch.row_error {
+            return Err(error.clone());
         }
-        self.review = review;
-        self.context_rows += count;
+        let rows = serde_json::from_value(value).map_err(|e| e.to_string())?;
+        review.rows = std::mem::take(&mut self.patch.rows);
+        let result = expand_context(&mut review, old, new, count, rows);
+        self.patch.rows = std::mem::take(&mut review.rows);
+        let range = result?;
+        let inserted = &self.patch.rows[range.clone()];
+        self.code
+            .inserted(inserted.iter().map(|r| r.text.clone()).collect());
+        for (max, n) in self.patch.largest.iter_mut().zip(largest_lines(inserted)) {
+            *max = (*max).max(n);
+        }
+        self.patch.insertions.push(range);
+        if self.patch.base_gaps.is_none() {
+            self.patch.base_gaps = Some(self.review["gaps"].take());
+        }
+        // Normalize optional metadata exactly as the original whole-review conversion did.
+        self.review = json!(review);
+        self.context_rows += count as usize;
         self.index_gaps();
+        Ok(())
     }
 
     fn begin_detail(&mut self, detail: Detail, path: String, old: Option<String>) {
@@ -478,13 +551,39 @@ fn repo_file_path(root: &str, cwd: &str, resolved: &str) -> Option<String> {
     }
     Some(parts[root.len()..].join("/"))
 }
+#[derive(Default)]
+pub(crate) struct Patch {
+    pub(crate) rows: Vec<GitReviewRow>,
+    row_error: Option<String>,
+    largest: [u32; 2],
+    base_gaps: Option<Value>,
+    insertions: Vec<std::ops::Range<usize>>,
+}
+impl Patch {
+    fn new(rows: Vec<GitReviewRow>) -> Self {
+        Self {
+            largest: largest_lines(&rows),
+            rows,
+            ..Default::default()
+        }
+    }
+}
+fn largest_lines(rows: &[GitReviewRow]) -> [u32; 2] {
+    rows.iter().fold([0, 0], |[a, b], r| {
+        [
+            a.max(r.old_line.unwrap_or(0)),
+            b.max(r.new_line.unwrap_or(0)),
+        ]
+    })
+}
+
 pub(crate) fn expand_context(
     review: &mut arco_proto::rpc::GitReviewResult,
     old_line: u32,
     new_line: u32,
     count: u32,
     rows: Vec<arco_proto::rpc::GitReviewRow>,
-) -> Result<(), String> {
+) -> Result<std::ops::Range<usize>, String> {
     let index = review
         .gaps
         .iter()
@@ -534,7 +633,7 @@ pub(crate) fn expand_context(
     }
     review.gaps.sort_unstable_by_key(|gap| gap.before_row);
     review.rows.splice(before..before, rows);
-    Ok(())
+    Ok(before..before + added as usize)
 }
 
 fn valid_context_rows(

@@ -118,6 +118,29 @@ fn persisted_unread_completion_is_looked_up_by_id_even_beyond_the_catalogue() {
     assert_eq!(app.product.prefs["unreadCompleted"]["unindexed"], true);
 }
 #[test]
+fn an_unread_child_is_still_unread_after_a_restart() {
+    let mut app = Conversation::default();
+    app.product.ready = true;
+    app.product.connected = true;
+    app.product.catalogue.loaded = true;
+    app.product.prefs = json!({"unreadCompleted":{"own":true,"inside":true}});
+    app.restore_unread();
+    let child = |id: &str, delegated| {
+        let mut child = summary(id, ThreadStatus::Idle);
+        child.parent = Some(arco_proto::ThreadParent {
+            delegated,
+            ..arco_proto::ThreadParent::delegated("parent".into())
+        });
+        child
+    };
+    let request = app.product.next;
+    // The second one ran inside of the session of its parent.
+    let found = [child("own", true), child("inside", false)];
+    app.receive_reply(request, json!({"threads":found,"nextCursor":null}));
+    assert!(app.product.catalogue.ids.contains_key("own"));
+    assert_eq!(app.product.prefs["unreadCompleted"], json!({"own":true}));
+}
+#[test]
 fn unread_lookup_requests_one_bounded_batch_at_a_time() {
     use arco_proto::rpc::THREAD_LOOKUP_LIMIT;
     let mut app = Conversation::default();

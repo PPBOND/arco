@@ -59,9 +59,13 @@ pub(crate) fn message_row(
 ) -> Option<Action> {
     let mut action = None;
     let user = index.users.get(&ordinal);
+    if user.is_some_and(|item| is_news(item)) {
+        return None;
+    }
     let end = index.ends.get(&ordinal);
     let fallback = index.fallback(ordinal, caps.running) && !projection.is_preamble(ordinal);
-    if user.is_none() && end.is_none() && !fallback {
+    let closing = caps.after_answer.is_some() && index.closing(ordinal);
+    if user.is_none() && end.is_none() && !fallback && !closing {
         return None;
     }
     // The original fades the user strip in over 120 ms while the message is hovered; hovering
@@ -74,11 +78,11 @@ pub(crate) fn message_row(
     };
     ui.row()
         .w_fill()
-        // The message text starts at inset + 20 and ends at inset + 24, as each row's padding.
-        .pl(inset + 20.)
-        .pr(inset + 24.)
-        .pt(if user.is_some() { 4. } else { 2. })
-        .gap(if user.is_some() { 6. } else { 8. })
+        .pl(inset + crate::conversation_view::ROW_PAD)
+        .pr(inset + crate::conversation_view::ROW_PAD)
+        // The end of the turn, which takes this line over, stands 6 below the answer.
+        .pt(if closing { 10 } else { 4 })
+        .gap(6)
         .items_center()
         .opacity(opacity)
         .hover(|style| style.opacity(1.))
@@ -93,6 +97,14 @@ pub(crate) fn message_row(
     action
 }
 
+/// Whether Arco tells of child sessions there. Nobody copies that, or goes on writing it.
+fn is_news(item: &Item) -> bool {
+    let ItemKind::UserMessage { from, .. } = &item.kind else {
+        return false;
+    };
+    matches!(from, Some(MessageSource::Arco { .. }))
+}
+
 fn user_actions(ui: &mut Ui<'_>, index: &Index, item: &Item, caps: &Caps) -> Option<Action> {
     let mut action = None;
     ui.spacer();
@@ -100,7 +112,7 @@ fn user_actions(ui: &mut Ui<'_>, index: &Index, item: &Item, caps: &Caps) -> Opt
         ui.text(crate::tool_log::clock(ts)).text_size(12.).muted();
     }
     if message_button(ui, "copy", assets::t("common.copy"), (20., 12.))
-        && let ItemKind::UserMessage { content } = &item.kind
+        && let ItemKind::UserMessage { content, .. } = &item.kind
     {
         ui.copy_text(
             content
@@ -145,6 +157,7 @@ fn answer_actions(
         .last_key_value()
         .is_some_and(|(n, _)| *n == ordinal);
     let copy = index.has_answer(ordinal, projection);
+    let mut ended = false;
     let mut duration = None;
     let mut tokens = None;
     if let Some(end) = end
@@ -156,9 +169,10 @@ fn answer_actions(
     {
         let finished = copy
             && !caps.running
+            && caps.after_answer.is_none()
             && latest
             && index.settled.last().copied() > projection.last_work();
-        show_stop_reason(ui, stop_reason, finished);
+        ended = show_stop_reason(ui, stop_reason, finished);
         duration = duration_ms
             .map(|ms| assets::t("item.turnEnd").replace("{duration}", &format_duration(ms)));
         tokens = usage
@@ -169,7 +183,14 @@ fn answer_actions(
                     .replace("{input}", &format_tokens(usage.input))
                     .replace("{output}", &format_tokens(usage.output))
             });
+    } else if let Some(name) = &caps.after_answer
+        && index.closing(ordinal)
+    {
+        // The answer is complete. How long the turn took shows here once it is over.
+        ended = show_stop_reason(ui, &arco_proto::StopReason::EndTurn, true);
+        duration = Some(assets::t("now.run").replace("{name}", name));
     }
+    let first = !show_metadata(ui, ended, duration, tokens) && !ended;
     let fork = end.filter(|_| caps.idle).and_then(|end| {
         let turn = end.turn_id.as_deref().filter(|_| caps.fork.at_turn);
         let whole = caps.fork.whole && latest;
@@ -183,59 +204,84 @@ fn answer_actions(
         } else {
             0.6
         };
-        action = answer_buttons(ui, index, projection, ordinal, copy, fork, opacity);
+        // Its icon stands below the first letter of the answer.
+        let inset = if first { -5. } else { 0. };
+        let buttons = (copy, fork, opacity, inset);
+        action = answer_buttons(ui, index, projection, ordinal, buttons);
     }
-    show_metadata(ui, duration, tokens);
     action
 }
 
-fn show_metadata(ui: &mut Ui<'_>, duration: Option<String>, tokens: Option<String>) {
-    if let Some(meta) = duration.as_ref().or(tokens.as_ref()) {
-        let color = ui.theme().muted_foreground.alpha(0.75);
-        let text = ui.text(meta).text_size(11.).text_color(color);
-        if duration.is_some()
-            && let Some(tokens) = tokens
-        {
-            text.tooltip(tokens);
-        }
-    }
-}
-fn show_stop_reason(ui: &mut Ui<'_>, stop_reason: &arco_proto::StopReason, finished: bool) {
-    let stop = match stop_reason {
-        arco_proto::StopReason::EndTurn if finished => Some("notify.finished"),
-        arco_proto::StopReason::EndTurn => None,
-        arco_proto::StopReason::Cancelled => Some("item.stop.cancelled"),
-        arco_proto::StopReason::MaxTokens => Some("item.stop.max_tokens"),
-        arco_proto::StopReason::Refusal => Some("item.stop.refusal"),
-        arco_proto::StopReason::Error => Some("item.stop.error"),
+/// How long the turn took, after its outcome.
+fn show_metadata(
+    ui: &mut Ui<'_>,
+    ended: bool,
+    duration: Option<String>,
+    tokens: Option<String>,
+) -> bool {
+    let Some(meta) = duration.as_ref().or(tokens.as_ref()) else {
+        return false;
     };
-    if let Some(stop) = stop {
-        ui.text(assets::t(stop))
-            .text_size(11.)
-            .font_medium()
-            .text_color(crate::work_header::token(
-                if *stop_reason == arco_proto::StopReason::Error {
-                    "errorForeground"
-                } else if *stop_reason == arco_proto::StopReason::EndTurn {
-                    "secondaryLabel"
-                } else {
-                    "warningForeground"
-                },
-            ));
+    let color = ui.theme().muted_foreground;
+    if ended {
+        ui.text("·").text_size(FOOTER).text_color(color.alpha(0.7));
     }
+    let text = ui.text(meta);
+    let text = text
+        .text_size(FOOTER)
+        .tabular_nums(true)
+        .text_color(color.alpha(0.9));
+    if duration.is_some()
+        && let Some(tokens) = tokens
+    {
+        text.tooltip(tokens);
+    }
+    true
 }
+
+const FOOTER: f32 = 12.;
+
+/// How the turn ended. Returns whether there was anything to say.
+fn show_stop_reason(ui: &mut Ui<'_>, stop_reason: &arco_proto::StopReason, finished: bool) -> bool {
+    use arco_proto::StopReason;
+    let (key, icon, tint, ink) = match stop_reason {
+        StopReason::EndTurn if finished => (
+            "notify.finished",
+            "circle-check",
+            "success",
+            "secondaryLabel",
+        ),
+        StopReason::EndTurn => return false,
+        StopReason::Cancelled => ("item.stop.cancelled", "ban", WARNING, WARNING),
+        StopReason::MaxTokens => ("item.stop.max_tokens", "triangle-alert", WARNING, WARNING),
+        StopReason::Refusal => ("item.stop.refusal", "ban", WARNING, WARNING),
+        StopReason::Error => (
+            "item.stop.error",
+            "circle-alert",
+            "error",
+            "errorForeground",
+        ),
+    };
+    let icon = assets::icon_color_at(ui, icon, false, crate::work_header::token(tint), 14.);
+    ui.image(&icon).size(14, 14);
+    ui.text(assets::t(key))
+        .text_size(FOOTER)
+        .text_color(crate::work_header::token(ink));
+    true
+}
+
+const WARNING: &str = "warningForeground";
 
 fn answer_buttons(
     ui: &mut Ui<'_>,
     index: &Index,
     projection: &crate::work_projection::Projection,
     ordinal: u64,
-    copy: bool,
-    fork: Option<Option<&str>>,
-    opacity: f32,
+    (copy, fork, opacity, inset): (bool, Option<Option<&str>>, f32, f32),
 ) -> Option<Action> {
     let mut action = None;
     ui.row()
+        .ml(inset)
         .gap(2)
         .items_center()
         .opacity(opacity)

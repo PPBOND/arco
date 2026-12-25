@@ -42,8 +42,13 @@ fn fixture(language: &str, dark: bool) -> (Fixture, UnboundedReceiver<Command>) 
 fn rpcs(receiver: &mut UnboundedReceiver<Command>) -> Vec<(u64, &'static str, Value)> {
     let mut result = Vec::new();
     while let Ok(command) = receiver.try_recv() {
-        if let Command::Rpc(id, method, params) = command {
-            result.push((id, method, params));
+        match command {
+            Command::Rpc(id, method, params) => result.push((id, method, params)),
+            // A message with a picture.
+            Command::Submission(id, method, params) => {
+                result.push((id, method, std::sync::Arc::unwrap_or_clone(params)));
+            }
+            _ => {}
         }
     }
     result
@@ -750,8 +755,10 @@ fn drag_divider(driver: &mut Driver<Fixture>, label: &str) {
     let bar = driver.node(Role::Splitter, label);
     let (x, y) = crate::test_driver::center(&bar);
     let zoom = driver.ctx.zoom();
-    let original = split_width(1440. / zoom - 256., None);
-    assert!((x - 256. - original).abs() < 2., "x={x}, zoom={zoom}");
+    // The panel's edges and the room beside it.
+    let pane = 1440. / zoom - 256. - (crate::surface::MARGIN + 2.);
+    let original = split_width(pane, None);
+    assert!((x - 257. - original).abs() < 2., "x={x}, zoom={zoom}");
     driver.ctx.input.pointer = Some((x, y));
     driver.ctx.input.pressed = true;
     driver.ctx.input.down = true;

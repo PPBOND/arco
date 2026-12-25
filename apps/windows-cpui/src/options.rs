@@ -1,4 +1,4 @@
-use arco_proto::{CHILD_SESSIONS_OPTION, ConfigCategory, ConfigOption};
+use arco_proto::{ACCESS_OPTION, CHILD_SESSIONS_OPTION, ConfigCategory, ConfigOption};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashMap};
 
@@ -51,7 +51,8 @@ fn saved_for_model(
     };
     let mut out = BTreeMap::new();
     for option in options {
-        // A grant for one conversation. It is never remembered for the next one.
+        // The settings say what holds for all conversations, and the core shows it as the current
+        // value. A choice for one of them is never remembered for the next.
         if option.id == CHILD_SESSIONS_OPTION {
             continue;
         }
@@ -181,9 +182,22 @@ enum Stage {
     DefaultAccepted,
     Ready,
 }
-/// Arco adds this option itself. An agent's own options keep the names the agent gives them.
+/// Arco adds these options itself. An agent's own options keep the names the agent gives them.
 pub(crate) fn localize(options: &mut [ConfigOption]) {
     use crate::assets::t;
+    for option in options.iter_mut().filter(|o| o.id == ACCESS_OPTION) {
+        option.name = t("access.title").into();
+        for choice in &mut option.choices {
+            let (name, hint) = match choice.value.as_str() {
+                "ask" => ("access.ask", "access.askHint"),
+                "accept-edits" => ("access.edits", "access.editsHint"),
+                "never" => ("access.never", "access.neverHint"),
+                _ => continue,
+            };
+            choice.name = t(name).into();
+            choice.description = Some(t(hint).into());
+        }
+    }
     for option in options.iter_mut().filter(|o| o.id == CHILD_SESSIONS_OPTION) {
         option.name = t("option.childSessions").into();
         for choice in &mut option.choices {

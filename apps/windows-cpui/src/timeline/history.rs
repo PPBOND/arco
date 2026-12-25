@@ -281,8 +281,12 @@ impl Timeline {
         } else {
             self.unsettled.remove(&ordinal);
         }
-        if let (ItemKind::UserMessage { .. }, Some(ts)) = (&item.kind, item.ts) {
-            self.user_times.insert(ordinal, ts);
+        if let Some(ts) = item.ts {
+            if matches!(item.kind, ItemKind::UserMessage { .. }) {
+                self.user_times.insert(ordinal, ts);
+            } else {
+                self.note_step(ordinal, ts);
+            }
         }
         self.streaming.remove(&item.id);
     }
@@ -410,10 +414,10 @@ impl Timeline {
     ) {
         use std::collections::hash_map::Entry;
         self.tool_revision += 1;
-        if let Some(title) = crate::child::tool_title(call.name.as_deref()) {
-            call.title = title.into();
-        }
         self.projection.observe_child_activity(ordinal, &call);
+        if let Some(title) = crate::child::tool_title(&call) {
+            call.title = title;
+        }
         let block = Block::Tool(call.title.clone());
         let picture = if crate::inline_images::is_image_tool(&call)
             && let [arco_proto::ToolContent::Image { mime_type, data }] =
@@ -488,10 +492,10 @@ impl Timeline {
     fn insert_blocks(&mut self, item: Item, prepared: Option<Prepared>, prepend: bool) {
         let ordinal = item.ordinal;
         let answer = matches!(item.kind, ItemKind::AgentMessage { .. });
-        if let ItemKind::UserMessage { content } = &item.kind {
+        if let ItemKind::UserMessage { content, from } = &item.kind {
             let parts = prepared
                 .map(|p| p.blocks)
-                .unwrap_or_else(|| crate::document::prepare_history_user(content));
+                .unwrap_or_else(|| crate::document::prepare_history_user(content, from.as_ref()));
             let owner = std::sync::Arc::new(item);
             self.actions.set_user(owner.clone());
             let blocks = parts
@@ -541,10 +545,16 @@ impl Timeline {
         prepend: bool,
         parts: impl DoubleEndedIterator<Item = Block> + ExactSizeIterator,
     ) {
-        let rows = parts.enumerate().map(|(part, block)| Row {
-            ordinal,
-            part,
-            block,
+        let pictures = &mut self.new_pictures;
+        let rows = parts.enumerate().map(|(part, block)| {
+            if let Block::InlineImage { path, .. } = block.content() {
+                pictures.push(path.clone());
+            }
+            Row {
+                ordinal,
+                part,
+                block,
+            }
         });
         if prepend {
             for row in rows.rev() {

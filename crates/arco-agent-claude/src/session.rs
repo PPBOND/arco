@@ -7,7 +7,9 @@ use std::{
 
 use arco_agent_api::{
     AgentError, AgentOptions, EventSink, ItemDraft, Result, Session, SessionEvent, WireLog,
-    async_trait, output_speed,
+    async_trait,
+    children::{self, ToolServer},
+    output_speed,
     process::{Process, SpawnSpec, Stdout},
 };
 use arco_proto::{
@@ -70,11 +72,16 @@ struct State {
     effort: String,
     speed: String,
     ultracode: Option<bool>,
+    /// Claude may start child sessions in Arco.
+    child_tools: bool,
     commands: Vec<SlashCommand>,
     usage: ThreadUsage,
     last_request: Option<TokenUsage>,
     model_counters: BTreeMap<String, TokenUsage>,
     managed_prompts: HashSet<String>,
+    /// The prompts behind the first that Claude takes up between two steps. Those of the user
+    /// interrupt the step.
+    waiting: HashSet<String>,
     counter_gap: bool,
     request_timing: Option<RequestTiming>,
     output_messages: HashSet<String>,

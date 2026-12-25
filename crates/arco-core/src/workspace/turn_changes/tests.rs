@@ -59,12 +59,15 @@ fn rejects_ambiguous_input_and_untrusted_paths() {
         "a\nB\nc\n"
     );
     assert!(hunks("x\n", "@@ -1 +1 @@\n-b\n+B\n").is_err());
+    let added = "@@ -1,0 +2 @@ fn a\n+b\n@@ -2 +3,0 @@\n-c\n";
+    assert_eq!(hunks("a\nc\n", added).unwrap(), "a\nb\n");
+    assert!(hunks("a\n", "@@ -0 +1 @@\n-a\n+b\n").is_err());
 }
 
 #[test]
 fn only_verified_turn_paths_are_undone_or_committed() {
-    let dir = std::env::temp_dir().join(format!("arco-turn-test-{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir(&dir).unwrap();
+    let folder = tempfile::tempdir().unwrap();
+    let dir = folder.path();
     let cwd = dir.to_str().unwrap();
     let git = |args: &[&str]| run(command("git", cwd).args(args)).unwrap();
     git(&["init", "-q", "-b", "test"]);
@@ -74,7 +77,7 @@ fn only_verified_turn_paths_are_undone_or_committed() {
     std::fs::write(dir.join("a.txt"), "old\n").unwrap();
     git(&["add", "a.txt"]);
     git(&["commit", "-qm", "fixture"]);
-    let repo = inspect(cwd.into()).unwrap();
+    let repo = Repo(inspect(cwd.into()).unwrap());
     let edits = Edits::from([
         (
             "a.txt".into(),
@@ -111,7 +114,7 @@ fn only_verified_turn_paths_are_undone_or_committed() {
         "origin",
         "git@github.com:example/fixture.git",
     ]);
-    let repo = inspect(cwd.into()).unwrap();
+    let repo = Repo(inspect(cwd.into()).unwrap());
     let update = Edits::from([(
         "a.txt".into(),
         vec![diff("a.txt", Some("new\n"), Some("next\n"))],
@@ -120,7 +123,7 @@ fn only_verified_turn_paths_are_undone_or_committed() {
     git(&["add", "a.txt"]);
     assert!(repo.execute(&update, Action::Undo, "").is_err());
     git(&["restore", "--staged", "--", "a.txt"]);
-    REMOTE.set(Some((repo.head.clone(), Vec::new())));
+    REMOTE.set(Some((repo.0.head.clone(), Vec::new())));
     let url = repo
         .execute(&update, Action::Publish, "change title")
         .unwrap();
@@ -149,5 +152,4 @@ fn only_verified_turn_paths_are_undone_or_committed() {
         ]
     );
     assert_eq!(git(&["diff", "--cached", "--name-only"]).trim(), "other");
-    std::fs::remove_dir_all(dir).unwrap();
 }

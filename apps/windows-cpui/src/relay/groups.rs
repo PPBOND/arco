@@ -1,4 +1,5 @@
 use super::*;
+use crate::sidebar::grid;
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 /// A row of the device list at the top of every view's sidebar.
@@ -25,9 +26,9 @@ impl Conversation {
         }
         ui.row()
             .w_fill()
-            .h(36)
-            .pl(18)
-            .pr(12)
+            .h(32)
+            .pl(grid::START)
+            .pr(grid::EDGE)
             .items_center()
             .children(|ui| {
                 ui.text(tr("设备", "Devices"))
@@ -246,67 +247,61 @@ fn device_row(ui: &mut Ui<'_>, row: DeviceRow<'_>, status: &str) -> RowState {
     ui.row()
         .w_fill()
         .h(34)
-        .px(8)
+        .px(grid::EDGE)
         .gap(2)
         .items_center()
         .children(|ui| {
             let response = ui.action_row(row.title, None, |ui, r| {
-                let bg = if row.shown {
-                    theme.surface.mix(theme.foreground, 0.07)
-                } else if r.hovered() {
-                    token("sidebarRowHover")
+                let hover = token("sidebarRowHover");
+                let line = ui.row().w_fill().h(32).gap(grid::PAD).items_center();
+                let line = line.pl(grid::PAD).pr(grid::END - grid::EDGE);
+                let line = line.rounded(crate::sidebar::ROUND);
+                let line = if row.shown {
+                    crate::sidebar::open_row(line, &theme)
                 } else {
-                    theme.surface.alpha(0.)
+                    line.bg(hover.alpha(if r.hovered() { hover.a } else { 0. }))
                 };
-                ui.row()
-                    .w_fill()
-                    .h(30)
-                    .px(8)
-                    .gap(8)
-                    .rounded(8)
-                    .items_center()
-                    .bg(bg)
-                    .children(|ui| {
-                        let color = if row.shown {
-                            theme.foreground
-                        } else {
-                            theme.muted_foreground
+                line.children(|ui| {
+                    let color = if row.shown {
+                        theme.foreground
+                    } else {
+                        theme.muted_foreground
+                    };
+                    icon(ui, row.icon, 16., color);
+                    if row.shown {
+                        ui.text(row.title)
+                            .text_size(13.)
+                            .font_medium()
+                            .w_fill()
+                            .truncate();
+                    } else {
+                        ui.text(row.title).text_size(13.).w_fill().truncate();
+                    }
+                    if row.attention {
+                        dot(ui, token("warningForeground"));
+                    }
+                    if let Some(ms) = row.latency {
+                        let color = match ms {
+                            0..100 => theme.muted_foreground,
+                            100..=250 => token("warningForeground"),
+                            _ => token("errorForeground"),
                         };
-                        icon(ui, row.icon, 16., color);
-                        if row.shown {
-                            ui.text(row.title)
-                                .text_size(13.)
-                                .font_medium()
-                                .w_fill()
-                                .truncate();
-                        } else {
-                            ui.text(row.title).text_size(13.).w_fill().truncate();
-                        }
-                        if row.attention {
-                            dot(ui, token("warningForeground"));
-                        }
-                        if let Some(ms) = row.latency {
-                            let color = match ms {
-                                0..100 => theme.muted_foreground,
-                                100..=250 => token("warningForeground"),
-                                _ => token("errorForeground"),
-                            };
-                            ui.text(format_args!("{ms} ms"))
-                                .text_size(12.)
-                                .text_color(color);
-                        }
-                        if !local {
-                            let color = match row.link {
-                                Link::Online => token("success"),
-                                Link::Failed => token("errorForeground"),
-                                Link::Connecting | Link::Retrying => {
-                                    token("warningForeground").alpha(0.7)
-                                }
-                                Link::Closed => theme.muted_foreground.alpha(0.45),
-                            };
-                            ui.row().w(6).h(6).rounded(3).bg(color).children(|_| {});
-                        }
-                    });
+                        ui.text(format_args!("{ms} ms"))
+                            .text_size(12.)
+                            .text_color(color);
+                    }
+                    if !local {
+                        let color = match row.link {
+                            Link::Online => token("success"),
+                            Link::Failed => token("errorForeground"),
+                            Link::Connecting | Link::Retrying => {
+                                token("warningForeground").alpha(0.7)
+                            }
+                            Link::Closed => theme.muted_foreground.alpha(0.45),
+                        };
+                        ui.row().w(6).h(6).rounded(3).bg(color).children(|_| {});
+                    }
+                });
             });
             let state = if row.attention {
                 format!("{status} · {}", tr("等待确认", "Needs approval"))

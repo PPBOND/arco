@@ -1,18 +1,15 @@
 use super::*;
 
 impl Conversation {
+    /// What a folder is called: its project's name, or its own.
+    pub(crate) fn folder_name<'a>(&'a self, path: &'a str) -> &'a str {
+        let own = || path.trim_end_matches(['\\', '/']).rsplit(['\\', '/']);
+        self.project_by_key(&path_key(path))
+            .map_or_else(|| own().next().unwrap_or(""), |project| &project.name)
+    }
+
     pub(crate) fn search_meta(&self, thread: &ThreadSummary, now: i64) -> String {
-        let cwd = thread.cwd.as_deref().unwrap_or("");
-        let key = path_key(cwd);
-        let project = self.project_by_key(&key).map_or_else(
-            || {
-                cwd.trim_end_matches(['\\', '/'])
-                    .rsplit(['\\', '/'])
-                    .next()
-                    .unwrap_or("")
-            },
-            |project| project.name.as_str(),
-        );
+        let project = self.folder_name(thread.cwd.as_deref().unwrap_or(""));
         let time = crate::child::relative_time(thread.updated_at, now, &self.product.prefs);
         [project, time.as_str()]
             .into_iter()

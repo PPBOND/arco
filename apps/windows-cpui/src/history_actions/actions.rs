@@ -25,8 +25,10 @@ impl Conversation {
             "请先核对上一次任务的执行结果，避免重复已完成的操作。继续未完成的部分并汇报结果。",
             "Check the previous task's results first. Avoid repeating completed actions, continue any unfinished work, and report the outcome.",
         );
+        // What was queued before a stop follows the next message, so that can be this one.
+        let first = self.product.queue.is_empty() || matches!(reason, Incomplete::Interrupted);
         let ready = self.composer_enabled()
-            && self.product.queue.is_empty()
+            && first
             && self.drafts.get(id).is_none_or(String::is_empty)
             && self
                 .product
@@ -53,6 +55,11 @@ impl Conversation {
             self.drafts.insert(self.selected.clone(), prompt.into());
             self.send_draft();
         }
+    }
+
+    /// Whether a row above the composer says that the last turn did not end well.
+    pub(crate) fn is_incomplete(&self) -> bool {
+        self.incomplete_reason().is_some()
     }
 
     pub(super) fn incomplete_reason(&self) -> Option<Incomplete> {
@@ -196,7 +203,8 @@ impl Conversation {
             .unwrap_or_default();
         Caps {
             has_more: self.has_more,
-            running: crate::work_projection::running(thread),
+            running: crate::work_projection::at_work(thread),
+            after_answer: thread.and_then(|t| t.after_answer.clone()),
             fork: caps.fork,
             edit: caps.history_edit,
             idle: self.product.connected
@@ -312,7 +320,11 @@ impl Conversation {
 
     /// Puts the whole message in place of the one its page left images out of. Without it the
     /// message can still be edited, and the draft tells that its images are missing.
-    pub(crate) fn edited_message(&mut self, epoch: u64, page: Option<Value>) {
+    pub(crate) fn edited_message(
+        &mut self,
+        epoch: u64,
+        page: Option<crate::backend::HistoryReply>,
+    ) {
         let Some(target) = self
             .product
             .history_edit
@@ -323,15 +335,11 @@ impl Conversation {
             return;
         };
         target.loading = false;
-        let whole = page
-            .and_then(|page| {
-                serde_json::from_value::<arco_proto::rpc::ThreadItemsResult>(page).ok()
-            })
-            .and_then(|page| {
-                page.items
-                    .into_iter()
-                    .find(|item| item.id == target.item.id)
-            });
+        let whole = page.and_then(|page| page.items().ok()).and_then(|page| {
+            page.items
+                .into_iter()
+                .find(|item| item.id == target.item.id)
+        });
         match whole {
             Some(item) => target.item = item,
             None => target.error = assets::t("history.imagesNotRestored").to_owned(),
@@ -411,7 +419,7 @@ impl Conversation {
         };
         let thread = target.thread;
         let content = match target.item.kind {
-            ItemKind::UserMessage { content } => content,
+            ItemKind::UserMessage { content, .. } => content,
             _ => Vec::new(),
         };
         let warning = target.error;
@@ -468,7 +476,7 @@ impl Conversation {
         let target = self.product.history_edit.target.take().unwrap();
         let cwd = target.cwd;
         let content = match target.item.kind {
-            ItemKind::UserMessage { content } => content,
+            ItemKind::UserMessage { content, .. } => content,
             _ => Vec::new(),
         };
         let images = self.restore_history_draft(&thread, content);
@@ -633,7 +641,7 @@ impl Conversation {
 
 /// Whether the page left images of this message out.
 pub(super) fn left_out_images(item: &arco_proto::Item) -> bool {
-    let ItemKind::UserMessage { content } = &item.kind else {
+    let ItemKind::UserMessage { content, .. } = &item.kind else {
         return false;
     };
     content

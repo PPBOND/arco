@@ -89,7 +89,7 @@ impl Live {
                 Ok(Ok((turn, answer))) => live.reconcile_turn(&mut state, &turn, answer.as_ref()),
                 _ if !state.recovery.warned => {
                     state.recovery.warned = true;
-                    live.turn_notice(&mut state, Some(&id), NoticeLevel::Warning,
+                    live.turn_notice(Some(&id), NoticeLevel::Warning,
                         "Codex turn status is unconfirmed. Arco will check again without resending your message.");
                 }
                 _ => {}

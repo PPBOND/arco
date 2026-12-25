@@ -10,7 +10,7 @@ pub(crate) fn item_heap(item: &Item) -> usize {
             ItemKind::AgentMessage { text, .. } | ItemKind::Reasoning { text, .. } => {
                 text.capacity()
             }
-            ItemKind::UserMessage { content } => {
+            ItemKind::UserMessage { content, .. } => {
                 content.capacity() * size_of::<ContentBlock>()
                     + content
                         .iter()

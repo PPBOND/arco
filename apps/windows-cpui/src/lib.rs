@@ -7,6 +7,7 @@ mod assets;
 mod backend;
 #[cfg(windows)]
 mod browser;
+mod callback;
 mod catalogue;
 mod chat;
 mod chrome;
@@ -62,6 +63,7 @@ mod image_viewer;
 mod inline_images;
 mod instance;
 mod math;
+mod message_source;
 #[cfg(windows)]
 mod native_updater;
 mod notices;
@@ -86,7 +88,9 @@ mod settings;
 mod side_panel;
 mod side_questions;
 mod sidebar;
+mod split;
 mod startup_trace;
+mod surface;
 mod syntax;
 #[cfg(test)]
 #[allow(dead_code)]
@@ -183,11 +187,16 @@ struct Conversation {
     theme_import: Option<std::sync::mpsc::Receiver<Option<Result<serde_json::Value, String>>>>,
     theme_previews: settings::PreviewCache,
     codex_manager: codex_manager::Manager,
+    /// The port that a sign-in on another computer comes back to, and whoever waits on it here.
+    callback_port: Option<u16>,
+    callback: Option<callback::Waiting>,
     quit_check: quit::Check,
     core: std::sync::Weak<arco_core::Core>,
     core_runtime: Option<tokio::runtime::Handle>,
     draft_warmup: Option<chat::DraftWarmup>,
     product: application::Product,
+    /// The other conversations of a split window.
+    split: split::Split,
     workspace: workspace::Workspace,
     child: child::State,
     #[cfg(windows)]
@@ -244,8 +253,9 @@ struct Conversation {
 
 /// The round button that follows the latest again, at the conversation's right edge `end`
 /// pixels from the viewport's, 12 above its bottom. A dot tells that content arrived out of view.
-/// The original header's `size-5` icons.
-const HEADER_ICON: f32 = 20.;
+/// The icons and buttons in the capsule at the end of the header.
+const HEADER_ICON: f32 = 17.;
+const HEADER_BUTTON: f32 = 28.;
 
 /// Where a line of code sits in its block, which only a caller that sees the next row knows.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -296,22 +306,13 @@ fn draw_picture_frame(
         ui.request_repaint_after(delay);
     }
     let (w, h) = bitmap.size();
-    let measured = ui.available_width();
-    let available = if measured > 0. {
-        measured
+    let most = if actual {
+        (f32::MAX, f32::MAX)
     } else {
-        ui.window_size().0
+        let across = inline_images::across(ui);
+        (across.min(max_w.unwrap_or(f32::MAX)), max_h)
     };
-    let scale = ui.scale_factor();
-    let factor = if actual {
-        scale.recip()
-    } else {
-        (available.min(max_w.unwrap_or(f32::MAX)) / w as f32)
-            .min(max_h / h as f32)
-            .min(scale.recip())
-    };
-    let side = |n: u32| (n as f32 * factor * scale).round().max(1.) / scale;
-    let size = (side(w), side(h));
+    let size = inline_images::room(ui, (w, h), most);
     let mut picture = picture.borrow_mut();
     let display = match &mut *picture {
         Picture::Preview(_, scaled) => scaled.display(ui, &bitmap, size),

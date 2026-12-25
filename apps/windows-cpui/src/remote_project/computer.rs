@@ -1,5 +1,5 @@
-//! Choosing a folder of the paired computer that this view shows. The folders arrive over the
-//! connection the view already has, and that computer decides which of them it lists and adds.
+//! Choosing a folder or a program of the computer that this view shows, when that is another one
+//! than the user's. The list arrives over the connection the view already has.
 use super::{
     Conversation, ID, Ui,
     browser::{self, Finder, Kind, Opened},
@@ -12,6 +12,19 @@ use serde_json::{Value, json};
 struct Host<'a> {
     name: &'a str,
     home: &'a str,
+    /// It takes any folder. One with an older Arco keeps some to itself.
+    open: bool,
+}
+
+/// What the choice is for.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Purpose {
+    #[default]
+    Project,
+    /// The account of an agent that is being added.
+    Account,
+    /// What the agents of this harness run.
+    Program(String),
 }
 
 enum Problem {
@@ -22,25 +35,35 @@ enum Problem {
 
 #[derive(Default)]
 pub(super) struct Folders {
+    purpose: Purpose,
     shown: Option<FsListResult>,
     finder: Finder,
     /// The name of a new folder, while the user enters one.
     name: Option<String>,
     waiting: bool,
     problem: Option<Problem>,
+    /// The path that was asked for last.
+    typed: Option<String>,
+    /// A program whose path the user entered.
+    program: Option<String>,
 }
 
 enum Action {
     List(String),
     /// Adds the folder, or a new one of this name in it.
     Add(String, Option<String>),
+    /// The folder or the program for an agent.
+    Choose(String),
     Close,
 }
 
-/// Whether the computer takes this folder as a project. It keeps whole drives and the folders
-/// around its user's home to itself, and says so for whatever else it refuses.
-fn addable(path: &str, home: &str) -> bool {
-    let (path, home) = (path_key(path), path_key(home));
+/// Whether the computer takes this folder as a project. An older one keeps whole drives and the
+/// folders around its user's home to itself.
+fn addable(path: &str, host: &Host<'_>) -> bool {
+    if host.open {
+        return !path.is_empty();
+    }
+    let (path, home) = (path_key(path), path_key(host.home));
     !path.is_empty()
         && !path.ends_with(':')
         && path != home
@@ -49,8 +72,10 @@ fn addable(path: &str, home: &str) -> bool {
 
 impl Folders {
     fn show(&mut self, mut listed: FsListResult) {
-        // A host that does not know this dialog yet also lists files.
-        listed.entries.retain(|entry| entry.is_dir);
+        if !matches!(self.purpose, Purpose::Program(_)) {
+            // A host that does not know this dialog yet also lists files.
+            listed.entries.retain(|entry| entry.is_dir);
+        }
         let names = listed.entries.iter().map(|entry| entry.name.as_str());
         self.finder.reset(names);
         self.shown = Some(listed);
@@ -62,11 +87,19 @@ impl Folders {
         }
         let ready = online && !self.waiting;
         let height = (ui.window_size().1 - 252.).clamp(120., 288.);
-        let title = if zh { "添加项目" } else { "Add project" };
-        let hint = if zh {
-            "筛选文件夹，或粘贴路径"
-        } else {
-            "Filter folders or paste a path"
+        let title = match (&self.purpose, zh) {
+            (Purpose::Project, true) => "添加项目",
+            (Purpose::Project, false) => "Add project",
+            (Purpose::Account, true) => "选择账号目录",
+            (Purpose::Account, false) => "Choose account folder",
+            (Purpose::Program(_), true) => "选择程序",
+            (Purpose::Program(_), false) => "Choose program",
+        };
+        let hint = match (&self.purpose, zh) {
+            (Purpose::Program(_), true) => "筛选，或粘贴程序的完整路径",
+            (Purpose::Program(_), false) => "Filter, or paste the program's full path",
+            (_, true) => "筛选文件夹，或粘贴路径",
+            (_, false) => "Filter folders or paste a path",
         };
         let mut action = None;
         let leave = browser::frame(ui, title, false, zh, |ui, width| {
@@ -82,8 +115,8 @@ impl Folders {
             let mut named = false;
             ui.column().w_fill().h(height).gap(0).children(|ui| {
                 named = self.naming(ui, zh);
-                if let Some(path) = self.entries(ui, zh, entered) {
-                    action = Some(Action::List(path));
+                if let Some(next) = self.entries(ui, zh, entered) {
+                    action = Some(next);
                 }
                 if !online {
                     browser::notice(
@@ -153,7 +186,7 @@ impl Folders {
         entered && !dropped
     }
 
-    fn entries(&mut self, ui: &mut Ui<'_>, zh: bool, entered: bool) -> Option<String> {
+    fn entries(&mut self, ui: &mut Ui<'_>, zh: bool, entered: bool) -> Option<Action> {
         let Some(shown) = &self.shown else {
             if self.waiting {
                 browser::loading(ui);
@@ -169,18 +202,31 @@ impl Folders {
         let kind = Kind {
             icon: "folder",
             scope: &shown.path,
-            empty: if zh {
-                ("这里没有子文件夹", "可以直接添加它，或在里面新建一个")
-            } else {
-                ("No folders here", "Add this one, or create a new one in it")
+            empty: match (&self.purpose, zh) {
+                (Purpose::Project, true) => {
+                    ("这里没有子文件夹", "可以直接添加它，或在里面新建一个")
+                }
+                (Purpose::Project, false) => {
+                    ("No folders here", "Add this one, or create a new one in it")
+                }
+                (Purpose::Account, true) => ("这里没有子文件夹", "可以直接选择它"),
+                (Purpose::Account, false) => ("No folders here", "You can choose this one"),
+                (Purpose::Program(_), true) => ("这个文件夹是空的", "换个文件夹看看"),
+                (Purpose::Program(_), false) => ("This folder is empty", "Try another one"),
             },
             paths: true,
         };
-        let name = |at: usize| shown.entries[at].name.as_str();
-        match self.finder.rows(ui, &kind, zh, entered, name)? {
-            Opened::Row(at) => Some(shown.entries[at].path.clone()),
-            Opened::Path(path) => Some(path),
-        }
+        let row = |at: usize| {
+            let entry = &shown.entries[at];
+            (entry.name.as_str(), entry.is_dir)
+        };
+        Some(match self.finder.rows(ui, &kind, zh, entered, row)? {
+            Opened::Row(at) if !shown.entries[at].is_dir => {
+                Action::Choose(shown.entries[at].path.clone())
+            }
+            Opened::Row(at) => Action::List(shown.entries[at].path.clone()),
+            Opened::Path(path) => Action::List(path),
+        })
     }
 
     fn footer(
@@ -200,6 +246,18 @@ impl Folders {
             .as_ref()
             .map(|shown| shown.path.clone())
             .filter(|path| !path.is_empty());
+        if matches!(self.purpose, Purpose::Program(_)) {
+            // A click on a program chooses it.
+            let pressed = browser::footer(ui, zh, None, None);
+            return pressed.cancel.then_some(Action::Close);
+        }
+        let project = self.purpose == Purpose::Project;
+        let verb = match (project, zh) {
+            (true, true) => "添加",
+            (true, false) => "Add",
+            (false, true) => "选择",
+            (false, false) => "Choose",
+        };
         let (label, usable) = match (&self.name, &folder) {
             (Some(name), _) => (
                 if zh {
@@ -210,16 +268,16 @@ impl Folders {
                 .to_owned(),
                 !name.trim().is_empty(),
             ),
-            (None, Some(path)) if addable(path, host.home) => {
+            (None, Some(path)) if !project || addable(path, host) => {
                 let name = browser::fitting(ui, browser::name(path), width - 300.);
-                let verb = if zh { "添加" } else { "Add" };
                 (format!("{verb} {name}").trim_end().to_owned(), true)
             }
-            _ => (if zh { "添加" } else { "Add" }.to_owned(), false),
+            _ => (verb.to_owned(), false),
         };
         let usable = usable && ready && folder.is_some();
         let create = if zh { "新建文件夹" } else { "New folder" };
-        let create = (self.name.is_none()).then_some((create, ready && folder.is_some()));
+        let create =
+            (project && self.name.is_none()).then_some((create, ready && folder.is_some()));
         let pressed = browser::footer(ui, zh, create, Some((label.as_str(), usable)));
         if pressed.create {
             self.name = Some(String::new());
@@ -229,6 +287,9 @@ impl Folders {
             return Some(Action::Close);
         }
         let folder = folder.filter(|_| usable && (pressed.confirm || entered))?;
+        if !project {
+            return Some(Action::Choose(folder));
+        }
         let name = self.name.as_ref().map(|name| name.trim().to_owned());
         Some(Action::Add(folder, name))
     }
@@ -281,6 +342,9 @@ fn outdated(ui: &mut Ui<'_>, computer: &str, zh: bool) -> bool {
     closed || leave.is_some()
 }
 
+/// The host's words for a path that is no folder.
+const NO_FOLDER: &str = "Expected an existing absolute directory";
+
 /// What a refusal means for whoever chooses the folder.
 fn explain(message: String, zh: bool) -> Problem {
     if [
@@ -304,7 +368,7 @@ fn explain(message: String, zh: bool) -> Problem {
             "This folder only opens on that computer.",
         ),
         (
-            "Expected an existing absolute directory",
+            NO_FOLDER,
             "找不到这个文件夹，请检查路径。",
             "Folder not found. Check the path.",
         ),
@@ -322,13 +386,21 @@ fn explain(message: String, zh: bool) -> Problem {
 }
 
 impl Conversation {
-    pub(super) fn choose_computer_folder(&mut self, ui: &mut Ui<'_>) {
+    /// Shows the folders of the host. The file dialog of this PC knows nothing about them.
+    pub(crate) fn choose_on_host(&mut self, ui: &mut Ui<'_>, purpose: Purpose) {
         let state = self.remote_projects.get_or_insert_with(Default::default);
         state.picker = None;
-        state.folders = Some(Folders::default());
-        // Without a path the computer lists its user's home folder.
-        self.request_folders(json!({"folders": true}));
+        state.folders = Some(Folders {
+            purpose,
+            ..Folders::default()
+        });
+        self.request_folders(None);
         ui.open_dialog(ID);
+    }
+
+    pub(super) fn choosing_on_host(&self) -> bool {
+        let state = self.remote_projects.as_ref();
+        state.is_some_and(|state| state.folders.is_some() || state.added.is_some())
     }
 
     fn folders(&mut self) -> Option<&mut Folders> {
@@ -342,15 +414,29 @@ impl Conversation {
         }
     }
 
-    fn request_folders(&mut self, params: Value) {
+    /// Without a path the computer lists its user's home folder.
+    fn request_folders(&mut self, path: Option<String>) {
         self.folders_requested();
+        let Some(folders) = self.folders() else {
+            return;
+        };
+        let mut params = json!({});
+        if folders.purpose == Purpose::Project {
+            // Accounts and programs are often in folders that are hidden.
+            params["folders"] = json!(true);
+        }
+        if let Some(path) = path {
+            folders.typed = Some(path.clone());
+            params["path"] = json!(path);
+        }
         self.fetch("fs.list", params, "computerFolders");
     }
 
     pub(super) fn computer_project_dialog(&mut self, ui: &mut Ui<'_>) {
         let zh = crate::assets::language(&self.product.prefs).starts_with("zh");
-        let computer = self.computer_name().unwrap_or_default().to_owned();
         let info = self.product.host.app_info.as_ref();
+        let computer = self.host_name().to_owned();
+        let open = self.full_access();
         let home = info.map(|info| info.home_dir.clone()).unwrap_or_default();
         let online = self.product.connected;
         let Some(state) = self.remote_projects.as_mut() else {
@@ -379,11 +465,12 @@ impl Conversation {
         let host = Host {
             name: &computer,
             home: &home,
+            open,
         };
-        match folders.view(ui, &host, zh, online) {
-            Some(Action::List(path)) => {
-                self.request_folders(json!({"path": path, "folders": true}));
-            }
+        let entered = folders.program.take().map(Action::Choose);
+        match entered.or_else(|| folders.view(ui, &host, zh, online)) {
+            Some(Action::List(path)) => self.request_folders(Some(path)),
+            Some(Action::Choose(path)) => self.chosen_on_host(ui, path),
             Some(Action::Add(path, create)) => {
                 self.folders_requested();
                 let mut params = json!({"path": path});
@@ -397,6 +484,19 @@ impl Conversation {
                 ui.close_dialog(ID);
             }
             None => {}
+        }
+    }
+
+    fn chosen_on_host(&mut self, ui: &mut Ui<'_>, path: String) {
+        let folders = self.remote_projects.as_mut();
+        let Some(folders) = folders.and_then(|state| state.folders.take()) else {
+            return;
+        };
+        ui.close_dialog(ID);
+        match folders.purpose {
+            Purpose::Project => {}
+            Purpose::Account => self.account_folder_chosen(path),
+            Purpose::Program(harness) => self.use_program(&harness, Some(path)),
         }
     }
 
@@ -429,6 +529,14 @@ impl Conversation {
         let zh = crate::assets::language(&self.product.prefs).starts_with("zh");
         if let Some(folders) = self.folders() {
             folders.waiting = false;
+            if matches!(folders.purpose, Purpose::Program(_))
+                && message.starts_with(NO_FOLDER)
+                && let Some(path) = folders.typed.take()
+            {
+                // The path of the program itself. The agent says when there is none.
+                folders.program = Some(path);
+                return;
+            }
             folders.problem = Some(explain(message, zh));
         }
     }

@@ -10,6 +10,7 @@ impl Conversation {
         self.history.cancel(crate::history_load::Lane::Child);
         self.child = State {
             epoch: self.child.epoch + 1,
+            unfolded: self.child.unfolded.take(),
             ..Default::default()
         };
     }
@@ -61,6 +62,7 @@ impl Conversation {
             restore: bookmark,
             bookmark,
             disclosures,
+            unfolded: self.child.unfolded.take(),
             sheet_opened: self.child.sheet_opened,
             ..Default::default()
         };
@@ -137,19 +139,26 @@ impl Conversation {
         }
     }
 
-    pub(crate) fn child_reply(&mut self, epoch: u64, read: Read, value: Value) {
+    pub(crate) fn child_reply(
+        &mut self,
+        epoch: u64,
+        read: Read,
+        value: impl Into<crate::backend::HistoryReply>,
+    ) {
         if epoch != self.child.epoch || !self.child.visible() {
             return;
         }
+        let value = value.into();
         match read {
             Read::Respond { id } => {
                 self.child.responding.remove(&id);
                 self.child.clear_error(ErrorKind::Response(id));
             }
-            Read::Directory { started } => {
-                self.receive_child_directory(value, started);
-            }
-            Read::Open => match serde_json::from_value::<ThreadOpenResult>(value) {
+            Read::Directory { started } => match value.json() {
+                Ok(value) => self.receive_child_directory(value, started),
+                Err(error) => self.child_rejected(epoch, read, "decode", error.to_string()),
+            },
+            Read::Open => match value.opened() {
                 Ok(mut open) => {
                     if self.child.resync {
                         self.reload_child();
@@ -196,8 +205,8 @@ impl Conversation {
         }
     }
 
-    fn child_item(&mut self, value: Value, id: String, ordinal: u64) {
-        match serde_json::from_value::<ThreadItemsResult>(value) {
+    fn child_item(&mut self, value: crate::backend::HistoryReply, id: String, ordinal: u64) {
+        match value.items() {
             Ok(page) => {
                 if let Some(item) = page.items.into_iter().find(|item| {
                     item.id == id
@@ -223,9 +232,9 @@ impl Conversation {
         }
     }
 
-    fn child_snapshot(&mut self, value: Value, epoch: u64) {
+    fn child_snapshot(&mut self, value: crate::backend::HistoryReply, epoch: u64) {
         self.child.pinned = self.child.bookmark.map(|bookmark| (bookmark, 2));
-        match serde_json::from_value::<ThreadItemsResult>(value) {
+        match value.items() {
             Ok(page) => {
                 self.child.clear_error(ErrorKind::History);
                 if let Some(before) = page.items.iter().map(|item| item.ordinal).min() {

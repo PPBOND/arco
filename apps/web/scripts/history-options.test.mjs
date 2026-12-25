@@ -3,7 +3,7 @@ import test from "node:test";
 import { hasModelChoices, historyOptions, mergeHistoryOptions } from "../src/components/chat/historyOptions.ts";
 import { partitionOptions } from "../src/components/chat/composerOptions.ts";
 
-const thread = { agentId: "codex-profile", cwd: "/work", model: "prior" };
+const thread = { id: "codex-profile:t", agentId: "codex-profile", cwd: "/work", model: "prior" };
 const codex = { kind: "codex" };
 const option = (id, category, currentValue, choices) => ({
   id, name: id, category, currentValue, choices: choices.map((value) => ({ name: value, value })),
@@ -14,30 +14,31 @@ const tier = option("serviceTier", "other", "default", ["default", "priority"]);
 const mode = option("mode", "mode", "default", ["default", "plan"]);
 const permissions = option("permissions", "mode", "full-access", ["workspace", "full-access"]);
 const approval = option("approvalPolicy", "mode", "never", ["on-request", "never"]);
-const catalogue = { options: [mode, approval, permissions, tier, model, effort] };
+// What the host answers for a thread: its own effort, and a speed that only Codex knows.
+const catalogue = { options: [mode, approval, permissions, { ...tier, currentValue: "" }, model, { ...effort, currentValue: "high" }] };
 const ids = (options) => options.map((entry) => entry.id);
 
 test("detached Codex shows all six controls without assuming new-session settings", async () => {
   const options = await historyOptions(thread, codex, false, async (params) => {
-    assert.deepEqual(params, { agentId: thread.agentId, cwd: thread.cwd, selected: { model: "prior" } });
+    assert.deepEqual(params, { agentId: thread.agentId, threadId: thread.id, cwd: thread.cwd, selected: { model: "prior" } });
     return catalogue;
   });
   const { primary, extra } = partitionOptions(options);
   assert.deepEqual(ids(primary), ["model", "effort", "serviceTier", "mode", "permissions", "approvalPolicy"]);
   assert.deepEqual(extra, []);
-  assert.deepEqual(primary.map((o) => o.currentValue), ["prior", "", "", "", "", ""]);
+  assert.deepEqual(primary.map((o) => o.currentValue), ["prior", "high", "", "", "", ""]);
   assert.equal(permissions.currentValue, "full-access");
   assert.equal(approval.currentValue, "never");
 });
 
 test("confirmed thread controls win, including the legacy sandbox spelling", async () => {
   const sandbox = option("sandbox", "mode", "read-only", ["read-only", "workspace-write"]);
-  const saved = [model, { ...effort, currentValue: "high" }, sandbox];
+  const saved = [model, { ...effort, currentValue: "low" }, sandbox];
   const available = await historyOptions(thread, codex, false, async () => catalogue);
   const merged = mergeHistoryOptions(saved, available);
   assert.deepEqual(merged.slice(0, saved.length), saved);
   assert.deepEqual(ids(merged.slice(saved.length)), ["mode", "approvalPolicy", "serviceTier"]);
-  assert.equal(merged[1].currentValue, "high");
+  assert.equal(merged[1].currentValue, "low");
   assert.equal(merged[2].currentValue, "read-only");
 });
 
@@ -90,10 +91,10 @@ test("Claude speed and Ultracode follow reported support, unrelated options stay
 
 test("ACP preparation needs an explicit action and preserves native option ids", async () => {
   const agent = { kind: "acp" };
-  const acp = { agentId: "gemini", cwd: null, model: "prior" };
+  const acp = { id: "gemini:t", agentId: "gemini", cwd: null, model: "prior" };
   assert.deepEqual(await historyOptions(acp, agent, false, assert.fail), []);
   const options = await historyOptions(acp, agent, true, async (params) => {
-    assert.deepEqual(params, { agentId: "gemini", prepare: true });
+    assert.deepEqual(params, { agentId: "gemini", threadId: "gemini:t", prepare: true });
     return { options: [{ ...model, id: "session/model" }, effort] };
   });
   assert.deepEqual(ids(options), ["session/model", "effort"]);

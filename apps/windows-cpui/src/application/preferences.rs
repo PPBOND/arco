@@ -124,6 +124,7 @@ impl Conversation {
                     option,
                     value: value.into(),
                     previous,
+                    reported: false,
                     model,
                     generation: self.generation,
                     revision,
@@ -159,6 +160,27 @@ impl Conversation {
             self.load_options(false);
         }
     }
+    /// Shows what the conversation reports. A report can be older than a click that has no answer
+    /// yet. Then the click stays visible, and the reported value comes back if it is refused.
+    pub(crate) fn report_options(&mut self, options: Vec<arco_proto::ConfigOption>) {
+        self.replace_session_options(options);
+        let product = &mut self.product;
+        for ((thread, id), request) in &product.option_edits {
+            let Some(Pending::Option(change)) = product.pending.get_mut(request) else {
+                continue;
+            };
+            let mut options = product.options.iter_mut();
+            let Some(option) = options.find(|o| o.id == *id && *thread == self.selected) else {
+                continue;
+            };
+            change.reported |= option.current_value == change.value;
+            if change.reported || !option.choices.iter().any(|c| c.value == change.value) {
+                continue;
+            }
+            change.previous = std::mem::replace(&mut option.current_value, change.value.clone());
+            change.snapshot_revision = product.options_snapshot_revision;
+        }
+    }
     pub(super) fn restore_option(&mut self, change: &OptionChange) {
         if self.product.options_snapshot_revision == change.snapshot_revision
             && let Some(option) = self.product.options.iter_mut().find(|option| {
@@ -187,11 +209,16 @@ impl Conversation {
         }
         self.apply_pref_patch(patch);
         if key == "bypassMemoryScope" {
-            self.product.new_options = Default::default();
-            if self.selected.is_empty() {
-                self.product.replace_options(Vec::new());
-            }
-            self.restore_new_target();
+            self.each_pane(Self::reload_new_options);
+            self.each_pane(Self::restore_new_target);
+        }
+    }
+    /// Forgets what was loaded for a new conversation. `restore_new_target` loads it again.
+    pub(super) fn reload_new_options(&mut self) {
+        self.product.preload = Default::default();
+        self.product.new_options = Default::default();
+        if self.selected.is_empty() {
+            self.product.replace_options(Vec::new());
         }
     }
     pub(crate) fn apply_pref_patch(&mut self, patch: serde_json::Map<String, Value>) {

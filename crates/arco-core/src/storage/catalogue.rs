@@ -44,17 +44,6 @@ impl Index {
         collect(&mut stmt, [json(&ids)?], row_summary)
     }
 
-    #[cfg(feature = "codex")]
-    pub fn history_mark(&self, id: &str) -> Result<Option<String>> {
-        self.foreground()
-            .query_row("SELECT mark FROM threads WHERE id=?1", [id], |row| {
-                row.get(0)
-            })
-            .optional()
-            .map(Option::flatten)
-            .map_err(internal)
-    }
-
     pub(crate) fn forget_cli_options(&self, agent: &str) -> Result<()> {
         // A profile's thread IDs are prefixed by its exact agent ID and a colon.
         self.0
@@ -147,14 +136,12 @@ impl Index {
         Ok((managed, visible))
     }
 
-    pub fn projects(&self, overlays: &str) -> Result<Vec<ProjectActivity>> {
+    pub(super) fn projects_query(&self, overlays: &str) -> String {
         let workflow = workflow_filter(overlays);
         let visible = self.visible_history();
-        let conn = self.foreground();
-        let mut stmt = conn
-            .prepare_cached(&format!(
-                "WITH overlay AS MATERIALIZED (SELECT key, value FROM json_each(?1)),
-                    project_threads AS (
+        format!(
+            "WITH overlay AS MATERIALIZED (SELECT key, value FROM json_each(?1)),
+                project_threads AS (
                 SELECT t.cwd, t.updated, l.child IS NULL{workflow} AND t.internal=0
                     AND NOT ({EFFECTIVE_ARCHIVED}) AS root
                 FROM threads t LEFT JOIN links l ON l.child=t.id
@@ -164,8 +151,13 @@ impl Index {
             )
             SELECT cwd, count(*), max(updated), count(*) FILTER (WHERE root),
                    max(updated) FILTER (WHERE root) FROM project_threads GROUP BY cwd",
-            ))
-            .map_err(internal)?;
+        )
+    }
+
+    pub fn projects(&self, overlays: &str) -> Result<Vec<ProjectActivity>> {
+        let query = self.projects_query(overlays);
+        let conn = self.foreground();
+        let mut stmt = conn.prepare_cached(&query).map_err(internal)?;
         collect(&mut stmt, [overlays], |row| {
             Ok(ProjectActivity {
                 path: row.get(0)?,

@@ -43,17 +43,12 @@ impl Terminal {
         group: impl std::hash::Hash,
     ) {
         let theme = ui.theme();
-        let fill = if theme.is_dark() {
-            cpui::Color::hex(0xffffff).alpha(0.02)
-        } else {
-            theme.muted.alpha(0.6)
-        };
         ui.column()
             .w_fill()
             .gap(0)
-            .rounded(8)
+            .rounded(crate::CARD)
             .border(1, theme.border)
-            .bg(fill)
+            .bg(crate::code_surface())
             .clip_children()
             .children(|ui| {
                 if let Some(command) = &self.command {
@@ -113,8 +108,9 @@ impl Terminal {
                 });
                 if let Some((code, label)) = status {
                     ui.text(label)
-                        .mono()
-                        .text_size(11.)
+                        .text_size(11.5)
+                        .line_height(LINE_HEIGHT)
+                        .tabular_nums(true)
                         .text_color(if code == 0 {
                             theme.muted_foreground
                         } else {
@@ -139,7 +135,7 @@ impl Terminal {
             + 8.
             + 24. * theme.text_scale
             + 8.
-            + status.as_ref().map_or(0., |(_, s)| measure(s, 11.) + 8.);
+            + status.as_ref().map_or(0., |(_, s)| measure(s, 11.5) + 8.);
         (ui.available_width() - labels).max(1.)
     }
 
@@ -304,41 +300,214 @@ pub(crate) fn duration(call: &ToolCall, start: Option<i64>) -> Option<String> {
     }
 }
 
+/// Words of a shell that say nothing about what a script is for.
+const PLUMBING: &[&str] = &[
+    "cd", "pushd", "popd", "echo", "printf", "export", "set", "unset", "local", "source", "eval",
+    "exec", "exit", "true", "false", "test", "read", "sleep", "wait", "mkdir", "break", "continue",
+    "shift", "trap",
+];
+/// Words that a command can follow, and those whose clause holds none.
+const LEADING: &[&str] = &[
+    "if", "then", "else", "elif", "elseif", "while", "until", "do", "try", "catch", "finally",
+    "return", "sudo", "time", "nohup", "begin", "process", "end", "not", "!",
+];
+const CLAUSES: &[&str] = &[
+    "for", "foreach", "function", "filter", "param", "switch", "case", "class", "enum", "using",
+    "done", "fi", "esac",
+];
+
+fn plumbing(word: &str) -> bool {
+    PLUMBING.contains(&word)
+        || word.split_once('-').is_some_and(|(verb, noun)| {
+            matches!(
+                verb,
+                "Write"
+                    | "Out"
+                    | "Format"
+                    | "ConvertTo"
+                    | "ConvertFrom"
+                    | "Join"
+                    | "Split"
+                    | "Select"
+                    | "Where"
+                    | "ForEach"
+                    | "Sort"
+                    | "Group"
+                    | "Measure"
+                    | "Resolve"
+                    | "Test"
+                    | "Start"
+                    | "Push"
+                    | "Pop"
+                    | "New"
+            ) && noun.starts_with(|c: char| c.is_ascii_uppercase())
+                || matches!(
+                    word,
+                    "Set-Location" | "Set-StrictMode" | "Get-Date" | "Get-Command"
+                )
+        })
+}
+
+/// The commands of a script, in the order they stand: each starts where a shell looks for one.
+/// Text in quotes is left out, apart from a program whose path is in quotes.
+fn commands(script: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let (mut start, mut quote) = (0, None);
+    for (at, c) in script.char_indices() {
+        match (quote, c) {
+            (Some(open), _) if c == open => quote = None,
+            (Some(_), _) => {}
+            (None, '"' | '\'') => quote = Some(c),
+            (None, ';' | '\n' | '|' | '&' | '{' | '}' | '(' | ')') => {
+                parts.push(&script[start..at]);
+                start = at + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&script[start..]);
+    parts.into_iter().filter_map(command).collect()
+}
+
+/// The command in one part of a script, without what stands before it.
+fn command(part: &str) -> Option<&str> {
+    let mut text = part.trim_start();
+    loop {
+        let word = text.split_whitespace().next()?;
+        let rest = text[word.len()..].trim_start();
+        if CLAUSES.contains(&word) || word.starts_with(['#', '[', '-', '<', '>']) {
+            return None;
+        }
+        if LEADING.contains(&word) {
+            text = rest;
+        } else if word.starts_with('$') {
+            // An assignment runs what stands behind its sign, unless that is a mere value.
+            text = text.split_once('=')?.1.trim_start();
+            if text.starts_with(['"', '\'', '@']) {
+                return None;
+            }
+        } else if word.split_once('=').is_some_and(|(name, _)| {
+            !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        }) {
+            text = rest;
+        } else {
+            return Some(text);
+        }
+    }
+}
+
 /// A bounded, display-only summary. Never put arbitrary arguments, paths,
 /// environment assignments or a script body into the collapsed row.
 fn command_caption(command: &str) -> String {
-    let head = &command[..command.floor_char_boundary(1024)];
-    let mut text = unwrap_shell(head).trim_start();
-    if let Some(rest) = text.strip_prefix("$ErrorActionPreference")
-        && let Some((_, next)) = rest.split_once([';', '\n'])
-    {
-        text = next.trim_start();
-    }
-    if text.starts_with('$') || text.starts_with("@'") {
+    let head = &command[..command.floor_char_boundary(4096)];
+    let all = commands(unwrap_shell(head));
+    let named = |text: &&str| {
+        let name = program(text);
+        !name.is_empty() && !plumbing(name)
+    };
+    let chosen = all.iter().find(|text| named(text));
+    let chosen = chosen.or_else(|| all.iter().find(|text| !program(text).is_empty()));
+    let caption = chosen.map(|text| described(text)).unwrap_or_default();
+    if caption.is_empty() && unwrap_shell(head).trim_start().starts_with('$') {
         return "PowerShell".into();
     }
-    let mut words = text.split_ascii_whitespace();
-    let Some(first) = words.next() else {
-        return String::new();
+    caption
+}
+
+/// Whether a statement only sets the stage for the next: it goes to a folder or sets a variable.
+fn prepares(statement: &str) -> bool {
+    let text = statement.trim();
+    let Some(word) = text.split_whitespace().next() else {
+        return true;
     };
-    if first.contains(['=', '?', '@', '|', '&', ';']) || first.contains("://") {
-        return String::new();
+    const STAGE: &[&str] = &[
+        "cd",
+        "pushd",
+        "set",
+        "export",
+        "Set-Location",
+        "Push-Location",
+        "Set-StrictMode",
+    ];
+    let alone = word.len() == text.len();
+    let variable = word.split_once('=').is_some_and(|(name, _)| {
+        !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    });
+    let assigns = word.starts_with('$') && text[1..].contains('=');
+    (STAGE.contains(&word) || assigns || variable && alone)
+        && commands(text)
+            .into_iter()
+            .map(program)
+            .all(|name| name.is_empty() || plumbing(name))
+}
+
+/// The script from the first statement on that does more than set the stage.
+fn essential(script: &str) -> &str {
+    let (mut from, mut depth, mut quote) = (0, 0_usize, None);
+    for (at, c) in script.char_indices() {
+        match (quote, c) {
+            (Some(open), _) if c == open => quote = None,
+            (Some(_), _) => {}
+            (None, '"' | '\'') => quote = Some(c),
+            (None, '(' | '[' | '{') => depth += 1,
+            (None, ')' | ']' | '}') => depth = depth.saturating_sub(1),
+            (None, ';' | '\n' | '&') if depth == 0 => {
+                if !prepares(&script[from..at]) {
+                    return &script[from..];
+                }
+                from = at + 1;
+            }
+            _ => {}
+        }
     }
-    let first = first.rsplit(['/', '\\']).next().unwrap_or(first);
-    let first = first.strip_suffix(".exe").unwrap_or(first);
+    if script[from..].trim().is_empty() {
+        script
+    } else {
+        &script[from..]
+    }
+}
+
+/// The name of the program that `text` runs, if that is safe to show.
+fn program(text: &str) -> &str {
+    let quoted = text.strip_prefix(['"', '\'']);
+    let word = match quoted {
+        Some(rest) => rest.split(['"', '\'']).next(),
+        None => text.split_ascii_whitespace().next(),
+    }
+    .unwrap_or("");
+    if word.contains(['=', '?', '@', '|', '&', ';', '$', '`']) || word.contains("://") {
+        return "";
+    }
+    let name = word.rsplit(['/', '\\']).next().unwrap_or(word);
+    let name = name.strip_suffix(".exe").unwrap_or(name);
+    let plain = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.');
+    let fits = name.len() <= 40 && name.starts_with(|c: char| c.is_ascii_alphabetic());
+    if fits && name.bytes().all(plain) {
+        name
+    } else {
+        ""
+    }
+}
+
+fn described(text: &str) -> String {
+    let first = program(text);
+    let mut words = match text.strip_prefix(['"', '\'']) {
+        Some(rest) => rest.split_once(['"', '\'']).map_or("", |(_, rest)| rest),
+        None => text
+            .split_once(char::is_whitespace)
+            .map_or("", |(_, rest)| rest),
+    }
+    .split_ascii_whitespace();
     let valid = |s: &str| {
         s.len() <= 40
             && s.bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
     };
-    if !valid(first) || first.is_empty() || first.starts_with(['-', '.']) {
-        return String::new();
-    }
     let mut label = first.to_owned();
     let next = words.next().unwrap_or("");
     const PROGRAMS: &[&str] = &[
         "git", "cargo", "npm", "pnpm", "yarn", "go", "rustup", "docker", "uv", "dotnet", "bun",
-        "gh", "make", "pip", "pip3",
+        "gh", "make", "pip", "pip3", "npx", "kubectl", "glab", "ctest", "winget",
     ];
     const OPERATIONS: &[&str] = &[
         "status",
@@ -421,19 +590,58 @@ fn command_caption(command: &str) -> String {
     label
 }
 
+fn script(call: &ToolCall) -> Option<&str> {
+    call.content
+        .iter()
+        .find_map(|part| match part {
+            ToolContent::Terminal {
+                command: Some(cmd), ..
+            } if !cmd.is_empty() => Some(cmd.as_str()),
+            _ => None,
+        })
+        .or_else(|| call.input.as_ref()?.get("command")?.as_str())
+}
+
+/// The command on one line, for a step that the reader opened: from the statement on that it is
+/// about, as the opened step has all of it. What follows a name such as
+/// `password` or `token` stays out of it.
+pub(crate) fn command_line(call: &ToolCall) -> String {
+    const SECRET: &[&str] = &[
+        "password", "passwd", "secret", "token", "apikey", "api-key", "api_key",
+    ];
+    let Some(text) = script(call) else {
+        return String::new();
+    };
+    let head = &text[..text.floor_char_boundary(2048)];
+    let mut line = String::new();
+    let mut hide = false;
+    for word in essential(unwrap_shell(head)).split_whitespace() {
+        if line.len() >= 240 {
+            break;
+        }
+        if !line.is_empty() {
+            line.push(' ');
+        }
+        let lower = word.to_ascii_lowercase();
+        let named = SECRET.iter().any(|name| lower.contains(name));
+        match word.split_once(['=', ':']).filter(|_| named) {
+            Some((name, _)) => {
+                line.push_str(name);
+                line.push_str("=•••");
+            }
+            None if std::mem::take(&mut hide) => line.push_str("•••"),
+            None => {
+                line.push_str(word);
+                hide = named && word.starts_with('-') || lower == "bearer";
+            }
+        }
+    }
+    line
+}
+
 pub(crate) fn caption(call: &ToolCall) -> String {
     if call.kind == ToolKind::Execute {
-        let command = call
-            .content
-            .iter()
-            .find_map(|part| match part {
-                ToolContent::Terminal {
-                    command: Some(cmd), ..
-                } if !cmd.is_empty() => Some(cmd.as_str()),
-                _ => None,
-            })
-            .or_else(|| call.input.as_ref()?.get("command")?.as_str());
-        return command.map(command_caption).unwrap_or_default();
+        return script(call).map(command_caption).unwrap_or_default();
     }
     if call.kind == ToolKind::Edit && !call.title.contains(['.', '/', '\\']) {
         let mut names = Vec::new();
@@ -484,6 +692,38 @@ mod tests {
             ("$body = 'private'", "PowerShell"),
         ] {
             assert_eq!(command_caption(cmd), short);
+        }
+    }
+
+    #[test]
+    fn an_opened_step_starts_with_what_the_command_is_about() {
+        for (command, line) in [
+            ("cd /d/arco && cargo test -p arco", "cargo test -p arco"),
+            (
+                "$ErrorActionPreference = 'Stop'; $root = [IO.Path]::GetFullPath('C:/a;b')\nGet-ChildItem $root",
+                "Get-ChildItem $root",
+            ),
+            (
+                "Set-Location C:/work; $out = cargo test 2>&1; $out | Select-Object -Last 5",
+                "$out = cargo test 2>&1; $out | Select-Object -Last 5",
+            ),
+            (
+                "export PATH=\"$HOME/bin:$PATH\"; FOO=1 make all",
+                "FOO=1 make all",
+            ),
+            ("cd /d/arco", "cd /d/arco"),
+            (
+                "curl -H 'Authorization: Bearer private' --token private --key=1",
+                "curl -H 'Authorization: Bearer ••• --token ••• --key=1",
+            ),
+        ] {
+            let call: ToolCall = serde_json::from_value(serde_json::json!({
+                "callId":"call","kind":"execute","title":"Run","status":"completed",
+                "content":[{"type":"terminal","command":command,"output":""}],
+                "locations":[],"childThreadIds":[]
+            }))
+            .unwrap();
+            assert_eq!(command_line(&call), line);
         }
     }
 

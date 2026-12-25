@@ -6,7 +6,7 @@ use std::{
     collections::BinaryHeap,
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
@@ -157,10 +157,133 @@ fn subsequence(candidate: &str, query: &str) -> Option<usize> {
     Some(span)
 }
 
+fn walker(root: &Path) -> WalkBuilder {
+    let in_repo = root.ancestors().any(|dir| dir.join(".git").exists());
+    let mut builder = WalkBuilder::new(root);
+    builder.hidden(!in_repo).require_git(false);
+    builder
+}
+
+#[derive(Default)]
+struct Changes {
+    dirty: AtomicBool,
+    parents: Mutex<Vec<PathBuf>>,
+}
+
+impl Changes {
+    #[cfg(any(windows, target_os = "macos", test))]
+    fn observe(&self, event: notify::Result<notify::Event>) {
+        use notify::{EventKind, event::ModifyKind};
+        if self.dirty.load(Ordering::Acquire) {
+            return;
+        }
+        let Ok(event) = event else {
+            self.dirty.store(true, Ordering::Release);
+            return;
+        };
+        let rules = || {
+            event.paths.iter().any(|path| {
+                path.file_name().is_some_and(|name| {
+                    [".gitignore", ".ignore", "exclude", ".git"]
+                        .iter()
+                        .any(|rule| name.eq_ignore_ascii_case(rule))
+                })
+            })
+        };
+        let changed = event.need_rescan()
+            || match event.kind {
+                EventKind::Access(_) => false,
+                EventKind::Modify(ModifyKind::Data(_) | ModifyKind::Metadata(_)) => {
+                    event.paths.is_empty() || rules()
+                }
+                // Windows reports a file write as Create(Any) followed by Modify(Any).
+                EventKind::Create(_)
+                | EventKind::Remove(_)
+                | EventKind::Modify(ModifyKind::Any)
+                    if !rules() && !event.paths.is_empty() =>
+                {
+                    let mut parents = self.parents.lock().unwrap();
+                    event.paths.iter().any(|path| {
+                        let Some(parent) = path.parent() else {
+                            return true;
+                        };
+                        if parents.iter().any(|p| p == parent) {
+                            return false;
+                        }
+                        if parents.len() >= 32 {
+                            return true;
+                        }
+                        parents.push(parent.to_owned());
+                        false
+                    })
+                }
+                _ => true,
+            };
+        if changed {
+            self.dirty.store(true, Ordering::Release);
+        }
+    }
+
+    // Recheck only the ancestor paths on the search worker. A pruned parent
+    // cannot contribute a hit, even if the leaf was already removed.
+    fn unchanged(&self, root: &Path) -> bool {
+        let parents = std::mem::take(&mut *self.parents.lock().unwrap());
+        if parents.is_empty() {
+            return !self.dirty.load(Ordering::Acquire);
+        }
+        if parents.iter().any(|p| {
+            p == root
+                || !p.starts_with(root)
+                || std::fs::canonicalize(p)
+                    .map(super::display_path)
+                    .ok()
+                    .as_ref()
+                    != Some(p)
+        }) {
+            return false;
+        }
+        let targets = parents.clone();
+        let mut pruned = vec![PathBuf::new(); parents.len()];
+        let mut walk = walker(root);
+        walk.filter_entry(move |e| {
+            !e.file_name().eq_ignore_ascii_case(".git")
+                && targets.iter().any(|p| p.starts_with(e.path()))
+        });
+        for (i, entry) in walk.build().enumerate() {
+            let Ok(entry) = entry else { return false };
+            if i >= VISIT_LIMIT
+                || entry.error().is_some()
+                || !entry.file_type().is_some_and(|t| t.is_dir())
+            {
+                return false;
+            }
+            for (parent, skipped) in parents.iter().zip(&mut pruned) {
+                if let Ok(rest) = parent.strip_prefix(entry.path()) {
+                    let Some(child) = rest.iter().next() else {
+                        return false;
+                    };
+                    *skipped = entry.path().join(child);
+                }
+            }
+        }
+        // A separate notification for the directory timestamp can arrive during the walk.
+        let mut pending = self.parents.lock().unwrap();
+        if pruned.iter().any(|p| p.as_os_str().is_empty())
+            || pending
+                .iter()
+                .any(|p| !pruned.iter().any(|dir| p.starts_with(dir)))
+        {
+            return false;
+        }
+        pending.clear();
+        !self.dirty.load(Ordering::Acquire)
+    }
+}
+
 struct Snapshot {
     root: PathBuf,
     entries: Vec<Entry>,
-    dirty: Arc<AtomicBool>,
+    changes: Arc<Changes>,
     created: Instant,
     watcher: Option<notify::RecommendedWatcher>,
 }
@@ -172,41 +295,18 @@ impl Snapshot {
         } else {
             Duration::from_millis(750)
         };
-        self.created.elapsed() < ttl && !self.dirty.load(Ordering::Acquire)
+        self.created.elapsed() < ttl && !self.changes.dirty.load(Ordering::Acquire)
     }
     #[cfg(any(windows, target_os = "macos"))]
-    fn watch(root: &Path, dirty: Arc<AtomicBool>) -> Option<notify::RecommendedWatcher> {
-        use notify::{EventKind, RecursiveMode, Watcher, event::ModifyKind};
-        let mut watcher =
-            notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
-                let changed = match event {
-                    Err(_) => true,
-                    Ok(e) => {
-                        e.need_rescan()
-                            || match e.kind {
-                                EventKind::Access(_) => false,
-                                EventKind::Modify(
-                                    ModifyKind::Data(_) | ModifyKind::Metadata(_),
-                                ) => e.paths.iter().any(|path| {
-                                    path.file_name().is_some_and(|n| {
-                                        n == ".gitignore" || n == ".ignore" || n == "exclude"
-                                    })
-                                }),
-                                _ => true,
-                            }
-                    }
-                };
-                if changed {
-                    dirty.store(true, Ordering::Release);
-                }
-            })
-            .ok()?;
+    fn watch(root: &Path, changes: Arc<Changes>) -> Option<notify::RecommendedWatcher> {
+        use notify::{RecursiveMode, Watcher};
+        let mut watcher = notify::recommended_watcher(move |event| changes.observe(event)).ok()?;
         watcher.watch(root, RecursiveMode::Recursive).ok()?;
         Some(watcher)
     }
     // Avoid a second recursive walk to establish per-directory inotify watches.
     #[cfg(not(any(windows, target_os = "macos")))]
-    fn watch(_: &Path, _: Arc<AtomicBool>) -> Option<notify::RecommendedWatcher> {
+    fn watch(_: &Path, _: Arc<Changes>) -> Option<notify::RecommendedWatcher> {
         None
     }
 
@@ -215,18 +315,15 @@ impl Snapshot {
         let limit = page_limit(params.limit, 50, 500);
         let mut best = BinaryHeap::with_capacity(limit);
         let mut keep = cache;
-        let dirty = Arc::new(AtomicBool::new(false));
+        let changes = Arc::new(Changes::default());
         let watcher = if cache {
-            Self::watch(&root, dirty.clone())
+            Self::watch(&root, changes.clone())
         } else {
             None
         };
-        let in_repo = root.ancestors().any(|dir| dir.join(".git").exists());
         let mut entries = Vec::new();
         let mut size = 0;
-        for entry in WalkBuilder::new(&root)
-            .hidden(!in_repo)
-            .require_git(false)
+        for entry in walker(&root)
             .filter_entry(|entry| !entry.file_name().eq_ignore_ascii_case(".git"))
             .build()
             .take(VISIT_LIMIT)
@@ -247,7 +344,7 @@ impl Snapshot {
             }
             if keep && !Self::retain_entry(&mut entries, &mut size, e) {
                 keep = false;
-                dirty.store(true, Ordering::Release);
+                changes.dirty.store(true, Ordering::Release);
             }
         }
         entries.shrink_to_fit();
@@ -262,7 +359,7 @@ impl Snapshot {
             Self {
                 root,
                 entries,
-                dirty,
+                changes,
                 watcher,
                 created: Instant::now(),
             },
@@ -334,7 +431,11 @@ impl Finder {
     pub(crate) fn find(&mut self, params: FsFindParams) -> Result<FsFindResult> {
         let root = directory(Path::new(&params.cwd))?;
         self.expire();
-        if self.0.as_ref().is_some_and(|s| s.root != root) {
+        if self
+            .0
+            .as_ref()
+            .is_some_and(|s| s.root != root || !s.changes.unchanged(&root))
+        {
             self.0 = None;
         }
         let result = if let Some(snapshot) = &self.0 {
@@ -355,6 +456,10 @@ pub fn find(params: FsFindParams) -> Result<FsFindResult> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use notify::{
+        Event, EventKind,
+        event::{Flag, ModifyKind, RenameMode},
+    };
     fn params(p: &Path, q: &str, limit: u32) -> FsFindParams {
         FsFindParams {
             cwd: p.to_string_lossy().into_owned(),
@@ -416,7 +521,8 @@ mod tests {
         let one = tempfile::tempdir().unwrap();
         let two = tempfile::tempdir().unwrap();
         let p = one.path();
-        std::fs::write(p.join(".gitignore"), "ignored.rs\n").unwrap();
+        // A disposable home inside a checkout also shows dotfiles.
+        std::fs::write(p.join(".gitignore"), "ignored.rs\n.gitignore\n").unwrap();
         std::fs::create_dir(p.join("docs")).unwrap();
         std::fs::write(p.join("ignored.rs"), "").unwrap();
         std::fs::write(p.join("main.rs"), "").unwrap();
@@ -427,7 +533,7 @@ mod tests {
         assert_eq!(finder.find(all).unwrap().paths, ["docs"]);
         std::fs::rename(p.join("main.rs"), p.join("renamed.rs")).unwrap();
         if let Some(s) = &finder.0 {
-            s.dirty.store(true, Ordering::Release);
+            s.changes.dirty.store(true, Ordering::Release);
         }
         assert_eq!(
             finder.find(params(p, ".rs", 10)).unwrap().paths,
@@ -440,5 +546,83 @@ mod tests {
                 .paths
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn ignored_churn_matches_a_fresh_walk_after_each_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = directory(dir.path()).unwrap();
+        for folder in [
+            ".git",
+            "build/objects",
+            "lib/build",
+            "lib/out/keep",
+            "lib/out/drop",
+        ] {
+            std::fs::create_dir_all(root.join(folder)).unwrap();
+        }
+        std::fs::write(root.join(".gitignore"), "/build/\n").unwrap();
+        std::fs::write(root.join("lib/.ignore"), "out/*\n!out/keep/\n").unwrap();
+        let mut seed = 29_u64;
+        let mut finder = Finder::default();
+        let mut q = params(&root, "", 500);
+        for i in 0..48 {
+            q.files_only = Some(i % 2 == 0);
+            // Deliver the event synchronously to make the invalidation decision deterministic.
+            let (mut snapshot, _) = Snapshot::build(root.clone(), &q, true);
+            snapshot.watcher = None;
+            snapshot.changes = Arc::default();
+            let changes = snapshot.changes.clone();
+            finder.0 = Some(snapshot);
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let (folder, ignored) = [
+                ("build/objects", true),
+                ("lib/build", false),
+                ("lib/out/keep", false),
+                ("lib/out/drop", true),
+            ][(seed >> 62) as usize];
+            let path = root.join(folder).join(format!("{}.rs", i % 6));
+            let kind = if path.exists() {
+                std::fs::remove_file(&path).unwrap();
+                EventKind::Remove(notify::event::RemoveKind::File)
+            } else {
+                std::fs::write(&path, "x").unwrap();
+                EventKind::Create(notify::event::CreateKind::File)
+            };
+            changes.observe(Ok(Event::new(kind).add_path(path.clone())));
+            changes.observe(Ok(
+                Event::new(EventKind::Modify(ModifyKind::Any)).add_path(path)
+            ));
+            let actual = finder.find(q.clone()).unwrap();
+            assert_eq!(actual.paths, find(q.clone()).unwrap().paths);
+            assert_eq!(
+                finder
+                    .0
+                    .as_ref()
+                    .is_some_and(|s| Arc::ptr_eq(&changes, &s.changes)),
+                ignored
+            );
+        }
+        for event in [
+            Ok(
+                Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::Both)))
+                    .add_path(root.join("build"))
+                    .add_path(root.join("visible")),
+            ),
+            Ok(
+                Event::new(EventKind::Create(notify::event::CreateKind::File))
+                    .add_path(root.join("build/.ignore")),
+            ),
+            Ok(Event::new(EventKind::Modify(ModifyKind::Data(
+                notify::event::DataChange::Any,
+            )))
+            .add_path(root.join(".GITIGNORE"))),
+            Ok(Event::new(EventKind::Any).set_flag(Flag::Rescan)),
+            Err(notify::Error::generic("overflow")),
+        ] {
+            let changes = Changes::default();
+            changes.observe(event);
+            assert!(!changes.unchanged(&root));
+        }
     }
 }

@@ -26,11 +26,12 @@ the system file manager. Right-click a file link to show the file or copy its
 path. Source links with line numbers still open at the requested line.
 
 When viewing a paired computer, click a build output or choose **Download to
-this computer** from a file link or the file preview. Both computers must
+this computer** from a file link or the file preview. **Show on that computer**
+selects the file on the other screen instead. Both computers must
 support `workspace.downloadFile`. Choose a new filename on the receiving
-computer. The source must be a regular file under an authorized project on the
-host. Arco checks each chunk against the same file snapshot, discards partial
-downloads on cancellation or failure, and leaves existing files untouched.
+computer. The source must be a regular file on the host. Arco checks each chunk
+against the same file snapshot, discards partial downloads on cancellation or
+failure, and leaves existing files untouched.
 
 ## Mermaid diagrams
 
@@ -43,49 +44,88 @@ keeps the diagram's size. Text uses Segoe UI and Microsoft YaHei, loaded on
 first use. Up to 48 drawn diagrams or 24 MiB stay cached, and a source the
 renderer cannot draw, or one over 16 KiB, shows as code.
 
+## Another computer in this window
+
+A paired computer has the same settings, menus and dialogs here as in its own window. Its name is
+beside the title of the settings. The host does the work: it checks MCP servers, runs Git and the
+agents' programs and reads their files, so nothing of that may run in this process. File dialogs
+of this PC know nothing about the other one's files, so [a list from the host](src/remote_project/computer.rs)
+takes their place. What opens on the other screen says so. [A test](src/settings/account_tests.rs)
+compares every settings page with that of the host's own window. The theme, layout and terminals
+belong to this PC, and so does the list of computers. A host with an older Arco (`fullAccess` is
+missing in its `AppInfo`) shows its settings without the controls.
+
+When a sign-in page sends the browser back to `localhost`, [this window](src/callback.rs) waits on
+that port for as long as the sign-in takes and passes the request on to the host.
+
+## Several conversations in one window
+
+Right-click a conversation in the sidebar and choose **Open in split view**, or click it with Ctrl
+held, to show it beside the open one. The menu of a conversation starts a new one there. Up to four
+fit, in columns of one or two. Drag the gap between two to resize them and double-click it to make
+all equal. The × in a header, **Close split** in the sidebar and Ctrl+W take one off the screen. It
+goes on working, and the focus returns to the one that had it before. Ctrl+1 to Ctrl+4 move the
+focus. The [layout](src/split/memory.rs) is kept beside the drafts, for each computer that this
+window shows.
+
+`Conversation` stays the window and holds the state of one conversation, the one with the focus.
+[`Pane`](src/split.rs) lists the fields that belong to a single conversation. The other panes wait
+in `split.parked`, and `with_pane` exchanges them with the fields of the view to draw them, to give
+them their replies and events, and for their timers. So no code needs to know which pane it runs
+for, as long as every such field is in that list. What is kept by the ID of a conversation, such as
+drafts, attachments and pending sends, is shared by all, and so are the connection, the catalogue
+and the settings.
+
+- Request IDs and generations carry the ID of their pane above bit 40. A reply finds its pane by
+  that, also after the focus has moved. IDs of panes are never used again.
+- A conversation is open in one pane at most. `open` goes to the pane that already shows it.
+- While the panes are drawn, the view holds the state of the one being drawn. What starts, closes or
+  adds a pane from there waits for the end of the frame (`Choice` in [`split.rs`](src/split.rs)).
+- `with_panel` runs for the conversation whose side panel shows, which need not have the focus.
+- Global widget keys carry the pane too, see [`instance.rs`](src/instance.rs).
+- [`grid.rs`](src/split/grid.rs) decides where a new pane goes and what a small window hides.
+
 ## MCP settings
 
-**Marketplace** offers local templates and explicit searches of the public MCP
-Registry. Search sends only the submitted term and pagination parameters. Review
-the publisher namespace, version, endpoint or executable before confirming.
-Simple npm and PyPI entries use versioned npx and uvx commands, so the runtime
-may download and execute a package when the agent starts. Other formats require
-manual setup. No server is launched by browsing. **Installed** keeps the
-selected agent's managed entries separate from native settings.
+**Settings → MCP** has two lists. **Added** shows each server once, with the agents that use it
+and what it still lacks, and below it the names from the agents' own files. **Marketplace** is a
+bundled catalogue in seven categories. A server has a page of its own in both.
 
-If DevSessionArchive is already installed, **Hindsight · VM** reuses its local
-stdio connector and SSH tunnel. The standalone Hindsight template instead
-expects a running local HTTP service. Neither template deploys a backend.
+The [catalogue](assets/mcp-catalog.json) names who makes each server, its website, how to reach it
+and which keys it reads. Packages have a fixed version. Opening a card starts and sends nothing.
+A search looks through the catalogue on this computer. The public MCP Registry is asked only after
+a click on its row, which sends the words of the search and the page number. Its entries are
+untrusted. Arco builds only versioned npx and uvx commands and HTTPS addresses from them, and
+leaves out variables that decide which code runs.
 
-Open **Settings → MCP** and select Codex, a configured Codex profile or Claude Code.
-Add a trusted executable with a JSON array of arguments, a Streamable HTTP URL
-(HTTPS or HTTP on loopback), or paste a single `mcpServers` JSON entry and review
-the preview. Each agent has its own list. Toggle, edit and remove affect only
-Arco-managed entries. Names from the agent's user configuration are read-only.
-Use a distinct name if an agent already has a server with the same name.
+**Add** saves a server for the agents chosen on its page: Codex, Claude Code and added accounts of
+both. Each agent keeps its own list and switch. An agent whose own file already has a server of
+that name is left out. A server of the user's own is a command as in a terminal, an HTTPS address
+(HTTP on loopback) or a pasted `mcpServers` configuration, which can hold several servers.
 
-The desktop saves these launch settings through the normal local settings path.
-Codex receives per-server configuration overrides and Claude Code receives
-`--mcp-config`. Changes apply to new agent processes. Finish active work before
-changing launch settings. External agent files stay untouched. Saving a server
-list refreshes only its agent. A rejected save retains the editor, and after
-a lost reply Arco checks the saved list before accepting another edit. A
-shared-history session from another Codex home does not inherit the primary
-home’s managed servers. On Windows, Claude needs a native executable for JSON
-MCP arguments. Batch launchers are rejected before committing the change.
+**Keys** never become a part of the settings, which hold only the names of variables. A key goes
+to `service-keys.json` in Arco's folder and from there into the environment of the agents that use
+the server. Without one, the variable of the system is used. Commands and arguments are visible in
+launch settings, so never put secrets there. Removing a server forgets its keys.
 
-Only enter environment variable names for credentials. JSON import accepts
-matching references such as `"env":{"KEY":"${KEY}"}` and
-`"headers":{"Authorization":"Bearer ${TOKEN}"}`. Commands and arguments are
-visible in launch settings. Never put secrets there.
+**Sign in** runs in the agent's own program, one agent at a time: `codex mcp login`, or Claude
+Code's `mcp_authenticate` request. The browser opens on the computer you are using, and the program
+keeps what it gets.
 
-**Test connection** starts the configured command or connects to the URL from
-the desktop environment, even for a disabled entry. It negotiates MCP and lists
-tools without calling them. This does not verify a tool's backend or the
-environment of a separate agent process. The manager runs no periodic probes.
-For the VM connector the local tunnel check is shown separately. Reaching the
-local port does not prove that the remote memory service can answer a query.
-An enabled server can consume resources when its agent runs.
+**Check** connects once from the host, lists the tools with their descriptions and
+calls none. It uses the same keys as the agents. A server that agents sign in to refuses Arco's
+own attempt, which only shows that it answers. Arco checks a server after adding it or changing its
+key, and otherwise on a click. For the VM connector the local tunnel is reported separately.
+Reaching its port does not prove that the remote memory service can answer.
+
+Codex receives a configuration override for each server and Claude Code receives `--mcp-config`.
+The agents' own files stay untouched. A change restarts the idle conversations of the agents it
+affects, so the next message uses it, and is refused while one of them works. After a lost reply
+Arco reads the saved lists before it accepts another change. On Windows, Claude Code needs a native
+executable for JSON arguments. Batch launchers are rejected before the change is saved.
+
+If DevSessionArchive is installed, **Hindsight · VM** reuses its local connector and SSH tunnel.
+The other Hindsight entry expects a local HTTP service. Neither installs a backend.
 
 ## Sending messages
 
@@ -107,7 +147,7 @@ After a turn ends, choose **Review** or a file below the answer. The right panel
 
 Click a line number on the old or new side of the diff, or drag across a range, and save a comment. It joins the conversation draft for you to review before sending. This panel uses only the recorded changes. Open the Git panel separately to inspect the current worktree.
 
-For a local conversation, **Undo** and **Commit & create PR** ask for confirmation. Arco verifies the recorded edits against HEAD and the current files using a temporary Git index. Staged edits to those paths or additional changes in the same files block the operation. Undo removes files added by the turn. Choose **Commit locally** to keep the commit on the current branch without publishing.
+**Undo** and **Commit & create PR** ask for confirmation, and the host carries them out. Arco verifies the recorded edits against HEAD and the current files using a temporary Git index. Staged edits to those paths or additional changes in the same files block the operation. Undo removes files added by the turn. Choose **Commit locally** to keep the commit on the current branch without publishing.
 
 Creating a PR requires an authenticated GitHub CLI, a GitHub origin and HEAD at the tip of its default branch. Arco switches to a new `arco/` branch, commits the verified paths, pushes that branch and opens a pull request. If publication fails after the commit, the local commit remains available.
 
@@ -115,7 +155,7 @@ Creating a PR requires an authenticated GitHub CLI, a GitHub origin and HEAD at 
 
 Open a Markdown file from a conversation link or the file tree. The preview follows saves to the open file. Use **Source** to see the original markup and the eye button to return to the preview. The native renderer supports common README HTML such as headings, links and emphasis. It does not run scripts, fetch remote images or apply arbitrary CSS.
 
-In a Markdown file preview, drag across a passage or hover over a block and click its comment icon. Save attaches the comment to the corresponding source lines and adds it to the open conversation's draft. The message stays unsent. If the document changes while you are commenting, reload the preview and check the line range before saving.
+In a Markdown file preview, drag across a passage or hover over a block and click its comment icon. A right-click offers the same for the block or the selected words, and in the source of a file and in a diff for the line under the pointer. Save attaches the comment to the corresponding source lines and adds it to the open conversation's draft. The message stays unsent. If the document changes while you are commenting, reload the preview and check the line range before saving.
 
 ## Built-in browser
 
@@ -129,7 +169,7 @@ The browser has its own profile under `ARCO_HOME/browser` (default `~/.arco/brow
 
 ### Comment on a webpage
 
-Right-click selected page text outside an editable field or an image and choose **Add comment**. The card appears just below the selection in the same window and flips above it near the bottom. Staged comments appear as removable chips inside the message box. Press Enter to add it to the draft, Shift+Enter for a new line or Escape to dismiss. Hover a comment chip above the message box to preview the source, click it to edit or use × to remove it. The comment joins the active draft alongside code comments. It is sent only when you send the message. Page and image references omit query strings and fragments. Text quotes keep up to 8,192 characters.
+Right-click anywhere in a page and choose **Add comment**. It is about the selected words, the image or the part of the page under the pointer, and about the whole page where there is nothing to name. That works in an online document too, which is editable as a whole. Some pages have a right-click menu of their own. For those the comment button in the toolbar marks the parts of the page under the pointer until one is clicked. The page sees neither the marks nor the click. Escape ends it. The card appears just below the selection in the same window and flips above it near the bottom. Staged comments appear as removable chips inside the message box. Press Enter to add it to the draft, Shift+Enter for a new line or Escape to dismiss. Hover a comment chip above the message box to preview the source, click it to edit or use × to remove it. The comment joins the active draft alongside code comments. It is sent only when you send the message. Page and image references omit query strings and fragments. Text quotes keep up to 8,192 characters.
 
 For agents that accept images, Arco offers an optional, separately removable attachment for a cached PNG, JPEG, GIF or WebP up to 6 MiB. If the image is unavailable, the dialog shows that only the source and comment will be included. This action requires no AI browser pairing.
 

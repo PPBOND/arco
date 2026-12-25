@@ -4,7 +4,7 @@ use super::{
 };
 
 /// The `calls` and `call_sessions` rows one parent's projection stores, in a stable order.
-#[derive(PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub(super) struct CallRows {
     pub(super) calls: Vec<(String, Option<String>, String)>,
     pub(super) sessions: Vec<(String, String)>,
@@ -106,15 +106,128 @@ pub(super) const CALL_DEPENDENTS: &str = "
         WHERE ?3 IS NULL AND t.agent=p.value->>0 AND t.source='cli'
         AND t.summary->>'createdAt' BETWEEN ?2->>'start' AND (?2->>'start') + ?4";
 
+// Both projections are sorted. Consume equal rows together without copying their evidence.
+fn difference<T: Ord>(old: Vec<T>, new: Vec<T>) -> (Vec<T>, Vec<T>) {
+    let (mut removed, mut added) = (Vec::new(), Vec::new());
+    let (mut old, mut new) = (old.into_iter().peekable(), new.into_iter().peekable());
+    while let (Some(a), Some(b)) = (old.peek(), new.peek()) {
+        match a.cmp(b) {
+            std::cmp::Ordering::Less => removed.push(old.next().unwrap()),
+            std::cmp::Ordering::Greater => added.push(new.next().unwrap()),
+            std::cmp::Ordering::Equal => {
+                old.next();
+                new.next();
+            }
+        }
+    }
+    removed.extend(old);
+    added.extend(new);
+    (removed, added)
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static FULL_CALLS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(super) fn reconcile_calls(
+    conn: &Connection,
+    id: &str,
+    calls: &[Call],
+    relinks: &mut Relinks,
+) -> Result<()> {
+    let old = stored_call_rows(conn, id)?;
+    let new = call_rows(calls, &old.calls)?;
+    // An unchanged history leaves every link as it was. A file that a call fed to a child is read
+    // again when that child is linked, because doing it for every parent slows a rebuild down.
+    if old == new {
+        return Ok(());
+    }
+    #[cfg(test)]
+    if FULL_CALLS.get() {
+        relinks.pending.extend(dependents(conn, id)?);
+        conn.execute("DELETE FROM calls WHERE parent=?1", [id])
+            .map_err(internal)?;
+        conn.execute("DELETE FROM call_sessions WHERE parent=?1", [id])
+            .map_err(internal)?;
+        insert_rows(conn, id, new)?;
+        relinks.pending.extend(dependents(conn, id)?);
+        relinks.written.get_mut(id).unwrap().2 = true;
+        return Ok(());
+    }
+    let (removed, added) = difference(old.calls, new.calls);
+    let (lost, gained) = difference(old.sessions, new.sessions);
+    // A bulk replacement is cheaper with one range query per side. Include orphan
+    // session rows from earlier versions even if their evidence didn't change.
+    let broad = removed.len() + added.len() > 16
+        || lost
+            .iter()
+            .any(|(_, key)| !removed.iter().any(|row| &row.0 == key))
+        || gained
+            .iter()
+            .any(|(_, key)| !added.iter().any(|row| &row.0 == key));
+    if broad {
+        relinks.pending.extend(dependents(conn, id)?);
+    } else {
+        affected_calls(conn, id, removed.iter().chain(&added), relinks)?;
+    }
+    for (child, key) in lost {
+        arco_agent_api::blocking::check()?;
+        conn.prepare_cached("DELETE FROM call_sessions WHERE child=?1 AND parent=?2 AND call=?3")
+            .map_err(internal)?
+            .execute(params![child, id, key])
+            .map_err(internal)?;
+    }
+    for (key, ..) in removed {
+        arco_agent_api::blocking::check()?;
+        conn.prepare_cached("DELETE FROM calls WHERE parent=?1 AND call=?2")
+            .map_err(internal)?
+            .execute(params![id, key])
+            .map_err(internal)?;
+    }
+    insert_rows(
+        conn,
+        id,
+        CallRows {
+            calls: added,
+            sessions: gained,
+        },
+    )?;
+    if broad {
+        relinks.pending.extend(dependents(conn, id)?);
+        relinks.written.get_mut(id).unwrap().2 = true;
+    }
+    Ok(())
+}
+
+fn affected_calls<'a>(
+    conn: &Connection,
+    id: &str,
+    rows: impl Iterator<Item = &'a (String, Option<String>, String)>,
+    relinks: &mut Relinks,
+) -> Result<()> {
+    let mut children = conn.prepare_cached(CALL_DEPENDENTS).map_err(internal)?;
+    for (_, target, evidence) in rows {
+        arco_agent_api::blocking::check()?;
+        relinks.pending.extend(collect(
+            &mut children,
+            params![id, evidence, target, links::LAUNCH_WINDOW],
+            |row| row.get::<_, String>(0),
+        )?);
+    }
+    Ok(())
+}
+
 pub(super) fn patch_calls(
     conn: &Connection,
     id: &str,
     delta: &crate::live_index::Delta,
     relinks: &mut Relinks,
 ) -> Result<()> {
-    let old = if delta.replace {
-        stored_call_rows(conn, id)?.calls
-    } else {
+    if delta.replace {
+        return reconcile_calls(conn, id, &delta.calls, relinks);
+    }
+    let old = {
         let mut lookup = conn
             .prepare_cached(
                 "SELECT call,target,evidence FROM calls WHERE parent=?1 AND evidence->>'id'=?2",
@@ -137,24 +250,8 @@ pub(super) fn patch_calls(
     if old == new.calls {
         return Ok(());
     }
-    if delta.replace {
-        relinks.pending.extend(dependents(conn, id)?);
-        relinks.written.get_mut(id).unwrap().2 = true;
-    } else {
-        let mut children = conn.prepare_cached(CALL_DEPENDENTS).map_err(internal)?;
-        for (_, target, evidence) in old.iter().chain(&new.calls) {
-            relinks.pending.extend(collect(
-                &mut children,
-                params![id, evidence, target, links::LAUNCH_WINDOW],
-                |row| row.get::<_, String>(0),
-            )?);
-        }
-    }
-    patch_call_rows(old, conn, id, new)?;
-    if delta.replace {
-        relinks.pending.extend(dependents(conn, id)?);
-    }
-    Ok(())
+    affected_calls(conn, id, old.iter().chain(&new.calls), relinks)?;
+    patch_call_rows(old, conn, id, new)
 }
 
 fn patch_call_rows(
@@ -175,6 +272,10 @@ fn patch_call_rows(
                 .map_err(internal)?;
         }
     }
+    insert_rows(conn, id, new)
+}
+
+fn insert_rows(conn: &Connection, id: &str, new: CallRows) -> Result<()> {
     for (key, target, evidence) in new.calls {
         arco_agent_api::blocking::check()?;
         conn.prepare_cached("INSERT INTO calls VALUES (?1,?2,?3,?4)")

@@ -1,19 +1,57 @@
 use super::*;
+use arco_agent_api::ChildInput;
 
 /// Codex reports these values on the parent when it creates a native worker.
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct Activity {
     generation: u64,
-    pub(super) direct_input: bool,
+    pub(super) input: ChildInput,
     status: Option<ThreadStatus>,
     model: Option<String>,
     effort: Option<Option<String>>,
+    /// What its parent calls it.
+    pub(super) task: Option<String>,
+    /// Counts the turns that were seen to start, so that a late Stop hits none that came after.
+    turn: u32,
+    /// Its parent does not hear of the end of this turn: the user stopped one of them.
+    quiet: bool,
+    /// The user is stopping this turn.
+    stopping: bool,
+}
+
+/// What an observation of a child changed.
+pub(super) struct Observed {
+    /// The conversation of the child.
+    pub id: String,
+    pub settings_changed: bool,
+    pub works: bool,
+    /// How its turn ended, if one did just now and its parent wants to know.
+    pub ended: Option<ThreadStatus>,
 }
 
 impl Activity {
+    /// Tells clients how messages reach the child.
+    pub(super) fn apply_input(&self, thread: &mut ThreadSummary) {
+        let direct = self.input == ChildInput::Direct;
+        thread.resumable = direct;
+        thread.can_accept_direct_input = Some(direct);
+        thread.parent_led = self.input == ChildInput::Relayed;
+    }
+
+    pub(super) fn works(&self) -> bool {
+        matches!(
+            self.status,
+            Some(ThreadStatus::Running | ThreadStatus::AwaitingInput)
+        )
+    }
+
+    /// Names the turn that runs, for a Stop from another device.
+    pub(super) fn turn(&self) -> Option<String> {
+        self.works().then(|| format!("child:{}", self.turn))
+    }
+
     pub(crate) fn apply_summary(&self, thread: &mut ThreadSummary) {
-        thread.resumable = self.direct_input;
-        thread.can_accept_direct_input = Some(self.direct_input);
+        self.apply_input(thread);
         if let Some(status) = self.status {
             thread.status = status;
         }
@@ -98,20 +136,45 @@ impl Thread {
 
 impl Timeline {
     pub(super) fn has_active_children(&self) -> bool {
-        self.child_activity.values().any(|child| {
-            child.generation == self.generation
-                && matches!(
-                    child.status,
-                    Some(ThreadStatus::Running | ThreadStatus::AwaitingInput)
-                )
-        })
+        self.child_activity
+            .values()
+            .any(|child| child.generation == self.generation && child.works())
+    }
+
+    /// The children that the agent runs in this session and that work.
+    pub(super) fn working_children(&self) -> Vec<String> {
+        let own = self.child_activity.iter();
+        let working = own.filter(|(_, child)| child.generation == self.generation && child.works());
+        working.map(|(id, _)| id.clone()).collect()
+    }
+
+    /// The user stopped this conversation, so the children at work no longer wake it.
+    pub(super) fn quiet_native_children(&mut self) {
+        self.unread_children.clear();
+        for child in self
+            .child_activity
+            .values_mut()
+            .filter(|child| child.works())
+        {
+            child.quiet = true;
+        }
+    }
+
+    /// The user is stopping this child, so the end that follows is no news to its parent.
+    /// Returns false for a second click on Stop.
+    pub(super) fn expect_stop(&mut self, child: &str) -> bool {
+        let Some(child) = self.child_activity.get_mut(child) else {
+            return true;
+        };
+        child.quiet = true;
+        !std::mem::replace(&mut child.stopping, true)
     }
 
     pub(super) fn observe_child(
         &mut self,
         id: String,
         update: arco_agent_api::ChildThreadState,
-    ) -> Option<(String, bool)> {
+    ) -> Option<Observed> {
         if id.is_empty() || id == self.summary.native_id {
             return None;
         }
@@ -130,12 +193,25 @@ impl Timeline {
                 .and_then(|p| p.model.as_ref())
                 .is_some_and(|prev| prev != m)
         });
+        let working = previous.is_some_and(Activity::works);
+        let status = update.status.or_else(|| previous?.status);
+        let works = matches!(
+            status,
+            Some(ThreadStatus::Running | ThreadStatus::AwaitingInput)
+        );
+        let started = works && !working;
+        let ended = status.filter(|_| {
+            working && !works && update.status.is_some() && !previous.is_some_and(|a| a.quiet)
+        });
         let activity = Activity {
             generation: self.generation,
-            direct_input: update
-                .direct_input
-                .unwrap_or_else(|| previous.is_some_and(|a| a.direct_input)),
-            status: update.status.or_else(|| previous?.status),
+            input: update
+                .input
+                .unwrap_or_else(|| previous.map(|a| a.input).unwrap_or_default()),
+            turn: previous.map_or(0, |a| a.turn) + u32::from(started),
+            quiet: works && !started && previous.is_some_and(|a| a.quiet),
+            stopping: works && !started && previous.is_some_and(|a| a.stopping),
+            status,
             model: update.model.or_else(|| previous?.model.clone()),
             effort: update.effort.or_else(|| {
                 if model_changed {
@@ -144,6 +220,7 @@ impl Timeline {
                     previous?.effort.clone()
                 }
             }),
+            task: update.task.or_else(|| previous?.task.clone()),
         };
         if previous == Some(&activity) {
             return None;
@@ -152,7 +229,12 @@ impl Timeline {
         let settings_changed = previous.and_then(|a| a.model.as_ref()) != activity.model.as_ref()
             || previous.and_then(|a| a.effort.as_ref()) != activity.effort.as_ref();
         reports.insert(id, activity);
-        Some((key, settings_changed))
+        Some(Observed {
+            id: key,
+            settings_changed,
+            works,
+            ended,
+        })
     }
 }
 
@@ -169,6 +251,18 @@ impl Core {
     }
 
     pub(crate) fn child_activity(&self, child: &ThreadSummary) -> Option<Activity> {
+        let owner = self.child_owner(child)?;
+        let state = owner.state.lock().unwrap();
+        state
+            .child_activity
+            .get(&child.native_id)
+            .filter(|a| a.generation == state.generation)
+            .cloned()
+    }
+
+    /// The conversation whose session runs this child: its parent, or for the child of a child the
+    /// one at the top, which hears of all of them.
+    pub(super) fn child_owner(&self, child: &ThreadSummary) -> Option<Arc<Thread>> {
         let link = child.parent.as_ref()?;
         if child.live
             || link.delegated
@@ -177,16 +271,19 @@ impl Core {
         {
             return None;
         }
-        let parent = self.sessions.get(&link.thread_id)?;
-        let state = parent.state.lock().unwrap();
-        if state.session.is_none() || state.summary.agent_id != child.agent_id {
-            return None;
+        let runs = |thread: &Arc<Thread>| {
+            let state = thread.state.lock().unwrap();
+            state.session.is_some() && state.summary.agent_id == child.agent_id
+        };
+        if let Some(parent) = self.sessions.get(&link.thread_id).filter(runs) {
+            return Some(parent);
         }
-        state
-            .child_activity
-            .get(&child.native_id)
-            .filter(|a| a.generation == state.generation)
-            .cloned()
+        let hears = |thread: &Arc<Thread>| {
+            let state = thread.state.lock().unwrap();
+            state.child_activity.contains_key(&child.native_id)
+        };
+        let mut threads = self.sessions.snapshot().into_iter();
+        threads.find(|thread| hears(thread) && runs(thread))
     }
 
     pub(super) async fn inspect_child(&self, child: &ThreadSummary) -> Option<Activity> {
@@ -198,20 +295,12 @@ impl Core {
         child: &ThreadSummary,
         require_confirmation: bool,
     ) -> Option<Activity> {
-        let link = child.parent.as_ref()?;
-        if child.live
-            || link.delegated
-            || link.confidence != LinkConfidence::Exact
-            || !crate::history::is_codex(&child.agent_id)
-        {
+        if !crate::history::is_codex(&child.agent_id) {
             return None;
         }
-        let parent = self.sessions.get(&link.thread_id)?;
+        let parent = self.child_owner(child)?;
         let (session, generation, before) = {
             let state = parent.state.lock().unwrap();
-            if state.summary.agent_id != child.agent_id {
-                return None;
-            }
             (
                 state.session.clone()?,
                 state.generation,
@@ -242,7 +331,7 @@ impl Core {
         if current != before.as_ref() || read.is_none() {
             if require_confirmation {
                 let mut result = current.cloned()?;
-                result.direct_input &= read?.direct_input == Some(true);
+                result.input = result.input.min(read?.input?);
                 return Some(result);
             }
             return current.cloned();
@@ -251,25 +340,28 @@ impl Core {
         state.child_activity.get(&child.native_id).cloned()
     }
 
-    pub(super) fn publish_child_activity(&self, id: &str, settings_changed: bool) {
-        let Ok(Some(summary)) = self.store.get(id) else {
-            return;
+    /// Returns false for a child that no list shows yet.
+    pub(super) fn publish_child_activity(&self, id: &str, settings_changed: bool) -> bool {
+        let summary = match self.store.get(id) {
+            Ok(Some(summary)) => summary,
+            unknown => return unknown.is_err(),
         };
         if self.thread_purged(id) {
-            return;
+            return true;
         }
         let Some(child) = self.sessions.get(id) else {
             let thread = self.overlay_with_live(summary);
             self.publish(ServerEvent::ThreadsUpserted {
                 threads: vec![thread],
             });
-            return;
+            return true;
         };
         let cached = settings_changed.then(|| self.cached_thread_options(&summary).0.options);
         let (mut state, activity) = child.state_for_summary(self, Some(&summary));
-        let Some(activity) = activity else { return };
-        state.summary.resumable = activity.direct_input;
-        state.summary.can_accept_direct_input = Some(activity.direct_input);
+        let Some(activity) = activity else {
+            return true;
+        };
+        activity.apply_input(&mut state.summary);
         // Order the summary and catalogue broadcasts with concurrent edits to the child.
         let thread = self.overlay_observed(summary, Some(&activity));
         state.emit(
@@ -284,6 +376,27 @@ impl Core {
         }
         self.publish(ServerEvent::ThreadsUpserted {
             threads: vec![thread],
+        });
+        true
+    }
+
+    /// Lists a child as soon as its agent has started it. The next scan of the agent's store, which
+    /// brings the rest, can be half a minute away.
+    pub(super) fn list_new_child(self: &Arc<Self>, owner: &Thread, id: String) {
+        let Some(session) = owner.session() else {
+            return;
+        };
+        let core = self.clone();
+        tokio::spawn(async move {
+            let Some((agent, native)) = id.split_once(':') else {
+                return;
+            };
+            if let Some(record) = session.child_record(native).await
+                && let Err(error) = core.list_child(agent, record).await
+            {
+                core.home
+                    .log(&format!("Listing the new child {id}: {error}"));
+            }
         });
     }
 }

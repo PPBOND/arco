@@ -26,8 +26,6 @@
   --chat-content-max-width: 46rem;
   --chat-code-size: 0.9em;
   --workspace-gutter: 0.75rem;
-  --composer-outline: color-mix(in srgb, var(--foreground) 8%, transparent);
-  --composer-highlight: transparent;
 
   @variant sm {
     --workspace-gutter: 1.25rem;
@@ -38,8 +36,6 @@
     --app-scrollbar-thumb-hover: rgb(255 255 255 / 45%);
     --glass-blur: 16px;
     --glass-saturation: 1.08;
-    --composer-outline: color-mix(in srgb, var(--foreground) 6%, transparent);
-    --composer-highlight: color-mix(in srgb, var(--foreground) 3%, transparent);
   }
 }
 
@@ -139,36 +135,36 @@
 :root {
   color-scheme: light;
   --radius: 0.5rem;
-  --background: var(--color-zinc-25);
+  --background: #ffffff;
   --surface-raised: var(--color-white);
-  --foreground: var(--color-zinc-900);
+  --foreground: #1d1d1f;
   --card: var(--color-white);
-  --card-foreground: var(--color-zinc-900);
+  --card-foreground: var(--foreground);
   --popover: var(--color-white);
-  --popover-foreground: var(--color-zinc-900);
-  --primary: oklch(0.488 0.217 264);
+  --popover-foreground: var(--foreground);
+  --primary: #0071e3;
   --primary-foreground: var(--color-white);
-  --secondary: var(--color-zinc-50);
-  --secondary-foreground: var(--color-zinc-800);
-  --muted: var(--color-zinc-50);
-  --muted-foreground: var(--color-zinc-500);
+  --secondary: #f5f5f7;
+  --secondary-foreground: #2c2c2e;
+  --muted: #f5f5f7;
+  --muted-foreground: #6e6e73;
   --placeholder: var(--muted-foreground);
   --secondary-label: var(--muted-foreground);
   --icon-muted: var(--muted-foreground);
-  --message-surface: color-mix(in srgb, var(--color-zinc-200) 55%, var(--color-zinc-100));
-  --message-foreground: var(--foreground);
+  --message-surface: #eeeef0;
+  --message-foreground: #1d1d1f;
   --message-action: var(--primary);
   --message-action-foreground: var(--primary-foreground);
   --message-action-hover: color-mix(in srgb, var(--primary) 90%, var(--background));
-  --accent: var(--color-zinc-100);
-  --accent-foreground: var(--color-zinc-900);
+  --accent: #ededf0;
+  --accent-foreground: var(--foreground);
   --error: var(--color-red-500);
   --error-foreground: var(--color-red-700);
   --error-surface: color-mix(in srgb, var(--error) 8%, transparent);
   --destructive: var(--error);
   --destructive-foreground: var(--error-foreground);
-  --border: var(--color-zinc-200);
-  --input: var(--color-zinc-300);
+  --border: #e5e5ea;
+  --input: #d2d2d7;
   --ring: var(--primary);
   --info: var(--color-blue-500);
   --info-foreground: var(--color-blue-700);
@@ -181,37 +177,42 @@
   --diff-deletion: color-mix(in srgb, var(--color-red-500) 10%, transparent);
   --diff-addition-foreground: var(--color-emerald-700);
   --diff-deletion-foreground: var(--color-red-700);
-  --sidebar: var(--color-zinc-50);
+  --sidebar: #f3f3f5;
   --sidebar-foreground: var(--foreground);
   --sidebar-muted-foreground: var(--muted-foreground);
-  --sidebar-row-hover: color-mix(in srgb, var(--color-zinc-200) 45%, transparent);
+  --sidebar-row-hover: #e9e9ec;
   --sidebar-row-active: var(--color-white);
   --sidebar-border: var(--border);
   --code-background: color-mix(in srgb, var(--card) 90%, var(--background));
+  /* Code and the other cards in a conversation. */
+  --card-surface: color-mix(in srgb, var(--foreground) 1.2%, var(--muted));
+  /* The hairline of the panel, which lies above the sidebar. */
+  --panel-edge: color-mix(in srgb, var(--foreground) 9%, var(--background));
 
   @variant dark {
     color-scheme: dark;
-    --background: #000;
-    --surface-raised: color-mix(in srgb, var(--color-neutral-950) 97%, var(--color-white));
-    --foreground: var(--color-neutral-100);
-    --card: color-mix(in srgb, var(--color-neutral-950) 97%, var(--color-white));
-    --card-foreground: var(--color-neutral-100);
-    --popover: color-mix(in srgb, var(--color-neutral-950) 97%, var(--color-white));
-    --popover-foreground: var(--color-neutral-100);
-    --primary: oklch(0.571 0.21 264);
-    --secondary: rgb(255 255 255 / 3%);
-    --secondary-foreground: var(--color-neutral-100);
-    --muted: rgb(255 255 255 / 3%);
-    --muted-foreground: var(--color-neutral-400);
-    --secondary-label: #8f8f8f;
-    --accent: rgb(255 255 255 / 6%);
-    --accent-foreground: var(--color-neutral-100);
-    --message-surface: color-mix(in srgb, var(--color-neutral-950) 88%, var(--color-white));
+    --background: #1c1c1e;
+    --surface-raised: #2c2c2e;
+    --foreground: #f5f5f7;
+    --card: #242426;
+    --card-foreground: var(--foreground);
+    --popover: #2c2c2e;
+    --popover-foreground: var(--foreground);
+    --primary: #0a84ff;
+    --secondary: #232325;
+    --secondary-foreground: var(--foreground);
+    --muted: #232325;
+    --muted-foreground: #98989d;
+    --secondary-label: #8e8e93;
+    --accent: #323235;
+    --accent-foreground: var(--foreground);
+    --message-surface: #323235;
+    --message-foreground: #f5f5f7;
     --error: color-mix(in srgb, var(--color-red-500) 90%, var(--color-white));
     --error-foreground: var(--color-red-400);
     --error-surface: color-mix(in srgb, var(--error) 16%, transparent);
-    --border: rgb(255 255 255 / 8%);
-    --input: rgb(255 255 255 / 11%);
+    --border: #343437;
+    --input: #48484a;
     --info-foreground: var(--color-blue-400);
     --success-foreground: var(--color-emerald-400);
     --warning-foreground: var(--color-amber-400);
@@ -220,11 +221,30 @@
     --diff-deletion: color-mix(in srgb, var(--color-red-500) 14%, transparent);
     --diff-addition-foreground: var(--color-emerald-400);
     --diff-deletion-foreground: var(--color-red-400);
-    --sidebar: var(--card);
-    --sidebar-foreground: #f1f3f7;
-    --sidebar-muted-foreground: #a3a3a3;
-    --sidebar-row-hover: rgb(255 255 255 / 6%);
-    --sidebar-row-active: rgb(255 255 255 / 9%);
+    --sidebar: #131314;
+    --sidebar-foreground: #f5f5f7;
+    --sidebar-muted-foreground: #8e8e93;
+    --sidebar-row-hover: #1f1f21;
+    --sidebar-row-active: #2a2a2d;
+    --panel-edge: color-mix(in srgb, var(--foreground) 10%, var(--background));
+  }
+}
+
+/* The message card. Its edge is a hairline, which takes the accent color while the card is used. */
+@utility composer-card {
+  --composer-fill: var(--card);
+  border: 1px solid color-mix(in srgb, var(--foreground) 10%, var(--composer-fill));
+  border-radius: 22px;
+  background: var(--composer-fill);
+  box-shadow: 0 9px 26px rgb(0 0 0 / 7%);
+
+  &:is(:focus-within, button:hover, button:focus-visible) {
+    border-color: color-mix(in srgb, var(--primary) 62%, var(--composer-fill));
+  }
+
+  @variant dark {
+    --composer-fill: var(--surface-raised);
+    box-shadow: 0 9px 26px rgb(0 0 0 / 34%);
   }
 }
 
@@ -277,53 +297,16 @@
 
 /* The mark of an agent at work (components/ui/Activity.tsx): violet to cyan around the accent.
    Another accent keeps to its own neighbors. */
-.working-mark {
-  --mark: color-mix(in oklab, var(--primary) 90%, white);
-  --mark-warm: var(--mark);
-  --mark-cool: var(--mark);
-
-  @variant dark {
-    --mark: color-mix(in oklab, var(--primary) 66%, white);
-  }
-
-  @supports (color: oklch(from red l c h)) {
-    --mark-warm: oklch(from var(--mark) l c calc(h + 26));
-    --mark-cool: oklch(from var(--mark) calc(l + 0.08) c calc(h - 42));
-  }
-}
-
 @keyframes working-mark-turn {
-  from {
-    transform: none;
-  }
-  22% {
-    transform: rotate(45deg) scale(0.8);
-  }
-  45%,
   to {
-    transform: rotate(90deg);
-  }
-}
-
-@keyframes working-mark-twinkle {
-  from,
-  27%,
-  to {
-    opacity: 0;
-    transform: scale(0);
-  }
-  63% {
-    opacity: 1;
-    transform: none;
+    transform: rotate(1turn);
   }
 }
 
 @media (prefers-reduced-motion: no-preference) {
+  /* About 16 steps a second are smooth for a turn this slow, and leave the browser idle in between. */
   .working-mark-turn {
-    animation: working-mark-turn 1.92s ease-in-out infinite;
-  }
-  .working-mark-twinkle {
-    animation: working-mark-twinkle 1.92s ease-in-out infinite;
+    animation: working-mark-turn 4.8s steps(75) infinite;
   }
 }
 
@@ -581,7 +564,7 @@ html.dark[data-paper-grain="true"]::after {
 .chat-markdown pre,
 .chat-markdown .chat-markdown-table,
 .chat-markdown .chat-markdown-codeblock {
-  margin: 0.65rem 0;
+  margin: 0.75rem 0;
 }
 .chat-markdown h1,
 .chat-markdown h2,
@@ -589,20 +572,28 @@ html.dark[data-paper-grain="true"]::after {
 .chat-markdown h4,
 .chat-markdown h5,
 .chat-markdown h6 {
-  margin: 1.25rem 0 0.5rem;
+  /* A heading stands closer to what it opens than to what it ends. */
+  margin: 1rem 0 0.25rem;
+  color: var(--foreground);
   font-weight: 600;
-  line-height: 1.3;
+  line-height: 1.38;
 }
-.chat-markdown h1 {
-  font-size: 1.35em;
+.chat-markdown :is(h1, h2, h3, h4, h5, h6) + * {
+  margin-top: 0;
 }
+/* Markdown.tsx starts at h2, as the page has a title of its own. */
 .chat-markdown h2 {
-  font-size: 1.2em;
+  margin: 1.75rem 0 0.625rem;
+  font-size: 1.43em;
 }
 .chat-markdown h3 {
-  font-size: 1.08em;
+  margin: 1.5rem 0 0.5rem;
+  font-size: 1.21em;
 }
-.chat-markdown h4,
+.chat-markdown h4 {
+  margin: 1.25rem 0 0.375rem;
+  font-size: 1.07em;
+}
 .chat-markdown h5,
 .chat-markdown h6 {
   font-size: 1em;
@@ -622,7 +613,13 @@ html.dark[data-paper-grain="true"]::after {
   list-style-type: circle;
 }
 .chat-markdown li + li {
-  margin-top: 0.25rem;
+  margin-top: 0.3rem;
+}
+.chat-markdown ul > li::marker {
+  color: color-mix(in srgb, currentcolor 45%, transparent);
+}
+.chat-markdown ol > li::marker {
+  color: var(--muted-foreground);
 }
 .chat-markdown li > ul,
 .chat-markdown li > ol {
@@ -632,8 +629,36 @@ html.dark[data-paper-grain="true"]::after {
   list-style-type: none;
 }
 .chat-markdown li.task-list-item input[type="checkbox"] {
-  margin-inline: -1.25rem 0.35em;
-  vertical-align: middle;
+  appearance: none;
+  position: relative;
+  width: 1.07em;
+  height: 1.07em;
+  margin-inline: -1.55em 0.48em;
+  border: 1.5px solid color-mix(in srgb, var(--muted-foreground) 60%, transparent);
+  border-radius: 0.3em;
+  opacity: 1;
+  vertical-align: -0.16em;
+}
+.chat-markdown li.task-list-item input[type="checkbox"]:checked {
+  border-color: var(--primary);
+  background: var(--primary);
+}
+.chat-markdown li.task-list-item input[type="checkbox"]:checked::after {
+  content: "";
+  position: absolute;
+  top: 0.06em;
+  left: 0.26em;
+  width: 0.24em;
+  height: 0.48em;
+  border: solid var(--primary-foreground);
+  border-width: 0 1.5px 1.5px 0;
+  transform: rotate(45deg);
+}
+.chat-markdown li.task-list-item > input + p {
+  display: inline;
+}
+.chat-markdown li.task-list-item:has(> input:checked) {
+  color: var(--muted-foreground);
 }
 .chat-markdown a {
   color: var(--info-foreground);
@@ -672,17 +697,22 @@ html.dark[data-paper-grain="true"]::after {
   text-underline-offset: 2px;
 }
 .chat-markdown blockquote {
-  border-inline-start: 2px solid color-mix(in srgb, currentcolor 35%, transparent);
+  border-inline-start: 3px solid color-mix(in srgb, var(--primary) 45%, var(--background));
   padding-inline-start: 0.8rem;
+  color: var(--muted-foreground);
+
+  @variant dark {
+    border-color: color-mix(in srgb, var(--primary) 70%, var(--background));
+  }
 }
 .chat-markdown hr {
-  margin: 1rem 0;
+  margin: 1.25rem 0;
 }
 .chat-markdown :not(pre) > code {
-  border-radius: 0.25rem;
+  border-radius: 0.3rem;
   box-decoration-break: clone;
   -webkit-box-decoration-break: clone;
-  background: color-mix(in srgb, var(--foreground) 9%, transparent);
+  background: color-mix(in srgb, currentcolor 9%, transparent);
   padding: 0.1em 0.35em;
   font-size: 0.85em;
 }
@@ -697,12 +727,12 @@ html.dark[data-paper-grain="true"]::after {
 .chat-markdown-codeblock {
   overflow: hidden;
   border: 1px solid var(--border);
-  border-radius: 0.5rem;
-  background: var(--muted);
+  border-radius: 0.625rem;
+  background: var(--card-surface);
 }
 .chat-markdown-codeblock pre {
   margin: 0 !important;
-  padding: 0.75rem 0.9rem;
+  padding: 0.1rem 0.8rem 0.7rem;
   font-size: var(--chat-code-size, 0.9em);
   line-height: 1.55;
 }
@@ -728,12 +758,17 @@ html[data-code-wrap="true"] .code-wrap-line {
   overflow-x: auto;
   scrollbar-width: thin;
 }
-/* Short tables keep related columns together. Wide tables scroll within the message. */
+/* Short tables keep related columns together. Wide tables scroll within their frame. */
+.chat-markdown-table {
+  width: fit-content;
+  border: 1px solid var(--border);
+  border-radius: 0.625rem;
+}
 .chat-markdown table {
   width: fit-content;
   border-collapse: collapse;
   overflow-wrap: normal;
-  font-size: 0.94em;
+  font-size: 0.9em;
 }
 .chat-math-inline {
   position: relative;
@@ -776,22 +811,16 @@ html[data-code-wrap="true"] .code-wrap-line {
 .chat-markdown th,
 .chat-markdown td {
   min-width: 6em;
-  padding: 0.5rem 0.75rem;
+  padding: 0.45rem 0.75rem;
   text-align: start;
   vertical-align: top;
   font-variant-numeric: tabular-nums;
-  border-bottom: 1px solid color-mix(in srgb, var(--border) 65%, transparent);
-}
-.chat-markdown :is(th, td):first-child {
-  padding-inline-start: 0;
+  border-bottom: 1px solid var(--border);
 }
 @media (max-width: 480px) {
   .chat-markdown :is(th, td) {
     padding-inline: 0.45rem;
     text-wrap: balance;
-  }
-  .chat-markdown :is(th, td):last-child {
-    padding-inline-end: 0;
   }
 }
 .chat-markdown td code {
@@ -801,9 +830,9 @@ html[data-code-wrap="true"] .code-wrap-line {
   border-bottom: 0;
 }
 .chat-markdown th {
-  font-weight: 500;
+  background: var(--card-surface);
+  font-weight: 600;
   color: color-mix(in srgb, var(--foreground) 70%, var(--background));
-  border-bottom-color: var(--border);
 }
 .chat-markdown tbody tr:hover {
   background: color-mix(in srgb, var(--muted) 60%, transparent);

@@ -57,7 +57,7 @@ impl Timeline {
         } else if self.users.insert(id.into()) {
             // Keep the active turn and its last assistant UUID for usage and history.
             self.emit(
-                self.draft(id.to_owned(), None, ItemKind::UserMessage { content }),
+                self.draft(id.to_owned(), None, ItemKind::user(content)),
                 None,
                 events,
             );
@@ -176,7 +176,7 @@ impl Timeline {
             self.turn = Some(id.into());
         }
         self.emit(
-            self.draft(id.to_owned(), ts, ItemKind::UserMessage { content }),
+            self.draft(id.to_owned(), ts, ItemKind::user(content)),
             parent,
             events,
         );

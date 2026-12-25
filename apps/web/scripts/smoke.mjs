@@ -288,38 +288,27 @@ try {
     await send("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, deviceScaleFactor: 1, mobile: true });
     await send("Page.navigate", { url: remoteNewThread.href });
     await click("button", "Connect");
-    await textOnScreen("Sign-in runs on the computer running Arco.");
-    assert.equal(await evaluate(`[...document.querySelectorAll("button")].some((button) => button.innerText.trim() === "Fake device code")`), false);
-    await evaluate(`(() => {
-      const transmit = WebSocket.prototype.send;
-      WebSocket.prototype.send = function (message) {
-        if (JSON.parse(message).method === "agents.refresh") window.checkedHostSignIn = true;
-        transmit.call(this, message);
-      };
-    })()`);
-    await tap("button", "Check now");
-    await waitFor(() => evaluate("window.checkedHostSignIn === true"), "remote agent sign-in check");
     await textOnScreen("Sign in required");
+    await visiblePoint("button", "Fake device code");
     sessionId = localSession;
     await send("Page.bringToFront");
     await send("Page.navigate", { url: new URL("/new?agent=fake&lang=en", endpoint).href });
   }
   await click("button", "Fake device code");
-  await visiblePoint("a", "https://example.test/device");
   await textOnScreen("TEST-CODE");
+  await visiblePoint('a[href="https://example.test/device"]', "Open page again");
   await click('button[aria-label="Copy"]');
   await waitFor(async () => (await evaluate("navigator.clipboard.readText()")) === "TEST-CODE", "copied device code");
-  await visiblePoint("button", "Check now");
-  const { targetId: providerTab } = await send("Target.createTarget", { url: "about:blank" }, null);
-  const provider = await send("Target.attachToTarget", { targetId: providerTab, flatten: true }, null);
-  await send("Page.bringToFront", {}, provider.sessionId);
-  await waitFor(() => evaluate("!document.hasFocus()"), "left Arco to complete sign-in");
+  await visiblePoint("button", "Cancel");
+  if (remoteSignIn) {
+    sessionId = remoteSignIn.sessionId;
+    await textOnScreen("TEST-CODE");
+    sessionId = localSession;
+  }
   const completed = once(lines, "line", { signal: AbortSignal.timeout(5000) });
   fixture.stdin.write("complete-sign-in\n");
   assert.deepEqual(await completed, ["sign-in completed"]);
-  await send("Page.bringToFront");
   await visiblePoint("button", "Options…");
-  await send("Target.closeTarget", { targetId: providerTab }, null);
   if (remoteSignIn) {
     sessionId = remoteSignIn.sessionId;
     await send("Page.bringToFront");
@@ -388,12 +377,8 @@ try {
   await textOnScreen("12 in · 7 out");
   await sendPrompt("Show a reviewable failure");
   await textOnScreen("Fake reviewable failure");
-  const failedChat = 'button[aria-current="page"]:has([aria-label="Failed"])';
-  const failedPoint = await visiblePoint(failedChat);
-  await send("Input.dispatchMouseEvent", { type: "mousePressed", button: "right", clickCount: 1, ...failedPoint });
-  await send("Input.dispatchMouseEvent", { type: "mouseReleased", button: "right", clickCount: 1, ...failedPoint });
-  await click('[role="menuitem"]', "Mark as viewed");
-  await waitFor(() => evaluate(`!document.querySelector(${JSON.stringify(failedChat)})`), "failure reminder cleared");
+  await textOnScreen("Ended with an error");
+  await waitFor(() => evaluate(`!document.querySelector('[data-row] [aria-label="Failed"]')`), "a failure in view needs no reminder");
   await textOnScreen("Fake reviewable failure");
   assert.equal(await evaluate("window.completionNotifications"), 1, "viewing a failure cannot send a completion notification");
   await click('button[aria-label="Model"]');
@@ -433,7 +418,8 @@ try {
   await evaluate(`[...document.querySelectorAll('button[aria-label="Edit from here"]')].at(-1).click()`);
   await textOnScreen("Edit from this message?");
   await click('[role="dialog"] button', "Edit");
-  await textOnScreen("Wait for the agent's background processes before editing history");
+  await visiblePoint('[role="dialog"] button', "Edit anyway");
+  await textOnScreen("agent still has processes running");
   await click('[role="dialog"] button', "Cancel");
   await click('button[aria-label="More actions"]');
   await click('[role="menuitem"]', "Release agent process");
@@ -492,7 +478,7 @@ try {
   await waitFor(() => evaluate(`document.querySelector('[role="dialog"] mark')?.textContent === "Browser regression prompt"`), "full-text search result");
   await click('[role="dialog"] button:has(mark)');
   await waitFor(() => evaluate(`!document.querySelector('[role="dialog"]')`), "closed search dialog");
-  await click('button[aria-label="Settings"]');
+  await click("button", "Settings");
   await waitFor(() => evaluate(`location.pathname.startsWith("/settings")`), "settings view");
   await send("Page.navigate", { url: new URL("/t/fake%3Ahistory?lang=en", endpoint).href });
   await textOnScreen("History line 450");
@@ -517,7 +503,7 @@ try {
   await waitFor(() => evaluate(`Boolean(document.querySelector('button[aria-label="Stop"]'))`), "running turn");
   // Switching away and back into an overflowing running thread must land pinned to the bottom.
   await send("Emulation.setDeviceMetricsOverride", { width: 1440, height: 360, deviceScaleFactor: 1, mobile: false });
-  await click('button[aria-label="Settings"]');
+  await click("button", "Settings");
   await waitFor(() => evaluate(`location.pathname.startsWith("/settings")`), "settings before returning to running thread");
   await click('button[class*="group/sidebar-row"]', "Agent title");
   await textOnScreen("Keep an active thread visible through filters");
@@ -552,7 +538,8 @@ try {
   await tap('[role="menuitemradio"]', "Chosen");
   await visiblePoint('button[aria-label="Model"]', "Chosen");
   await tap('button[aria-label="Toggle sidebar"]');
-  await textOnScreen("Active");
+  // It works, so it has a row although it is archived and filtered out.
+  await waitFor(() => evaluate(`document.querySelector('[role="dialog"] [data-row] [role="status"]')?.getAttribute("aria-label") === "Working"`), "running conversation in the sidebar");
   await tap('[role="dialog"] button', "Agent title");
   await textOnScreen("Keep an active thread visible through filters");
   await tap('button[aria-label="Stop"]');
@@ -617,16 +604,16 @@ try {
     return endpoint?.value === ${JSON.stringify(transcriptionUrl)} && terms?.value === "arco = Arco";
   })()`), "saved voice settings after reload");
   await textOnScreen("Local endpoint");
-  await click('button[aria-label="New thread"]');
+  await click("button", "New thread");
   const dictate = 'button[aria-label="Voice input"]';
   await click(dictate);
   await waitFor(() => evaluate(`testMicrophone.length === 1`), "pending microphone permission");
-  await click('button[aria-label="Settings"]');
+  await click("button", "Settings");
   await waitFor(() => evaluate(`location.pathname.startsWith("/settings")`), "navigation while requesting the microphone");
   await evaluate(`testMicrophone[0].allow()`);
   await waitFor(() => evaluate(`testMicrophone[0].tracks?.[0].readyState === "ended"`), "microphone released after leaving the composer");
   assert.equal(recordings.length, 0, "Abandoned microphone access must never submit audio");
-  await click('button[aria-label="New thread"]');
+  await click("button", "New thread");
   await click(dictate);
   await waitFor(() => evaluate(`testMicrophone.length === 2`), "second microphone request");
   await evaluate(`document.querySelector(${JSON.stringify(dictate)})?.click()`);
@@ -646,13 +633,13 @@ try {
   assert(wav.readUInt32LE(40) > 0, "The recording contains PCM samples");
   assert.equal(await evaluate(`testMicrophone[1].tracks[0].readyState`), "ended");
 
-  await click('button[aria-label="Settings"]');
+  await click("button", "Settings");
   await click("button", "Voice");
   await click('input[placeholder*="/v1/chat/completions"]');
   await send("Input.insertText", { text: `http://127.0.0.1:${voiceServer.address().port}/v1/chat/completions` });
   await press("Tab", 9);
   await waitFor(() => evaluate(`document.querySelector('input[placeholder*="/v1/chat/completions"]')?.value.endsWith("/v1/chat/completions")`), "saved cleanup endpoint");
-  await click('button[aria-label="New thread"]');
+  await click("button", "New thread");
   const holdModifiers = process.platform === "darwin" ? 4 | 8 : 2 | 8;
   const shortcut = { key: "M", code: "KeyM", windowsVirtualKeyCode: 77, modifiers: holdModifiers };
   await evaluate(`(() => { const draft = document.querySelector("textarea"); draft.focus(); draft.select(); })()`);

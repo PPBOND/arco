@@ -1,6 +1,9 @@
 use super::*;
+use arco_agent_api::children::ToolServer;
 mod children;
-pub(crate) use children::{reported_effort, reported_status};
+pub(crate) use children::{
+    Child, agent_path, child_input, reported_effort, reported_status, task_name,
+};
 
 impl App {
     pub(super) async fn start(mut spawn: SpawnSpec) -> Result<Arc<Self>> {
@@ -79,16 +82,13 @@ impl App {
     }
 
     pub(super) async fn resume(&self, thread_id: &str, restore_archived: bool) -> Result<Value> {
-        let resume = || {
-            self.call(
-                "thread/resume",
-                json!({
-                    "threadId": thread_id,
-                    "excludeTurns": true,
-                    "initialTurnsPage": {"limit": 1, "itemsView": "notLoaded"}
-                }),
-            )
-        };
+        let mut params = json!({
+            "threadId": thread_id,
+            "excludeTurns": true,
+            "initialTurnsPage": {"limit": 1, "itemsView": "notLoaded"}
+        });
+        offer_tools(&mut params);
+        let resume = || self.call("thread/resume", params.clone());
         match resume().await {
             Err(error)
                 if restore_archived
@@ -220,6 +220,9 @@ impl App {
         for live in state.threads.drain().filter_map(|(_, live)| live.upgrade()) {
             live.close(error.clone());
         }
+        for (_, child) in state.children.drain() {
+            child.stream.close(error.clone());
+        }
         let sides = std::mem::take(&mut state.side_threads);
         for (_, release) in state.side_closures.drain() {
             release.closed.send_replace(true);
@@ -300,20 +303,26 @@ impl App {
                 let _ = app.refresh_limits().await;
             });
         } else if let Some(id) = params["threadId"].as_str() {
+            let live = state.threads.get(id).and_then(Weak::upgrade);
             if method == "thread/closed"
                 || (method == "thread/status/changed" && params["status"]["type"] == "notLoaded")
             {
-                if let Some(live) = state.threads.remove(id).and_then(|weak| weak.upgrade()) {
+                if live.as_ref().is_some_and(|live| live.resuming()) {
+                    return None;
+                }
+                state.threads.remove(id);
+                if let Some(live) = live {
                     live.close(Some(
                         "Codex unloaded the thread. Check its last result before continuing."
                             .into(),
                     ));
                 }
-            } else if let Some(live) = state.threads.get(id).and_then(Weak::upgrade) {
+            } else if let Some(live) = live {
                 live.notification(&method, &params);
-                if live.flow.congested() {
-                    return Some(live.flow.clone());
-                }
+                return live.congested();
+            } else if let Some(child) = state.child_stream(id, &method) {
+                child.notification(&method, &params);
+                return child.congested();
             }
         } else if mapping::global_notice(&method) {
             for live in state.threads.values().filter_map(Weak::upgrade) {
@@ -329,14 +338,15 @@ impl App {
         id: arco_agent_api::jsonrpc::Id,
         method: String,
     ) -> bool {
-        let (side, live) = {
+        let (side, live, child) = {
             let state = app.state.lock().unwrap();
             params["threadId"]
                 .as_str()
-                .map_or((false, None), |thread_id| {
+                .map_or((false, None, None), |thread_id| {
                     (
                         state.side_threads.contains_key(thread_id),
                         state.threads.get(thread_id).and_then(Weak::upgrade),
+                        state.asking_child(thread_id),
                     )
                 })
         };
@@ -344,24 +354,24 @@ impl App {
             app.deny_side_request(id, &method).await;
             return true;
         }
-        let supported = match live {
-            Some(live) => live.request(id.clone(), &method, &params).await,
-            None => false,
+        let supported = match (live, child) {
+            (Some(live), _) => live.request(id.clone(), &method, &params).await,
+            (None, Some(child)) => app.ask(&child, id.clone(), &method, &params).await,
+            (None, None) => false,
         };
         if !supported {
-            let _ = app
-                .peer
-                .respond(
-                    id,
-                    Err(RemoteError {
-                        code: -32601,
-                        message: "Unsupported Codex server request or unattached thread".into(),
-                        data: None,
-                    }),
-                )
-                .await;
+            app.refuse(id).await;
         }
         false
+    }
+
+    pub(crate) async fn refuse(&self, id: arco_agent_api::jsonrpc::Id) {
+        let error = RemoteError {
+            code: -32601,
+            message: "Unsupported Codex server request or unattached thread".into(),
+            data: None,
+        };
+        let _ = self.peer.respond(id, Err(error)).await;
     }
 
     async fn close_sessions(app: Weak<Self>) {
@@ -401,4 +411,18 @@ pub(super) async fn call(peer: &Peer, method: &str, params: Value) -> Result<Val
         .await
         .map_err(|_| unavailable(format!("Codex {method} timed out")))?
         .map_err(transport_error)
+}
+
+/// Codex keeps the tools that a conversation was created with, and a copy has those of its source.
+/// One without the child tools gets them from a server, beside the servers that the user has. The
+/// option for child sessions allows them, so Codex does not ask about each call.
+pub(super) fn offer_tools(params: &mut Value) {
+    if let Some(server) = ToolServer::offered() {
+        let name = format!("mcp_servers.{}", ToolServer::NAME);
+        params["config"] = json!({name: {
+            "url": server.url,
+            "http_headers": {"Authorization": server.authorization()},
+            "default_tools_approval_mode": "approve",
+        }});
+    }
 }

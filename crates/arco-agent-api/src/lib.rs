@@ -17,6 +17,7 @@ pub use sign_in::{Prompt as SignInPrompt, SignIn};
 pub use wirelog::WireLog;
 
 pub mod blocking;
+pub mod children;
 pub mod detection;
 pub mod drift;
 pub mod jsonrpc;
@@ -47,7 +48,12 @@ tokio::task_local! {
     pub static SINGLE_SUBMISSION: ();
     pub static SUBMISSION_TRACE: std::sync::Arc<SubmissionTrace>;
     pub static REVIEWED_ACCESS: Vec<String>;
-    pub static HOSTED_PARENT: (Arc<dyn Session>, String, bool);
+    /// Set while something is sent to a child for its parent. Refuses when the turn that asked
+    /// for it is over, or may do less than the child.
+    pub static HOSTED_PARENT: Arc<dyn Fn(&dyn Session) -> Result<()> + Send + Sync>;
+    /// Set while Arco hands over a message that the user did not write. It joins a running turn
+    /// between two steps. It must not cut short what the agent is doing, as the user's words may.
+    pub static ARCO_MESSAGE: ();
     pub static SUBMISSION_REPLY: tokio::sync::mpsc::UnboundedSender<SubmissionReply>;
     pub static SUGGESTED_INPUT: Arc<SuggestedInput>;
 }
@@ -117,17 +123,9 @@ impl WriteTarget {
 /// Final guard before reserving a local user item or writing any prompt.
 /// 3 is a committed reservation, 4 is a provider write, 5 a winning cancellation.
 pub fn claim_prompt(session: &dyn Session) -> Result<()> {
-    if HOSTED_PARENT
-        .try_with(|(parent, turn, plan)| {
-            !parent.child_request_current(turn) || (!plan && !parent.allows_child_edits(turn))
-        })
-        .unwrap_or(false)
-    {
-        return Err(AgentError::new(
-            ErrorCode::Busy,
-            "The parent turn changed before child submission",
-        ));
-    }
+    HOSTED_PARENT
+        .try_with(|asked| asked(session))
+        .unwrap_or(Ok(()))?;
     SUBMISSION_TRACE
         .try_with(|trace| {
             if let Some(target) = trace.target.get() {
@@ -208,18 +206,35 @@ pub enum ChildCall {
     Read {
         id: String,
         wait: bool,
-        /// Where to go on in a long reply, in characters.
+        /// Where to go on in a long text, in characters.
         offset: usize,
+        /// Counted from 1. Without one it is the oldest turn that the parent has not read, or else
+        /// the latest.
+        turn: Option<u32>,
     },
-    /// Another turn of the same child, after the one that may be running.
+    /// Joins the running turn of the child, or begins one.
     Message {
         id: String,
         text: String,
         wait: bool,
+        /// Stop the running turn first.
+        interrupt: bool,
     },
     Stop {
         id: String,
+        /// Also end the processes that the child left running.
+        background: bool,
     },
+    /// What children this conversation has.
+    List { archived: bool },
+    /// Put children away: these, and with `all_read` every other one whose replies were read.
+    Archive {
+        ids: Vec<String>,
+        all_read: bool,
+        except: Vec<String>,
+    },
+    /// What a task can be given to.
+    Agents { agent: Option<String> },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -254,6 +269,10 @@ pub enum SessionEvent {
         item_id: String,
         native_id: String,
     },
+    /// The agent never reads this message. It waited for the next step of a turn that was stopped.
+    Unread {
+        item_id: String,
+    },
     TextDelta {
         item_id: String,
         delta: String,
@@ -270,6 +289,9 @@ pub enum SessionEvent {
         state: ChildThreadState,
     },
     Status(ThreadStatus),
+    /// The agent has given its answer, and only this still runs before the turn is over, such as a
+    /// hook of the user. `None` once the agent goes on.
+    AfterAnswer(Option<String>),
     ToolOutcome {
         call_id: String,
         status: ToolStatus,
@@ -389,6 +411,8 @@ pub struct Transcript {
     pub store_ids: bool,
     /// The history ends at a tool that was refused permission, without a reply.
     pub refused: bool,
+    /// Only what the index takes from a history. Pictures and most results of tools are missing.
+    pub brief: bool,
     /// The agent's own process gave these items; there is no file to read them from. Starting
     /// it takes seconds, so the core keeps a copy.
     pub replayed: bool,
@@ -555,6 +579,16 @@ pub trait Agent: Send + Sync + 'static {
     fn session_watch(&self) -> Option<SessionWatch> {
         None
     }
+    /// Changes with the file that holds the agent's defaults, such as a model that the user picked
+    /// in its own program. Options read before that are then outdated.
+    fn defaults_revision(&self) -> Option<String> {
+        None
+    }
+    /// The agent keeps the model, reasoning effort and speed with each conversation and resumes it
+    /// with them. A value that Arco has not seen there was chosen in another program.
+    fn keeps_settings(&self) -> bool {
+        false
+    }
     fn options_need_session(&self) -> bool {
         false
     }
@@ -658,14 +692,27 @@ pub trait Agent: Send + Sync + 'static {
     async fn shutdown(&self);
 }
 
+/// How messages reach a child that an agent started for itself, inside its parent's session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
+pub enum ChildInput {
+    #[default]
+    None,
+    /// The parent's session passes them on while the child works. Only its parent starts its turns.
+    Relayed,
+    /// It takes them like any conversation.
+    Direct,
+}
+
 /// Child metadata read from the runtime that owns its parent, without resuming it.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ChildThreadState {
-    pub direct_input: Option<bool>,
+    pub input: Option<ChildInput>,
     pub status: Option<ThreadStatus>,
     pub model: Option<String>,
     /// Outer None means omitted; Some(None) clears the previous effort.
     pub effort: Option<Option<String>>,
+    /// What its parent calls it.
+    pub task: Option<String>,
 }
 
 #[async_trait]
@@ -692,6 +739,44 @@ pub trait Session: Send + Sync + 'static {
     async fn inspect_child(&self, _native_id: &str) -> Option<ChildThreadState> {
         None
     }
+    /// The user's answer to something that a child asked.
+    async fn respond_child(
+        &self,
+        _native_id: &str,
+        _request_id: &str,
+        _resolution: RequestResolution,
+    ) -> Result<()> {
+        Err(AgentError::new(
+            ErrorCode::NotFound,
+            "The child no longer waits for an answer",
+        ))
+    }
+    /// A child that the agent has just started, as its store lists it.
+    async fn child_record(&self, _native_id: &str) -> Option<SessionRecord> {
+        None
+    }
+    /// Tells `sink` what a child does that this session runs for the agent, as the events of a
+    /// session: first what is under way, then everything as it happens. What the child completed
+    /// before that is in its history, which has to be read afterwards. Dropping the receiver ends
+    /// it. The child does not notice either.
+    fn follow_child(&self, _native_id: &str, _sink: EventSink) -> Option<Arc<EventFlow>> {
+        None
+    }
+    /// Passes the user's words on to a child that works and takes no messages itself. Returns the
+    /// id under which its history will hold them once it has read them.
+    async fn message_child(&self, _native_id: &str, _content: Vec<ContentBlock>) -> Result<String> {
+        Err(AgentError::new(
+            ErrorCode::NotResumable,
+            "This agent does not pass messages on to its child",
+        ))
+    }
+    /// Ends what a child is doing, whether or not it takes messages.
+    async fn interrupt_child(&self, _native_id: &str) -> Result<()> {
+        Err(AgentError::new(
+            ErrorCode::NotResumable,
+            "This agent cannot stop its child",
+        ))
+    }
     fn event_consumer(&self) -> Option<EventConsumer> {
         None
     }
@@ -708,12 +793,18 @@ pub trait Session: Send + Sync + 'static {
     fn has_active_turn(&self) -> bool {
         false
     }
-    /// Managed steering must pin an existing provider turn and never start a new one.
+    /// Managed steering must pin an existing provider turn and never start a new one. A turn that
+    /// was told to stop takes no more input, even while the agent still works.
     fn steerable_turn(&self) -> Option<String> {
         None
     }
     async fn steer(&self, _turn: &str, _content: Vec<ContentBlock>) -> Result<()> {
         Err(AgentError::new(ErrorCode::Busy, "Cannot steer this turn"))
+    }
+    /// Whether a message that joins the running turn now waits for the next step. Otherwise it
+    /// cuts short what the agent is writing, which only somebody who wants that may do.
+    fn joins_between_steps(&self) -> bool {
+        true
     }
     async fn send(&self, content: Vec<ContentBlock>) -> Result<()>;
     /// While Stop waits for the operation lock, release any unconfirmed input
@@ -777,6 +868,13 @@ pub trait Session: Send + Sync + 'static {
     }
 }
 
+/// Changes whenever a file is written or replaced.
+pub fn file_revision(path: &Path) -> Option<String> {
+    let file = path.metadata().ok()?;
+    let written = file.modified().ok()?.duration_since(std::time::UNIX_EPOCH);
+    Some(format!("{}-{}", written.ok()?.as_nanos(), file.len()))
+}
+
 mod access;
 pub use access::TARGET_ACCESS_CHANGED;
 pub use access::gateway_origin;
@@ -792,5 +890,6 @@ pub use discovery::codex_task_name;
 pub use discovery::codex_web_source;
 pub use discovery::session_is_internal;
 pub use discovery::{
-    child_task_title, codex_child_label, codex_worker_names, codex_worker_title, own_words,
+    child_task_title, codex_child_label, codex_given_name, codex_spawn_field, codex_worker_names,
+    codex_worker_title, own_words,
 };

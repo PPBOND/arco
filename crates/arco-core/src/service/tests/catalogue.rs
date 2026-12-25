@@ -155,6 +155,7 @@ async fn dario_refreshes_share_a_success_but_never_hide_a_failure() {
             cwd: Some(root.path().to_string_lossy().into_owned()),
             selected: None,
             prepare: Some(prepare),
+            thread_id: None,
         };
         async {
             core.agent_options(params)
@@ -533,10 +534,11 @@ async fn install_update_blocks_active_work_unless_forced() {
     let root = tempfile::tempdir().unwrap();
     let home = Home::open(root.path().join(".arco"), root.path().into()).unwrap();
     let core = Core::new(home, Registry::default());
-    core.set_updater(Arc::new(StubUpdater));
+    let updater = Arc::new(StubUpdater::default());
+    core.set_updater(updater.clone());
 
     let idle_res = core
-        .install_update(UpdateInstallParams::default())
+        .install_update(UpdateInstallParams::default(), false)
         .await
         .unwrap();
     assert!(idle_res.restarting);
@@ -544,14 +546,19 @@ async fn install_update_blocks_active_work_unless_forced() {
     core.sessions
         .insert_test_status(&core, "t-run", ThreadStatus::Running);
     let blocked = core
-        .install_update(UpdateInstallParams::default())
+        .install_update(UpdateInstallParams::default(), false)
         .await
         .unwrap_err();
     assert_eq!(blocked.code, ErrorCode::BackgroundWork);
 
     let forced = core
-        .install_update(UpdateInstallParams { force: Some(true) })
+        .install_update(UpdateInstallParams { force: Some(true) }, false)
         .await
         .unwrap();
     assert!(forced.restarting);
+
+    // Only another device answers before the download. The window here asks when it is ready.
+    let agreed = UpdateInstallParams { force: Some(true) };
+    core.install_update(agreed, true).await.unwrap();
+    assert_eq!(*updater.agreed.lock().unwrap(), [false, false, true]);
 }

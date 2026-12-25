@@ -50,23 +50,7 @@ impl RpcCall<'_> {
         let core = &state.core;
 
         let params = parse(params)?;
-        let mut page = off_runtime(core, move |core| core.threads(params)).await?;
-        if client.remote() {
-            page.threads.retain(|t| !core.private_summary(t));
-            if page
-                .next_cursor
-                .as_deref()
-                .and_then(|c| serde_json::from_str::<(i64, String)>(c).ok())
-                .is_some_and(|(_, id)| core.private_candidate(&id))
-            {
-                page.next_cursor = page
-                    .threads
-                    .last()
-                    .map(|t| serde_json::to_string(&(t.updated_at, &t.id)))
-                    .transpose()
-                    .map_err(internal)?;
-            }
-        }
+        let page = off_runtime(core, move |core| core.threads(params)).await?;
         if matches!(client, Client::Relay(_)) {
             return crate::server::relay::encoding::catalog(&page);
         }
@@ -74,17 +58,11 @@ impl RpcCall<'_> {
     }
 
     async fn thread_set_deleted(self) -> Result<Output> {
-        let Self {
-            state,
-            client,
-            params,
-            ..
-        } = self;
+        let Self { state, params, .. } = self;
         let core = &state.core;
 
         let params: ThreadSetDeletedParams = parse(params)?;
         if params.purge == Some(true) {
-            client.desktop()?;
             if !params.deleted {
                 return Err(bad_request("Purge requires deleting the conversation"));
             }
@@ -117,26 +95,16 @@ impl RpcCall<'_> {
     }
 
     async fn thread_active(self) -> Result<Output> {
-        let Self { state, client, .. } = self;
+        let Self { state, .. } = self;
         let core = &state.core;
 
-        let mut page = off_runtime(core, |core| core.active_threads()).await?;
-        if client.remote() {
-            page.threads.retain(|t| !core.private_summary(t));
-        }
-        output(page)
+        output(off_runtime(core, |core| core.active_threads()).await?)
     }
 
     async fn thread_lookup(self) -> Result<Output> {
-        let Self {
-            state,
-            client,
-            params,
-            ..
-        } = self;
+        let Self { state, params, .. } = self;
         let core = &state.core;
 
-        client.desktop()?;
         let params = parse(params)?;
         output(off_runtime(core, move |core| core.lookup_threads(params)).await?)
     }
@@ -179,9 +147,6 @@ impl RpcCall<'_> {
         let mut params: ThreadStartParams = parse(params)?;
         let recover_only = params.recover_only.unwrap_or_default();
         let key = client_message_key(client, params.client_message_id.take(), recover_only)?;
-        if !recover_only && client.remote() && !params.cwd.trim().is_empty() {
-            params.cwd = checked_cwd(state, &params.cwd).await?;
-        }
         let (summary, thread) = if let Some(key) = key {
             let (mut receipt, sender) = state.starts.reserve(key, recover_only)?;
             if let Some(sender) = sender {
@@ -241,7 +206,10 @@ impl RpcCall<'_> {
         } = self;
         let core = &state.core;
 
-        let (snapshot, thread) = core.rollback_thread(parse(params)?).await?;
+        let (mut snapshot, thread) = core.rollback_thread(parse(params)?).await?;
+        if connection.tool_summaries {
+            crate::transcript::page::summarize_tools(&mut snapshot.items);
+        }
         connection.subscribe(snapshot.thread.id.clone(), thread, snapshot.seq);
         output(snapshot)
     }
@@ -306,7 +274,6 @@ impl RpcCall<'_> {
     async fn thread_cancel_queued(self) -> Result<Output> {
         let Self {
             state,
-            client,
             method,
             params,
             ..
@@ -317,11 +284,7 @@ impl RpcCall<'_> {
         let removed = core
             .thread(&params.thread_id)
             .await?
-            .cancel_queued(
-                &params.queue_id,
-                client.device_key(),
-                method == "threads.cancelQueued",
-            )
+            .cancel_queued(&params.queue_id)
             .await?;
         if method == "threads.editQueued" && !removed {
             return Err(AgentError::new(
@@ -356,18 +319,21 @@ impl RpcCall<'_> {
         };
         let thread = core.thread(&params.thread_id).await?;
         // Finish updating the queue even if the requesting client disconnects.
-        let device = client.device_key().to_owned();
-        tokio::spawn(async move {
+        let delivered = tokio::spawn(async move {
             if stop {
                 thread
-                    .stop_and_send_queued(&params.queue_id, &device, guard.as_ref())
-                    .await
+                    .stop_and_send_queued(&params.queue_id, guard.as_ref())
+                    .await?;
+                Ok(false)
             } else {
-                thread.steer_queued(&params.queue_id, &device).await
+                thread.steer_queued(&params.queue_id).await
             }
         })
         .await
         .map_err(internal)??;
+        if delivered {
+            core.wake_archived_thread(&params.thread_id);
+        }
         empty()
     }
 
@@ -481,7 +447,7 @@ impl RpcCall<'_> {
     async fn thread_items(self) -> Result<Output> {
         let Self { state, params, .. } = self;
         let core = &state.core;
-        output(thread_items(core, params).await?)
+        output(thread_items(core, self.connection, params).await?)
     }
 
     async fn thread_read_image(self) -> Result<Output> {

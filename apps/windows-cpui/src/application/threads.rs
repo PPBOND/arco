@@ -29,24 +29,13 @@ impl Conversation {
         let single = threads.len() == 1;
         for thread in threads {
             if let Some(link) = thread.parent.as_ref().filter(|p| p.delegated) {
-                let catalogue = &mut self.product.catalogue;
-                let latest = catalogue.latest_child.get(&link.thread_id);
-                if thread.archived {
-                    if latest == Some(&thread.id) {
-                        catalogue.latest_child.remove(&link.thread_id);
-                    }
-                } else if latest != Some(&thread.id)
-                    && latest
-                        .and_then(|id| catalogue.ids.get(id))
-                        .and_then(|at| self.catalog.get(*at))
-                        .is_none_or(|old| old.updated_at <= thread.updated_at)
-                {
-                    catalogue
-                        .latest_child
-                        .insert(link.thread_id.clone(), thread.id.clone());
+                let delegated = &mut self.product.catalogue.delegated;
+                let children = delegated.entry(link.thread_id.clone()).or_default();
+                if !children.contains(&thread.id) {
+                    children.push(thread.id.clone());
                 }
             }
-            if thread.archived || thread.parent.is_some() {
+            if thread.archived || !crate::child::keeps_unread(&thread) {
                 self.clear_unread(&thread.id);
             }
             self.product.notices.observe(&thread, &self.product.prefs);
@@ -57,6 +46,13 @@ impl Conversation {
                     .as_ref()
                     .is_none_or(|before| before.status != thread.status);
                 self.product.thread = Some(thread.clone());
+            }
+            for pane in self.split.others_mut() {
+                if pane.selected == thread.id {
+                    let before = pane.product.thread.replace(thread.clone());
+                    pane.product.tools.raw.dirty |=
+                        before.is_none_or(|before| before.status != thread.status);
+                }
             }
             if let Some(&at) = self.product.catalogue.ids.get(&thread.id) {
                 let before = &self.catalog[at];
@@ -104,10 +100,11 @@ impl Conversation {
                 .remove(&crate::catalogue::Scope::Children(id.clone()));
         }
         let removed: HashSet<_> = ids.into_iter().collect();
-        self.product
-            .catalogue
-            .latest_child
-            .retain(|parent, child| !removed.contains(parent) && !removed.contains(child));
+        self.close_removed(&removed);
+        self.product.catalogue.delegated.retain(|parent, children| {
+            children.retain(|child| !removed.contains(child));
+            !removed.contains(parent) && !children.is_empty()
+        });
         if removed.contains(&self.child.id)
             || self
                 .child
@@ -180,6 +177,7 @@ impl Conversation {
     }
 
     fn open_composer(&mut self, cwd: Option<String>, key: String) {
+        self.go_to_blank(&key);
         self.product.leave_child_draft();
         if !key.is_empty() {
             self.product.ordinary_agent = Some(self.product.agent.clone());
@@ -338,11 +336,12 @@ impl Conversation {
             if self.selected.is_empty() && !prepare && self.use_preload(&agent, &cwd, &selected) {
                 return;
             }
-            self.fetch(
-                "agents.options",
-                json!({"agentId":agent,"cwd":cwd,"selected":selected,"prepare":prepare}),
-                "options",
-            );
+            let mut params =
+                json!({"agentId":agent,"cwd":cwd,"selected":selected,"prepare":prepare});
+            if !self.selected.is_empty() {
+                params["threadId"] = json!(self.selected);
+            }
+            self.fetch("agents.options", params, "options");
         }
     }
 }

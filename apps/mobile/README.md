@@ -4,7 +4,8 @@ The Windows controller calls `arco-mobile` directly. Android and iOS use its
 generated UniFFI bindings. No client needs a local agent. Build all targets
 from the same checkout and Cargo.lock. Keep generated sources and native
 libraries out of version control. ABI revision 3 adds optional suggested replies
-and their dismissal. Regenerate both bindings and native libraries together.
+and their dismissal. Revision 4 gives queued messages their IDs, so that one can
+be cancelled. Regenerate both bindings and native libraries together.
 The controller carries the original project,
 thread and text in a confirmed delivery so recovery clears only its own draft.
 

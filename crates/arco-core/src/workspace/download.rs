@@ -8,7 +8,6 @@ const CHUNK: u64 = 1024 * 1024;
 pub(crate) fn download_file(
     root: &Path,
     params: &WorkspaceDownloadParams,
-    private: &Private,
 ) -> Result<WorkspaceDownloadResult> {
     let root = files::directory(root)?;
     let path = if names_location(&params.path) {
@@ -18,7 +17,6 @@ pub(crate) fn download_file(
     };
     check_preview_target(&path, Some(&root))?;
     let (mut file, meta, resolved) = open_preview_file(&path, Some(&root))?;
-    private.check(&resolved)?;
     let size = meta.len();
     let modified = meta.modified().map_err(internal)?;
     let snapshot = crate::sha256_hex(
@@ -61,11 +59,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn download_is_scoped_and_rejects_changed_or_private_files() {
+    fn download_is_scoped_and_rejects_changed_files() {
         let temp = tempfile::tempdir().unwrap();
         let root = files::normalize(temp.path());
         let file = root.join("release.zip");
-        let private = Private::new(vec![], vec![]);
         let bytes = vec![0x81; CHUNK as usize + 7];
         fs::write(&file, &bytes).unwrap();
         let mut params = WorkspaceDownloadParams {
@@ -74,28 +71,27 @@ mod tests {
             offset: 0,
             snapshot: None,
         };
-        let first = download_file(&root, &params, &private).unwrap();
+        let first = download_file(&root, &params).unwrap();
         assert_eq!(
             STANDARD.decode(first.base64).unwrap(),
             bytes[..CHUNK as usize]
         );
         params.offset = CHUNK;
-        assert!(download_file(&root, &params, &private).is_err());
+        assert!(download_file(&root, &params).is_err());
         params.snapshot = Some(first.snapshot);
         params.path = file.to_string_lossy().into();
-        let last = download_file(&root, &params, &private).unwrap();
+        let last = download_file(&root, &params).unwrap();
         assert_eq!(
             STANDARD.decode(last.base64).unwrap(),
             bytes[CHUNK as usize..]
         );
         fs::write(&file, b"replacement").unwrap();
         params.offset = 0;
-        assert!(download_file(&root, &params, &private).is_err());
+        assert!(download_file(&root, &params).is_err());
         params.snapshot = None;
-        assert!(download_file(&root, &params, &Private::new(vec![], vec![file])).is_err());
         for path in ["../outside", ".git/config", "."] {
             params.path = path.into();
-            assert!(download_file(&root, &params, &private).is_err());
+            assert!(download_file(&root, &params).is_err());
         }
     }
 }

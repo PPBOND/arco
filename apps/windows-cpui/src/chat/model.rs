@@ -33,9 +33,10 @@ impl Conversation {
                 .model_catalog
                 .prepare(&self.product.options[index]);
         }
-        let label = |index: Option<usize>| {
-            index.map(|index| composer_style::label(&self.product.options[index]).to_owned())
-        };
+        // One that is not known yet has no name to show.
+        let effort = thought
+            .and_then(|index| composer_style::current(&self.product.options[index]))
+            .map(|choice| choice.name.clone());
         let (name, can_load) = self.agent_label(&agent);
         // Without a model option the chip still carries the effort, under the agent's name, as
         // `option_controls` leaves the effort to it.
@@ -69,7 +70,7 @@ impl Conversation {
         } else {
             chip_model(&model).to_owned()
         };
-        let effort = label(thought)
+        let effort = effort
             .filter(|effort| !effort.is_empty() && *effort != model)
             .map(|effort| capitalized(&effort));
         self.model_summary(agent, model, effort, new, can_load)
@@ -214,7 +215,9 @@ impl Conversation {
         let mut trigger = None;
         let width = if chip.loading {
             // The chip beside it says what loads.
-            crate::activity::loading_as(ui, 14., "");
+            ui.row().h(28).items_center().children(|ui| {
+                crate::activity::loading_as(ui, 14., "");
+            });
             width - 20.
         } else {
             width

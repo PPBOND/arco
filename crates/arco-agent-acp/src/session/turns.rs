@@ -30,6 +30,7 @@ impl State {
             pending: 0,
             observed: false,
             autonomous: true,
+            stopping: false,
             reply_closed: false,
             settle_gen: 0,
             active_tools: HashSet::new(),
@@ -125,6 +126,9 @@ impl State {
             arco_agent_api::normalize_goose_modes(&mut options);
         }
         options.extend(self.permission_preset.clone());
+        if let Some(allowed) = self.child_tools {
+            children::show(&mut options, allowed);
+        }
         options
     }
 
@@ -135,8 +139,7 @@ impl State {
         if let Some(content) = turn.steering.queued.remove(id) {
             if injected {
                 self.end_message();
-                let draft =
-                    self.draft(Role::User.message_id(id), ItemKind::UserMessage { content });
+                let draft = self.draft(Role::User.message_id(id), ItemKind::user(content));
                 self.upsert(draft);
             } else {
                 self.undelivered_steering(content);
@@ -249,7 +252,7 @@ impl State {
             if let Some(turn) = self.turn.as_mut() {
                 turn.user_item_id = Some(id.clone());
             }
-            let draft = self.draft(id, ItemKind::UserMessage { content });
+            let draft = self.draft(id, ItemKind::user(content));
             if arco_agent_api::SUGGESTED_INPUT.try_with(|_| ()).is_ok() {
                 self.emit(SessionEvent::SuggestedEcho(draft));
             } else {
@@ -332,9 +335,7 @@ impl State {
                 self.replay_turn += 1;
             }
             let kind = match role {
-                Role::User => ItemKind::UserMessage {
-                    content: Vec::new(),
-                },
+                Role::User => ItemKind::user(Vec::new()),
                 Role::Agent => ItemKind::AgentMessage {
                     text: String::new(),
                     streaming: true,
@@ -366,7 +367,7 @@ impl State {
     fn append_message(&mut self, block: arco_proto::ContentBlock, is_same_message: bool) {
         let message = self.open.as_mut().unwrap();
         let delta = match (&mut message.draft.kind, block) {
-            (ItemKind::UserMessage { content }, block) => {
+            (ItemKind::UserMessage { content, .. }, block) => {
                 if let (Some(ContentBlock::Text { text }), ContentBlock::Text { text: delta }) =
                     (content.last_mut(), &block)
                 {
@@ -442,6 +443,21 @@ impl State {
         }
         self.tools.insert(id, draft.clone());
         self.upsert(draft);
+    }
+
+    /// Whether the agent asks to use a child tool. The user allowed these for the conversation, and
+    /// a child does no more than the conversation may.
+    pub(super) fn asks_for_child_tool(&self, params: &Value) -> bool {
+        let call = &params["toolCall"];
+        let shown = call["toolCallId"].as_str().and_then(|id| {
+            let ItemKind::ToolCall(call) = &self.tools.get(&format!("tool:{id}"))?.kind else {
+                return None;
+            };
+            call.name.as_deref()
+        });
+        let asked = mapping::tool_name(call);
+        let mut names = asked.as_deref().into_iter().chain(shown);
+        self.child_tools == Some(true) && names.any(children::is_own)
     }
 
     pub(super) fn update_usage(&mut self, value: &Value) {

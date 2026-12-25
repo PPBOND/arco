@@ -186,6 +186,27 @@ fn steer_abort_waits_for_the_continuation_and_counts_both_parts_once() {
     }
 }
 #[test]
+fn a_message_that_waits_stays_behind_the_users() {
+    let mut s = State::default();
+    s.prompts
+        .extend(["first".into(), "news".into(), "guide".into()]);
+    s.waiting.insert("news".into());
+    // Claude takes the user's words up at once, and the news after the next step or in a turn.
+    s.match_prompt(&json!({"type":"user","uuid":"guide","isReplay":true}));
+    assert_eq!(s.prompts, ["first", "news"]);
+    s.result(&json!({"subtype":"success"}), &mut Vec::new());
+    assert_eq!(s.status(), ThreadStatus::Running);
+    s.match_prompt(&json!({"type":"user","uuid":"news","isReplay":true}));
+    s.result(&json!({"subtype":"success"}), &mut Vec::new());
+    assert_eq!(s.status(), ThreadStatus::Idle);
+
+    s.prompts.extend(["second".into(), "news".into()]);
+    s.waiting.insert("news".into());
+    s.match_prompt(&json!({"type":"user","uuid":"news","isReplay":true}));
+    assert_eq!(s.prompts, ["second"]);
+    assert!(s.waiting.is_empty());
+}
+#[test]
 fn managed_result_uses_child_deltas_and_last_main_context_only() {
     let mut s = State::default();
     let mut events = Vec::new();
@@ -510,6 +531,51 @@ fn check_speed_choices(state: &mut crate::session::State) {
     );
 }
 #[test]
+fn a_stop_hook_runs_after_the_answer_unless_it_sends_claude_back() {
+    let after = |row: Value| {
+        let mut events = Vec::new();
+        ClaudeSession::apply_system(&mut State::default(), &row, &mut events);
+        events.into_iter().find_map(|event| match event {
+            SessionEvent::AfterAnswer(runs) => Some(runs),
+            _ => None,
+        })
+    };
+    let hook = |subtype: &str, more: Value| {
+        let mut row = json!({"type":"system","subtype":subtype,"uuid":"row","hook_name":"Stop","hook_event":"Stop"});
+        row.as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        row
+    };
+    assert_eq!(
+        after(hook("hook_started", json!({}))),
+        Some(Some("Stop hook".into()))
+    );
+    for (more, back) in [
+        (json!({"exit_code":0,"stdout":""}), false),
+        (json!({"exit_code":1,"stdout":"","stderr":"failed"}), false),
+        (
+            json!({"exit_code":0,"stdout":"{\"systemMessage\":\"saved\"}"}),
+            false,
+        ),
+        (json!({"exit_code":2,"stderr":"go on"}), true),
+        (
+            json!({"exit_code":0,"stdout":"{\"decision\":\"block\",\"reason\":\"go on\"}\n"}),
+            true,
+        ),
+    ] {
+        assert_eq!(after(hook("hook_response", more)), back.then_some(None));
+    }
+    // Hooks of other events, and those of a child, do not end the answer of this conversation.
+    for more in [
+        json!({"hook_event":"PreToolUse"}),
+        json!({"parent_tool_use_id":"tool"}),
+    ] {
+        assert_eq!(after(hook("hook_started", more)), None);
+    }
+}
+
+#[test]
 fn unusable_rate_reports_each_window_shape_once() {
     let mut state = State::default();
     let mut events = Vec::new();
@@ -533,4 +599,26 @@ fn unusable_rate_reports_each_window_shape_once() {
             1
         );
     }
+}
+
+#[test]
+fn an_approved_plan_ends_the_plan_mode_at_once() {
+    let mut state = State {
+        mode: "plan".into(),
+        initialize: json!({"models": []}),
+        ..State::default()
+    };
+    let mut report = |mode: &str| {
+        let row = json!({"type":"system","subtype":"status","status":null,"permissionMode":mode});
+        let mut events = Vec::new();
+        ClaudeSession::apply_system(&mut state, &row, &mut events);
+        events
+    };
+    assert!(report("plan").is_empty());
+    let events = report("acceptEdits");
+    let [SessionEvent::Options(options)] = events.as_slice() else {
+        panic!("one report of the options, not {events:?}")
+    };
+    let mode = options.iter().find(|option| option.id == "mode").unwrap();
+    assert_eq!(mode.current_value, "acceptEdits");
 }

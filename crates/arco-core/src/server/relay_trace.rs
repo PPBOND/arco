@@ -42,6 +42,7 @@ impl Trace {
             | "workspace.readFile"
             | "workspace.readAsset"
             | "workspace.inlineImage"
+            | "workspace.imageSizes"
             | "workspace.gitDiff"
             | "workspace.gitReview"
             | "workflows.get"

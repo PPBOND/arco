@@ -2,8 +2,8 @@ use super::*;
 
 #[test]
 fn code_blocks_are_framed_cards_that_close_under_their_end_or_fold_control() {
-    // The original's `.chat-markdown-codeblock`: a 1-pixel `--border` frame with 8-pixel
-    // corners around a `--muted` surface. Each row of the block draws its part of it.
+    // A 1-pixel `--border` frame with round corners around a `--muted` surface. Each row of the
+    // block draws its part of it.
     let short = "```rust\nlet framed = 1;\n```\n\nAfter code".to_owned();
     let long: String = (1..=30).map(|n| format!("let line_{n} = {n};\n")).collect();
     let folded = format!("```rust\n{long}```\n\nAfter code");
@@ -64,8 +64,12 @@ fn check_code_edges(
     let end = rect(parts(|block| matches!(block, Block::CodeEnd))[0]);
     let lines = parts(|block| matches!(block, Block::Highlighted(_)));
     let folds = parts(|block| matches!(block, Block::CodeFold(_)));
-    // Rows are inset 20 pixels on the left and 24 on the right.
-    let (left, right) = (f64::from(header.x) + 20., f64::from(header.right()) - 24.);
+    // Rows are inset by the same on both sides, as the composer is.
+    let inset = f64::from(crate::conversation_view::ROW_PAD);
+    let (left, right) = (
+        f64::from(header.x) + inset,
+        f64::from(header.right()) - inset,
+    );
     let center = (left + right) / 2.;
     let copy = d
         .node(
@@ -74,9 +78,9 @@ fn check_code_edges(
         )
         .bounds()
         .unwrap();
-    // The copy button is centered in the 32-pixel strip under the top edge.
+    // The copy button is centered in the 34-pixel strip under the top edge.
     let strip = (copy.y0 + copy.y1) / 2.;
-    expect(center, strip - 16.5, border, "top edge");
+    expect(center, strip - 17.5, border, "top edge");
     expect(center, f64::from(end.bottom()) - 0.5, border, "bottom edge");
     expect(left + 6., strip, surface, "header surface");
     expect(center, f64::from(end.y) + 4., surface, "end surface");
@@ -201,11 +205,9 @@ fn message_boundaries_heading_margins_and_work_rows_use_the_canonical_visible_pr
     ));
     page.conversation.timeline.set(item(
         7,
-        ItemKind::UserMessage {
-            content: vec![arco_proto::ContentBlock::Text {
-                text: "Next user".into(),
-            }],
-        },
+        ItemKind::user(vec![arco_proto::ContentBlock::Text {
+            text: "Next user".into(),
+        }]),
     ));
     assert_vertical_spacing(page)
 }
@@ -215,15 +217,16 @@ fn assert_vertical_spacing(page: Page) {
     let first = bounds(&d, "First paragraph");
     let heading = bounds(&d, "Heading");
     let after = bounds(&d, "After heading");
-    near(heading.y0 - first.y1, 20.);
-    near(after.y0 - heading.y1, 10.4);
+    let (above, below) = typography::heading_room(typography::heading_size(1));
+    near(heading.y0 - first.y1, f64::from(above));
+    near(after.y0 - heading.y1, f64::from(below));
     near(bounds(&d, "Second message").y0 - after.y1, 16.);
     // Notices are one-line work rows: a 20-pixel label centered in a 28-pixel row.
     let inset = (28. - bounds(&d, "Work first").height()) / 2.;
     near(bounds(&d, "Work first").height(), 20.);
     near(
         bounds(&d, "Work first").y0 - bounds(&d, "Second message").y1,
-        8. + inset,
+        10. + inset,
     );
     near(
         bounds(&d, "Work second").y0 - bounds(&d, "Work first").y1,
@@ -231,7 +234,7 @@ fn assert_vertical_spacing(page: Page) {
     );
     near(
         bounds(&d, "Answer after work").y0 - bounds(&d, "Work second").y1,
-        8. + inset,
+        10. + inset,
     );
     let turn_end = d.app.rows.iter().find(|(key, _)| *key == (6, 0)).unwrap().1;
     near(f64::from(turn_end.h), 6.);
@@ -253,11 +256,9 @@ fn agent_notices_stay_one_truncated_work_row_between_messages() {
             ordinal: 1,
             ts: None,
             turn_id: None,
-            kind: ItemKind::UserMessage {
-                content: vec![arco_proto::ContentBlock::Text {
-                    text: "Question before the notice".into(),
-                }],
-            },
+            kind: ItemKind::user(vec![arco_proto::ContentBlock::Text {
+                text: "Question before the notice".into(),
+            }]),
         });
         page.conversation.timeline.set(Item {
             id: "notice".into(),
@@ -369,7 +370,8 @@ fn verify_table_bounds(mut d: crate::test_driver::Driver<Page>) {
         .unwrap();
     assert!(code.y1 < header.y0);
     let heading = bounds(&d, "Streaming title");
-    near(heading.height(), 15.5 * 1.36 * 1.4);
+    let title = f64::from(typography::heading_size(1) / typography::BODY);
+    near(heading.height(), 15.5 * title * 1.38);
     assert!(heading.y0 > code.y1 && heading.y1 < header.y0);
     d.app.conversation.timeline.delta("1", " |\n");
     for _ in 0..3 {

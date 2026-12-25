@@ -332,18 +332,16 @@ fn populate_timeline(mut app: Conversation, encoded: String) -> Conversation {
         ordinal: 0,
         ts: None,
         turn_id: None,
-        kind: ItemKind::UserMessage {
-            content: vec![
-                ContentBlock::Text {
-                    text: "Inspect the attachment.".into(),
-                },
-                ContentBlock::Image {
-                    mime_type: "image/png".into(),
-                    data: Some(encoded),
-                    uri: None,
-                },
-            ],
-        },
+        kind: ItemKind::user(vec![
+            ContentBlock::Text {
+                text: "Inspect the attachment.".into(),
+            },
+            ContentBlock::Image {
+                mime_type: "image/png".into(),
+                data: Some(encoded),
+                uri: None,
+            },
+        ]),
     });
     for ordinal in 1..40 {
         app.timeline.set(Item {

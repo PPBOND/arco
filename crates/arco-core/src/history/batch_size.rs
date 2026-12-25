@@ -1,5 +1,5 @@
 //! Approximate payload bytes while building a history write batch.
-use arco_agent_api::Transcript;
+use arco_agent_api::{ItemDraft, Transcript};
 use arco_proto::{ContentBlock, ItemKind, ToolContent};
 use serde_json::Value;
 
@@ -9,16 +9,17 @@ pub(super) const ITEM_BYTES: usize = 256;
 /// Approximate memory of a transcript: a fixed cost per item plus the text it carries. Only
 /// string lengths are summed, so the cost grows with the number of fields, not with their size.
 pub(super) fn transcript_bytes(transcript: &Transcript) -> usize {
-    transcript
-        .items
-        .iter()
-        .map(|item| ITEM_BYTES + item.id.len() + item_text_bytes(&item.kind))
-        .sum()
+    transcript.items.iter().map(item_bytes).sum()
+}
+
+pub(super) fn item_bytes(item: &ItemDraft) -> usize {
+    let turn = item.turn_id.as_ref().map_or(0, String::len);
+    ITEM_BYTES + item.id.len() + turn + item_text_bytes(&item.kind)
 }
 
 fn item_text_bytes(kind: &ItemKind) -> usize {
     match kind {
-        ItemKind::UserMessage { content } => content.iter().map(block_bytes).sum(),
+        ItemKind::UserMessage { content, .. } => content.iter().map(block_bytes).sum(),
         ItemKind::AgentMessage { text, .. } | ItemKind::Reasoning { text, .. } => text.len(),
         ItemKind::ToolCall(call) => {
             let content: usize = call.content.iter().map(tool_content_bytes).sum();
@@ -55,7 +56,12 @@ fn tool_content_bytes(content: &ToolContent) -> usize {
             new_text,
             unified,
         } => path.len() + len(old_text) + len(new_text) + len(unified),
-        ToolContent::Terminal { output, .. } => output.len(),
+        ToolContent::Terminal {
+            command,
+            cwd,
+            output,
+            ..
+        } => output.len() + len(command) + len(cwd),
         ToolContent::Image { data, .. } => data.len(),
     }
 }

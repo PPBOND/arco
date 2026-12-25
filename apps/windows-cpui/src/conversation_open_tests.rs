@@ -370,11 +370,9 @@ fn a_short_first_page_fills_the_viewport_without_waiting_for_a_wheel_event() {
         ordinal,
         ts: None,
         turn_id: None,
-        kind: arco_proto::ItemKind::UserMessage {
-            content: vec![arco_proto::ContentBlock::Text {
-                text: format!("Message {ordinal}"),
-            }],
-        },
+        kind: arco_proto::ItemKind::user(vec![arco_proto::ContentBlock::Text {
+            text: format!("Message {ordinal}"),
+        }]),
     };
     result.has_more = true;
     result.items = vec![message(300)];
@@ -422,15 +420,13 @@ fn latest_page_stays_at_the_end_and_older_history_waits_for_an_upward_scroll() {
             ordinal,
             ts: None,
             turn_id: None,
-            kind: arco_proto::ItemKind::UserMessage {
-                content: vec![arco_proto::ContentBlock::Text {
-                    text: if ordinal == 149 {
-                        "Latest visible message".into()
-                    } else {
-                        format!("Earlier page message {ordinal}")
-                    },
-                }],
-            },
+            kind: arco_proto::ItemKind::user(vec![arco_proto::ContentBlock::Text {
+                text: if ordinal == 149 {
+                    "Latest visible message".into()
+                } else {
+                    format!("Earlier page message {ordinal}")
+                },
+            }]),
         })
         .collect();
     let generation = driver.app.conversation.generation;
@@ -454,11 +450,9 @@ fn latest_page_stays_at_the_end_and_older_history_waits_for_an_upward_scroll() {
         ordinal: 1,
         ts: None,
         turn_id: None,
-        kind: arco_proto::ItemKind::UserMessage {
-            content: vec![arco_proto::ContentBlock::Text {
-                text: "Other latest page".into(),
-            }],
-        },
+        kind: arco_proto::ItemKind::user(vec![arco_proto::ContentBlock::Text {
+            text: "Other latest page".into(),
+        }]),
     }];
     reject_stale_page(driver, other_result, original)
 }
@@ -549,11 +543,9 @@ fn a_running_turn_shows_progress_and_streams_its_thinking() {
             item: live_item(
                 "user",
                 0,
-                arco_proto::ItemKind::UserMessage {
-                    content: vec![arco_proto::ContentBlock::Text {
-                        text: "Is it broken?".into(),
-                    }],
-                },
+                arco_proto::ItemKind::user(vec![arco_proto::ContentBlock::Text {
+                    text: "Is it broken?".into(),
+                }]),
             ),
         },
     );

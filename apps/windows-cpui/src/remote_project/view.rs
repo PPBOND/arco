@@ -99,7 +99,9 @@ impl Picker {
             paths: folder.is_some(),
         };
         let name = |at: usize| names[at].as_str();
-        let opened = self.finder.rows(ui, &kind, zh, entered, name)?;
+        let opened = self
+            .finder
+            .rows(ui, &kind, zh, entered, |at| (name(at), true))?;
         Some(match (opened, folder) {
             (Opened::Row(at), Some((host, path))) => Action::List(
                 host.clone(),

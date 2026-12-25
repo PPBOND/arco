@@ -194,14 +194,15 @@ impl Finder {
         result
     }
 
-    /// The rows, or what stands in for them. `entered` opens the marked one.
+    /// The rows, or what stands in for them. `row` gives a name and whether it can be opened, as
+    /// a folder and a server can. `entered` opens the marked one.
     pub(super) fn rows<'n>(
         &mut self,
         ui: &mut Ui<'_>,
         kind: &Kind<'_>,
         zh: bool,
         entered: bool,
-        name: impl Fn(usize) -> &'n str,
+        row: impl Fn(usize) -> (&'n str, bool),
     ) -> Option<Opened> {
         if kind.paths
             && let Some(path) = self.path()
@@ -213,7 +214,7 @@ impl Finder {
             };
             let mut go = entered;
             ui.column().fill().px(8).py(6).children(|ui| {
-                go |= entry(ui, "corner-down-left", &label, true).clicked();
+                go |= entry(ui, "corner-down-left", &label, true, true).clicked();
             });
             return go.then_some(Opened::Path(path));
         }
@@ -239,8 +240,9 @@ impl Finder {
                     .row_height(ROW)
                     .fill()
                     .show(|ui, at| {
-                        let label = name(self.hits[at]);
-                        let row = entry(ui, kind.icon, label, self.active == Some(at));
+                        let (label, opens) = row(self.hits[at]);
+                        let icon = if opens { kind.icon } else { "file" };
+                        let row = entry(ui, icon, label, self.active == Some(at), opens);
                         // The insets, the icon, the arrow and the gaps around them.
                         let room = row.rect().w - 24. - 17. - 14. - 20.;
                         let font = Font::ui(ui.theme().text_size(14.));
@@ -268,7 +270,7 @@ impl Finder {
     }
 }
 
-fn entry(ui: &mut Ui<'_>, icon: &str, label: &str, active: bool) -> Response {
+fn entry(ui: &mut Ui<'_>, icon: &str, label: &str, active: bool, opens: bool) -> Response {
     ui.action_row(label, None, |ui, _| {
         let theme = ui.theme();
         ui.row()
@@ -286,7 +288,9 @@ fn entry(ui: &mut Ui<'_>, icon: &str, label: &str, active: bool) -> Response {
                 let faint = theme
                     .muted_foreground
                     .alpha(if active { 0.9 } else { 0.45 });
-                paint(ui, "chevron-right", faint, 14.);
+                if opens {
+                    paint(ui, "chevron-right", faint, 14.);
+                }
             });
     })
 }

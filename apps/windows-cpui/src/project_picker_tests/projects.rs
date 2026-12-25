@@ -280,12 +280,15 @@ fn the_worktree_switcher_lists_every_checkout_and_starts_in_the_chosen_one() {
 }
 
 #[test]
-fn a_remote_client_keeps_the_worktree_switcher_but_cannot_create_a_worktree() {
-    let (mut app, _commands) = fixture(false, "zh");
-    app.product.host.app_info.as_mut().unwrap().remote_client = true;
-    app.product.worktrees.draft.new = true;
-    let d = driver(app, 1152., 720.);
-    assert!(has(&d, Role::Button, t("worktree.switch")));
-    assert!(!has(&d, Role::Button, t("worktree.runIn")));
-    assert!(!d.app.0.wants_new_worktree());
+fn another_computer_creates_worktrees_unless_its_version_is_older() {
+    for full_access in [true, false] {
+        let (mut app, _commands) = fixture(false, "zh");
+        let info = app.product.host.app_info.as_mut().unwrap();
+        (info.remote_client, info.full_access) = (true, full_access);
+        app.product.worktrees.draft.new = true;
+        let d = driver(app, 1152., 720.);
+        assert_eq!(has(&d, Role::Button, t("worktree.runIn")), full_access);
+        assert!(full_access || has(&d, Role::Button, t("worktree.switch")));
+        assert_eq!(d.app.0.wants_new_worktree(), full_access);
+    }
 }

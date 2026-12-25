@@ -8,10 +8,13 @@ pub fn controls(ui: &mut Ui<'_>) {
     let foreground = ui.theme().foreground;
     let border = ui.theme().border;
     let maximized = ui.window_maximized();
+    // Inside the edge of the panel.
+    let inset = crate::surface::inset(ui);
+    let width = width - inset;
     ui.row()
         .absolute()
         .left(width - 141.)
-        .top(0)
+        .top(inset)
         .w(141)
         .h(48)
         .gap(0)
@@ -32,7 +35,7 @@ pub fn controls(ui: &mut Ui<'_>) {
             .into_iter()
             .enumerate()
             {
-                caption_button(ui, index, label, width, maximized, foreground);
+                caption_button(ui, index, label, (width, inset), maximized, foreground);
             }
         });
 }
@@ -41,14 +44,14 @@ fn caption_button(
     ui: &mut Ui<'_>,
     index: usize,
     label: &'static str,
-    width: f32,
+    (width, top): (f32, f32),
     maximized: bool,
     foreground: Color,
 ) {
     let hovered = ui.pointer().is_some_and(|(x, y)| {
         x >= width - 138. + index as f32 * 46.
             && x < width - 138. + (index + 1) as f32 * 46.
-            && (0.0..48.0).contains(&y)
+            && (top..top + 48.).contains(&y)
     });
     ui.canvas(46, 48)
         .focusable()
@@ -68,7 +71,11 @@ fn caption_button(
             } else {
                 foreground.alpha(if hovered { 0.08 } else { 0. })
             };
-            p.rect(Rect::new(0., 0., 46., 48.), background);
+            let mut corners = cpui::Corners::from(0.);
+            if index == 2 && top > 0. {
+                corners.top_right = crate::surface::RADIUS - 1.;
+            }
+            p.rounded(Rect::new(0., 0., 46., 48.), corners, background);
             let color = if index == 2 && hovered {
                 Color::hex(0xffffff)
             } else {
@@ -174,12 +181,18 @@ mod tests {
                 .count(),
             3
         );
+        // They stand in the corner of the panel. Maximized, that is the corner of the window.
+        let inset = match width / zoom {
+            _ if maximized => 0.,
+            ..640. => crate::surface::MARGIN * 0.5 + 1.,
+            _ => crate::surface::MARGIN + 1.,
+        };
         for (index, node) in buttons.iter().enumerate() {
             let bounds = node.bounds().unwrap();
-            let right = f64::from(width / zoom - (2 - index) as f32 * 46.);
+            let right = f64::from(width / zoom - inset - (2 - index) as f32 * 46.);
             assert!((bounds.x1 - right).abs() < 1., "{bounds:?} right={right}");
             assert!((bounds.x1 - bounds.x0 - 46.).abs() < 1.);
-            assert!(bounds.y0 >= 0. && bounds.y1 <= 48.01);
+            assert!(bounds.y0 >= 0. && bounds.y1 <= f64::from(inset) + 48.5);
         }
         let snap = d.ctx.maximize_button().expect("native Snap hit rectangle");
         let maximize = buttons[1].bounds().unwrap();

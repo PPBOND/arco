@@ -1,5 +1,6 @@
 //! Child sessions that an agent asks for through Arco's own tools.
 use super::*;
+use crate::sessions::Caller;
 
 #[tokio::test]
 async fn codex_starts_interactive_agy_child_in_the_same_project() {
@@ -7,7 +8,7 @@ async fn codex_starts_interactive_agy_child_in_the_same_project() {
     let agents = ["codex", "antigravity"]
         .map(|id| Arc::new(ScriptAgent(f.script.clone(), id)) as Arc<dyn Agent>);
     f.core.install_registry(Registry::new(agents).unwrap());
-    let (parent, _) = f
+    let (parent, thread) = f
         .core
         .start(ThreadStartParams {
             agent_id: "codex".into(),
@@ -32,9 +33,8 @@ async fn codex_starts_interactive_agy_child_in_the_same_project() {
     });
     let start = |turn: &'static str, mode: &'static str| {
         f.core.start_requested_child(
-            owner.clone(),
+            Caller::named(owner.clone(), &thread, turn),
             parent.clone(),
-            turn,
             crate::sessions::HostedCall {
                 title: Some("Edit text".into()),
                 call_id: "agy-task".into(),
@@ -50,8 +50,8 @@ async fn codex_starts_interactive_agy_child_in_the_same_project() {
     };
     assert!(start("old", "plan").await.is_err());
     assert!(start("t1", "turbo").await.is_err());
-    let id = start("t1", "plan").await.unwrap();
-    assert_eq!(start("t1", "plan").await.unwrap(), id);
+    let (id, _) = start("t1", "plan").await.unwrap();
+    assert_eq!(start("t1", "plan").await.unwrap().0, id);
     assert!(start("t1", "default").await.is_err());
     let child = f.core.open_thread(&id, None).await.unwrap().thread;
     assert_eq!(child.agent_id, "antigravity");
@@ -71,6 +71,7 @@ fn read_child(id: &str, wait: bool, offset: usize) -> SessionEvent {
         id: id.into(),
         wait,
         offset,
+        turn: None,
     })
 }
 
@@ -166,7 +167,9 @@ async fn an_early_tool_definition_reaches_agy_through_its_model() {
     let f = fixture(&[("", &[None, Some("Polished text")])]);
     let options = serde_json::from_value(serde_json::json!({
         "options":[{"id":"model","name":"Model","category":"model","currentValue":"gemini-4-neon",
-            "choices":[{"value":"gemini-4-neon","name":"Gemini Neon"}]}],
+            "choices":[{"value":"gemini-4-neon","name":"Gemini Neon"}]},
+            {"id":"thought_level","name":"Thinking","category":"thought_level","currentValue":"high",
+            "choices":[{"value":"high","name":"High"},{"value":"xhigh","name":"Extra"}]}],
         "commands":[],"needsSession":false
     }))
     .unwrap();
@@ -290,31 +293,43 @@ async fn a_wait_ends_when_the_parent_turn_does() {
 
 #[tokio::test]
 async fn hosted_child_prompt_needs_the_parents_current_turn_and_access() {
-    let (sink, _rx) = tokio::sync::mpsc::unbounded_channel();
-    let owner: Arc<dyn Session> = Arc::new(ScriptSession {
-        native: "parent".into(),
-        agent: AGENT,
-        script: Default::default(),
-        sink,
-        turns: Mutex::new(0),
-    });
-    // The scripted parent runs "t1" and does not allow edits.
-    for (turn, plan, allowed) in [
-        ("t1", true, true),
-        ("t1", false, false),
-        ("old", true, false),
+    let f = fixture(&[]);
+    let session = |agent: &'static str| {
+        let (sink, _) = tokio::sync::mpsc::unbounded_channel();
+        Arc::new(ScriptSession {
+            native: agent.into(),
+            agent,
+            script: f.script.clone(),
+            sink,
+            turns: Mutex::new(0),
+        })
+    };
+    let (owner, child) = (session("codex"), session("antigravity"));
+    let core = &f.core;
+    core.sessions
+        .insert_test_status(core, "parent", ThreadStatus::Running);
+    let parent = core.sessions.get("codex:parent").unwrap();
+    // The scripted parent runs "t1" and does not allow edits. A child that asks about each change
+    // leaves those to the user.
+    for (turn, mode, allowed) in [
+        ("t1", "plan", true),
+        ("t1", "default", true),
+        ("t1", "accept-edits", false),
+        ("t1", "turbo", false),
+        ("old", "plan", false),
     ] {
-        let claimed = arco_agent_api::HOSTED_PARENT
-            .scope((owner.clone(), turn.into(), plan), async {
-                arco_agent_api::claim_prompt(owner.as_ref())
+        f.script.lock().unwrap().agy_mode = Some(mode);
+        let claimed = Caller::named(owner.clone(), &parent, turn)
+            .vouch("antigravity".into(), async {
+                arco_agent_api::claim_prompt(child.as_ref())
             })
             .await;
-        assert_eq!(claimed.is_ok(), allowed, "{turn} plan={plan}");
+        assert_eq!(claimed.is_ok(), allowed, "{turn} {mode}");
     }
 }
 
 #[tokio::test]
-async fn child_activity_host_creation_requires_explicit_parent_opt_in() {
+async fn a_conversation_starts_children_unless_the_user_turned_that_off() {
     for enabled in [false, true] {
         let f = fixture(&[("", &[None, None])]);
         let params = ThreadStartParams {
@@ -325,9 +340,9 @@ async fn child_activity_host_creation_requires_explicit_parent_opt_in() {
                 text: "Create a hosted worker".into(),
             }],
             options: if enabled {
-                BTreeMap::from([("arcoChildSessions".into(), "enabled".into())])
-            } else {
                 BTreeMap::new()
+            } else {
+                BTreeMap::from([("arcoChildSessions".into(), "disabled".into())])
             },
             client_message_id: None,
             recover_only: None,
@@ -390,7 +405,7 @@ async fn child_activity_host_creation_requires_explicit_parent_opt_in() {
                 ["Create a hosted worker", "Work on the child"]
             );
         } else {
-            assert!(result.unwrap_err().message.contains("not enabled"));
+            assert!(result.unwrap_err().message.contains("turned off"));
             assert_eq!(f.script.lock().unwrap().sessions, 1);
         }
     }
@@ -483,7 +498,7 @@ async fn a_parent_hears_once_that_a_child_ended_and_never_in_its_words() {
         .unwrap();
     assert_eq!(page.thread.status, ThreadStatus::Running);
     let asked = page.items.iter().rev().find_map(|item| match &item.kind {
-        ItemKind::UserMessage { content } => Some(content.clone()),
+        ItemKind::UserMessage { content, .. } => Some(content.clone()),
         _ => None,
     });
     assert_eq!(
@@ -506,6 +521,7 @@ async fn a_reply_that_was_read_or_a_parent_that_was_stopped_needs_no_news() {
         id: family.child.clone(),
         wait,
         offset: 0,
+        turn: None,
     };
     let reply = loop {
         let reply = report(family.call(read(true)).await);
@@ -550,19 +566,11 @@ async fn children_that_end_together_share_one_message_after_the_running_turn() {
         error: Some("connection lost".into()),
     })
     .unwrap();
-    // This agent takes no input during a turn, so the message waits like one from the user.
-    let queued = async {
-        while (family.f.core.open_thread(&family.parent, None).await)
-            .unwrap()
-            .queue
-            .is_empty()
-        {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    };
-    tokio::time::timeout(Duration::from_secs(4), queued)
-        .await
-        .unwrap();
+    // This agent takes no input during a turn, so the message waits for the end of that. It is not
+    // one of the user's, which another device could cancel or edit.
+    tokio::time::sleep(QUIET).await;
+    let parent = family.f.core.open_thread(&family.parent, None);
+    assert!(parent.await.unwrap().queue.is_empty());
     assert_eq!(family.sent().len(), 3);
     end_turn(&family.parent_sink, "t1", "The rest is up to them.");
     let news = family.sent_after(3).await;
@@ -597,6 +605,7 @@ async fn children_wake_a_conversation_only_so_often_without_its_user() {
             id: family.child.clone(),
             text: "Once more".into(),
             wait: false,
+            interrupt: false,
         };
         family.call(again).await.unwrap();
         end_turn(&family.parent_sink, &format!("t{turn}"), "Waiting");
@@ -615,6 +624,7 @@ async fn children_wake_a_conversation_only_so_often_without_its_user() {
         id: family.child.clone(),
         text: "Once more".into(),
         wait: false,
+        interrupt: false,
     };
     family.call(again).await.unwrap();
     end_turn(&family.child_sink, "last", "Done");
@@ -634,6 +644,7 @@ async fn a_parent_goes_on_with_the_same_child() {
         id: family.child.clone(),
         text: text.into(),
         wait,
+        interrupt: false,
     };
     let reply = report(family.call(message("Make it shorter", true)).await);
     assert_eq!(reply["status"], "completed");
@@ -645,6 +656,7 @@ async fn a_parent_goes_on_with_the_same_child() {
     assert_eq!(running["status"], "running");
     let stop = ChildCall::Stop {
         id: family.child.clone(),
+        background: false,
     };
     family.parent_sink.send(child_call(stop)).unwrap();
     tokio::time::sleep(Duration::from_millis(50)).await;
@@ -681,10 +693,11 @@ async fn a_child_with_more_access_than_its_parent_answers_only_the_user() {
         id: family.child.clone(),
         text: "Go on".into(),
         wait: false,
+        interrupt: false,
     };
     assert_eq!(report(family.call(message()).await)["status"], "running");
     // The scripted parent may not edit, and the user can have raised the child's mode.
-    for mode in ["default", "turbo"] {
+    for mode in ["accept-edits", "turbo"] {
         family.f.script.lock().unwrap().agy_mode = Some(mode);
         let refused = family.call(message()).await.unwrap_err();
         assert!(
@@ -708,6 +721,7 @@ async fn a_long_reply_is_read_in_parts() {
             id: family.child.clone(),
             wait: true,
             offset: at,
+            turn: None,
         };
         let part = report(family.call(read).await);
         parts.push_str(part["reply"].as_str().unwrap());

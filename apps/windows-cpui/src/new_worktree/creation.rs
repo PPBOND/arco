@@ -69,16 +69,9 @@ impl Conversation {
         self.worktree_info(cwd).filter(|info| info.is_repo)
     }
 
-    /// A worktree can be made here: a repository, and not a remote client, which the core
-    /// refuses `workspace.createWorktree`.
+    /// A worktree can be made here: a repository, on a host that does this for its clients.
     pub(super) fn can_create_worktree(&self) -> bool {
-        !self
-            .product
-            .host
-            .app_info
-            .as_ref()
-            .is_some_and(|info| info.remote_client)
-            && self.new_conversation_repository().is_some()
+        !self.settings_read_only() && self.new_conversation_repository().is_some()
     }
 
     /// The next send of the new conversation creates a worktree first.

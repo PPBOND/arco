@@ -1,6 +1,10 @@
 use crate::{
-    PaintAction, document::Block, inline_images, math::Math, paint_block_sized, reasoning,
-    timeline, user_message, work_log, work_projection,
+    PaintAction,
+    document::Block,
+    inline_images,
+    math::Math,
+    message_source::{self, Source},
+    paint_block_sized, reasoning, timeline, user_message, work_log, work_projection,
 };
 use cpui::{Response, Ui};
 use std::collections::HashMap;
@@ -147,8 +151,8 @@ impl View<'_> {
         let (result, response) = ui
             .column()
             .w_fill()
-            .pl(inset + 20.)
-            .pr(inset + 24.)
+            .pl(inset + crate::conversation_view::ROW_PAD)
+            .pr(inset + crate::conversation_view::ROW_PAD)
             .pt(row_padding(visible, space))
             .children_with_response(|ui| {
                 self.row_content(ui, index, visible, position, space, toggle)
@@ -245,20 +249,24 @@ impl View<'_> {
                     )
                 };
                 let (above, below) = (step(index.checked_sub(1)), step(Some(index + 1)));
-                let inset = if icon {
-                    0.
-                } else {
-                    crate::work_header::TEXT * ui.theme().text_scale
-                };
-                ui.column()
-                    .w_fill()
-                    .gap(0)
-                    .pl(inset)
-                    .pt(if icon { 0. } else { space })
-                    .children(|ui| {
-                        crate::work_header::rail(ui, icon, above, below);
-                        draw(ui);
-                    });
+                // The steps of an open group stand in one card, of which each row draws its part.
+                use crate::work_header::{STEP_INSET, STEP_PAD, TEXT};
+                let theme = ui.theme();
+                let edge = |outer: bool| if outer { STEP_PAD } else { 0. };
+                let beside = TEXT * theme.text_scale + STEP_INSET;
+                // A notice has no room of its own around its line.
+                let notice = matches!(message.row.block, Block::Notice(..));
+                let start = if notice { STEP_INSET } else { 0. };
+                crate::card_part(ui, (!above, !below), theme.surface, |ui| {
+                    ui.column()
+                        .w_fill()
+                        .gap(0)
+                        .pl(STEP_PAD + if icon { start } else { beside })
+                        .pr(STEP_PAD + if icon { 0. } else { STEP_INSET })
+                        .pt(edge(!above) + if icon { 0. } else { space.min(4.) })
+                        .pb(edge(!below) + if icon { 0. } else { 4. })
+                        .children(|ui| draw(ui));
+                });
                 action
             }
         }
@@ -272,6 +280,13 @@ impl View<'_> {
         }
         if let Block::Answered(rows) = content {
             user_message::answered_card(ui, rows, Some((self.group, row.ordinal, row.part)));
+            return true;
+        }
+        if let Block::From(source) = content {
+            match source {
+                Source::News(news) => message_source::news(ui, news, &mut self.tools),
+                Source::Parent(id) => message_source::parent(ui, id, &mut self.tools),
+            }
             return true;
         }
         if let Block::CodeFold(hidden) = content {
@@ -365,10 +380,13 @@ impl View<'_> {
         // Keep code, attachments, and user bubbles in the existing
         // theme without allocating a nested theme scope per row.
         let mut theme = ui.theme();
+        // Inline code has the corners of its height.
+        theme.radius_sm = 4.5;
         if preamble {
             theme.foreground = theme.muted_foreground;
         } else {
             let fade = match row.block.content() {
+                Block::Paragraph(runs, _) if runs.metrics().heading() => 0.,
                 Block::Table(_, true) => 0.30,
                 Block::Table(_, false) => 0.18,
                 Block::Paragraph(..) | Block::Live(_) if theme.is_dark() => 0.06,
@@ -387,8 +405,14 @@ impl View<'_> {
         let MessageRow { row, preamble, .. } = message;
         if let Block::User(text) = &row.block {
             let (size, font) = crate::assets::chat_style();
+            let look = if self.names_parent(message.position) {
+                user_message::Look::Outlined
+            } else {
+                user_message::Look::Filled
+            };
             let fold = (&mut *self.folds, (row.ordinal, row.part));
-            return user_message::bubble(ui, text, size, font, Some(fold)).map(PaintAction::Link);
+            return user_message::bubble_of(ui, text, size, font, Some(fold), look)
+                .map(PaintAction::Link);
         }
         let line = message.code_line(self.rows);
         if !self.tools.wrap
@@ -410,6 +434,30 @@ impl View<'_> {
             line,
         )
     }
+    /// Whether the text at this place stands below the name of the conversation that wrote it.
+    fn names_parent(&self, position: usize) -> bool {
+        let row = &self.rows[position];
+        let first = self.rows.get(position - row.part);
+        first.is_some_and(|first| {
+            first.ordinal == row.ordinal && matches!(first.block, Block::From(Source::Parent(_)))
+        })
+    }
+
+    /// Whether what follows this message is the answer to it. News that joined a running turn
+    /// interrupts nobody.
+    pub(super) fn is_answered(&self, ordinal: u64) -> bool {
+        if !self.projection.is_user(ordinal) {
+            return false;
+        }
+        let at = timeline::raw_position(self.rows, ordinal, 0);
+        let news = matches!(
+            self.rows.get(at).map(|row| &row.block),
+            Some(Block::From(Source::News(_)))
+        );
+        let before = at.checked_sub(1).and_then(|at| self.rows.get(at));
+        !news || before.is_none_or(|before| matches!(before.block, Block::TurnEnd))
+    }
+
     fn unwrapped_code(
         &mut self,
         ui: &mut Ui<'_>,
@@ -436,9 +484,8 @@ impl View<'_> {
                     .unwrapped(ui, self.rows, position, runs, size, |ui| {
                         ui.column()
                             .w_fill()
-                            .px(12)
-                            .pt(2)
-                            .pb(if last { 1. } else { 2. })
+                            .px(crate::painting::CODE_PAD)
+                            .pb(crate::painting::under_code(line))
                             .children(|ui| {
                                 crate::runs(
                                     ui,
@@ -506,6 +553,10 @@ impl View<'_> {
             {
                 return 0.;
             }
+            // The name of a parent belongs to its words.
+            if matches!(previous_block.content(), Block::From(_)) {
+                return 4.;
+            }
             if current_block
                 .markup()
                 .is_some_and(|layout| layout.before.is_some())
@@ -513,6 +564,10 @@ impl View<'_> {
                 return 0.;
             }
             return crate::document::block_gap(previous_block, current_block);
+        }
+        // News has no strip of actions below it.
+        if matches!(previous_block.content(), Block::From(Source::News(_))) {
+            return 16.;
         }
         // An answered card already has the user action strip below it.
         if matches!(previous_block.content(), Block::Answered(_)) {
@@ -539,8 +594,9 @@ impl View<'_> {
             )
         };
         match (work(previous, previous_block), work(current, current_block)) {
+            (true, true) if matches!(previous, work_projection::Visible::Group { .. }) => 5.,
             (true, true) => 0.,
-            (true, _) | (_, true) => 8.,
+            (true, _) | (_, true) => 10.,
             _ => 16.,
         }
     }

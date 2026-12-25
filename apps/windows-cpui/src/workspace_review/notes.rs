@@ -260,7 +260,7 @@ impl Conversation {
             ),
             Destination::Composer {
                 focus,
-                image,
+                hint,
                 editing,
             } => (
                 false,
@@ -270,11 +270,7 @@ impl Conversation {
                 } else {
                     "links.stage"
                 },
-                if image {
-                    "links.imageHint"
-                } else {
-                    "links.passageHint"
-                },
+                hint,
             ),
         };
         // A multiline input consumes Enter during construction. Check the
@@ -428,12 +424,13 @@ impl Conversation {
         }
         let field = if side == "old" { "oldLine" } else { "newLine" };
         let review = &self.workspace.review;
-        if review["rows"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .any(|row| row[field].as_u64() == Some(note.start_line as u64))
-        {
+        if self.workspace.patch.rows.iter().any(|row| {
+            (if side == "old" {
+                row.old_line
+            } else {
+                row.new_line
+            }) == Some(note.start_line)
+        }) {
             return;
         }
         if self.workspace.context_pending || self.workspace.context_rows >= 4000 {

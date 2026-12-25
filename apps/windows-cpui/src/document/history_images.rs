@@ -15,7 +15,7 @@ impl Source {
         match self {
             Self::Generated(pair) => Some((&pair.0, &pair.1)),
             Self::User { item, index } => {
-                let ItemKind::UserMessage { content } = &item.kind else {
+                let ItemKind::UserMessage { content, .. } = &item.kind else {
                     return None;
                 };
                 preparation::payload(content.get(*index)?)
@@ -30,6 +30,18 @@ pub struct HistoryImage {
     source: Source,
     decoded: Rc<Slot>,
     size: Option<(u32, u32)>,
+    stored: std::cell::OnceCell<Option<(u32, u32)>>,
+}
+
+/// The width and height of an embedded picture, from no more of its data than that takes.
+fn stored_size(mime: &str, base64: &str) -> Option<(u32, u32)> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    // Most name their size at once. A photo can carry a small copy of itself in front.
+    [4 * 1024, 256 * 1024].into_iter().find_map(|head| {
+        let head = base64.get(..head).unwrap_or(base64);
+        let data = STANDARD.decode(head).ok()?;
+        arco_core::workspace::embedded_size(mime, &data)
+    })
 }
 
 impl HistoryImage {
@@ -45,6 +57,7 @@ impl HistoryImage {
             source: Source::User { item, index },
             decoded: Rc::default(),
             size: None,
+            stored: Default::default(),
         }
     }
 
@@ -53,6 +66,7 @@ impl HistoryImage {
             source: Source::Generated(Arc::new((mime, data))),
             decoded: Rc::default(),
             size: None,
+            stored: Default::default(),
         })))
     }
 
@@ -95,6 +109,13 @@ impl HistoryImage {
 
     pub(crate) fn size(&self) -> Option<(u32, u32)> {
         self.size
+    }
+
+    pub(super) fn stored_size(&self) -> Option<(u32, u32)> {
+        *self.stored.get_or_init(|| {
+            let (mime, data) = self.source.payload()?;
+            stored_size(mime, data)
+        })
     }
 
     pub(super) fn frame(
@@ -207,7 +228,7 @@ mod tests {
             ordinal,
             ts: None,
             turn_id: None,
-            kind: ItemKind::UserMessage { content },
+            kind: ItemKind::user(content),
         }
     }
 
@@ -244,7 +265,7 @@ mod tests {
         let mut pointers = HashSet::new();
         let mut owners = Vec::new();
         for item in timeline.actions.users_after(None) {
-            let ItemKind::UserMessage { content } = &item.kind else {
+            let ItemKind::UserMessage { content, .. } = &item.kind else {
                 unreachable!()
             };
             pointers.insert(preparation::payload(&content[1]).unwrap().1.as_ptr());

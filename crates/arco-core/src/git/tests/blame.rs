@@ -260,7 +260,7 @@ fn assert_index_keeps_crlf(crlf: &str) {
             },
         )
         .unwrap();
-    let shown = crate::workspace::read_file(Some(&f.dir), "file.txt", false).unwrap();
+    let shown = crate::workspace::read_file(Some(&f.dir), "file.txt").unwrap();
     assert_eq!(
         result.file_snapshot,
         shown.review.map(|review| review.snapshot)

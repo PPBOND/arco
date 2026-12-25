@@ -114,7 +114,7 @@ class HostModel(app: Application) : AndroidViewModel(app), DefaultLifecycleObser
     fun unlock() {
         if (controller != null || getApplication<Application>().getSystemService(KeyguardManager::class.java).isDeviceLocked) return
         val client = Controller(vault)
-        check(client.revision() == 3u)
+        check(client.revision() == 4u)
         controller = client
         reader = viewModelScope.launch {
             while (isActive && controller === client) {
@@ -542,7 +542,12 @@ private fun ColumnScope.Conversation(v: View, model: HostModel, compose: Boolean
                         color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)
                 }
             }
-            items(v.queue) { Text(tr("排队中", "Queued") + " · " + it, color = colors.onSurfaceVariant) }
+            items(v.queue, key = { "queue:" + it.id }) { q ->
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(tr("排队中", "Queued") + " · " + q.detail, Modifier.weight(1f), color = colors.onSurfaceVariant)
+                    TextButton(enabled = !busy, onClick = { model.act(Operation.CancelQueued(q.id)) }) { Text(tr("取消", "Cancel")) }
+                }
+            }
             items(v.approvals, key = { "approval:" + it.id }) { approval ->
                 Action(v, approval) { label, op -> confirm(label to op) }
             }

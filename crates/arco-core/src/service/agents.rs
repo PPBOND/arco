@@ -24,6 +24,7 @@ impl Core {
             home_dir: self.home.user_home().to_string_lossy().into_owned(),
             data_dir: self.home.root().to_string_lossy().into_owned(),
             remote_client,
+            full_access: true,
             content_connections: true,
         }
     }
@@ -366,6 +367,16 @@ impl Core {
         }
     }
 
+    /// What detection has found so far.
+    pub(crate) fn known_agents(&self) -> Vec<AgentInfo> {
+        let found = {
+            let detection = self.detection.read().unwrap();
+            let ready = || detection.ready.values().cloned().collect();
+            detection.agents.clone().unwrap_or_else(ready)
+        };
+        self.described(found)
+    }
+
     /// Adds what only the core knows: the state its process last saw and the user's own name.
     fn described(&self, mut agents: Vec<AgentInfo>) -> Vec<AgentInfo> {
         let settings = self.home.settings_snapshot();
@@ -485,13 +496,35 @@ impl Core {
         self.forget_new_options(ids);
     }
 
+    /// Forgets the options of an agent whose defaults changed since they were read, as when the
+    /// user picks another model in its own program.
+    pub(super) fn check_defaults(&self, agent: &dyn arco_agent_api::Agent) {
+        let (id, defaults) = (agent.id(), agent.defaults_revision());
+        if self
+            .home
+            .read_state(|state| state.option_defaults.get(id) != defaults.as_ref())
+        {
+            self.forget_new_options(&[id]);
+        }
+    }
+
     /// What a new conversation of these agents could choose, which depends on the account too.
     pub(super) fn forget_new_options(&self, ids: &[&str]) {
+        let registry = self.registry();
+        let defaults = ids.iter().filter_map(|id| {
+            let agent = registry.get(id).ok()?;
+            Some(((*id).to_owned(), agent.defaults_revision()?))
+        });
+        let defaults: BTreeMap<_, _> = defaults.collect();
         let forgotten = self.home.change_state(|state| {
             state.options.retain(|key, _| {
                 serde_json::from_str::<super::option_cache::OptionKey>(key)
                     .is_ok_and(|(agent, ..)| !ids.contains(&agent.as_str()))
             });
+            state
+                .option_defaults
+                .retain(|id, _| !ids.contains(&id.as_str()));
+            state.option_defaults.extend(defaults);
         });
         if let Err(error) = forgotten {
             self.home

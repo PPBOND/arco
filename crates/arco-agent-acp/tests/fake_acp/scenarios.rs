@@ -28,6 +28,7 @@ pub(super) async fn suites() {
     redact_spawn_environment().await;
 
     dynamic_options().await;
+    child_tools_come_with_the_session().await;
 
     reactive_wakeup().await;
 
@@ -79,7 +80,7 @@ async fn antigravity_steering() {
             let SessionEvent::Item(item) = event else {
                 return None;
             };
-            let ItemKind::UserMessage { content } = &item.kind else {
+            let ItemKind::UserMessage { content, .. } = &item.kind else {
                 return None;
             };
             assert_eq!(item.turn_id.as_ref(), Some(&turn));
@@ -109,6 +110,13 @@ async fn antigravity_steering() {
     let (reason, seen) = until_end(&mut events).await;
     assert_eq!(reason, StopReason::Cancelled);
     assert_eq!(seen.iter().filter(|e| matches!(e, SessionEvent::Item(i) if matches!(i.kind, ItemKind::UserMessage { .. }))).count(), 1);
+    let (sink, mut events) = mpsc::unbounded_channel();
+    let session = agy
+        .start(request(vec![text("hold first")]), sink)
+        .await
+        .unwrap();
+    stop_takes_no_more_input(&session).await;
+    assert_eq!(until_end(&mut events).await.0, StopReason::Cancelled);
     agy.shutdown().await;
     let mut spec = SpawnSpec::new(env::current_exe().unwrap());
     spec.args = vec!["--agent".into(), "handshake-version".into()];
@@ -129,14 +137,24 @@ async fn antigravity_steering() {
     println!("Antigravity steering chain passed");
 }
 
+/// The agent can take a while to stop, and must not go on with something that comes meanwhile.
+async fn stop_takes_no_more_input(session: &Arc<dyn arco_agent_api::Session>) {
+    let turn = session.steerable_turn().unwrap();
+    session.interrupt().await.unwrap();
+    assert_eq!(session.steerable_turn(), None);
+    assert!(!session.can_send_during_turn(&[text("never send")], false));
+    let late = session.steer(&turn, vec![text("never send")]).await;
+    assert_eq!(late.unwrap_err().code, ErrorCode::Busy);
+}
+
 async fn cancel_without_reply() {
-    let silent = agent("cancel-timeout");
+    let silent = agent("cancel-timeout").with_mid_turn_input(true);
     let (sink, mut events) = mpsc::unbounded_channel();
     let session = silent
         .start(request(vec![text("cancel")]), sink)
         .await
         .unwrap();
-    session.interrupt().await.unwrap();
+    stop_takes_no_more_input(&session).await;
     let (reason, _) = tokio::time::timeout(Duration::from_secs(35), until_end(&mut events))
         .await
         .unwrap();
@@ -635,6 +653,84 @@ async fn dynamic_options() {
     reset_model(&dynamic).await;
     ordered_options(&dynamic).await;
     dynamic.shutdown().await;
+}
+
+/// The fake checks that only the second session comes with the tools.
+async fn child_tools_come_with_the_session() {
+    let agent = agent("child-tools");
+    let choice = |options: &[arco_proto::ConfigOption]| {
+        let mut options = options.iter();
+        let choice = options.find(|option| option.id == CHILD_SESSIONS_OPTION);
+        choice.unwrap().current_value.clone()
+    };
+    let start = async |allow: bool| {
+        let mut request = request(vec![text("hi")]);
+        let server = ToolServer {
+            url: TOOLS.into(),
+            token: TOKEN.into(),
+        };
+        if allow {
+            let id = CHILD_SESSIONS_OPTION.into();
+            request.options.insert(id, "enabled".into());
+        }
+        let (sink, mut events) = mpsc::unbounded_channel();
+        let start = agent.start(request, sink);
+        let session = ToolServer::offer(allow.then_some(server), start);
+        let session = session.await.unwrap();
+        until_end(&mut events).await;
+        let shown = choice(&session.current_options().unwrap());
+        session.detach().await;
+        shown
+    };
+    assert_eq!(start(false).await, "disabled");
+    assert_eq!(start(true).await, "enabled");
+    // The next conversation starts without them.
+    assert_eq!(start(false).await, "disabled");
+    let log = agent.wire_log().await.unwrap().snapshot();
+    assert!(log.iter().all(|entry| !entry.text.contains(TOKEN)));
+    agent.shutdown().await;
+    // What was prepared with the tools of a conversation serves this one, and no other.
+    let agent = self::agent("child-tools");
+    let sessions = async || {
+        let log = agent.wire_log().await.unwrap().snapshot();
+        let new = log
+            .iter()
+            .filter(|entry| entry.text.contains("\"session/new\""));
+        new.count()
+    };
+    let server = Some(ToolServer {
+        url: TOOLS.into(),
+        token: TOKEN.into(),
+    });
+    agent.info().await;
+    // The fake expects the tools with its second session.
+    agent.prepare_options(None, &BTreeMap::new()).await.unwrap();
+    let none = BTreeMap::new();
+    let prepare = agent.prepare_options(None, &none);
+    ToolServer::offer(server.clone(), prepare).await.unwrap();
+    assert_eq!(sessions().await, 2);
+    let (sink, mut events) = mpsc::unbounded_channel();
+    let start = agent.start(request(vec![text("hi")]), sink);
+    let session = ToolServer::offer(server, start).await.unwrap();
+    until_end(&mut events).await;
+    assert_eq!(sessions().await, 2);
+    // The user is not asked about these tools again, but about one that another server names alike.
+    session.send(vec![text("delegate")]).await.unwrap();
+    let request = loop {
+        if let SessionEvent::Item(item) = events.recv().await.unwrap()
+            && let ItemKind::Request(request) = item.kind
+        {
+            break request;
+        }
+    };
+    assert_eq!(request.title, "other: arco start child");
+    let no = RequestResolution::Selected {
+        option_id: "no".into(),
+    };
+    session.respond(&request.request_id, no).await.unwrap();
+    until_end(&mut events).await;
+    session.detach().await;
+    agent.shutdown().await;
 }
 
 async fn reset_model(dynamic: &AcpAgent) {

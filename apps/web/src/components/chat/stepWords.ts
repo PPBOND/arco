@@ -2,6 +2,7 @@
 // conversation for the one under way. The desktop's `work_log/words.rs` says the same.
 import type { Item, ItemOf } from "~/api/types";
 import type { MessageKey, Translate } from "~/i18n";
+import { isChildWait } from "./childActivity";
 
 type ToolCall = ItemOf<"tool_call">;
 
@@ -38,6 +39,7 @@ export function nowWords(item: ToolCall, title: string, t: Translate): string {
   const name = objectOf(item, title);
   if (item.name === "imageGeneration") return t("item.generatingImage");
   if (!name) return t("now.work");
+  if (isChildWait(item)) return title;
   if (item.childThreadIds.length > 0) return t("now.child", { name });
   if (item.kind === "fetch") return t("now.web");
   return t(NOW[item.kind] ?? "now.tool", { name });

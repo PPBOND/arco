@@ -13,22 +13,15 @@ fn partial_sort_matches_full_order_through_the_selected_root() {
     all.sort_by(recent);
     for selected in [0, 3, 4, 5, 35, 82] {
         for expanded in [false, true] {
-            for child in [false, true] {
-                let mut list: Vec<_> = threads.iter().collect();
-                let id = all[selected].id.as_str();
-                order_page(
-                    &mut list,
-                    expanded,
-                    if child { "child" } else { id },
-                    child.then_some(id),
-                );
-                let n = if expanded {
-                    list.len()
-                } else {
-                    PAGE.max(selected + 1)
-                };
-                assert_eq!(list[..n], all[..n]);
-            }
+            let mut list: Vec<_> = threads.iter().collect();
+            let id = all[selected].id.as_str();
+            order_page(&mut list, expanded, |thread| thread.id == id);
+            let n = if expanded {
+                list.len()
+            } else {
+                PAGE.max(selected + 1)
+            };
+            assert_eq!(list[..n], all[..n]);
         }
     }
 }
@@ -186,6 +179,7 @@ fn arco_worktrees_group_under_their_repository_instead_of_scratch_or_temporary_f
         home_dir: "D:/state".into(),
         data_dir: "D:/state/.orchestra/home".into(),
         remote_client: false,
+        full_access: true,
         relay_actions_v1: false,
         content_connections: false,
     });

@@ -187,24 +187,21 @@ impl Relay {
         let Some(a) = guard.as_ref() else {
             return (None, None, false, None);
         };
-        let local = client.is_some_and(|c| !c.remote());
         for grant in &a.profile.grants {
             let mut d = grant.device.clone();
             d.current = client.is_some_and(|c| c.device_key() == d.id);
-            if !client.is_some_and(auth::Client::remote) || d.current {
-                devices.push(d)
-            }
+            devices.push(d);
         }
         let pending = a
             .pending
             .as_ref()
-            .filter(|p| local && !p.result.is_closed() && p.deadline > Instant::now())
+            .filter(|p| client.is_some() && !p.result.is_closed() && p.deadline > Instant::now())
             .map(|p| p.request.clone());
         (
-            local.then(|| a.profile.id.clone()),
+            client.map(|_| a.profile.id.clone()),
             pending,
             a.online,
-            a.registration_ms.filter(|_| local && a.online),
+            a.registration_ms.filter(|_| client.is_some() && a.online),
         )
     }
     pub(super) fn record_connection(

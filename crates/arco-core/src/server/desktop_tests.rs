@@ -5,36 +5,6 @@ use arco_agent_api::{
 use arco_proto::rpc::ServerEvent;
 use serde_json::Value;
 
-#[tokio::test]
-async fn paired_candidate_filters_requests_approvals_and_catalog_events() {
-    let dir = tempfile::tempdir().unwrap();
-    let home = crate::home::Home::open(dir.path().join(".arco"), dir.path().into()).unwrap();
-    let core = crate::Core::new(
-        home,
-        crate::registry::Registry::new(Vec::<Arc<dyn Agent>>::new()).unwrap(),
-    );
-    let candidate = crate::sessions::new_summary("claude", "candidate", "Hidden".into(), None);
-    core.home
-        .change_state(|s| {
-            s.provisional
-                .insert("op".into(), ("claude".into(), Some(candidate.id.clone())));
-        })
-        .unwrap();
-    assert!(rpc::restricted(
-        &core,
-        &serde_json::json!({"threadId":candidate.id,"requestId":"approval"})
-    ));
-    assert!(!rpc::restricted(
-        &core,
-        &serde_json::json!({"threadId":"claude:other"})
-    ));
-    let event = ServerEvent::ThreadsUpserted {
-        threads: vec![candidate],
-    };
-    assert!(!rpc::paired_event(&core, &event));
-    core.home.change_state(|s| s.provisional.clear()).unwrap();
-    assert!(rpc::paired_event(&core, &event));
-}
 struct BlockedHistory {
     started: mpsc::UnboundedSender<String>,
     gate: tokio::sync::Semaphore,
@@ -113,6 +83,7 @@ impl crate::updater::UpdateDriver for BlockedUpdater {
     fn install(
         &self,
         _publish: Arc<dyn Fn(ServerEvent) + Send + Sync>,
+        _agreed: bool,
     ) -> crate::updater::UpdateFuture<'_, arco_proto::rpc::UpdateInstallResult> {
         Box::pin(async { Err(internal("The test never installs an update")) })
     }

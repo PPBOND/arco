@@ -60,7 +60,7 @@ fn projection_pages_keep_sparse_ordinals_and_skip_unsupported_items() {
     let conn = Connection::open(root.path().join("thread_history_1.sqlite")).unwrap();
     seed_sparse_items(&conn);
     let page = ProjectionCache::default()
-        .page(root.path(), "session", u64::MAX, 2, false)
+        .whole_page(root.path(), "session", u64::MAX, 2, false)
         .unwrap()
         .unwrap();
     assert_eq!(
@@ -72,17 +72,17 @@ fn projection_pages_keep_sparse_ordinals_and_skip_unsupported_items() {
     );
     assert!(page.has_more);
     let previous = ProjectionCache::default()
-        .page(root.path(), "session", page.items[0].ordinal, 2, false)
+        .whole_page(root.path(), "session", page.items[0].ordinal, 2, false)
         .unwrap()
         .unwrap();
     assert_eq!(previous.items[0].ordinal, 4);
     assert!(!previous.has_more);
     append_search_cases(&conn);
     let page = ProjectionCache::default()
-        .page(root.path(), "session", u64::MAX, 2, false)
+        .whole_page(root.path(), "session", u64::MAX, 2, false)
         .unwrap()
         .unwrap();
-    let ItemKind::UserMessage { content } = &page.items[0].kind else {
+    let ItemKind::UserMessage { content, .. } = &page.items[0].kind else {
         panic!("expected a user message");
     };
     assert!(
@@ -90,14 +90,14 @@ fn projection_pages_keep_sparse_ordinals_and_skip_unsupported_items() {
             if mime_type == "image/png" && data == "aW1hZ2U=")
     );
     let visit = ProjectionCache::default()
-        .find(root.path(), "session", "answer\näö")
+        .find_whole(root.path(), "session", "answer\näö")
         .unwrap()
         .unwrap();
     assert_eq!(visit.matches.len(), 1);
     assert_eq!(visit.matches[0].item_id, "user");
     assert_eq!(visit.matches[0].ordinal, 22);
     let visit = ProjectionCache::default()
-        .find(root.path(), "session", "Äö")
+        .find_whole(root.path(), "session", "Äö")
         .unwrap()
         .unwrap();
     assert_eq!(visit.matches.len(), 2);
@@ -188,7 +188,7 @@ fn typed_projection_find_reads_messages_and_untyped_rows_and_folds_like_lowercas
     let cache = ProjectionCache::default();
     let ordinals = |query: &str| {
         cache
-            .find(root.path(), "session", query)
+            .find_whole(root.path(), "session", query)
             .unwrap()
             .unwrap()
             .matches
@@ -277,11 +277,11 @@ fn typed_projection_reads_skip_rows_whose_type_maps_to_no_item() {
     };
     conn.execute_batch(&schema.replace("{typed}", ", item_type TEXT NOT NULL DEFAULT ''"))
         .unwrap();
-    // A row's column type decides, so a message stored as an MCP call proves the row was not
-    // read; untyped rows are parsed as before.
+    // A row's column type decides, so a message stored as a pause proves the row was not read;
+    // untyped rows are parsed as before.
     for (ordinal, id, kind) in [
         (1, "typed", "agentMessage"),
-        (2, "skipped", "mcpToolCall"),
+        (2, "skipped", "sleep"),
         (3, "untyped", ""),
     ] {
         conn.execute(

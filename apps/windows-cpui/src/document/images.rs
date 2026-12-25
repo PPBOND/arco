@@ -29,6 +29,14 @@ impl Picture {
         }
     }
 
+    /// Its width and height as the header of an attachment gives them, before it is decoded.
+    pub(crate) fn stored_size(&self) -> Option<(u32, u32)> {
+        match self {
+            Self::History(image) => image.stored_size(),
+            _ => None,
+        }
+    }
+
     pub(crate) fn pending_decode(&self) -> bool {
         match self {
             Self::History(image) => image.pending(),
@@ -197,6 +205,7 @@ pub(crate) fn localize(block: PreparedBlock) -> Block {
         }
         Block::Paragraph(runs, size) => Block::Paragraph(runs, size),
         Block::User(text) => Block::User(text),
+        Block::From(source) => Block::From(source),
         Block::Answered(rows) => Block::Answered(rows),
         Block::CodeHeader(language, text) => Block::CodeHeader(language, text),
         Block::Highlighted(runs) => Block::Highlighted(runs),

@@ -11,7 +11,7 @@ export function timelineMarkers(items: readonly Item[]): TimelineMarker[] {
   for (const item of items) {
     if (item.type === "request" && item.body.type === "permission") {
       markers.push({ id: item.id, ordinal: item.ordinal, approval: true, label: item.title });
-    } else if (item.type === "user_message") {
+    } else if (item.type === "user_message" && item.from?.type !== "arco") {
       if (item.turnId && turns.has(item.turnId)) continue;
       if (item.turnId) turns.add(item.turnId);
       const label = item.content.find((block) => block.type === "text")?.text.trim().replace(/\s+/g, " ").slice(0, 110) ?? "";

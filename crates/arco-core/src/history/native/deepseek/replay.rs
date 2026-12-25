@@ -47,13 +47,7 @@ pub(super) fn apply_row(
             }
             let content = user_content(data);
             if !content.is_empty() {
-                timeline.message(
-                    data,
-                    "user",
-                    ts,
-                    sequence,
-                    ItemKind::UserMessage { content },
-                );
+                timeline.message(data, "user", ts, sequence, ItemKind::user(content));
             }
         }
         Some(kind) if items => timeline.event(kind, data, ts, sequence),

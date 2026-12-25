@@ -253,6 +253,7 @@ struct Patch {
 enum Command {
     Write(Vec<(String, Patch)>),
     RememberThread(String),
+    RememberSplit(Option<crate::split::Layout>),
     Claim(Vec<String>),
     Retry,
     Barrier(u64),
@@ -340,6 +341,8 @@ fn filename(key: &str) -> String {
 #[derive(Default)]
 struct Load {
     last_thread: String,
+    /// The conversations of a split window.
+    split: Option<crate::split::Layout>,
     drafts: HashMap<String, Saved>,
     blocked: BTreeMap<String, String>,
 }
@@ -425,6 +428,7 @@ fn directory(root: &Path) -> Result<(), String> {
 // This small marker is separate from the hashed draft records: clearing a
 // draft must not clear the selection, and a bad marker cannot block sending.
 const LAST_THREAD: &str = "last-thread";
+const SPLIT: &str = "split.json";
 
 impl Drop for Conversation {
     fn drop(&mut self) {

@@ -138,11 +138,9 @@ fn interrupted_output_stays_quiet_when_the_next_turn_starts() {
 fn user(n: u64, turn: Option<&str>) -> Item {
     item(
         n,
-        ItemKind::UserMessage {
-            content: vec![ContentBlock::Text {
-                text: "steer".into(),
-            }],
-        },
+        ItemKind::user(vec![ContentBlock::Text {
+            text: "steer".into(),
+        }]),
         turn,
     )
 }

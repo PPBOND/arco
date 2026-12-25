@@ -110,7 +110,8 @@ fn line_width(
         .map(|run| ui.font_system().measure(font, &run.text))
         .sum::<f32>()
         .ceil()
-        + 26.;
+        + 2. * crate::painting::CODE_PAD
+        + 2.;
     let text = runs.iter().map(|run| run.text.clone()).collect::<Vec<_>>();
     ui.local_mut(
         "code-line-width",

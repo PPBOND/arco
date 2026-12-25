@@ -358,6 +358,10 @@ impl Conversation {
         if self.guest.is_some() || self.remote_active() {
             return;
         }
+        // What is read ahead is for one folder.
+        if !self.has_focus() {
+            return;
+        }
         if self.core.strong_count() == 0
             || !self.product.connected
             || !self.product.settings_loaded

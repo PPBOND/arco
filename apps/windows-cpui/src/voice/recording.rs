@@ -95,6 +95,10 @@ impl Conversation {
             self.status = assets::t("voice.transcribing").into();
             return;
         }
+        // There is one microphone.
+        if self.split.others().any(|pane| pane.voice.in_use()) {
+            self.each_other_pane(Self::cancel_voice);
+        }
         let target = self.voice_target();
         let (mut output, audio) = capture::channel();
         let waker = ui.waker();

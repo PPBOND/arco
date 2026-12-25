@@ -355,6 +355,7 @@ dependencies = [
  "arco-proto",
  "getrandom 0.3.4",
  "serde_json",
+ "shlex",
  "tokio",
  "windows-sys 0.61.2",
 ]

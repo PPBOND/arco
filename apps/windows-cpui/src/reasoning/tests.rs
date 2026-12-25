@@ -238,21 +238,20 @@ mod render {
     #[test]
     fn disclosure_exposes_state_and_short_body_sizes_without_covering_neighbor() {
         let mut d = crate::test_driver::Driver::with_size(
-            fixture("**中文 short**".into(), false),
+            fixture("**中文 short**\n\n先看边界".into(), false),
             640.,
             720.,
         );
         assert!(d.app.thought.content.is_none());
-        assert_eq!(
-            d.node(Role::Button, "思考 中文 short").is_expanded(),
-            Some(false)
-        );
-        d.click(Role::Button, "思考 中文 short");
+        // It goes by the line it starts with, and shows how it goes on.
+        let label = "中文 short 先看边界";
+        assert_eq!(d.node(Role::Button, label).is_expanded(), Some(false));
+        d.click(Role::Button, label);
         for _ in 0..5 {
             d.frame();
         }
-        assert_eq!(d.node(Role::Button, "思考").is_expanded(), Some(true));
-        assert!(value(&d, "中文 short"));
+        assert_eq!(d.node(Role::Button, "中文 short").is_expanded(), Some(true));
+        assert!(value(&d, "先看边界"));
         assert!(
             d.app.thought.viewport > 0. && d.app.thought.viewport < 100.,
             "{}",

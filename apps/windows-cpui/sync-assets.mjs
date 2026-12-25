@@ -60,9 +60,9 @@ for (const locale of ['en', 'zh', 'zh-Hant', 'ja', 'ko', 'es', 'de', 'fr']) {
   assert(locales[locale] && typeof locales[locale] === 'object', locale);
 }
 
-const iconNames = ['search', 'settings', 'square-pen', 'panel-left-close', 'panel-left-open', 'folder-plus', 'folder', 'folder-open', 'list-filter', 'chevron-down', 'chevron-right', 'arrow-up', 'square', 'plus', 'x', 'copy', 'check', 'ellipsis', 'file-search', 'external-link', 'git-branch', 'file-diff', 'square-terminal', 'mic', 'pin', 'archive', 'trash-2', 'unplug', 'bot', 'corner-down-right', 'layers', 'arrow-down', 'refresh-cw', 'image', 'file', 'history', 'git-commit-horizontal', 'arrow-left', 'arrow-right', 'zoom-in', 'zoom-out', 'file-text', 'file-pen', 'folder-input', 'brain', 'globe', 'plug', 'wrench'];
+const iconNames = ['search', 'settings', 'square-pen', 'panel-left-close', 'panel-left-open', 'folder-plus', 'folder', 'folder-open', 'list-filter', 'chevron-down', 'chevron-left', 'chevron-right', 'arrow-up', 'square', 'plus', 'x', 'copy', 'check', 'ellipsis', 'file-search', 'external-link', 'git-branch', 'file-diff', 'square-terminal', 'mic', 'pin', 'archive', 'trash-2', 'unplug', 'bot', 'corner-down-right', 'layers', 'arrow-down', 'refresh-cw', 'image', 'file', 'history', 'git-commit-horizontal', 'arrow-left', 'arrow-right', 'zoom-in', 'zoom-out', 'file-text', 'file-pen', 'folder-input', 'brain', 'globe', 'plug', 'wrench'];
 iconNames.push('rotate-ccw','bell','sliders-horizontal','message-square','palette','globe','info','square-arrow-out-up-right');
-iconNames.push('circle-alert','circle-check','triangle-alert');
+iconNames.push('circle-alert','circle-check','circle-help','triangle-alert');
 iconNames.push('server', 'corner-down-left', 'file-cog', 'key-round', 'pencil');
 iconNames.push('panel-right-close', 'panel-right-open');
 iconNames.push('file-key');
@@ -73,7 +73,7 @@ iconNames.push('git-fork');
 iconNames.push('hand','message-square-text','git-diff');
 iconNames.push('terminal', 'broadcast', 'reply', 'align-left', 'undo-2', 'ban', 'rectangle-ellipsis');
 iconNames.push('lightbulb', 'lock', 'lock-open', 'zap');
-iconNames.push('list-todo', 'sparkles');
+iconNames.push('list-todo', 'sparkles', 'check-check', 'columns-2');
 // Native and web draw the same glyphs: apps/web/src/components/icons.tsx maps each Lucide name the
 // app uses to a Phosphor SVG, or to a Lucide glyph drawn at Phosphor's 1.5 stroke.
 const iconModule = await read('apps/web/src/components/icons.tsx');
@@ -145,12 +145,6 @@ const colors=(tokens,mode,isDefault=false)=>{
 };
 const themes = BUILT_IN_THEMES.map(theme => ({...theme, light: colors(theme.light,'light',theme.id==='default'), dark: colors(theme.dark,'dark',theme.id==='default')}));
 const syntax={light:{},dark:{}};
-const projectSource=await read('apps/web/src/components/ProjectMonogram.tsx');
-const projectColors={light:[],dark:[]};
-for(const [,light,dark] of projectSource.matchAll(/"text-([\w-]+) dark:text-([\w-]+)"/g)){
-  projectColors.light.push(rgba(variables(tailwind)[`color-${light}`]));projectColors.dark.push(rgba(variables(tailwind)[`color-${dark}`]));
-}
-assert.equal(projectColors.light.length,16);
 for(const [,selector,value] of css.matchAll(/([^{}]+)\{\s*color:\s*([^;]+);[^}]*\}/g)){
   const role=/\.hljs-([\w]+)/.exec(selector)?.[1];if(!role)continue;
   const mode=selector.includes('.dark ')?'dark':'light';
@@ -197,5 +191,5 @@ for (const name of Object.keys(fileIcons.icons)) {
 }
 const target = new URL('assets/', import.meta.url);
 await mkdir(target, {recursive: true});
-await writeFile(new URL('product.json', target), JSON.stringify({themes, locales, icons, fileIcons, agents,syntax,projectColors,seedDependents:SEED_DEPENDENTS}) + '\n');
+await writeFile(new URL('product.json', target), JSON.stringify({themes, locales, icons, fileIcons, agents,syntax,seedDependents:SEED_DEPENDENTS}) + '\n');
 console.log(`Synced ${themes.length} palettes, ${Object.keys(locales).length} locales, ${Object.keys(icons).length} icons and ${Object.keys(agents).length} agent marks to ${fileURLToPath(target)}`);

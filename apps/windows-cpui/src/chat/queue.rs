@@ -92,11 +92,13 @@ impl Conversation {
         let queue = std::mem::take(&mut self.product.queue);
         let can_steer = self.can_steer();
         let theme = ui.theme();
+        let gap = if self.is_incomplete() { 6 } else { 0 };
         // Use the same column as the editor, including in split and wide conversations.
         ui.column()
             .w_fill()
             .mx(inset)
-            .rounded(11)
+            .mt(gap)
+            .rounded(14)
             .border(1, theme.border)
             .bg(theme.background.mix(theme.foreground, 0.025))
             .clip_children()
@@ -169,13 +171,12 @@ impl Conversation {
                             "Stopping…"
                         }
                     }
-                    Some("threads.steerQueued") => {
-                        if zh {
-                            "引导中…"
-                        } else {
-                            "Steering…"
-                        }
-                    }
+                    Some("threads.steerQueued") => match (self.queue_waits(), zh) {
+                        (true, true) => "发送中…",
+                        (true, false) => "Sending…",
+                        (false, true) => "引导中…",
+                        (false, false) => "Steering…",
+                    },
                     Some("threads.cancelQueued") => {
                         if zh {
                             "取消中…"
@@ -268,10 +269,13 @@ impl Conversation {
             self.action("threads.cancelQueued", params(&self.selected));
         }
         let can_interrupt = self.can_stop_and_send();
-        if can_steer || can_interrupt {
+        let waits = self.queue_waits();
+        if can_steer || can_interrupt || waits {
             let zh = assets::current_language().starts_with("zh");
             let label = if can_steer {
                 assets::t("composer.steer")
+            } else if waits {
+                assets::t("composer.send")
             } else if zh {
                 "停止并发送"
             } else {

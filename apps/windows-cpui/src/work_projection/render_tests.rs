@@ -209,6 +209,7 @@ fn completed_turn_groups_file_changes_and_keeps_other_turns_out() {
         home_dir: "C:/fixture".into(),
         data_dir: "C:/fixture/.arco".into(),
         remote_client: false,
+        full_access: true,
         relay_actions_v1: false,
         content_connections: false,
     });
@@ -325,20 +326,14 @@ fn completed_turn_groups_file_changes_and_keeps_other_turns_out() {
     assert_ne!(notes[0].label(false), notes[1].label(false));
     assert!(notes[1].message().contains("#10") && notes[1].message().contains("编辑 #3 "));
     d.app.0.workspace.open = false;
-    d.app
-        .0
-        .product
-        .host
-        .app_info
-        .as_mut()
-        .unwrap()
-        .remote_client = true;
+    // Another computer undoes and commits as well, unless its Arco is older.
+    let info = d.app.0.product.host.app_info.as_mut().unwrap();
+    info.remote_client = true;
     d.frame();
-    assert!(
-        !d.nodes()
-            .iter()
-            .any(|(_, node)| node.label() == Some("撤销更改"))
-    );
+    d.node(Role::Button, "撤销更改");
+    d.app.0.product.host.app_info.as_mut().unwrap().full_access = false;
+    d.frame();
+    assert!(!has(&d, "撤销更改"));
     d.click(Role::Button, "查看");
     for _ in 0..4 {
         d.frame();
@@ -346,14 +341,8 @@ fn completed_turn_groups_file_changes_and_keeps_other_turns_out() {
     assert!(d.app.0.workspace.open);
     assert_eq!(d.app.0.workspace.path, "docs/guide.md");
     d.app.0.workspace.open = false;
-    d.app
-        .0
-        .product
-        .host
-        .app_info
-        .as_mut()
-        .unwrap()
-        .remote_client = false;
+    let info = d.app.0.product.host.app_info.as_mut().unwrap();
+    (info.remote_client, info.full_access) = (false, true);
     d.app.0.product.prefs["sidebarCollapsed"] = json!(true);
     d.app.0.product.prefs["theme"] = json!("dark");
     let mut d = crate::test_driver::Driver::with_size(d.app, 390., 750.);
@@ -380,11 +369,9 @@ fn collapsed_work_search_reveal_and_copy_use_the_same_visible_members() {
     for item in [
         item(
             0,
-            ItemKind::UserMessage {
-                content: vec![arco_proto::ContentBlock::Text {
-                    text: "steer".into(),
-                }],
-            },
+            ItemKind::user(vec![arco_proto::ContentBlock::Text {
+                text: "steer".into(),
+            }]),
         ),
         item(
             1,
@@ -620,6 +607,74 @@ fn queued_messages_and_expanded_commands_fit_the_conversation_column() {
     }
 }
 
+/// After a stop the queue waits for the user, who can send one of the messages as it is.
+#[test]
+fn a_queue_that_waits_for_the_user_offers_to_send_its_messages() {
+    use crate::{assets, test_driver::Driver};
+    use arco_proto::{StopReason, ThreadStatus};
+    for (width, dark, name) in [
+        (880., false, "queue-stopped-light"),
+        (880., true, "queue-stopped-dark"),
+        (390., false, "queue-stopped-narrow"),
+    ] {
+        let mut app = queued_fixture(dark, width, &[]);
+        app.product.thread.as_mut().unwrap().status = ThreadStatus::Idle;
+        app.timeline.set(item(
+            4,
+            ItemKind::Notice {
+                level: arco_proto::NoticeLevel::Info,
+                text: "已停止，排队的消息会在你的下一条消息之后发出。".into(),
+                detail: None,
+            },
+        ));
+        app.timeline.set(item(
+            5,
+            ItemKind::TurnEnd {
+                stop_reason: StopReason::Cancelled,
+                usage: None,
+                duration_ms: Some(12_000),
+            },
+        ));
+        let (backend, mut recorded) = crate::backend::Backend::recording();
+        app.backend = Some(backend);
+        let fonts = assets::fonts(&app.product.prefs);
+        let mut d = Driver {
+            r: cpui::Offscreen::with_fonts(width, 560., 1., &fonts).unwrap(),
+            ctx: cpui::Context::new(cpui::Theme {
+                motion: 0.,
+                ..assets::theme(&app.product.prefs, dark)
+            }),
+            app: Pane(app),
+        };
+        for _ in 0..4 {
+            d.frame();
+        }
+        crate::render_tests::save(&d.r, name);
+        let nodes = d.nodes();
+        let offers = |label: &str| {
+            let named = nodes.iter().filter(|(_, node)| node.label() == Some(label));
+            named
+                .filter(|(_, node)| node.role() == Role::Button)
+                .count()
+        };
+        assert_eq!((offers("引导"), offers("停止并发送")), (0, 0));
+        // The composer has a button of this name as well, which comes last.
+        let queued = d.app.0.product.queue.len();
+        assert_eq!(offers("发送"), queued + 1);
+        assert_eq!(offers("退回编辑"), queued);
+        d.click(Role::Button, "发送");
+        let sent = std::iter::from_fn(|| recorded.try_recv().ok()).find_map(|command| {
+            let crate::backend::Command::Rpc(_, method, params) = command else {
+                return None;
+            };
+            (method == "threads.steerQueued").then_some(params)
+        });
+        let sent = sent.expect("the first message is sent");
+        assert_eq!(sent["queueId"], "queue-one");
+        assert!(sent["stopAndSend"].is_null());
+    }
+}
+
 struct Pane(crate::Conversation);
 impl App for Pane {
     fn ui(&mut self, ui: &mut Ui<'_>) {
@@ -817,11 +872,9 @@ fn history_preserves_a_readable_reply_between_prompts_even_with_a_shared_turn_id
         let at = 1 + n * 4;
         items.push(item(
             at,
-            ItemKind::UserMessage {
-                content: vec![arco_proto::ContentBlock::Text {
-                    text: format!("问题 {}：请检查这一项。", n + 1),
-                }],
-            },
+            ItemKind::user(vec![arco_proto::ContentBlock::Text {
+                text: format!("问题 {}：请检查这一项。", n + 1),
+            }]),
         ));
         items.push(item(
             at + 1,
@@ -1151,18 +1204,16 @@ fn a_missing_picture_says_so_and_a_reply_keeps_its_link() {
 fn images_that_a_page_left_out_are_read_where_they_show() {
     let user = item(
         1,
-        ItemKind::UserMessage {
-            content: vec![
-                arco_proto::ContentBlock::Text {
-                    text: "look at this".into(),
-                },
-                arco_proto::ContentBlock::Image {
-                    mime_type: "image/png".into(),
-                    data: Some(String::new()),
-                    uri: None,
-                },
-            ],
-        },
+        ItemKind::user(vec![
+            arco_proto::ContentBlock::Text {
+                text: "look at this".into(),
+            },
+            arco_proto::ContentBlock::Image {
+                mime_type: "image/png".into(),
+                data: Some(String::new()),
+                uri: None,
+            },
+        ]),
     );
     let mut app = fixture();
     let (backend, mut requests) = crate::backend::Backend::recording();

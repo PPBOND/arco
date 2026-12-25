@@ -1,6 +1,6 @@
 use super::{
     Conversation, Ui, access_control, assets, composer_style, group_label, json, quota_card,
-    speed_meter, usage_meter,
+    quota_words, speed_meter, usage_meter,
 };
 
 impl Conversation {
@@ -355,21 +355,16 @@ impl Conversation {
             &palette[if limit.used_percent >= 100. {
                 "errorForeground"
             } else if limit.used_percent >= 80. {
-                "warningForeground"
+                "warning"
             } else {
-                "mutedForeground"
+                "primary"
             }],
         );
+        let used = prefs["usageDisplay"] == "used";
+        let zh = assets::language(prefs).starts_with("zh");
+        let words = quota_words(limit, value, used, zh);
         let label = format!("{} {value:.0}%", limit.label);
-        let trigger = usage_meter(
-            ui,
-            (value / 100.) as f32,
-            color,
-            true,
-            &format!("{value:.0}%"),
-            &label,
-            "",
-        )?;
+        let trigger = usage_meter(ui, (value / 100.) as f32, color, true, &words, &label, "")?;
         Self::quota_popup(ui, limits, prefs, &label, trigger)
     }
     fn quota_popup(

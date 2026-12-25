@@ -9,6 +9,17 @@ struct Preview<'a> {
     info: cpui::Color,
     accent: cpui::Color,
 }
+fn selected_text(blocks: &[Block], range: cpui::SelectionRange) -> String {
+    let mut timeline = crate::timeline::Timeline::default();
+    let rows = blocks.iter().cloned().enumerate();
+    let rows = rows.map(|(part, block)| crate::timeline::Row {
+        ordinal: 0,
+        part,
+        block,
+    });
+    timeline.rows = rows.collect();
+    timeline.selection_text(range)
+}
 struct Annotation {
     range: Option<(u32, u32)>,
     active: bool,
@@ -117,14 +128,16 @@ impl Conversation {
             .pt(top)
             .pb(bottom)
             .children(|ui| {
-                let (_, block) = ui
+                let (texts, block) = ui
                     .column()
                     .w_fill()
                     .when(range.is_some(), |block| block.pl(10).pr(20))
                     .rounded(4)
                     .bg(info.alpha(if active { 0.15 } else { 0. }))
                     .children_with_response(|ui| {
-                        self.paint_markdown(ui, i, preview, clicked_link);
+                        let (_, texts) = crate::rich_text::with_texts(|| {
+                            self.paint_markdown(ui, i, preview, clicked_link);
+                        });
                         if active || marked {
                             ui.column()
                                 .absolute()
@@ -138,7 +151,11 @@ impl Conversation {
                         if let Some((start, end)) = head {
                             self.markdown_note_button(ui, start, end, shown, accent);
                         }
+                        texts
                     });
+                for target in texts.iter().chain([&block]) {
+                    self.markdown_menu(ui, target, range, preview);
+                }
                 if active
                     && let Some((start, end)) = range
                     && self
@@ -158,6 +175,26 @@ impl Conversation {
                     ui.request_repaint();
                 }
             });
+    }
+    fn markdown_menu(
+        &mut self,
+        ui: &mut Ui<'_>,
+        target: &cpui::Response,
+        range: Option<(u32, u32)>,
+        preview: &Preview<'_>,
+    ) {
+        ui.context_menu(target).children(|ui| {
+            if let Some((start, end)) = range {
+                self.comment_action(ui, "source", start, end);
+            }
+            let selected = ui.document_selection(preview.group).map(|(range, _)| range);
+            let copy = assets::t("common.copy");
+            if assets::context_action(ui, "copy", copy, selected.is_some(), false)
+                && let Some(range) = selected
+            {
+                ui.copy_text(selected_text(preview.blocks, range));
+            }
+        });
     }
     fn block_spacing(blocks: &[Block], i: usize, count: usize) -> (f32, f32) {
         // Web's body is `px-5 py-4` with about 10 px between blocks. A code block's
@@ -242,18 +279,7 @@ impl Conversation {
     }
     fn markdown_selection(&mut self, ui: &mut Ui<'_>, group: SelectionGroup, blocks: &[Block]) {
         if let Some(range) = ui.take_selection_copy(group) {
-            let mut timeline = crate::timeline::Timeline::default();
-            timeline.rows = blocks
-                .iter()
-                .cloned()
-                .enumerate()
-                .map(|(part, block)| crate::timeline::Row {
-                    ordinal: 0,
-                    part,
-                    block,
-                })
-                .collect();
-            ui.copy_text(timeline.selection_text(range));
+            ui.copy_text(selected_text(blocks, range));
         }
         // CPUI finishes the drag after layout, after this frame's UI has run.
         // Consume the release once, against the same file snapshot, on the next pass.

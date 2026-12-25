@@ -193,7 +193,7 @@ fn desktop_native_step_envelope_keeps_user_and_planner_content() {
         panic!("expected user input, planner thought, answer, and completion");
     };
     assert!(
-        matches!(&user.kind, ItemKind::UserMessage { content } if content == &[ContentBlock::Text { text: "Name a fruit.".into() }])
+        matches!(&user.kind, ItemKind::UserMessage { content, .. } if content == &[ContentBlock::Text { text: "Name a fruit.".into() }])
     );
     assert!(
         matches!(&thought.kind, ItemKind::Reasoning { text, streaming: false } if text == "Choose a fruit.")
@@ -246,7 +246,7 @@ fn reads_every_step_kind() {
     assert!(items.iter().all(|i| i.turn_id.as_deref() == Some("turn-0")));
     assert_eq!(items[0].ts, Some(T0));
 
-    let ItemKind::UserMessage { content } = &items[0].kind else {
+    let ItemKind::UserMessage { content, .. } = &items[0].kind else {
         panic!()
     };
     assert_eq!(

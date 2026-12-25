@@ -123,6 +123,176 @@ pub struct McpServer {
     pub bearer_env: String,
 }
 
+/// Keys for an MCP server that the user typed. Without `Debug`, so that none can end up in a log.
+#[derive(Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct McpKeysParams {
+    /// The server's name, which is the same for every agent that uses it.
+    pub server: String,
+    /// By the environment variable that the server reads. An empty key is forgotten.
+    pub keys: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct McpKeysResult {
+    /// The variables of each MCP server that Arco has a key for.
+    pub stored: BTreeMap<String, Vec<String>>,
+}
+
+/// The MCP servers in an agent's own configuration file, whose names Arco must not use again.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct McpNative {
+    pub agent_id: String,
+    /// The file.
+    pub path: String,
+    /// `None` when it could not be read.
+    pub names: Option<Vec<String>>,
+}
+
+/// `agents.mcpHost`: what decides on the host which MCP servers can be added and which still need
+/// something. It names variables and never their values.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct McpHostResult {
+    pub agents: Vec<McpNative>,
+    /// Of `npx` and `uvx`, those that are installed.
+    pub runners: Vec<String>,
+    /// The environment variables that have a value.
+    pub variables: Vec<String>,
+    /// A connector for project memory that is installed there.
+    pub connector: Option<McpServer>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct McpCheckParams {
+    pub server: McpServer,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct McpTool {
+    pub name: String,
+    pub detail: String,
+}
+
+/// Why Arco does not take a server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum McpInvalid {
+    TooMany,
+    Name,
+    Variable,
+    CodeVariable,
+    Command,
+    Address,
+}
+
+impl McpInvalid {
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::TooMany => "MCP limit: 32 servers / 8 KiB per agent",
+            Self::Name => "Use a unique MCP name (A-Z, a-z, 0-9, _ or -, up to 64 characters)",
+            Self::Variable => "Enter an environment variable name, not a secret",
+            Self::CodeVariable => "This variable decides which code runs. A server cannot use it",
+            Self::Command => "Invalid stdio command or arguments",
+            Self::Address => "Use HTTPS or loopback HTTP without credentials, query or fragment",
+        }
+    }
+}
+
+/// Why a server could not be reached.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(tag = "kind", content = "detail", rename_all = "snake_case")]
+#[ts(export)]
+pub enum McpFailure {
+    Invalid(McpInvalid),
+    NoProgram(String),
+    NotAllowed,
+    /// The variable that has no value.
+    MissingKey(String),
+    /// The service wants a sign-in or another key.
+    Unauthorized,
+    NotFound,
+    Unreachable,
+    Timeout,
+    /// The program ended, with its last words.
+    Closed(String),
+    Protocol,
+}
+
+/// `agents.checkMcp`: the host connected to the server once and listed its tools. It called none.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct McpCheckResult {
+    pub tools: Vec<McpTool>,
+    /// Whether the tunnel of the installed connector is open.
+    pub tunnel: Option<bool>,
+    pub cleanup_failed: bool,
+    pub failure: Option<McpFailure>,
+}
+
+/// An agent, and the server that it should be signed in to.
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct McpAccountParams {
+    pub agent_id: String,
+    pub server: McpServer,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum McpAccountState {
+    SignedIn,
+    SignedOut,
+    /// The server asks nobody to sign in.
+    Open,
+    #[default]
+    Unknown,
+}
+
+/// What the agent says about the server.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct McpAccountResult {
+    pub state: McpAccountState,
+    /// The tools, where the agent lists them.
+    pub tools: Vec<String>,
+}
+
+/// `agents.mcpSignIn` answers as soon as the agent's program names the page to sign in on. The end
+/// comes from `agents.mcpSignInEnd`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct McpSignInResult {
+    pub id: String,
+    /// `None` when the program is done without one.
+    pub page: Option<String>,
+    /// The program opened the page on the host.
+    pub opened: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct McpSignInParams {
+    pub id: String,
+}
+
 /// Per-agent launch settings. Arco passes nothing to an agent beyond what is listed here.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase", default)]
@@ -291,6 +461,70 @@ pub struct VoiceCleanupResult {
     pub text: String,
 }
 
+/// How far agents go with child sessions before the user has to step in, for each conversation that
+/// starts some. 0 sets no limit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", default)]
+#[ts(export)]
+pub struct ChildLimits {
+    /// How many of its children work at the same time. Each one spends the user's plan.
+    #[serde(deserialize_with = "nearest_limit")]
+    pub working: u32,
+    /// How often its children wake it before the user writes again.
+    #[serde(deserialize_with = "nearest_limit")]
+    pub wakes: u32,
+    /// How many of its children are not archived.
+    #[serde(deserialize_with = "nearest_limit")]
+    pub open: u32,
+}
+
+impl ChildLimits {
+    pub const MOST: u32 = 999;
+
+    /// Whether `count` is as much as a limit allows.
+    pub fn reached(limit: u32, count: usize) -> bool {
+        limit != 0 && count >= limit as usize
+    }
+}
+
+impl Default for ChildLimits {
+    fn default() -> Self {
+        Self {
+            working: 8,
+            wakes: 20,
+            open: 0,
+        }
+    }
+}
+
+/// An odd number in the file must not keep Arco from starting. It counts as the nearest one that
+/// can be chosen, and one below 0 never as no limit at all.
+fn nearest_limit<'de, D: serde::Deserializer<'de>>(limit: D) -> Result<u32, D::Error> {
+    let limit = f64::deserialize(limit)?;
+    if limit == 0. {
+        return Ok(0);
+    }
+    Ok(limit.clamp(1., ChildLimits::MOST.into()).round() as u32)
+}
+
+#[test]
+fn child_limits_are_within_reach_whatever_the_file_says() {
+    let read = |limits: Value| -> Settings {
+        serde_json::from_value(serde_json::json!({"childLimits": limits})).unwrap()
+    };
+    // A file from before there was this choice.
+    let old: Settings = serde_json::from_value(serde_json::json!({"childSessions": true})).unwrap();
+    assert_eq!(old.child_limits, ChildLimits::default());
+    let limits = |limits: ChildLimits| (limits.working, limits.wakes, limits.open);
+    assert_eq!(limits(old.child_limits), (8, 20, 0));
+    let some = read(serde_json::json!({"working": 0, "open": 12}));
+    assert_eq!(limits(some.child_limits), (0, 20, 12));
+    let odd = read(serde_json::json!({"working": -3, "wakes": 1e12, "open": 0.4}));
+    assert_eq!(limits(odd.child_limits), (1, 999, 1));
+    assert!(!ChildLimits::reached(0, 5000));
+    assert!(!ChildLimits::reached(8, 7) && ChildLimits::reached(8, 8));
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase", default)]
 #[ts(export)]
@@ -300,6 +534,10 @@ pub struct Settings {
     pub custom_acp_agents: Vec<CustomAcpAgent>,
     /// Stop an idle agent process after this many minutes; the session is resumed on demand. 0 disables.
     pub idle_release_minutes: u32,
+    /// Whether agents may give tasks to child sessions of other agents, in conversations for which
+    /// the user has not chosen it.
+    pub child_sessions: bool,
+    pub child_limits: ChildLimits,
     /// Keep running in the tray when the window is closed.
     pub close_to_tray: bool,
     /// Fixed port for the local server. 0 picks a free port.
@@ -320,6 +558,8 @@ impl Default for Settings {
             agents: BTreeMap::new(),
             custom_acp_agents: Vec::new(),
             idle_release_minutes: 30,
+            child_sessions: true,
+            child_limits: ChildLimits::default(),
             close_to_tray: false,
             port: 0,
             remote_resume: false,

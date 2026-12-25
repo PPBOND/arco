@@ -43,31 +43,34 @@ impl Conversation {
         let compact = width < 720.;
         let gutter = if width < 500. { 14. } else { 26. };
         let nav_width = (width * 0.21).clamp(192., 228.);
-        let rail = assets::color(&assets::current_palette()["sidebar"])
-            .mix(theme.accent, if theme.is_dark() { 0.035 } else { 0.028 });
         let base = if theme.is_dark() {
             theme.background
         } else {
-            theme.surface.mix(theme.foreground, 0.043)
+            theme.background.mix(theme.foreground, 0.03)
         };
-        let line = theme.border.alpha(0.75);
+        let chrome = crate::surface::chrome();
         self.status_toast(ui);
-        let body = if compact { ui.column() } else { ui.row() };
-        body.fill().gap(0).bg(base).children(|ui| {
-            let nav = if compact {
-                ui.column().w_fill()
-            } else {
-                ui.column().w(nav_width).h_fill()
-            };
-            nav.bg(rail)
+        if compact {
+            ui.column().fill().gap(0).bg(base).children(|ui| {
+                ui.column()
+                    .w_fill()
+                    .gap(0)
+                    .bg(chrome)
+                    .children(|ui| self.settings_rail(ui, current, compact, width));
+                self.settings_content(ui, compact, gutter);
+            });
+            return;
+        }
+        ui.row().fill().gap(0).children(|ui| {
+            ui.column()
+                .w(nav_width)
+                .h_fill()
                 .gap(0)
+                .bg(chrome)
                 .children(|ui| self.settings_rail(ui, current, compact, width));
-            if compact {
-                ui.column().w_fill().h(1).bg(line).children(|_| {});
-            } else {
-                ui.column().w(1).h_fill().bg(line).children(|_| {});
-            }
-            self.settings_content(ui, compact, gutter);
+            crate::surface::panel(ui, width - nav_width, base, |ui, _| {
+                self.settings_content(ui, compact, gutter);
+            });
         });
     }
 
@@ -113,11 +116,20 @@ impl Conversation {
                 if assets::button(ui, "arrow-left", assets::t("git.back")) {
                     self.product.settings_page = None;
                 }
-                ui.text(assets::t("settings.title"))
-                    .font_semibold()
-                    .text_size(16.)
-                    .w_fill()
-                    .truncate();
+                #[cfg(windows)]
+                let computer = self.computer_name();
+                #[cfg(not(windows))]
+                let computer: Option<&str> = None;
+                let title = ui.text(assets::t("settings.title"));
+                let title = title.font_semibold().text_size(16.).truncate();
+                let Some(name) = computer else {
+                    title.w_fill();
+                    return;
+                };
+                drop(title);
+                // These are the settings of the computer that is shown.
+                let name = ui.text(name).text_size(12.).muted().tooltip(name);
+                name.w_fill().truncate();
             });
         if compact {
             let columns = if width < 432. { 2 } else { 4 };
@@ -154,13 +166,19 @@ impl Conversation {
             let current = self.settings_category();
             // Every page keeps its own place while another one is open.
             ui.key(self.product.settings_page.clone(), |ui| {
+                let top = if compact { 16. } else { 10. };
+                // These lists scroll below a head of their own.
+                if current == "mcp" && self.settings_item().is_none() {
+                    self.mcp_home(ui, top, gutter);
+                    return;
+                }
                 ui.scroll().fill().children(|ui| {
                     ui.column()
                         .w_fill()
                         .max_w(756)
                         .self_center()
                         .px(gutter)
-                        .pt(if compact { 16. } else { 10. })
+                        .pt(top)
                         .pb(48)
                         .gap(0)
                         .children(|ui| self.settings_detail(ui, current));
@@ -257,6 +275,7 @@ impl Conversation {
             match current {
                 "agents" => return self.agent_page(ui, &item),
                 "harnesses" => return self.harness_page(ui, &item),
+                "mcp" => return self.mcp_page(ui, &item),
                 _ => {}
             }
         }
@@ -298,7 +317,6 @@ impl Conversation {
             "notifications" => self.notification_settings(ui),
             "agents" => self.agents_page(ui),
             "harnesses" => self.harnesses_page(ui),
-            "mcp" => self.mcp_settings(ui),
             "voice" => self.voice_settings(ui),
             "remote" => self.remote_settings(ui),
             "about" => self.about_settings(ui),
@@ -306,7 +324,12 @@ impl Conversation {
         }
     }
 
-    fn settings_action(ui: &mut Ui<'_>, glyph: &str, key: &'static str, enabled: bool) -> bool {
+    pub(super) fn settings_action(
+        ui: &mut Ui<'_>,
+        glyph: &str,
+        key: &'static str,
+        enabled: bool,
+    ) -> bool {
         let icon = assets::icon_color_at(ui, glyph, false, ui.theme().foreground, 14.);
         ui.button(assets::t(key))
             .icon(&icon)

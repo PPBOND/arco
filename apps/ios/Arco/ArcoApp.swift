@@ -31,7 +31,7 @@ final class HostModel: ObservableObject {
     func unlock() {
         guard current == nil, UIApplication.shared.isProtectedDataAvailable else { return }
         let client = Controller(vault: DeviceVault())
-        guard client.revision() == 3 else { client.disconnect(); notice = tr("请更新 Arco。", "Update Arco."); return }
+        guard client.revision() == 4 else { client.disconnect(); notice = tr("请更新 Arco。", "Update Arco."); return }
         current = client
         reader = Task { [weak self] in
             while !Task.isCancelled, let batch = await client.nextBatch() {
@@ -442,8 +442,12 @@ struct Workspace: SwiftUI.View {
                         ForEach(v.items, id: \.id) { row in
                             MessageRow(row: row)
                         }
-                        ForEach(v.queue.indices, id: \.self) { index in
-                            Text(verbatim: tr("排队中", "Queued") + " · " + v.queue[index]).font(.callout).foregroundStyle(.secondary)
+                        ForEach(v.queue, id: \.id) { q in
+                            HStack {
+                                Text(verbatim: tr("排队中", "Queued") + " · " + q.detail).foregroundStyle(.secondary)
+                                Spacer()
+                                Button(tr("取消", "Cancel")) { model.act(.cancelQueued(id: q.id)) }
+                            }.font(.callout)
                         }
                         ForEach(v.approvals, id: \.id) { approval in
                             Decision(host: v.host + " · " + project, request: approval, confirm: confirm)

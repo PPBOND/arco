@@ -5,30 +5,20 @@ impl RpcCall<'_> {
             "search.threads" => self.search_threads().await,
             "remote.status" => self.remote_status().await,
             "remote.set" => self.remote_set().await,
-            "remote.checkRelay" => {
-                self.client.desktop()?;
-                output(self.state.auth.relay.check(parse(self.params)?).await?)
-            }
-            "remote.configureRelay" => {
-                self.client.desktop()?;
-                output(
-                    self.state
-                        .auth
-                        .relay
-                        .configure(self.state, parse(self.params)?)?,
-                )
-            }
-            "remote.createRelayInvitation" => {
-                self.client.desktop()?;
-                output(
-                    self.state
-                        .auth
-                        .relay
-                        .invite(self.state, parse(self.params)?)?,
-                )
-            }
+            "remote.checkRelay" => output(self.state.auth.relay.check(parse(self.params)?).await?),
+            "remote.configureRelay" => output(
+                self.state
+                    .auth
+                    .relay
+                    .configure(self.state, parse(self.params)?)?,
+            ),
+            "remote.createRelayInvitation" => output(
+                self.state
+                    .auth
+                    .relay
+                    .invite(self.state, parse(self.params)?)?,
+            ),
             "remote.answerRelayPairing" => {
-                self.client.desktop()?;
                 self.state
                     .auth
                     .relay
@@ -49,7 +39,6 @@ impl RpcCall<'_> {
     async fn search_threads(self) -> Result<Output> {
         let Self {
             state,
-            client,
             connection,
             params,
             ..
@@ -58,29 +47,22 @@ impl RpcCall<'_> {
 
         let params = parse(params)?;
         let core = core.clone();
-        let worker = core.clone();
-        let remote = client.remote();
         let cancel = connection.search_cancel.take().unwrap_or_default();
-        let mut result = tokio::task::spawn_blocking(move || {
+        let result = tokio::task::spawn_blocking(move || {
             cancel.scope(|| {
                 arco_agent_api::blocking::check()?;
-                worker.search_visible(params, None, None, remote)
+                core.search(params)
             })
         })
         .await
         .map_err(internal)??;
-        if client.remote() {
-            result.hits.retain(|h| !core.private_summary(&h.thread));
-        }
         output(result)
     }
 
     async fn remote_status(self) -> Result<Output> {
         let Self { state, client, .. } = self;
 
-        if !client.remote() {
-            state.auth.refresh(state).await;
-        }
+        state.auth.refresh(state).await;
         output(auth::status(state, Some(client)))
     }
 
@@ -93,8 +75,10 @@ impl RpcCall<'_> {
         } = self;
         let core = &state.core;
 
-        client.desktop()?;
-        state.auth.change(state, parse(params)?).await?;
+        let params = parse(params)?;
+        // A device that turns off its own access would otherwise cut this short.
+        let shared = state.clone();
+        finish(async move { shared.auth.change(&shared, params).await }).await?;
         let status = auth::status(state, Some(client));
         core.publish(ServerEvent::RemoteUpdated {
             status: status.clone(),
@@ -103,10 +87,9 @@ impl RpcCall<'_> {
     }
 
     fn remote_create_pairing(self) -> Result<Output> {
-        let Self { state, client, .. } = self;
+        let Self { state, .. } = self;
         let core = &state.core;
 
-        client.desktop()?;
         let pairing = state.auth.create_pairing()?;
         core.publish(ServerEvent::RemoteUpdated {
             status: auth::status(state, None),
@@ -127,29 +110,19 @@ impl RpcCall<'_> {
     }
 
     async fn voice_install(self) -> Result<Output> {
-        let Self {
-            state,
-            client,
-            params,
-            ..
-        } = self;
+        let Self { state, params, .. } = self;
         let core = &state.core;
 
-        client.desktop()?;
-        output(core.voice_install(parse(params)?).await?)
+        let (core, params) = (core.clone(), parse(params)?);
+        output(finish(async move { core.voice_install(params).await }).await?)
     }
 
     async fn voice_uninstall(self) -> Result<Output> {
-        let Self {
-            state,
-            client,
-            params,
-            ..
-        } = self;
+        let Self { state, params, .. } = self;
         let core = &state.core;
 
-        client.desktop()?;
-        output(core.voice_uninstall(parse(params)?).await?)
+        let (core, params) = (core.clone(), parse(params)?);
+        output(finish(async move { core.voice_uninstall(params).await }).await?)
     }
 
     fn voice_warmup(self) -> Result<Output> {

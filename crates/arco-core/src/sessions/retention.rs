@@ -6,6 +6,8 @@ use super::{
     page_limit,
 };
 
+use crate::transcript::page::{ToolOutput, tool_summary};
+
 impl Timeline {
     pub(super) fn confirm_turn_end(&mut self, id: String) -> bool {
         let Some(&index) = self.by_id.get(&id) else {
@@ -95,11 +97,11 @@ impl Timeline {
             subscribers: 0,
             queue: VecDeque::new(),
             managed: false,
-            queue_owners: HashMap::new(),
             queue_ops: HashMap::new(),
             steering_queue: None,
             queue_held: false,
             queue_stopped: false,
+            queue_rests: false,
             queue_seq: 0,
             accepted_sends: VecDeque::new(),
             options: Vec::new(),
@@ -116,14 +118,21 @@ impl Timeline {
             children: HashMap::new(),
             native_children: HashMap::new(),
             child_activity: HashMap::new(),
-            report_to: None,
-            child_wakes: 0,
+            unread_children: Vec::new(),
+            passed_on: Vec::new(),
+            following: None,
+            child_tools: Default::default(),
+            family: Default::default(),
+            asks: Default::default(),
+            inbox: Default::default(),
             native_user_ids: HashMap::new(),
             confirmed_turn_ends: HashSet::new(),
             workflow_waiter: Default::default(),
             index_source: 0,
             index_pending: Default::default(),
             options_live: false,
+            changed_options: Vec::new(),
+            before_plan: None,
             history_reload_needed: false,
             side_questions: 0,
             session_items: false,
@@ -140,13 +149,22 @@ impl Timeline {
         }
     }
 
-    pub(super) fn page(&self, end: usize, limit: Option<u32>, defer: bool) -> ThreadItemsResult {
+    pub(super) fn page(
+        &self,
+        end: usize,
+        limit: Option<u32>,
+        output: impl Into<ToolOutput>,
+    ) -> ThreadItemsResult {
         let start = end.saturating_sub(page_limit(limit, 200, 2000));
+        let items = &self.items[start..end];
         ThreadItemsResult {
-            items: if defer {
-                self.items[start..end].iter().map(page_item).collect()
-            } else {
-                self.items[start..end].to_vec()
+            items: match output.into() {
+                ToolOutput::Summary => items
+                    .iter()
+                    .map(|item| tool_summary(item).unwrap_or_else(|| item.clone()))
+                    .collect(),
+                ToolOutput::Deferred => items.iter().map(page_item).collect(),
+                ToolOutput::Full => items.to_vec(),
             },
             has_more: start > 0,
         }
@@ -171,12 +189,6 @@ impl Timeline {
             .any(|id| Some(id) != self.suggested_reply.as_ref() && !self.async_question(id))
     }
 
-    /// Whether news about a child may start or join a turn here. Only the user can go on after
-    /// this many of them.
-    pub(super) fn may_wake(&self) -> bool {
-        self.child_wakes < super::child_reports::WAKES
-    }
-
     pub(super) fn active(&self) -> bool {
         matches!(
             self.status,
@@ -186,15 +198,22 @@ impl Timeline {
 
     /// A running turn, an open request, queued input or a side question still being answered.
     pub(super) fn has_work(&self) -> bool {
+        self.is_busy() || !self.queue.is_empty()
+    }
+
+    /// The same without a queue that rests since a stop. It waits for the user and not for the
+    /// agent, and it stays here when the session ends.
+    pub(super) fn is_busy(&self) -> bool {
         self.active()
             || self.has_native_requests()
-            || !self.queue.is_empty()
+            || !self.queue.is_empty() && !self.queue_rests
             || self.steering_queue.is_some()
             || self.side_questions > 0
+            || self.inbox.has_words()
     }
 
     pub(super) fn editable_history(&self) -> Result<ThreadSummary> {
-        if self.has_work() {
+        if self.is_busy() {
             return Err(AgentError::new(
                 ErrorCode::Busy,
                 "Wait for the current turn, queued messages and side questions to finish before editing history",
@@ -241,20 +260,20 @@ impl Timeline {
     }
 
     pub(super) fn can_release_idle(&self, idle: Duration) -> bool {
-        !self.has_work()
+        !self.is_busy()
             && (idle.is_zero() || self.suggested_reply.is_none() || self.subscribers == 0)
             && self.last_activity.elapsed() >= idle
             && !self.has_active_children()
     }
 
-    /// State that exists only here: queued prompts, an index or options write still to come, or
-    /// a failure the user has not seen. Dropping the timeline would lose it.
+    /// State that exists only here: queued prompts, and an index or options write still to come.
+    /// Dropping the timeline would lose it.
     pub(super) fn holds_unsaved(&self) -> bool {
         !self.queue.is_empty()
             || self.steering_queue.is_some()
             || self.side_questions > 0
+            || self.inbox.goes_on()
             || self.index_pending.any()
-            || self.summary.unseen_failure_id.is_some()
     }
 
     /// Count retained allocations, including spare capacity, without serializing
@@ -314,13 +333,19 @@ impl Timeline {
         }
     }
 
+    /// Adds what only Arco knows of an item.
     pub(super) fn decorate(&self, kind: &mut ItemKind) {
-        if let ItemKind::ToolCall(call) = kind {
-            call.child_thread_ids = self
-                .children
-                .get(&call.call_id)
-                .cloned()
-                .unwrap_or_default();
+        match kind {
+            ItemKind::ToolCall(call) => {
+                arco_agent_api::children::present(call);
+                call.child_thread_ids = self
+                    .children
+                    .get(&call.call_id)
+                    .cloned()
+                    .unwrap_or_default();
+            }
+            ItemKind::UserMessage { content, from } => *from = self.family.source(content),
+            _ => {}
         }
     }
 }

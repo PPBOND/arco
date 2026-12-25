@@ -53,7 +53,7 @@ impl HistoryTranscript {
             Some("result") if main => self.usage.result(&row),
             Some("attachment") => {
                 self.timeline
-                    .queued_notification(&row, row_parent.as_deref(), events);
+                    .queued_prompt(&row, row_parent.as_deref(), events);
             }
             _ => {}
         }
@@ -85,9 +85,9 @@ impl HistoryTranscript {
     }
 
     fn skip_task_record(line: &[u8]) -> bool {
-        static TASK: std::sync::LazyLock<memmem::Finder<'static>> =
-            std::sync::LazyLock::new(|| memmem::Finder::new(b"<task-notification>"));
-        let queued = TASK.find(line).is_some() && has_type(line, |kind| kind == b"attachment");
+        static QUEUED: std::sync::LazyLock<memmem::Finder<'static>> =
+            std::sync::LazyLock::new(|| memmem::Finder::new(b"queued_command"));
+        let queued = QUEUED.find(line).is_some() && has_type(line, |kind| kind == b"attachment");
         if !queued
             && !has_type(line, |kind| {
                 matches!(kind, b"assistant" | b"user" | b"system" | b"result")

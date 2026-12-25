@@ -189,5 +189,6 @@ pub(super) fn verify_installer(
         ready: launch.ready,
         runtime: launch.runtime,
         prepared: false,
+        agreed: launch.agreed,
     })
 }

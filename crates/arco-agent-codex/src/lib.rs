@@ -35,7 +35,8 @@ use tokio::sync::Mutex as AsyncMutex;
 
 pub use binary::{installed_binaries, resolve_binary};
 pub use mapping::{
-    image_content, recorded_child_call, recorded_file_change, recorded_image, user_content,
+    command_line, image_content, is_child_call, recorded_child_call, recorded_file_change,
+    recorded_image, recorded_item, user_content,
 };
 pub use side_chat::supports_side_chat;
 
@@ -237,7 +238,7 @@ fn cold_thread_uses_the_disk_capable_rpc_only_for_the_requested_thread() {
 struct AppState {
     closed: bool,
     threads: HashMap<String, Weak<Live>>,
-    child_parents: HashMap<String, Weak<Live>>,
+    children: HashMap<String, runtime::Child>,
     side_threads: HashMap<String, Weak<side_chat::Side>>,
     side_closures: HashMap<String, side_chat::Release>,
     account_revision: u64,

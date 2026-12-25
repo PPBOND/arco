@@ -65,10 +65,14 @@ impl Core {
             Effect::Start {
                 agent,
                 cwd,
-                options,
+                mut options,
                 text,
                 ..
             } => {
+                // A step is over with its turn. A child that it did not wait for would start another.
+                options
+                    .entry(arco_proto::CHILD_SESSIONS_OPTION.into())
+                    .or_insert_with(|| "disabled".into());
                 let params = ThreadStartParams {
                     parent_id: None,
                     agent_id: agent,

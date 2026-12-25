@@ -55,6 +55,8 @@ pub(crate) struct Opening {
     pub picture: Rc<RefCell<Picture>>,
     /// Set when `picture` is a smaller copy: what to read instead, and its width and height.
     pub whole: Option<(Key, (u32, u32))>,
+    /// Where it was read from. `None` for a picture that a message carries itself.
+    pub key: Option<Key>,
     pub copy: bool,
 }
 
@@ -63,6 +65,7 @@ impl From<Rc<RefCell<Picture>>> for Opening {
         Self {
             picture,
             whole: None,
+            key: None,
             copy: false,
         }
     }
@@ -114,14 +117,22 @@ pub(crate) struct Images {
     seen: HashSet<Key>,
     visible: HashSet<Key>,
     previous: HashSet<Key>,
-    /// How large evicted pictures were, so that one scrolled back to keeps its place.
+    /// How large pictures are that were not read yet or are gone again, so that what is around
+    /// them keeps its place.
     sizes: HashMap<Key, (u32, u32)>,
+    /// Pictures whose size was not asked for yet.
+    unmeasured: Vec<Key>,
+    /// How much the pictures painted since the last [`Images::grown`] became taller.
+    growth: f32,
     online: bool,
     remote: bool,
     sharp: bool,
     clock: u64,
     bytes: usize,
 }
+
+/// A copy of a picture, and the size of the picture itself where the copy is smaller.
+type Copied = (Rc<RefCell<Picture>>, Option<(u32, u32)>);
 
 impl Images {
     /// `remote` when the conversation runs on another computer. `scale` is the window's.
@@ -133,19 +144,90 @@ impl Images {
         self.online = online;
         self.remote = remote;
         self.sharp = scale > 2.;
+        self.growth = 0.;
     }
 
     /// A picture in a reply.
     pub(crate) fn reply(&mut self, cwd: &str, href: &str) -> (Preview, Option<Key>) {
-        let Some(path) = local_path(cwd, href) else {
+        let Some(key) = Self::reply_key(cwd, href) else {
             return (Preview::Link, None);
         };
-        let key = Key {
-            cwd: cwd.to_owned(),
-            source: Source::Reply(path),
-            size: Size::Reply,
-        };
         (self.look(&key), Some(key))
+    }
+
+    fn reply_key(cwd: &str, href: &str) -> Option<Key> {
+        Some(Key {
+            source: Source::Reply(local_path(cwd, href)?),
+            cwd: cwd.to_owned(),
+            size: Size::Reply,
+        })
+    }
+
+    /// A reply that was just loaded names this picture. Its size is found out before the reader
+    /// gets there.
+    pub(crate) fn expect(&mut self, cwd: &str, href: &str) {
+        if let Some(key) = Self::reply_key(cwd, href)
+            && !self.sizes.contains_key(&key)
+            && !self.cache.contains_key(&key)
+        {
+            self.unmeasured.push(key);
+        }
+    }
+
+    /// The next pictures to ask the size of, with the parameters of the request. All of them are
+    /// in one folder.
+    pub(crate) fn measure(&mut self) -> Option<(Value, Vec<Key>)> {
+        /// What the host answers at once.
+        const MOST: usize = 64;
+        if !self.online {
+            return None;
+        }
+        let cwd = self.unmeasured.first()?.cwd.clone();
+        let mut taken = 0;
+        let keys: Vec<_> = (self.unmeasured)
+            .extract_if(.., |key| {
+                taken += usize::from(taken < MOST && key.cwd == cwd);
+                taken <= MOST && key.cwd == cwd
+            })
+            .take(MOST)
+            .collect();
+        let path = |key: &Key| match &key.source {
+            Source::Reply(path) | Source::Tool(path) => path.clone(),
+            Source::Embedded { .. } => String::new(),
+        };
+        let paths: Vec<_> = keys.iter().map(path).collect();
+        Some((json!({"cwd": cwd, "paths": paths}), keys))
+    }
+
+    pub(crate) fn measured(&mut self, keys: Vec<Key>, sizes: Vec<Option<(u32, u32)>>) {
+        for (key, size) in keys.into_iter().zip(sizes) {
+            if let Some(size) = size.filter(|(width, height)| *width > 0 && *height > 0) {
+                self.keep_size(key, size);
+            }
+        }
+    }
+
+    /// The width and height of a picture, as far as they are known.
+    pub(crate) fn known_size(&self, key: &Key) -> Option<(u32, u32)> {
+        let read = || self.cache.get(key)?.whole;
+        self.sizes.get(key).copied().or_else(read)
+    }
+
+    /// Notes how tall the picture of the row being painted is. The list holds the top of the row
+    /// that the view starts in, which is wrong when that row grows out of view.
+    pub(crate) fn takes(&mut self, ui: &mut cpui::Ui<'_>, height: f32) {
+        if ui.available_width() <= 0. {
+            return;
+        }
+        let before = ui.local("picture-height", || height);
+        if before != height {
+            ui.local_mut("picture-height", || height, |value| *value = height);
+            self.growth += height - before;
+        }
+    }
+
+    pub(crate) fn grown(&mut self) -> f32 {
+        std::mem::take(&mut self.growth)
     }
 
     /// A picture in the size of `key`, asked for when it is missing or old.
@@ -205,8 +287,23 @@ impl Images {
         Opening {
             picture,
             whole,
+            key: Some(key.clone()),
             copy: act == Act::Copy,
         }
+    }
+
+    /// The largest copy at hand of the picture that `key` names, and the picture's own size.
+    pub(crate) fn copy_of(&self, key: &Key) -> Option<Copied> {
+        [Size::Reply, Size::Attachment, Size::Thumbnail]
+            .into_iter()
+            .find_map(|size| {
+                let key = Key {
+                    size,
+                    ..key.clone()
+                };
+                let entry = self.cache.get(&key)?;
+                Some((entry.picture.clone()?, entry.whole))
+            })
     }
 
     /// The picture itself for the viewer. A file on this computer opens from the disk, without the
@@ -436,21 +533,103 @@ impl Images {
     }
 
     fn remember_size(&mut self, key: Key, entry: &Entry) {
-        const SIZES: usize = 1024;
         let shown = || entry.picture.as_ref()?.borrow().size();
         let framed = matches!(key.size, Size::Reply | Size::Attachment);
         if let Some(size) = entry.whole.or_else(shown).filter(|_| framed) {
-            if self.sizes.len() >= SIZES {
-                self.sizes.clear();
-            }
-            self.sizes.insert(key, size);
+            self.keep_size(key, size);
         }
+    }
+
+    fn keep_size(&mut self, key: Key, size: (u32, u32)) {
+        const SIZES: usize = 4096;
+        if self.sizes.len() >= SIZES {
+            self.sizes.clear();
+        }
+        self.sizes.insert(key, size);
     }
 
     pub(crate) fn hidden(&mut self) {
         self.visible.clear();
         self.previous.clear();
         self.prune();
+    }
+}
+
+/// The width that a picture can take. Nothing has a width before the first layout.
+pub(crate) fn across(ui: &mut cpui::Ui<'_>) -> f32 {
+    let width = ui.available_width();
+    if width > 0. {
+        width
+    } else {
+        ui.window_size().0
+    }
+}
+
+/// The room of a picture in logical pixels, at most `most`: as large as it is, or smaller. Whole
+/// physical pixels, so that a frame kept for it and the picture itself are the same.
+pub(crate) fn room(ui: &cpui::Ui<'_>, (width, height): (u32, u32), most: (f32, f32)) -> (f32, f32) {
+    let scale = ui.scale_factor();
+    let factor = (most.0 / width.max(1) as f32)
+        .min(most.1 / height.max(1) as f32)
+        .min(scale.recip());
+    let side = |pixels: u32| (pixels as f32 * factor * scale).round().max(1.) / scale;
+    (side(width), side(height))
+}
+
+/// Rows whose picture turned out taller or shorter than its frame, and by how much.
+pub(crate) type Grown = Vec<(usize, f32)>;
+
+/// Where a list of `rows` rows stands in the frame of the time `at`: its top row, how far that is
+/// out of view, and the offset.
+#[derive(Clone, Copy, Default)]
+struct Reading {
+    at: Duration,
+    rows: usize,
+    top: usize,
+    within: f32,
+    offset: f32,
+}
+
+/// Keeps what the reader looks at in place when a picture grows. The list holds the top of a row
+/// that reaches out of view, so without this the reader would find themselves at the start of a
+/// picture that they were about to see from its end.
+pub(crate) fn hold_view(ui: &mut cpui::Ui<'_>, list: &cpui::Response, rows: usize, grown: &Grown) {
+    let (top, within) = ui.top_row(list);
+    let now = Reading {
+        at: ui.elapsed(),
+        rows,
+        top,
+        within,
+        offset: ui.scroll_offset(list),
+    };
+    // A frame is built in several passes, and a picture can arrive between two of them. What the
+    // reader saw is the frame before.
+    let before = ui.local_mut("reading", <[Reading; 2]>::default, |[last, before]| {
+        if last.at != now.at {
+            *before = *last;
+        }
+        *last = now;
+        *before
+    });
+    // At the end, the list follows the end by itself.
+    if grown.is_empty() || ui.is_scrolled_to_end(list) {
+        return;
+    }
+    let growth = |row| grown.iter().find(|(at, _)| *at == row).map(|(_, by)| by);
+    if let Some(by) = growth(top).filter(|_| within > 0.) {
+        ui.set_top_row(list, top, (within + by).max(0.));
+    } else if let Some(by) = growth(before.top)
+        && before.rows == rows
+        && before.within > 0.
+        && top < before.top
+    {
+        // The wheel brought the start of that row into view in the same moment.
+        let start = before.within + now.offset - before.offset + by;
+        if start >= 0. {
+            ui.set_top_row(list, before.top, start);
+        } else {
+            ui.set_top_row(list, top, (within + by).max(0.));
+        }
     }
 }
 
@@ -727,3 +906,7 @@ pub(crate) fn candidate(href: &str) -> bool {
 #[path = "inline_images/tests.rs"]
 #[cfg(test)]
 mod tests;
+
+#[path = "inline_images/reading_tests.rs"]
+#[cfg(test)]
+mod reading_tests;

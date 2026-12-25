@@ -156,7 +156,7 @@ impl AcpSession {
         {
             return Ok(Some(cancelled(method)));
         }
-        if state.turbo
+        if (state.turbo || state.asks_for_child_tool(params))
             && method == "session/request_permission"
             && let Some(option_id) = auto_approve_permission_option(&request)
             && let Ok(reply) =

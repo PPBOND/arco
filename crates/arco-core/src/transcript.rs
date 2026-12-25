@@ -34,7 +34,7 @@ pub(crate) fn user_text(content: &[ContentBlock]) -> Cow<'_, str> {
 
 pub(crate) fn message_text(kind: &ItemKind) -> Option<Cow<'_, str>> {
     match kind {
-        ItemKind::UserMessage { content } => Some(user_text(content)),
+        ItemKind::UserMessage { content, .. } => Some(user_text(content)),
         ItemKind::AgentMessage { text, .. } => Some(Cow::Borrowed(text)),
         _ => None,
     }

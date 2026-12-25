@@ -15,8 +15,8 @@ pub(super) async fn exercise(
     let (paired_session, pair) = pair_test_device(addr, first, path).await;
     let mut remote = Client::connect(addr, &paired_session, REMOTE_ORIGIN).await;
     let devices = verify_preferences(first, second, &mut remote).await;
-    access::restricted_methods(&settings, path, cwd, &mut remote).await;
-    access::sign_ins_stay_on_the_computer(first, &mut remote).await;
+    access::same_as_the_desktop(path, cwd, first, &mut remote).await;
+    access::sign_ins_reach_every_device(first, &mut remote).await;
     access::chosen_projects(path, first, &mut remote).await;
     verify_workspace(cwd, &mut remote, first).await;
     access::revoke_device(
@@ -120,25 +120,13 @@ async fn pair_test_device(addr: SocketAddr, first: &mut Client, path: &Path) -> 
 }
 
 async fn verify_preferences(first: &mut Client, second: &mut Client, remote: &mut Client) -> Value {
+    let info = remote.call("app.hello", hello()).await;
     assert_eq!(
-        remote.call("app.hello", hello()).await["remoteClient"],
-        true
+        (&info["remoteClient"], &info["fullAccess"]),
+        (&json!(true), &json!(true))
     );
-    let local_settings = first.call("settings.get", json!({})).await;
-    let remote_settings = remote.call("settings.get", json!({})).await;
-    assert_eq!(
-        local_settings["agents"]["fake"]["env"]["CUSTOM"],
-        "local-value"
-    );
-    assert_eq!(remote_settings["agents"]["fake"]["env"]["CUSTOM"], "***");
-    assert_eq!(
-        remote_settings["customAcpAgents"][0]["env"]["CUSTOM"],
-        "***"
-    );
-    assert_eq!(
-        remote_settings["agents"]["fake"]["extraArgs"],
-        json!(["--fixture"])
-    );
+    let settings = remote.call("settings.get", json!({})).await;
+    assert_eq!(settings["agents"]["fake"]["env"]["CUSTOM"], "local-value");
     first
         .call("prefs.set", json!({"prefs": {"theme": "dark"}}))
         .await;
@@ -168,9 +156,11 @@ async fn verify_workspace(cwd: &Path, remote: &mut Client, first: &mut Client) {
         .await;
     let mut legacy = file.clone();
     legacy.as_object_mut().unwrap().remove("review");
+    let place = legacy.as_object_mut().unwrap().remove("resolvedPath");
+    assert!(place.unwrap().as_str().unwrap().ends_with("file.rs"));
     assert_eq!(
         legacy,
-        json!({"path": "file.rs", "resolvedPath": "file.rs", "sizeBytes": 8,
+        json!({"path": "file.rs", "sizeBytes": 8,
             "content": {"kind": "text", "text": "sentinel", "language": "rust", "truncated": false}})
     );
     assert_eq!(file["review"]["lastLine"], 1);

@@ -2,8 +2,25 @@ use super::*;
 use crate::instance::ScopedKey;
 
 impl Conversation {
+    /// Whether the window is wide enough for the conversation and what opens with it to stand
+    /// side by side. Otherwise the other pane goes below the conversation.
+    pub(crate) fn beside(&self, ui: &Ui<'_>) -> bool {
+        let sidebar = if self.product.prefs["sidebarCollapsed"] == true {
+            48.
+        } else {
+            self.product.prefs["sidebarWidth"].as_f64().unwrap_or(256.) as f32
+        };
+        ui.window_size().0 - sidebar >= side_questions::SPLIT_MIN
+    }
+
     pub(crate) fn conversation_height(&self, ui: &Ui<'_>) -> f32 {
-        let mut room = ui.window_size().1;
+        if let Some(room) = self.split.room {
+            return room;
+        }
+        if self.cards() {
+            return self.cards_height(ui);
+        }
+        let mut room = surface::height(ui);
         #[cfg(windows)]
         {
             if self.ssh.footer == ssh::Footer::Below {
@@ -13,22 +30,17 @@ impl Conversation {
                 room -= self.ssh.shown_height;
             }
         }
-        let sidebar = if self.product.prefs["sidebarCollapsed"] == true {
-            48.
-        } else {
-            self.product.prefs["sidebarWidth"].as_f64().unwrap_or(256.) as f32
-        };
         if self.panel_picker {
             return room.max(0.);
         }
         if self.side_open() {
-            if ui.window_size().0 - sidebar < side_questions::SPLIT_MIN {
+            if !self.beside(ui) {
                 room *= side_questions::STACK_CHAT_SHARE;
             }
         } else if self.workspace.open
             && !self.child.visible()
             && !self.workspace_sheet_needed(ui)
-            && ui.window_size().0 - sidebar < 768.
+            && !self.beside(ui)
         {
             room *= 0.58;
         }
@@ -36,6 +48,15 @@ impl Conversation {
     }
 
     pub(super) fn desktop_content(&mut self, ui: &mut Ui<'_>) {
+        self.split.drawing = true;
+        self.content(ui);
+        self.split.drawing = false;
+    }
+
+    fn content(&mut self, ui: &mut Ui<'_>) {
+        if self.cards() {
+            return self.card_content(ui);
+        }
         #[cfg(windows)]
         if self.product.settings_page.is_none() && (self.panel_picker || self.browser_open()) {
             self.split_side_panel(ui);
@@ -46,8 +67,8 @@ impl Conversation {
         } else if self.workflows_open() {
             self.workflow_ui(ui);
         } else if self.side_open() {
-            let width = ui.available_width();
-            if width >= side_questions::SPLIT_MIN {
+            if self.beside(ui) {
+                let width = ui.available_width();
                 self.side_split(ui, width);
             } else {
                 let height = self.conversation_height(ui);
@@ -67,7 +88,7 @@ impl Conversation {
                 self.split_child(ui, width);
             } else if self.child.visible() || self.workspace_sheet_needed(ui) {
                 self.conversation(ui);
-            } else if self.workspace.open && width >= 768. {
+            } else if self.workspace.open && self.beside(ui) {
                 self.split_workspace(ui, width);
             } else if self.workspace.open {
                 let chat_height = self.conversation_height(ui);
@@ -196,9 +217,12 @@ impl Conversation {
                 && self.product.settings_page.is_none()
                 && !self.workflows_open()
                 && !self.selected.is_empty()
+                && !self.cards()
                 && ui.available_width() >= max + 96.
             {
                 ssh::Footer::Gutter
+            } else if self.product.settings_page.is_some() {
+                ssh::Footer::Workspace
             } else {
                 ssh::Footer::Below
             };
@@ -230,25 +254,43 @@ impl Conversation {
     #[cfg(windows)]
     fn split_terminal(&mut self, ui: &mut Ui<'_>) {
         let mut height = self.ssh.height;
-        let max = ssh::max_height(ui.window_size().1);
+        let (cards, theme) = (self.cards(), ui.theme());
+        let (room, gap) = if cards {
+            (surface::tray_height(ui), surface::whole(ui, split::GAP))
+        } else {
+            (surface::height(ui), 0.)
+        };
+        let max = ssh::max_height(room);
         let minimum = ssh::MIN_HEIGHT.min(max);
-        let min_rest = (ui.window_size().1 - ssh::FOOTER - minimum).clamp(0., ssh::CHAT_ROOM);
-        let (_, divider) = ui
-            .resizable(&mut height)
-            .vertical()
-            .size_second()
-            .divider_width(0.)
-            .resize_on_release()
-            .aria_label(assets::t("ssh.resize"))
-            .keyboard_step(24.)
-            .min(minimum)
-            .max(max)
-            .min_rest(min_rest)
-            .first_with_size(|ui, shown| {
-                self.ssh.shown_height = shown;
-                ui.scoped_key("desktop-content", |ui| self.desktop_content(ui))
-            })
-            .second_with_response(|ui| self.ssh_ui(ui));
+        let min_rest = (room - ssh::FOOTER - minimum).clamp(0., ssh::CHAT_ROOM);
+        let line = if cards { split::unseen(theme) } else { theme };
+        let (_, divider) = ui.with_theme(line, |ui| {
+            ui.resizable(&mut height)
+                .vertical()
+                .size_second()
+                .divider_width(gap)
+                .resize_on_release()
+                .aria_label(assets::t("ssh.resize"))
+                .keyboard_step(24.)
+                .min(minimum)
+                .max(max)
+                .min_rest(min_rest)
+                .first_with_size(|ui, shown| {
+                    self.ssh.shown_height = shown;
+                    ui.with_theme(theme, |ui| {
+                        ui.scoped_key("desktop-content", |ui| self.desktop_content(ui))
+                    })
+                })
+                .second_with_response(|ui| {
+                    ui.with_theme(theme, |ui| {
+                        if cards {
+                            self.terminal_card(ui);
+                        } else {
+                            self.ssh_ui(ui);
+                        }
+                    })
+                })
+        });
         let next = if divider.double_clicked() {
             ssh::DEFAULT_HEIGHT
         } else {
@@ -261,20 +303,23 @@ impl Conversation {
     }
 
     pub(super) fn render(&mut self, ui: &mut Ui<'_>) {
+        self.settle_panel();
         let before = self.product.next;
         self.expire_sessions();
         if let Some(expiry) = self.recent.next_expiry() {
             ui.request_repaint_after(expiry.saturating_duration_since(Instant::now()));
         }
         #[cfg(windows)]
-        self.voice_tick(ui);
+        self.each_pane(|view| view.voice_tick(ui));
         self.inline_images.begin(
             self.product.connected,
             self.remote_files(),
             ui.scale_factor(),
         );
+        self.each_pane(Self::expect_pictures);
         self.configure_frame(ui);
-        let collapsed = self.sidebar_collapsed(ui);
+        self.release_mcp();
+        let collapsed = self.with_panel(|view| view.sidebar_collapsed(ui));
         self.navigation_panels(ui, collapsed);
         self.desktop_overlays(ui);
         crate::document::finish_history_frame();
@@ -294,14 +339,16 @@ impl Conversation {
         self.voice_keys(ui, voice_enabled);
         if !terminal_focused && ui.input().preedit.is_empty() {
             self.desktop_shortcuts(ui, collapsed);
+            self.split_shortcuts(ui);
         }
         if !ui.input().down && !self.product.resize_prefs.is_empty() {
             self.flush_pane_prefs();
         }
         #[cfg(windows)]
         if self.browser.is_some() {
-            self.sync_browser(ui);
+            self.with_panel(|view| view.sync_browser(ui));
         }
+        self.end_split_frame(ui);
         // A control can start a request after its row was painted. Show the
         // pending state on the next frame, without waiting for a reply.
         if self.product.next != before {
@@ -367,14 +414,16 @@ impl Conversation {
 
     pub(crate) fn toggle_sidebar(&mut self, ui: &mut Ui<'_>, collapsed: bool) {
         #[cfg(windows)]
-        if collapsed && self.side_panel_needs_room(ui.window_size().0) {
-            if self.panel_picker {
-                self.panel_picker = false;
+        self.with_panel(|view| {
+            if collapsed && view.side_panel_needs_room(ui.window_size().0) {
+                if view.panel_picker {
+                    view.panel_picker = false;
+                }
+                if view.browser_open() {
+                    view.show_browser(ui, None);
+                }
             }
-            if self.browser_open() {
-                self.show_browser(ui, None);
-            }
-        }
+        });
         self.pref("sidebarCollapsed", serde_json::json!(!collapsed));
         ui.request_repaint();
     }
@@ -383,7 +432,7 @@ impl Conversation {
         // Settings owns the navigation column until Back. Leave the project
         // sidebar's width, collapsed state and active conversation intact.
         if self.product.settings_page.is_some() {
-            self.panel_picker = false;
+            self.with_panel(|view| view.panel_picker = false);
             self.desktop_panels(ui, ui.window_size().0);
         } else {
             let before = if collapsed {
@@ -391,27 +440,67 @@ impl Conversation {
             } else {
                 self.product.prefs["sidebarWidth"].as_f64().unwrap_or(256.) as f32
             };
-            // The stored sidebar width includes its one-pixel border.
-            let mut sidebar = before - 1.;
+            let mut sidebar = before;
             let mut content_width = ui.window_size().0;
-            let (_, divider) = ui
-                .resizable(&mut sidebar)
-                .divider_width(1.)
-                .resize_on_release()
-                .min(if collapsed { 47. } else { 199. })
-                .max(if collapsed { 47. } else { 419. })
-                .min_rest(480.)
-                .first_with_size(|ui, shown| {
-                    content_width -= shown + 1.;
-                    self.sidebar(ui, collapsed);
-                })
-                .second_with_response(|ui| self.desktop_panels(ui, content_width.max(0.)));
+            let theme = ui.theme();
+            // The panel has an edge of its own. The divider only shows under the pointer.
+            let clear = theme.border.alpha(0.);
+            let unseen = cpui::Theme {
+                border: clear,
+                muted_foreground: clear,
+                ..theme
+            };
+            let divider = ui.with_theme(unseen, |ui| {
+                let (_, divider) = ui
+                    .resizable(&mut sidebar)
+                    .divider_width(0.)
+                    .resize_on_release()
+                    .min(if collapsed { 48. } else { 200. })
+                    .max(if collapsed { 48. } else { 420. })
+                    .min_rest(480.)
+                    .first_with_size(|ui, shown| {
+                        content_width -= shown;
+                        ui.with_theme(theme, |ui| self.sidebar(ui, collapsed));
+                    })
+                    .second_with_response(|ui| {
+                        ui.with_theme(theme, |ui| {
+                            let width = content_width.max(0.);
+                            if self.cards() {
+                                surface::tray(ui, width, |ui, width| {
+                                    self.with_panel(|view| view.desktop_panels(ui, width));
+                                });
+                                return;
+                            }
+                            surface::panel(ui, width, theme.background, |ui, width| {
+                                self.desktop_panels(ui, width);
+                            });
+                        });
+                    });
+                divider
+            });
             if divider.double_clicked() {
                 self.pref("sidebarWidth", serde_json::json!(256));
-            } else if !collapsed && (sidebar + 1. - before).abs() > 0.01 {
-                self.pane_pref("sidebarWidth", serde_json::json!(sidebar + 1.));
+            } else if !collapsed && (sidebar - before).abs() > 0.01 {
+                self.pane_pref("sidebarWidth", serde_json::json!(sidebar));
             }
         }
+    }
+
+    /// Has the pictures of pages that were just loaded measured, before the reader gets there.
+    fn expect_pictures(&mut self) {
+        let mut expect = |cwd: Option<&str>, pictures: &mut Vec<String>| {
+            for path in pictures.drain(..) {
+                self.inline_images.expect(cwd.unwrap_or_default(), &path);
+            }
+        };
+        let thread = self.product.thread.as_ref();
+        let cwd = thread.and_then(|thread| thread.cwd.as_deref());
+        let cwd = cwd.or(Some(&self.product.cwd));
+        expect(cwd, &mut self.timeline.new_pictures);
+        let child = self.product.catalogue.ids.get(&self.child.id);
+        let child = child.and_then(|at| self.catalog.get(*at));
+        let cwd = child.and_then(|thread| thread.cwd.as_deref());
+        expect(cwd, self.child.new_pictures());
     }
 
     fn desktop_overlays(&mut self, ui: &mut Ui<'_>) {
@@ -422,8 +511,10 @@ impl Conversation {
         if self.web_comment.is_some() {
             self.web_comment_card(ui);
         }
-        self.child_sheet(ui);
-        self.workspace_sheet(ui);
+        self.with_panel(|view| {
+            view.child_sheet(ui);
+            view.workspace_sheet(ui);
+        });
         self.raw_dialog(ui);
         self.image_dialog(ui);
         // File actions can originate inside either inspector sheet.
@@ -434,6 +525,10 @@ impl Conversation {
             for key in requests {
                 let (method, params) = self.inline_images.request(&key);
                 self.rpc(method, params, application::Pending::InlineImage(key));
+            }
+            while let Some((params, keys)) = self.inline_images.measure() {
+                let pending = application::Pending::ImageSizes(keys);
+                self.rpc("workspace.imageSizes", params, pending);
             }
             if let Some(delay) = self.inline_images.retry_after() {
                 ui.request_repaint_after(delay);
@@ -475,6 +570,11 @@ impl Conversation {
             } else {
                 ui.open_dialog("search");
             }
+            ui.request_repaint_after(std::time::Duration::ZERO);
+        }
+        if !overlay && ui.shortcut_pressed(cpui::Shortcut::command('n')) {
+            self.product.settings_page = None;
+            self.new_thread(None);
             ui.request_repaint_after(std::time::Duration::ZERO);
         }
         if !overlay && ui.shortcut_pressed(cpui::Shortcut::command('p')) {

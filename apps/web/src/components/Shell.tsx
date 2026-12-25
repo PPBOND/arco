@@ -61,7 +61,7 @@ function MobileSidebar() {
     <DialogPrimitive.Root open={open} onOpenChange={(next) => useStore.setState({ mobileSidebarOpen: next })}>
       <DialogPrimitive.Portal>
         <DialogPrimitive.Backdrop className="fixed inset-0 z-50 bg-black/40 transition-opacity duration-200 data-ending-style:opacity-0 data-starting-style:opacity-0 md:hidden" />
-        <DialogPrimitive.Popup className="fixed inset-y-0 left-0 z-50 w-[min(20rem,calc(100vw-3rem))] border-r bg-sidebar pt-[env(safe-area-inset-top)] text-sidebar-foreground shadow-xl outline-none transition-transform duration-250 ease-(--ease-drawer) data-ending-style:-translate-x-full data-starting-style:-translate-x-full md:hidden">
+        <DialogPrimitive.Popup className="bg-sidebar fixed inset-y-0 left-0 z-50 w-[min(20rem,calc(100vw-3rem))] border-r pt-[env(safe-area-inset-top)] text-sidebar-foreground shadow-xl outline-none transition-transform duration-250 ease-(--ease-drawer) data-ending-style:-translate-x-full data-starting-style:-translate-x-full md:hidden">
           <SidebarContent />
         </DialogPrimitive.Popup>
       </DialogPrimitive.Portal>
@@ -274,7 +274,7 @@ export function Shell() {
   return (
     <div
       ref={shellRef}
-      className="relative top-[var(--arco-viewport-top,0px)] flex h-[calc(var(--arco-viewport-height,100dvh)-env(safe-area-inset-top))] min-h-0 w-full"
+      className="bg-sidebar relative top-[var(--arco-viewport-top,0px)] flex h-[calc(var(--arco-viewport-height,100dvh)-env(safe-area-inset-top))] min-h-0 w-full"
     >
       <aside
         data-app-sidebar
@@ -282,9 +282,9 @@ export function Shell() {
         inert={collapsed}
         style={collapsed ? undefined : { width: savedWidth }}
         className={cn(
-          "relative hidden h-full shrink-0 overflow-hidden border-sidebar-border bg-sidebar text-sidebar-foreground md:block",
-          "transition-[width,border-color] duration-200 ease-out",
-          collapsed ? "w-0 border-r-0" : "border-r",
+          "relative hidden h-full shrink-0 overflow-hidden text-sidebar-foreground md:block",
+          "transition-[width] duration-200 ease-out",
+          collapsed && "w-0",
         )}
       >
         <div className="h-full" style={{ width: savedWidth }}>
@@ -301,7 +301,12 @@ export function Shell() {
         ) : null}
       </aside>
       <MobileSidebar />
-      <main className="relative flex min-h-0 min-w-0 flex-1 flex-col bg-background">
+      {/* The panel on the chrome. A small screen has no room around it. */}
+      <main className={cn(
+        "relative flex min-h-0 min-w-0 flex-1 flex-col bg-background",
+        "md:my-2 md:me-2 md:overflow-clip md:rounded-[14px] md:border md:border-(--panel-edge)",
+        collapsed && "md:ms-2",
+      )}>
         <div className="flex min-h-0 flex-1 flex-col">
           <MainRoute />
         </div>

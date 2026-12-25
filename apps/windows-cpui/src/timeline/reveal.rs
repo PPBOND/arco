@@ -6,6 +6,8 @@ use std::time::{Duration, Instant};
 
 /// About two thirds of what has arrived shows in this time.
 const PACE: Duration = Duration::from_millis(90);
+/// The rest of a finished reply shows within this time, however long it is.
+const REST: Duration = Duration::from_millis(60);
 /// The time between two frames of it.
 pub(crate) const STEP: Duration = Duration::from_millis(16);
 /// So few characters show at once.
@@ -19,6 +21,7 @@ pub(super) struct Reveal {
     at: Option<Instant>,
     /// The finished reply, which replaces the streamed one once all of its text shows.
     done: Option<Item>,
+    due: Option<Instant>,
 }
 
 impl Timeline {
@@ -47,7 +50,7 @@ impl Timeline {
         self.reveal.text.push_str(delta);
     }
 
-    /// Shows the next part of what has arrived. Returns whether more is left for the next frame.
+    /// Shows the next part of what has arrived. Returns whether the next frame has more to do.
     pub(crate) fn reveal(&mut self, now: Instant) -> bool {
         let waiting = &mut self.reveal;
         if waiting.text.is_empty() {
@@ -55,10 +58,18 @@ impl Timeline {
             return false;
         }
         let since = waiting.at.replace(now).map_or(STEP, |at| now - at);
-        let cut = next_cut(&waiting.text, since);
+        let share = if waiting.done.is_some() {
+            let due = waiting.due.get_or_insert(now + REST.saturating_sub(since));
+            let left = due.saturating_duration_since(now);
+            since.as_secs_f32() / (since + left).as_secs_f32()
+        } else {
+            share_after(since)
+        };
+        let cut = next_cut(&waiting.text, share);
         if cut == waiting.text.len() {
             self.settle();
-            return false;
+            // A long reply is prepared by a worker, which the next frame starts.
+            return self.has_pending_final();
         }
         let part: String = waiting.text.drain(..cut).collect();
         let id = std::mem::take(&mut waiting.id);
@@ -109,14 +120,18 @@ impl Timeline {
     }
 }
 
-/// How many bytes of `text` show after `since`. It cuts between words, so that a word at the end of
-/// a line does not grow there and then jump to the next one.
-fn next_cut(text: &str, since: Duration) -> usize {
+/// The part of a growing reply that shows after `since`.
+fn share_after(since: Duration) -> f32 {
+    1. - (-since.as_secs_f32() / PACE.as_secs_f32()).exp()
+}
+
+/// How many bytes are about this `share` of `text`. It cuts between words, so that a word at the end
+/// of a line does not grow there and then jump to the next one.
+fn next_cut(text: &str, share: f32) -> usize {
     let count = text.chars().count();
     if count <= SMALL {
         return text.len();
     }
-    let share = 1. - (-since.as_secs_f32() / PACE.as_secs_f32()).exp();
     let wanted = (count as f32 * share).ceil().max(2.) as usize;
     let mut before = None;
     for (n, (at, next)) in text.char_indices().enumerate() {
@@ -222,6 +237,40 @@ mod tests {
         assert_eq!(timeline.last_text(), "Another reply");
     }
 
+    /// However much is left when the agent has written its last word, the reader sees all of it at
+    /// once, and nothing else has to wake the window for the finished reply to take its place.
+    #[test]
+    fn a_finished_reply_of_any_length_is_complete_within_a_moment() {
+        for count in [2, 40, 4_000] {
+            let mut timeline = paced();
+            let text = "一段较长的回复，".repeat(count);
+            let start = Instant::now();
+            timeline.receive("reply", &text);
+            assert!(timeline.reveal(start));
+            timeline.set_live(message(&text, false));
+            let (mut now, mut last) = (start, shown(&timeline));
+            loop {
+                now += STEP;
+                let more = timeline.reveal(now);
+                if timeline.reveal.text.is_empty() {
+                    // The worker for a long one starts with the next frame, so there has to be one.
+                    assert_eq!(more, timeline.has_pending_final(), "{count}");
+                    assert_eq!(timeline.has_pending_final(), text.len() >= 4096, "{count}");
+                    break;
+                }
+                assert!(more && shown(&timeline) > last, "{count}");
+                last = shown(&timeline);
+            }
+            assert!(now - start <= REST + STEP, "{count}: {:?}", now - start);
+            let waker = cpui::Waker::new(|| {});
+            while timeline.has_pending_final() {
+                timeline.poll_final_messages(&waker);
+                std::thread::yield_now();
+            }
+            assert!(!timeline.has_stream("reply"));
+        }
+    }
+
     #[test]
     fn an_answer_repeated_whole_flows_in_like_added_text() {
         let mut timeline = paced();
@@ -239,7 +288,7 @@ mod tests {
     fn text_is_cut_between_words_marks_and_emoji() {
         let text = "international **bold** 👩‍💻👍🏽 中文字";
         for wanted in 1..200 {
-            let cut = next_cut(text, Duration::from_millis(wanted));
+            let cut = next_cut(text, share_after(Duration::from_millis(wanted)));
             let (before, next) = (&text[..cut], &text[cut..]);
             assert!(!before.ends_with("intern") && !before.ends_with("bol"));
             assert!(

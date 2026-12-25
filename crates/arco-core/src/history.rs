@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     collections::{HashMap, HashSet},
     fs,
     path::Path,
@@ -33,7 +34,7 @@ pub(crate) use native::ReadCache;
 #[cfg(feature = "codex")]
 pub(crate) mod tail;
 #[cfg(feature = "codex")]
-pub(crate) use native::{ProjectionCache, thread_home};
+pub(crate) use native::{ProjectionCache, kept_settings, thread_home};
 
 #[cfg(all(
     test,
@@ -128,6 +129,7 @@ struct Synced {
     explicit: bool,
     protocol_error: Option<arco_agent_api::AgentError>,
     failures: Vec<(String, String)>,
+    empty: Vec<(String, String)>,
     loads: Vec<(String, Load)>,
     offline: Option<bool>,
 }
@@ -164,17 +166,31 @@ impl Load {
     }
 }
 
+/// After this time without activity, what an agent says about a conversation no longer changes how
+/// its transcript is read.
+const SETTLED: i64 = 60 * 60 * 1000;
+
+/// How long a conversation that had nothing to read is left alone.
+const EMPTY_FOR: Duration = Duration::from_secs(10 * 60);
+
 /// What earlier rounds learned from reading one agent's transcripts.
 #[derive(Default)]
 struct PastReads {
     /// Transcripts that failed to index at this content mark; retried after it changes.
     failed: HashMap<String, String>,
+    /// Conversations that Codex still lists, without a file or an item to read at this mark, and
+    /// when that was. The place where they were can have been missing for a moment.
+    empty: HashMap<String, (String, Instant)>,
     loads: HashMap<String, Load>,
 }
 
 impl PastReads {
     fn record(&mut self, synced: &mut Synced) {
         self.failed.extend(synced.failures.drain(..));
+        let now = Instant::now();
+        self.empty.retain(|_, (_, read)| now - *read < EMPTY_FOR);
+        let empty = synced.empty.drain(..);
+        self.empty.extend(empty.map(|(id, mark)| (id, (mark, now))));
         for (id, mut load) in synced.loads.drain(..) {
             load.repeated = self
                 .loads
@@ -182,6 +198,13 @@ impl PastReads {
                 .is_some_and(|previous| previous.digest == load.digest);
             self.loads.insert(id, load);
         }
+    }
+
+    /// Whether another read at this mark brings nothing new. An agent that runs can have more.
+    fn spent(&self, id: &str, mark: &str, round: &Synced) -> bool {
+        let empty = |(at, read): &(String, Instant)| at == mark && read.elapsed() < EMPTY_FOR;
+        self.failed.get(id).is_some_and(|at| at == mark)
+            || !round.protocol && self.empty.get(id).is_some_and(empty)
     }
 }
 
@@ -485,7 +508,31 @@ pub(crate) fn stopped_by_refusal(thread: &ThreadSummary, transcript: &Transcript
     transcript.refused && thread.source == arco_proto::ThreadSource::Exec
 }
 
+/// Says in a mark that Arco made the title from the name that the agent gave. The number is that of
+/// the wording: another one needs a new line in the list, and no transcript has to be read again.
+const WORDED: &str = ":worded-";
+#[cfg(feature = "codex")]
+const WORDING: &str = ":worded-2";
+
+/// A mark without what it says about the wording of the title.
+fn unworded(mark: &str) -> Cow<'_, str> {
+    let Some((before, after)) = mark.split_once(WORDED) else {
+        return mark.into();
+    };
+    let after = after.trim_start_matches(|c: char| c.is_ascii_digit());
+    [before, after].concat().into()
+}
+
+/// Whether what was indexed at one mark is also the transcript at the other.
+fn same_transcript(indexed: &str, mark: &str) -> bool {
+    indexed == mark || unworded(indexed) == unworded(mark)
+}
+
 fn native_mark(raw: &str) -> String {
+    #[cfg(feature = "codex")]
+    if raw.contains(WORDING) {
+        return native_mark(&unworded(raw)) + WORDING;
+    }
     let mut value = Fingerprint::new("history.native.v2");
     value.field(raw.as_bytes());
     let mark = marked_fingerprint(value, raw.contains(":compressed"));
@@ -506,6 +553,23 @@ fn combined_mark(record: &str, file: &str) -> String {
     } else {
         mark
     }
+}
+
+/// The mark of a conversation in a file whose agent is also asked about it. The answers, such as
+/// whether it can go on, differ before and after the agent runs and leave the transcript as it is.
+/// So the second part covers only the file and what a transcript is indexed with.
+fn file_first_mark(record: &str, thread: &ThreadSummary, file: &str) -> String {
+    let mut value = Fingerprint::new("history.transcript.v1");
+    value.field(file.as_bytes());
+    serde_json::to_writer(&mut value, &(&thread.source, &thread.cwd))
+        .expect("History metadata serializes into an infallible digest writer");
+    format!("{}+{}", combined_mark(record, file), value.finish())
+}
+
+/// The part of a mark that tells whether a transcript has to be read again.
+fn transcript_mark(mark: &str) -> &str {
+    mark.split_once('+')
+        .map_or(mark, |(_, transcript)| transcript)
 }
 
 fn marked_fingerprint(value: Fingerprint, compressed: bool) -> String {
@@ -549,7 +613,10 @@ fn relevant(id: &str, path: &Path) -> bool {
 }
 
 fn file_mark(path: &Path) -> Option<String> {
-    let metadata = fs::metadata(path).ok()?;
+    metadata_mark(&fs::metadata(path).ok()?)
+}
+
+fn metadata_mark(metadata: &fs::Metadata) -> Option<String> {
     let modified = metadata.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
     Some(format!(":{}:{}", modified.as_nanos(), metadata.len()))
 }

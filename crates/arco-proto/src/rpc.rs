@@ -6,7 +6,7 @@
 //!
 //! The method catalogue lives in `docs/API.md`; parameter and result types are below.
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, path::PathBuf};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -93,8 +93,7 @@ pub enum ServerEvent {
     AgentsUpdated { agents: Vec<AgentInfo> },
     #[serde(rename = "agents.changed")]
     AgentChanged { agent: AgentInfo },
-    /// A sign-in began, asks for something else, failed (`error`) or is over (`null`). Sent only
-    /// to clients on the computer itself.
+    /// A sign-in began, asks for something else, failed (`error`) or is over (`null`).
     #[serde(rename = "agents.signIn")]
     SignInChanged {
         agent_id: String,
@@ -172,9 +171,20 @@ pub struct HelloParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub content_only: Option<bool>,
+    /// The client passes over events it does not know, so the host may send it newer ones. Without
+    /// this a relay leaves out `agents.signIn` and `harnesses.updated`, on which older clients give
+    /// up the connection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub new_events: Option<bool>,
     /// The session string from `POST /api/auth/local` or `/api/auth/pair`. A connection can call nothing
     /// else until a hello with a valid session succeeded.
     pub session: Option<String>,
+    /// This client behind a relay shows only the title and state of a tool. Its input and output are
+    /// left out of pages and events, which keep their IDs and sequence numbers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub tool_summaries: Option<bool>,
 }
 
 /// Body of a successful `POST /api/auth/local` or `POST /api/auth/pair`. The client keeps `session` in
@@ -212,6 +222,10 @@ pub struct AppInfo {
     pub data_dir: String,
     /// This connection comes from another device.
     pub remote_client: bool,
+    /// A paired device may do everything that the desktop may. Older hosts leave this out and keep
+    /// some actions to their own desktop.
+    #[serde(default)]
+    pub full_access: bool,
     /// The host takes a second connection with `contentOnly`.
     #[serde(default)]
     pub content_connections: bool,
@@ -236,6 +250,23 @@ pub fn reads_content(method: &str) -> bool {
     )
 }
 
+/// `app.launchAtLogin`: whether Arco starts in the background once the host's user signs in there.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, optional_fields)]
+pub struct LaunchAtLoginParams {
+    /// Changes it first.
+    pub enabled: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct LaunchAtLoginResult {
+    /// `None` when Arco runs there without its desktop, which is what would start.
+    pub enabled: Option<bool>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
@@ -253,6 +284,8 @@ pub struct UpdateCheckResult {
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct UpdateInstallParams {
+    /// The user agreed that running work stops. From a paired device this is also the answer to
+    /// the question about the restart, which the host then does not ask on its own screen.
     #[serde(default)]
     #[ts(optional)]
     pub force: Option<bool>,
@@ -299,6 +332,9 @@ pub struct AgentOptionsParams {
     /// The user explicitly asked to load options from the agent. Only then may an agent that reports its
     /// options per session create one; that session is used for the thread the user starts next.
     pub prepare: Option<bool>,
+    /// An existing thread that the options are for. Its own values are then current, not the ones for
+    /// new threads. One is empty when only the agent knows it. Older hosts ignore this.
+    pub thread_id: Option<String>,
 }
 
 /// What the user needs to finish a sign-in that continues outside Arco (device-code flows).
@@ -387,6 +423,29 @@ pub struct AgentAddParams {
     pub name: Option<String>,
     /// An existing folder of the harness. Without one Arco creates an empty folder of its own.
     pub folder: Option<String>,
+}
+
+/// `agents.signInCallback`: some sign-in pages send the browser back to a port of the host, where the
+/// agent's program waits. A client on another computer takes that request there and passes it on.
+#[derive(Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct SignInCallbackParams {
+    pub port: u16,
+    /// The path and the query as the browser asked for them. They can hold a one-time secret, so this
+    /// has no `Debug`.
+    pub path: String,
+}
+
+/// What the program answered the browser.
+#[derive(Clone, Default, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct SignInCallbackResult {
+    pub status: u16,
+    pub location: Option<String>,
+    pub content_type: Option<String>,
+    pub body: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
@@ -501,6 +560,71 @@ pub struct HarnessRunParams {
 #[ts(export)]
 pub struct HarnessIdParams {
     pub harness: String,
+}
+
+/// A copy of the Codex CLI on the host.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct CodexInstallation {
+    pub path: PathBuf,
+    pub version: Option<String>,
+    /// Arco downloaded it.
+    pub managed: bool,
+}
+
+/// `harnesses.codex`: the copies of the Codex CLI on the host and which of them runs.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct CodexVersions {
+    pub current: Option<PathBuf>,
+    pub version: Option<String>,
+    pub installed: Vec<CodexInstallation>,
+    /// The one that ran before the last change.
+    pub previous: Option<PathBuf>,
+    /// Newer copies are used as soon as they are found.
+    pub follow: bool,
+    /// Models the user added by name.
+    pub manual: String,
+    /// The file that `model_catalog_json` names in Codex's own configuration.
+    pub catalog: Option<PathBuf>,
+    pub catalog_issue: Option<String>,
+    /// Changes with anything that decides which models there are.
+    pub fingerprint: String,
+    /// The path in the settings. A change has to name it, so that nobody undoes someone else's.
+    pub configured: Option<String>,
+    /// What following would choose.
+    pub automatic: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+#[ts(export)]
+pub enum CodexChange {
+    Pin(PathBuf),
+    Follow,
+    Rollback,
+    Refresh,
+    Models(String),
+    /// Downloads this version from its maker and then uses it.
+    Install(String),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct CodexChangeParams {
+    /// `CodexVersions.configured` as the user saw it.
+    pub expected: Option<String>,
+    pub change: CodexChange,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct CodexLatestResult {
+    pub version: String,
 }
 
 /// What a new thread of this agent would start with. Comes from the agent, possibly cached.

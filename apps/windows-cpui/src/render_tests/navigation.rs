@@ -23,6 +23,36 @@ fn breadcrumb_uses_first_normalized_project_and_tracks_replacements() {
 }
 
 #[test]
+fn the_header_of_a_child_names_its_parent() {
+    use cpui::accesskit::Role;
+    let mut app = fixture();
+    let labels = |app: &mut Fixture| -> Vec<String> {
+        let (ctx, _) = render(app, 1152., 720.);
+        let nodes = ctx.accessibility().nodes;
+        let texts = nodes.iter().filter(|(_, n)| n.role() == Role::Label);
+        texts
+            .filter_map(|(_, n)| n.label().or(n.value()).map(str::to_owned))
+            .collect()
+    };
+    assert!(!labels(&mut app).iter().any(|text| text == "Its parent"));
+    let mut parent = app.0.product.thread.clone().unwrap();
+    parent.id = "codex:its-parent".into();
+    parent.native_id = "its-parent".into();
+    parent.title = "Its parent".into();
+    let mut child = app.0.product.thread.clone().unwrap();
+    child.parent = Some(arco_proto::ThreadParent {
+        delegated: false,
+        thread_id: parent.id.clone(),
+        call_id: None,
+        confidence: arco_proto::LinkConfidence::Exact,
+    });
+    app.0.upsert(vec![parent, child.clone()]);
+    app.0.product.thread = Some(child);
+    assert_eq!(app.0.header_parent().as_deref(), Some("Its parent"));
+    assert!(labels(&mut app).iter().any(|text| text == "Its parent"));
+}
+
+#[test]
 fn long_project_names_leave_room_for_sidebar_counts_and_the_thread_title() {
     use cpui::accesskit::Role;
     let path = "C:/fixture/workspace";
@@ -167,8 +197,9 @@ fn the_project_chevron_toggles_without_navigating() {
         .node(cpui::accesskit::Role::Link, "Parity fixture")
         .bounds()
         .unwrap();
+    // The session's icon stands below the folder's: 8 px into its row, 4 px into the button.
     assert!(
-        session.y0 >= folder.y1 && session.x0 > folder.x0,
+        session.y0 >= folder.y1 && (session.x0 + 8. - (folder.x0 + 4.)).abs() < 1.,
         "{folder:?} {session:?}"
     );
     assert!((session.height() - 32.).abs() < 1., "{session:?}");

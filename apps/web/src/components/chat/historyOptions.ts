@@ -16,6 +16,7 @@ export async function historyOptions(
   if (agent.kind === "acp" && !explicit) return [];
   const result = await request({
     agentId: thread.agentId,
+    threadId: thread.id,
     ...(thread.cwd ? { cwd: thread.cwd } : {}),
     ...(thread.model && agent.kind !== "acp" ? { selected: { model: thread.model } } : {}),
     ...(explicit ? { prepare: true } : {}),
@@ -23,11 +24,12 @@ export async function historyOptions(
   const model = result.options.find((entry) => entry.category === "model");
   const matches = !!thread.model && model?.currentValue === thread.model &&
     model.choices.some((choice) => choice.value === thread.model);
-  // The catalogue describes available choices. A new session's defaults, especially
-  // its access policy, are not confirmed settings of this historical thread.
+  // The host answers for this thread. What it does not know of the access policy could still be
+  // the default of a new session, which is no confirmed setting of this one.
   return result.options
     .filter((option) => option.choices.length && (matches || option.category === "model" || option.category === "mode"))
-    .map((option) => ({ ...option, currentValue: option.category === "model" ? thread.model ?? "" : "" }));
+    .map((option) => option.category === "model" ? { ...option, currentValue: thread.model ?? "" }
+      : option.category === "mode" ? { ...option, currentValue: "" } : option);
 }
 
 export function mergeHistoryOptions(confirmed: ConfigOption[], available: ConfigOption[]) {

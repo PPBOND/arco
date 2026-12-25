@@ -94,9 +94,10 @@ pub(super) fn card(
     let mut response = None;
     ui.column()
         .w_fill()
-        .p(12)
-        .gap(8)
-        .rounded(12)
+        .px(14)
+        .py(12)
+        .gap(9)
+        .rounded(14)
         .bg(theme.surface)
         .border(1, theme.border_strong)
         .children(|ui| {
@@ -186,6 +187,11 @@ pub(super) fn card(
                 .disabled(disabled)
                 .children(|ui| {
                     use PermissionOptionKind::*;
+                    // The same quiet ink as the send button.
+                    let action = cpui::Theme {
+                        disabled_opacity: theme.disabled_opacity,
+                        ..super::composer_style::action_theme(theme, true)
+                    };
                     for kind in [RejectAlways, RejectOnce, AllowAlways, AllowOnce] {
                         for option in options.iter().filter(|o| o.kind == kind) {
                             let name = label(&option.label);
@@ -193,17 +199,19 @@ pub(super) fn card(
                                 let room = ui.available_width().max(64.);
                                 let font = cpui::Font::ui(ui.theme().text_size(13.));
                                 let clipped = ui.font_system().measure(font, name) + 28. > room;
-                                let button = ui.button(name).small();
-                                let button = match kind {
-                                    AllowOnce => button.primary(),
-                                    AllowAlways | RejectAlways => button.outline(),
-                                    RejectOnce => button.ghost(),
-                                };
-                                if clipped {
-                                    button.w(room).truncate().tooltip(name).clicked()
-                                } else {
-                                    button.clicked()
-                                }
+                                ui.with_theme(action, |ui| {
+                                    let button = ui.button(name).small();
+                                    let button = match kind {
+                                        AllowOnce => button.primary(),
+                                        AllowAlways | RejectAlways => button.outline(),
+                                        RejectOnce => button.ghost(),
+                                    };
+                                    if clipped {
+                                        button.w(room).truncate().tooltip(name).clicked()
+                                    } else {
+                                        button.clicked()
+                                    }
+                                })
                             });
                             if clicked && !disabled {
                                 response = Some(RequestResolution::Selected {

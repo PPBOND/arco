@@ -30,7 +30,7 @@ impl Conversation {
 
     pub(crate) fn column_margin(&self, width: f32) -> f32 {
         // Leave smaller split panes enough room for the composer controls.
-        let side = ((width - MIN) * 0.5).clamp(20., GUTTER);
+        let side = ((width - MIN) * 0.5).clamp(16., GUTTER);
         ((width - self.column_target()) * 0.5).max(side)
     }
 

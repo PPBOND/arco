@@ -1,328 +1,391 @@
-//! Registry metadata is untrusted. Only construct fixed, versioned launch forms.
-//! Never accept a remote executable, raw runtime flags or arbitrary environment names.
+//! The servers that Arco knows. `assets/mcp-catalog.json` says who makes each one, how to reach
+//! it and which keys it reads. Its versions are fixed, so what runs is what was looked at.
 use super::*;
-use std::time::Duration;
+use std::collections::HashMap;
 
-pub(super) struct Listing {
-    pub name: String,
-    pub source: String,
-    pub detail: String,
-    pub options: Vec<McpServer>,
-}
-#[derive(Default)]
-pub(super) struct Page {
-    pub items: Vec<Listing>,
-    pub cursor: Option<String>,
-}
-type Load = Result<Page, &'static str>;
+const FILE: &str = include_str!("../../../assets/mcp-catalog.json");
 
-pub(super) fn connector() -> Option<McpServer> {
-    let root = PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("DevSessionArchive/connect");
-    let script = root.join("connect.py");
-    let interpreter = root.join("python.path");
-    if !script.is_file() || std::fs::metadata(&interpreter).ok()?.len() > 2048 {
-        return None;
-    }
-    let command = std::fs::read_to_string(interpreter).ok()?.trim().to_owned();
-    let exe = std::path::Path::new(&command);
-    if !exe.is_absolute() || !exe.is_file() || !exe.file_name()?.eq_ignore_ascii_case("python.exe")
-    {
-        return None;
-    }
-    Some(McpServer {
-        name: "hindsight-vm".into(),
-        command,
-        args: vec!["-I".into(), "-B".into(), script.to_str()?.into()],
-        enabled: true,
-        ..Default::default()
-    })
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum Group {
+    Dev,
+    Docs,
+    Data,
+    Work,
+    Design,
+    Cloud,
+    Local,
 }
 
-pub(super) fn featured(zh: bool) -> Page {
-    let mut items = Vec::new();
-    if let Some(server) = connector() {
-        items.push(Listing {
-            name: "Hindsight · VM".into(),
-            source: "DevSessionArchive  /  stdio".into(),
-            detail: if zh {
-                "使用已安装的本机连接器，通过现有 SSH 隧道访问项目记忆。"
-            } else {
-                "Use the installed project memory connector over its existing SSH tunnel."
-            }
-            .into(),
-            options: vec![server],
+impl Group {
+    pub const ALL: [Self; 7] = [
+        Self::Dev,
+        Self::Docs,
+        Self::Data,
+        Self::Work,
+        Self::Design,
+        Self::Cloud,
+        Self::Local,
+    ];
+
+    pub fn title(self) -> &'static str {
+        assets::t(match self {
+            Self::Dev => "mcp.group.dev",
+            Self::Docs => "mcp.group.docs",
+            Self::Data => "mcp.group.data",
+            Self::Work => "mcp.group.work",
+            Self::Design => "mcp.group.design",
+            Self::Cloud => "mcp.group.cloud",
+            Self::Local => "mcp.group.local",
         })
     }
-    for (name, id, source, url, cn, en) in [
-        (
-            "Hindsight",
-            "hindsight",
-            "Vectorize",
-            "http://127.0.0.1:8888/mcp",
-            "连接你自己运行的 Hindsight 服务。可在安装前修改地址。",
-            "Connect to your own Hindsight service. Edit its endpoint before installing.",
-        ),
-        (
-            "Microsoft Learn",
-            "microsoft-learn",
-            "Microsoft",
-            "https://learn.microsoft.com/api/mcp",
-            "搜索微软技术文档、示例和参考资料。",
-            "Search Microsoft documentation and code samples.",
-        ),
-        (
-            "Context7",
-            "context7",
-            "Upstash",
-            "https://mcp.context7.com/mcp",
-            "查找开发库的最新文档与用法示例。",
-            "Find current library documentation and examples.",
-        ),
-    ] {
-        items.push(Listing {
-            name: name.into(),
-            source: format!("{source}  /  HTTP"),
-            detail: if zh { cn } else { en }.into(),
-            options: vec![McpServer {
-                name: id.into(),
-                enabled: true,
-                url: url.into(),
-                ..Default::default()
-            }],
+}
+
+/// A server that can be added, from this catalogue or from the public registry.
+#[derive(Clone, Debug, Default)]
+pub(super) struct Listing {
+    /// Names its page.
+    pub id: String,
+    pub name: String,
+    pub by: String,
+    pub detail: String,
+    pub site: String,
+    pub group: Option<Group>,
+    /// Shown first.
+    pub top: bool,
+    /// Whoever runs the service or program also publishes this server.
+    pub official: bool,
+    pub sign_in: bool,
+    pub brand: Brand,
+    /// How to connect to it. Empty when Arco has no safe way.
+    pub ways: Vec<Way>,
+    /// What a search looks through, in lower case.
+    pub words: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(super) struct Way {
+    pub server: McpServer,
+    pub keys: Vec<Key>,
+}
+
+/// A value that a server reads from a variable.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(super) struct Key {
+    pub variable: String,
+    pub label: String,
+    /// Where the user gets one.
+    pub link: String,
+    /// An address or an ID, which nobody has to hide.
+    pub plain: bool,
+    pub optional: bool,
+}
+
+#[derive(Deserialize)]
+struct File {
+    #[serde(borrow)]
+    marks: HashMap<&'static str, Mark>,
+    entries: Vec<Entry>,
+}
+
+#[derive(Deserialize)]
+struct Mark {
+    color: &'static str,
+    path: &'static str,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Entry {
+    id: &'static str,
+    name: &'static str,
+    group: Group,
+    by: &'static str,
+    zh: &'static str,
+    en: &'static str,
+    site: &'static str,
+    #[serde(default)]
+    top: bool,
+    #[serde(default)]
+    official: bool,
+    #[serde(default)]
+    url: &'static str,
+    #[serde(default)]
+    npm: &'static str,
+    #[serde(default)]
+    pypi: &'static str,
+    #[serde(default)]
+    args: Vec<&'static str>,
+    #[serde(default)]
+    sign_in: bool,
+    #[serde(default)]
+    keys: Vec<EntryKey>,
+    mark: Option<&'static str>,
+    color: Option<&'static str>,
+}
+
+#[derive(Deserialize)]
+struct EntryKey {
+    name: &'static str,
+    zh: &'static str,
+    en: &'static str,
+    link: &'static str,
+    #[serde(default)]
+    plain: bool,
+    #[serde(default)]
+    bearer: bool,
+}
+
+impl Entry {
+    fn listing(self, marks: &HashMap<&'static str, Mark>, zh: bool) -> Listing {
+        let mark = self.mark.and_then(|name| marks.get(name));
+        let color = mark.map(|mark| mark.color).or(self.color);
+        let color = color.and_then(|hex| u32::from_str_radix(hex, 16).ok());
+        let mut server = McpServer {
+            name: self.id.into(),
+            enabled: true,
+            url: self.url.into(),
+            ..McpServer::default()
+        };
+        // npx asks before it fetches a package, and nobody is there to answer.
+        let (command, package) = match (self.npm, self.pypi) {
+            ("", "") => ("", Vec::new()),
+            ("", package) => ("uvx", vec![package]),
+            (package, _) => ("npx", vec!["-y", package]),
+        };
+        server.command = command.into();
+        let args = package.into_iter().chain(self.args);
+        server.args = args.map(str::to_owned).collect();
+        for key in &self.keys {
+            if key.bearer {
+                server.bearer_env = key.name.into();
+            } else {
+                server.env_vars.push(key.name.into());
+            }
+        }
+        let keys = self.keys.iter().map(|key| Key {
+            variable: key.name.into(),
+            label: if zh { key.zh } else { key.en }.into(),
+            link: key.link.into(),
+            plain: key.plain,
+            optional: false,
         });
-    }
-    Page {
-        items,
-        cursor: None,
+        let words = [self.name, self.id, self.by, self.zh, self.en].join("\n");
+        Listing {
+            id: self.id.into(),
+            name: self.name.into(),
+            by: self.by.into(),
+            detail: if zh { self.zh } else { self.en }.into(),
+            site: self.site.into(),
+            group: Some(self.group),
+            top: self.top,
+            official: self.official,
+            sign_in: self.sign_in,
+            brand: Brand {
+                color: color.unwrap_or_default(),
+                mark: mark.map(|mark| mark.path),
+                initials: logo::initials(self.name),
+            },
+            ways: vec![Way {
+                keys: keys.collect(),
+                server,
+            }],
+            words: words.to_lowercase(),
+        }
     }
 }
 
-fn label(v: &Value, max: usize) -> Option<&str> {
-    v.as_str().filter(|s| {
-        !s.trim().is_empty()
-            && s.len() <= max
-            && !s.chars().any(|c| {
-                c.is_control() || matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}')
-            })
-    })
+pub(super) fn listings(zh: bool) -> Vec<Listing> {
+    let file: File = serde_json::from_str(FILE).expect("bundled MCP catalogue");
+    let File { marks, entries } = file;
+    let entries = entries.into_iter();
+    entries.map(|entry| entry.listing(&marks, zh)).collect()
 }
-fn simple(s: &str) -> bool {
-    s.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
-        && s.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-}
-fn array(v: &Value) -> &[Value] {
-    v.as_array().map_or(&[], Vec::as_slice)
-}
-fn package(v: &Value, base: &McpServer) -> Option<McpServer> {
-    if v["transport"]["type"] != "stdio"
-        || [
-            "runtimeArguments",
-            "packageArguments",
-            "environmentVariables",
-        ]
-        .iter()
-        .any(|k| !array(&v[k]).is_empty())
-        || !v["registryBaseUrl"].is_null()
-    {
+
+/// The package without its version, from the arguments that start it.
+fn package(server: &McpServer) -> Option<&str> {
+    if !matches!(program(&server.command), "npx" | "uvx") {
         return None;
     }
-    let id = label(&v["identifier"], 160)?;
-    let version = label(&v["version"], 48)?;
-    if !simple(version) || !version.as_bytes()[0].is_ascii_digit() {
-        return None;
+    let mut args = server.args.iter().map(String::as_str);
+    let spec = args.find(|arg| !arg.starts_with('-'))?;
+    let spec = spec.split("==").next().unwrap_or(spec);
+    // The first character is the `@` of an npm scope.
+    let version = spec.char_indices().skip(1).find(|(_, c)| *c == '@');
+    Some(version.map_or(spec, |(at, _)| &spec[..at]))
+}
+
+/// The name of a program, however it is written.
+pub(super) fn program(command: &str) -> &str {
+    let file = command.rsplit(['/', '\\']).next().unwrap_or(command);
+    let end = [".exe", ".cmd", ".bat"].into_iter().find(|end| {
+        let at = file.len().wrapping_sub(end.len());
+        file.get(at..)
+            .is_some_and(|tail| tail.eq_ignore_ascii_case(end))
+    });
+    end.map_or(file, |end| &file[..file.len() - end.len()])
+}
+
+/// Whether two entries mean the same server, whatever its name, its version and its keys are.
+pub(super) fn matches(known: &McpServer, server: &McpServer) -> bool {
+    if known.url.is_empty() != server.url.is_empty() {
+        return false;
     }
-    let kind = v["registryType"].as_str()?;
-    if kind == "npm" {
-        let mut parts = version.split('.');
-        for _ in 0..3 {
-            let n = parts.next()?;
-            if n.is_empty()
-                || (n.len() > 1 && n.starts_with('0'))
-                || !n.bytes().all(|b| b.is_ascii_digit())
-            {
-                return None;
-            }
-        }
-        if parts.next().is_some() {
+    if !known.url.is_empty() {
+        return known.url.trim_end_matches('/') == server.url.trim_end_matches('/');
+    }
+    match (package(known), package(server)) {
+        (Some(known), Some(server)) => known == server,
+        _ => known.command == server.command && known.args == server.args,
+    }
+}
+
+pub(super) fn find(listings: &[Listing], server: &McpServer) -> Option<usize> {
+    let same = |listing: &Listing| listing.ways.iter().any(|way| matches(&way.server, server));
+    listings.iter().position(same)
+}
+
+impl Listing {
+    /// How well the words of a search fit, the best first. All of them have to be there.
+    pub fn rank(&self, words: &str) -> Option<u8> {
+        if !words
+            .split_whitespace()
+            .all(|word| self.words.contains(word))
+        {
             return None;
         }
-    }
-    let (command, args) = match kind {
-        "npm"
-            if simple(id)
-                || id
-                    .strip_prefix('@')
-                    .and_then(|s| s.split_once('/'))
-                    .is_some_and(|(a, b)| simple(a) && simple(b)) =>
-        {
-            ("npx", vec!["-y".to_owned(), format!("{id}@{version}")])
-        }
-        "pypi" if simple(id) => ("uvx", vec![format!("{id}=={version}")]),
-        _ => return None,
-    };
-    Some(McpServer {
-        command: command.into(),
-        args,
-        ..base.clone()
-    })
-}
-fn parse(v: Value) -> Load {
-    let records = v["servers"].as_array().ok_or("Invalid registry response")?;
-    let mut items = Vec::new();
-    for row in records.iter().take(12) {
-        let meta = &row["_meta"]["io.modelcontextprotocol.registry/official"];
-        if meta["status"] != "active" || meta["isLatest"] == false {
-            continue;
-        }
-        let server = &row["server"];
-        let Some(id) = label(&server["name"], 180) else {
-            continue;
-        };
-        let Some((_, slug)) = id.rsplit_once('/') else {
-            continue;
-        };
-        if slug.is_empty() {
-            continue;
-        }
-        let name = slug
-            .chars()
-            .take(64)
-            .map(|c| {
-                if c.is_ascii_alphanumeric() || c == '-' {
-                    c
-                } else {
-                    '_'
-                }
-            })
-            .collect::<String>();
-        let base = McpServer {
-            name,
-            enabled: true,
-            ..Default::default()
-        };
-        let mut options = Vec::new();
-        for remote in array(&server["remotes"]) {
-            if remote["type"] != "streamable-http" {
-                continue;
-            }
-            let Some(url) = label(&remote["url"], 512) else {
-                continue;
-            };
-            if !url.starts_with("https://") || url.contains(['{', '}']) {
-                continue;
-            }
-            let headers = array(&remote["headers"]);
-            if !headers.is_empty()
-                && (headers.len() != 1
-                    || headers[0]["name"] != "Authorization"
-                    || headers[0]["isRequired"] == true)
-            {
-                continue;
-            }
-            let config = McpServer {
-                url: url.into(),
-                ..base.clone()
-            };
-            if arco_core::mcp::validate(std::slice::from_ref(&config)).is_ok() {
-                options.push(config);
-                break;
-            }
-        }
-        for kind in ["npm", "pypi"] {
-            if let Some(s) = array(&server["packages"])
-                .iter()
-                .filter(|p| p["registryType"] == kind)
-                .find_map(|p| package(p, &base))
-            {
-                options.push(s)
-            }
-        }
-        let version = label(&server["version"], 48).unwrap_or("?");
-        items.push(Listing {
-            name: label(&server["title"], 100).unwrap_or(slug).into(),
-            source: format!("{id}  ·  {version}"),
-            detail: label(&server["description"], 700).unwrap_or("").into(),
-            options,
-        });
-    }
-    Ok(Page {
-        items,
-        cursor: label(&v["metadata"]["nextCursor"], 512).map(str::to_owned),
-    })
-}
-pub(super) fn search(query: &str, cursor: Option<&str>) -> Load {
-    if query.len() > 128 || query.chars().any(char::is_control) {
-        return Err("Invalid query (128 bytes max)");
-    }
-    let mut url =
-        reqwest::Url::parse("https://registry.modelcontextprotocol.io/v0.1/servers").unwrap();
-    url.query_pairs_mut()
-        .append_pair("search", query)
-        .append_pair("version", "latest")
-        .append_pair("limit", "12");
-    if let Some(c) = cursor {
-        url.query_pairs_mut().append_pair("cursor", c);
-    }
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|_| "Runtime unavailable")?
-        .block_on(async {
-            let client = reqwest::Client::builder()
-                .timeout(Duration::from_secs(12))
-                .redirect(reqwest::redirect::Policy::none())
-                .build()
-                .map_err(|_| "HTTP client unavailable")?;
-            let mut res = client
-                .get(url)
-                .send()
-                .await
-                .map_err(|_| "Registry unavailable")?;
-            if !res.status().is_success() {
-                return Err("Registry request failed");
-            }
-            let mut data = Vec::new();
-            while let Some(chunk) = res.chunk().await.map_err(|_| "Incomplete response")? {
-                if data.len() + chunk.len() > 1_048_576 {
-                    return Err("Registry response exceeds 1 MiB");
-                }
-                data.extend_from_slice(&chunk);
-            }
-            parse(serde_json::from_slice(&data).map_err(|_| "Invalid registry JSON")?)
+        let name = self.name.to_lowercase();
+        Some(match () {
+            () if name.starts_with(words) || self.id.starts_with(words) => 0,
+            () if name.contains(words) => 1,
+            () => 2,
         })
+    }
 }
 
-#[test]
-fn market_never_runs_registry_flags() {
-    let base = McpServer::default();
-    let mut v = json!({"transport":{"type":"stdio"},"registryType":"npm","identifier":"@org/service","version":"1.2.0"});
-    assert_eq!(
-        package(&v, &base).unwrap().args,
-        ["-y", "@org/service@1.2.0"]
-    );
-    for version in ["1", "1.x", "1.2", "1.2.x", "1.02.3", "latest", "^1.2.3"] {
-        v["version"] = json!(version);
-        assert!(package(&v, &base).is_none());
-    }
-    v["version"] = json!("1.2.3");
-    v["runtimeArguments"] = json!([{"value":"--unsafe"}]);
-    assert!(package(&v, &base).is_none());
-    v["runtimeArguments"] = json!([]);
-    for id in ["--help", "https://evil.test", "x & cmd", "../local", "a/b"] {
-        v["identifier"] = json!(id);
-        assert!(package(&v, &base).is_none())
+/// The connector of an archive of development sessions that another program sets up on this
+/// computer. It is offered only where it exists.
+pub(super) fn connector_listing(server: McpServer, zh: bool) -> Listing {
+    let detail = if zh {
+        "使用已安装的连接器，通过现有 SSH 隧道访问项目记忆"
+    } else {
+        "Project memory through the installed connector and its SSH tunnel"
+    };
+    Listing {
+        id: server.name.clone(),
+        name: "Hindsight · VM".into(),
+        by: "DevSessionArchive".into(),
+        detail: detail.into(),
+        group: Some(Group::Local),
+        official: true,
+        brand: Brand {
+            color: 0x6d5ae6,
+            mark: None,
+            initials: "H".into(),
+        },
+        words: "hindsight vm devsessionarchive 记忆 memory".into(),
+        ways: vec![Way {
+            server,
+            keys: Vec::new(),
+        }],
+        ..Listing::default()
     }
 }
-#[test]
-#[ignore = "queries the public MCP registry without starting any server"]
-fn market_live_search() {
-    let page = search("context7", None).unwrap();
-    assert!(page.items.iter().any(|i| {
-        i.source.starts_with("io.github.upstash/context7 ")
-            && i.options
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_entry_can_be_added_and_drawn() {
+        let listings = listings(true);
+        assert!(listings.len() > 80, "{}", listings.len());
+        let mut ids = std::collections::HashSet::new();
+        for listing in &listings {
+            let id = &listing.id;
+            assert!(ids.insert(id), "{id}");
+            assert!(!listing.detail.is_empty() && !listing.by.is_empty(), "{id}");
+            assert!(listing.site.starts_with("https://"), "{id}");
+            assert!(
+                listing.brand.color != 0 || listing.brand.mark.is_some(),
+                "{id}"
+            );
+            let [way] = &listing.ways[..] else {
+                panic!("{id}")
+            };
+            let server = std::slice::from_ref(&way.server);
+            assert_eq!(arco_core::mcp::validate(server), Ok(()), "{id}");
+            for key in &way.keys {
+                let links = key.link.is_empty() || key.link.starts_with("https://");
+                assert!(links && !key.label.is_empty(), "{id}");
+            }
+            // The version is a part of the package, so another day does not run another program.
+            if !way.server.command.is_empty() {
+                let package = &way.server.args[usize::from(way.server.command == "npx")];
+                let version = package.rsplit('@').next().unwrap();
+                assert!(version.starts_with(|c: char| c.is_ascii_digit()), "{id}");
+            }
+            assert_eq!(find(&listings, &way.server), Some(ids.len() - 1), "{id}");
+            logo::square(&listing.brand, 48);
+        }
+        for group in Group::ALL {
+            let of_group = |listing: &&Listing| listing.group == Some(group);
+            assert!(listings.iter().filter(of_group).count() >= 6, "{group:?}");
+        }
+    }
+
+    #[test]
+    fn a_server_is_recognised_by_its_address_or_package() {
+        let listings = listings(false);
+        let known = |server: McpServer| find(&listings, &server).map(|at| &*listings[at].id);
+        let command = |command: &str, args: &[&str]| McpServer {
+            command: command.into(),
+            args: args.iter().map(|arg| (*arg).to_owned()).collect(),
+            ..McpServer::default()
+        };
+        let playwright = Some("playwright");
+        assert_eq!(known(command("npx", &["@playwright/mcp"])), playwright);
+        assert_eq!(
+            known(command("npx", &["-y", "@playwright/mcp@latest"])),
+            playwright
+        );
+        assert_eq!(
+            known(command(
+                "C:\\node\\npx.cmd",
+                &["-y", "@playwright/mcp@0.0.1", "--headless"]
+            )),
+            playwright
+        );
+        assert_eq!(
+            known(command("uvx", &["mcp-server-fetch==1.0"])),
+            Some("fetch")
+        );
+        assert_eq!(known(command("node", &["@playwright/mcp"])), None);
+        let url = "https://mcp.linear.app/mcp/".to_owned();
+        let linear = McpServer {
+            url,
+            ..McpServer::default()
+        };
+        assert_eq!(known(linear), Some("linear"));
+        assert_eq!(program("C:\\Program Files\\nodejs\\NPX.CMD"), "NPX");
+        assert_eq!(program("uvx"), "uvx");
+        assert_eq!(program("名.exe"), "名");
+    }
+
+    #[test]
+    fn a_search_finds_all_words_and_puts_names_first() {
+        let listings = listings(true);
+        let found = |words: &str| {
+            let mut found: Vec<_> = listings
                 .iter()
-                .any(|s| s.url == "https://mcp.context7.com/mcp")
-    }));
-    println!("registry results: {}", page.items.len());
+                .filter_map(|listing| Some((listing.rank(words)?, &*listing.id)))
+                .collect();
+            found.sort_by_key(|(rank, _)| *rank);
+            found.into_iter().map(|(_, id)| id).collect::<Vec<_>>()
+        };
+        assert_eq!(found("github")[0], "github");
+        assert!(found("数据库").contains(&"supabase"));
+        assert!(found("postgres 查询").contains(&"postgres"));
+        assert!(found("no such server").is_empty());
+    }
 }

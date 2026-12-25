@@ -99,6 +99,7 @@ fn signature(timeline: &Timeline) -> Vec<(u64, usize, String)> {
                 Block::InlineImage { path, alt } => format!("image:{path}:{alt}"),
                 Block::Live(text) => format!("live:{text}"),
                 Block::User(text) => format!("user:{text}"),
+                Block::From(source) => format!("from:{source:?}"),
                 Block::Answered(rows) => format!("answered:{rows:?}"),
                 Block::Note(text) => format!("note:{text}"),
                 Block::Notice(level, text) => format!("notice:{level:?}:{text}"),
@@ -264,11 +265,9 @@ fn prepended_page_preserves_rows_projection_and_steering_ticks() {
         let mut message = item(n, "Body **bold**\n\nSecond line", false);
         message.turn_id = Some((n / 4).to_string());
         if n % 4 < 2 {
-            message.kind = ItemKind::UserMessage {
-                content: vec![arco_proto::ContentBlock::Text {
-                    text: format!("User {n}"),
-                }],
-            };
+            message.kind = ItemKind::user(vec![arco_proto::ContentBlock::Text {
+                text: format!("User {n}"),
+            }]);
         }
         expected.set(message.clone());
         if n <= 20 {

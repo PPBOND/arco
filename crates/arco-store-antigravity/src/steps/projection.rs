@@ -144,7 +144,7 @@ impl Builder {
             }
         }
         if !content.is_empty() {
-            self.push(format!("step-{idx}"), ts, ItemKind::UserMessage { content });
+            self.push(format!("step-{idx}"), ts, ItemKind::user(content));
         }
     }
 
@@ -244,7 +244,7 @@ impl Builder {
             let content = vec![ContentBlock::Text {
                 text: text.to_owned(),
             }];
-            self.push(format!("step-{idx}"), ts, ItemKind::UserMessage { content });
+            self.push(format!("step-{idx}"), ts, ItemKind::user(content));
             return;
         }
         let text = title

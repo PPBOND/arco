@@ -1,3 +1,4 @@
+use super::last_turn::{forget_outdated, prompted_at};
 use super::{
     Arc, INDEX_TEXT_IDLE, ItemKind, Result, Sessions, Thread, ThreadEvent, ThreadSummary, Timeline,
     ToolKind, ToolStatus, Transcript,
@@ -152,7 +153,7 @@ impl Thread {
         )
     }
 
-    pub(crate) fn refresh_history(&self, mut summary: ThreadSummary, transcript: Transcript) {
+    pub(crate) fn refresh_history(&self, mut summary: ThreadSummary, mut transcript: Transcript) {
         let core = self.core();
         let Ok(children) = core.store.children(&summary.id) else {
             return;
@@ -169,13 +170,19 @@ impl Thread {
         if summary.created_at.is_none() {
             summary.created_at = state.summary.created_at;
         }
+        let ended = activity.as_ref().is_some_and(|child| !child.works());
+        state.settle_passed_on(&core, &transcript, ended);
         let old = state.summary.clone();
         state.status = summary.status;
         if let Some(report) = &activity {
-            summary.resumable = report.direct_input;
-            summary.can_accept_direct_input = Some(report.direct_input);
+            report.apply_input(&mut summary);
         }
+        // The index may still have to learn how the last turn ended, or that the user saw it.
+        summary.last_turn.clone_from(&old.last_turn);
         summary.unseen_failure_id.clone_from(&old.unseen_failure_id);
+        if forget_outdated(&mut summary, prompted_at(&transcript.items)) {
+            state.status = summary.status;
+        }
         state.summary = summary;
         if std::mem::take(&mut state.paged_history) || (transcript.store_ids && state.session_items)
         {
@@ -190,6 +197,12 @@ impl Thread {
         let changes = if state.unconfirmed {
             state.confirm(transcript)
         } else {
+            if state.following.is_some() {
+                // The rows that its session told stay in the form in which they show.
+                transcript
+                    .items
+                    .retain(|draft| !state.is_complete(&draft.id));
+            }
             Some(state.absorb(transcript))
         };
         let rebuilt = changes.is_none();

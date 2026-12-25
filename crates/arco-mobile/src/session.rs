@@ -1,6 +1,6 @@
 use crate::{
     vault::{Attempt, Card, ids, valid_id},
-    view::{message, row},
+    view::{queued, row},
     *,
 };
 use arco_proto::{rpc::*, *};
@@ -324,7 +324,7 @@ impl Session {
             .rpc(
                 "app.hello",
                 json!({"protocolVersion":PROTOCOL_VERSION,"clientName":"Arco Native","devicePlatform":std::env::consts::OS,
-                    "deflate":true}),
+                    "deflate":true,"toolSummaries":true}),
             )
             .await?;
         if hello["remoteClient"] != true

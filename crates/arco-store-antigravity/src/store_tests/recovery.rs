@@ -102,7 +102,7 @@ fn subagent_prompt_from_parent_is_the_first_user_message() {
     ));
     let items = Store::open(&root).read("ffff-6").unwrap().items;
     assert!(
-        matches!(&items[0].kind, ItemKind::UserMessage { content } if content == &[ContentBlock::Text { text: "inspect the page".into() }])
+        matches!(&items[0].kind, ItemKind::UserMessage { content, .. } if content == &[ContentBlock::Text { text: "inspect the page".into() }])
     );
     assert!(
         matches!(&items[2].kind, ItemKind::Notice { text, .. } if text == "Message from Parent Agent")

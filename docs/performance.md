@@ -56,6 +56,8 @@ with a disposable profile, a fixed CPU affinity and tracing disabled.
 ```powershell
 $env:ARCO_PERF_SIZES = "3000"
 & $testExe perf_open_and_switch --ignored --nocapture --test-threads=1
+& $testExe perf_open_loaded --ignored --nocapture --test-threads=1
+& $testExe perf_native_ --ignored --nocapture --test-threads=1
 & $testExe perf_scroll_cost --ignored --nocapture --test-threads=1
 & $testExe perf_five_threads --ignored --nocapture --test-threads=1
 & $testExe perf_reading_long_replies --ignored --nocapture --test-threads=1
@@ -64,6 +66,16 @@ $env:ARCO_PERF_SIZES = "3000"
 & $testExe perf_send_in_long_thread --ignored --nocapture --test-threads=1
 & $codexTestExe perf_reasoning_append --ignored --nocapture --test-threads=1
 ```
+
+`perf_open_loaded` keeps the initial opening in `open_ms` and reports
+`reopen_ms` for the same surface after that first draw. Compare the first
+frame's phase times with the new-context and new-surface probes. With five
+runs, the nearest-rank 95th percentile is the maximum.
+
+The `perf_native_` comparisons alternate reference and current paths for
+review context insertion, turn diffs, secondary history replies, raw log
+segmentation and picture send preparation. They check output equality outside
+the timer. These measure individual operations without transport or display latency.
 
 The five-thread test loads 250 items in each thread before rotating back
 through them once. Compare the number of cache hits as well as time to the
@@ -138,3 +150,26 @@ node --test apps/web/scripts/thread-history.test.mjs
 ```
 
 For browser viewport changes, verify the affected page at desktop and phone widths. Check the visible result after a snapshot refresh and a reconnect. Core RPC timings stop before client layout and paint.
+
+## Check how history is read
+
+Synthetic histories miss what real ones contain: pictures of several megabytes, files that are gone, records in an unusual order. These ignored tests of `arco-core` read the sessions of the current user. They print sizes and times, no content.
+
+| Variable | Test | What it does |
+| --- | --- | --- |
+| `ARCO_PERF_CODEX`, Codex's home | `inventory_timing` | Times one scan and its parts, and prints a digest to compare two versions with |
+| `ARCO_PERF_CODEX` | `reading_timing` | Reads the 16 conversations used last, in full and continued, and compares what the index takes from both |
+| `ARCO_PERF_CODEX` | `first_read_cost` | Reads every conversation once as for an empty index, and prints what each part of that takes |
+| `ARCO_PERF_CODEX` | `logs_of_real_files_are_the_same` | Reads the usage from all files line by line and by the starts of the lines, and compares both |
+| `ARCO_PERF_CODEX` | `real_conversations_read_alike` | Reads all conversations of several files, and `ARCO_PERF_COUNT` others, at once, page by page and from the files alone, and counts what differs |
+| `ARCO_PERF_CODEX` | `large_children_timing` | Times the first and the second read of children whose files begin with a long history of their parents |
+| `ARCO_BENCH_CODEX_HOME`, Codex's home | `local_page_timings` | Times the first pages of the 80 conversations used last, and prints their sizes |
+| `ARCO_PERF_PI`, Pi's folder of sessions | `real_pi_sessions_grow_alike` | Copies the large sessions to a temporary folder without their newest records, adds these one by one, and compares an index that reads whole files with one that goes on |
+
+```powershell
+cargo test --locked --release -p arco-core --lib --no-run --features claude,codex,acp,antigravity-store,pi
+$env:ARCO_PERF_CODEX = "$HOME/.codex"
+& $coreTestExe reading_timing --ignored --nocapture --test-threads=1
+```
+
+Steps that are fast alone can still add up. For a whole round, start both versions side by side on copies of one index, with the folders of the agents spelled as in the original, and compare CPU time, bytes read and the durations in `logs/core.log`. With `CPUI_TRACE` set, the core also reports how long each read and write took. Compare the two indexes at the end.

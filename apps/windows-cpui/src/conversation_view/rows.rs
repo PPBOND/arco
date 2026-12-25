@@ -72,7 +72,7 @@ fn tail_estimate(rows: &imbl::Vector<crate::timeline::Row>) -> i32 {
 struct RowPainter<'a> {
     view: timeline_view::View<'a>,
     snapshot_ready: bool,
-    viewer: &'a mut crate::image_viewer::Viewer,
+    picture: &'a mut Option<crate::inline_images::Opening>,
     actions: &'a history_actions::Index,
     caps: history_actions::Caps,
     arrivals: &'a fade::Arrivals,
@@ -81,6 +81,7 @@ struct RowPainter<'a> {
     group_toggle: &'a mut Option<u64>,
     changes: &'a mut Option<crate::turn_changes::Dialog>,
     review: &'a mut Option<crate::workspace::turn::Review>,
+    grown: &'a mut crate::inline_images::Grown,
     local: bool,
     /// The turn's own line follows the last row.
     working: bool,
@@ -110,7 +111,7 @@ impl Conversation {
             None
         };
         let caps = self.history_caps();
-        let local = self.local_changes_allowed();
+        let local = self.changes_allowed();
         let cwd = thread_directory(&self.product.thread, &self.product.cwd);
         let group = self.selected.as_str();
         let tools = work_log::Tools {
@@ -126,7 +127,7 @@ impl Conversation {
             open_file: &mut events.editor_path,
             catalog: &self.catalog,
             catalog_ids: &self.product.catalogue.ids,
-            navigate: &mut events.child_navigation,
+            chosen: &mut events.child_action,
             active_child: Some(&self.child.id),
             agents: &self.product.agents,
             unobserved_before: work_log::cutoff(
@@ -154,7 +155,7 @@ impl Conversation {
         let mut painter = RowPainter {
             view,
             snapshot_ready: self.snapshot_ready,
-            viewer: &mut self.viewer,
+            picture: &mut events.picture,
             actions: &self.timeline.actions,
             caps,
             arrivals: &self.arrivals,
@@ -163,6 +164,7 @@ impl Conversation {
             group_toggle: &mut events.group_toggle,
             changes: &mut self.product.dialogs.changes,
             review: &mut events.review,
+            grown: &mut events.grown,
             local,
             working,
         };
@@ -257,6 +259,10 @@ impl RowPainter<'_> {
                     return;
                 }
                 self.content(ui, i - more + trim, inset, i + 1 == items && tail == 0);
+                let by = self.view.images.grown();
+                if by != 0. {
+                    self.grown.push((i, by));
+                }
             });
         (list, previous)
     }
@@ -271,8 +277,8 @@ impl RowPainter<'_> {
         use crate::continuity::PastRow;
         ui.column()
             .w_fill()
-            .pl(inset + 20.)
-            .pr(inset + 24.)
+            .pl(inset + crate::conversation_view::ROW_PAD)
+            .pr(inset + crate::conversation_view::ROW_PAD)
             .py(8)
             .gap(0)
             .children(|ui| {
@@ -323,7 +329,7 @@ impl RowPainter<'_> {
                                 self.view.images,
                                 self.view.cwd,
                             );
-                            self.paint_action(ui, action);
+                            self.paint_action(action);
                         }
                         if assets::button(ui, "copy", assets::t("common.copy")) {
                             ui.copy_text(text);
@@ -341,7 +347,16 @@ impl RowPainter<'_> {
         let footer = self.view.ends_message(visible, position);
         let arrived = self.arrivals.opacity(ui, ordinal);
         let padding = timeline_view::row_padding(visible, space);
+        // The first row after a message names the agent that answers it.
+        let starts = !projection.is_user(ordinal)
+            && index
+                .checked_sub(1)
+                .and_then(|index| projection.at(index))
+                .is_some_and(|before| self.view.is_answered(before.anchor().0));
         let draw = |ui: &mut Ui<'_>| {
+            if starts {
+                speaker(ui, &self.view);
+            }
             if matches!(visible, work_projection::Visible::Item { .. })
                 && matches!(
                     self.view.rows[position].block,
@@ -365,8 +380,8 @@ impl RowPainter<'_> {
         // Keep a percentage width so unbreakable tokens cannot widen the virtual row.
         let row = ui.column().w(cpui::Sizing::Percent(1.)).opacity(arrived);
         let paint = if !footer && !last {
-            row.pl(inset + 20.)
-                .pr(inset + 24.)
+            row.pl(inset + crate::conversation_view::ROW_PAD)
+                .pr(inset + crate::conversation_view::ROW_PAD)
                 .pt(padding)
                 .children(draw)
         } else {
@@ -374,8 +389,8 @@ impl RowPainter<'_> {
                 let body = ui
                     .column()
                     .w_fill()
-                    .pl(inset + 20.)
-                    .pr(inset + 24.)
+                    .pl(inset + crate::conversation_view::ROW_PAD)
+                    .pr(inset + crate::conversation_view::ROW_PAD)
                     .pt(padding);
                 let (paint, hovered) = if footer && projection.is_user(ordinal) {
                     let (paint, bounds) = body.children_with_response(draw);
@@ -404,14 +419,36 @@ impl RowPainter<'_> {
                 paint
             })
         };
-        self.paint_action(ui, paint);
+        self.paint_action(paint);
     }
 
-    fn paint_action(&mut self, ui: &mut Ui<'_>, paint: Option<PaintAction>) {
+    fn paint_action(&mut self, paint: Option<PaintAction>) {
         match paint {
-            Some(PaintAction::Picture(open)) => self.viewer.open(ui, open),
+            Some(PaintAction::Picture(open)) => *self.picture = Some(open),
             Some(PaintAction::Link(link)) => *self.clicked_link = Some(link),
             None => {}
         }
     }
+}
+
+/// The mark and the name of the agent that answers.
+fn speaker(ui: &mut Ui<'_>, view: &timeline_view::View<'_>) {
+    let id = view.group.split(':').next().unwrap_or_default();
+    let agent = view.tools.agents.iter().find(|agent| agent.id == id);
+    let name = agent.map_or(id, |agent| agent.name.as_str());
+    let theme = ui.theme();
+    let mark = assets::icon_color_at(ui, id, true, theme.foreground, 14.);
+    ui.row().gap(8).pb(6).items_center().children(|ui| {
+        ui.row()
+            .w(24)
+            .h(24)
+            .rounded(8)
+            .center()
+            .bg(theme.surface)
+            .border(1, theme.foreground.alpha(0.09))
+            .children(|ui| {
+                ui.image(&mark).size(14, 14);
+            });
+        ui.text(name).text_size(13.).font_semibold();
+    });
 }

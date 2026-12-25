@@ -648,6 +648,7 @@ fn a_hidden_computer_reads_its_pages_and_closing_it_answers_them() {
         home_dir: data_dir.clone(),
         data_dir,
         remote_client: false,
+        full_access: true,
         content_connections: false,
     });
     let mut d = Driver::with_size(Window(local), 400., 300.);

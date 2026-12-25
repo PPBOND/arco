@@ -118,7 +118,7 @@ impl Repository {
     ) -> Result<()> {
         let root = self.root;
         let path = result.path.clone();
-        let file = tokio::task::spawn_blocking(move || read_file(Some(&root), &path, false))
+        let file = tokio::task::spawn_blocking(move || read_file(Some(&root), &path))
             .await
             .map_err(crate::internal)??;
         if !replaced && !renamed {

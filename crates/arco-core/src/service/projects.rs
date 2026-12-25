@@ -15,18 +15,6 @@ impl Core {
         agent: Option<&str>,
         parent: Option<&str>,
     ) -> Result<SearchResult> {
-        self.search_visible(params, agent, parent, false)
-    }
-
-    pub(crate) fn search_visible(
-        &self,
-        params: SearchParams,
-        agent: Option<&str>,
-        parent: Option<&str>,
-        remote: bool,
-    ) -> Result<SearchResult> {
-        // Filter before the page limit so a private hit cannot end scrolling early.
-        let check_private = remote && self.home.read_state(|state| !state.provisional.is_empty());
         let hidden: HashSet<_> = if params.include_hidden.unwrap_or(false) {
             HashSet::new()
         } else {
@@ -47,15 +35,12 @@ impl Core {
             SearchScope {
                 titles_only: params.titles_only.unwrap_or(false),
                 interactive: params.interactive.unwrap_or(false),
-                post_filter: check_private || !hidden.is_empty(),
+                post_filter: !hidden.is_empty(),
                 agent,
                 parent,
                 include_internal: params.include_internal.unwrap_or(false),
             },
             |thread| {
-                if check_private && self.private_summary(thread) {
-                    return false;
-                }
                 hidden.is_empty()
                     || thread.cwd.as_ref().is_none_or(|cwd| {
                         *project_visibility

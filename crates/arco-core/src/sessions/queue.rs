@@ -1,16 +1,58 @@
 use super::{
-    AgentError, Arc, Core, ErrorCode, Result, SteerQueueGuard, Thread, Timeline, take_ready_reply,
+    AgentError, Arc, Core, ErrorCode, NoticeLevel, Result, SteerQueueGuard, Thread, Timeline,
+    take_ready_reply,
 };
+use crate::workflows::Lang;
 
 impl Timeline {
     pub(super) fn ready_to_send(&self) -> bool {
         self.session.is_some() && !self.queue.is_empty() && !self.queue_held && !self.active()
+    }
+
+    /// Keeps what the user queued when the conversation is stopped. Nothing of it goes out by
+    /// itself then. It follows their next message, which can say something else than they had
+    /// planned before.
+    pub(super) fn rest_queue(&mut self, core: &Core) {
+        if self.queue.is_empty() {
+            return;
+        }
+        self.queue_rests = true;
+        if std::mem::replace(&mut self.queue_held, true) {
+            return;
+        }
+        self.wake_route_if_ready();
+        let text = match core.interface_language() {
+            Lang::Zh => "已停止，排队的消息会在你的下一条消息之后发出。",
+            Lang::En => "Stopped. Your queued messages go out after the next one that you send.",
+        };
+        let notice = self.notice_with_level(NoticeLevel::Info, text.into());
+        self.emit(core, notice);
+    }
+
+    /// The user goes on, and what rested follows. Returns whether that can go out at once, because
+    /// nothing runs any more that it has to wait for.
+    pub(super) fn wake_queue(&mut self) -> bool {
+        if !std::mem::take(&mut self.queue_rests) {
+            return false;
+        }
+        self.queue_held = false;
+        self.ready_to_send()
     }
 }
 
 impl Thread {
     pub(super) fn ready_to_send(&self) -> bool {
         self.state.lock().unwrap().ready_to_send()
+    }
+
+    /// Drops what waits for the user's next message in a conversation that they have deleted. Arco
+    /// would ask about it when they quit, and they could not find it.
+    pub(crate) fn forget_resting_queue(&self) {
+        let core = self.core();
+        let mut state = self.state.lock().unwrap();
+        if state.queue_rests {
+            state.clear_queue(&core);
+        }
     }
 
     pub(super) async fn send_queued(&self) {
@@ -80,7 +122,6 @@ impl Thread {
         let Err(error) = result else {
             let mut state = self.state.lock().unwrap();
             state.queue_ops.remove(&queued.id);
-            state.queue_owners.remove(&queued.id);
             return;
         };
         let mut state = self.state.lock().unwrap();
@@ -89,7 +130,6 @@ impl Thread {
             state.emit_queue(core);
         } else {
             state.queue_ops.remove(&queued.id);
-            state.queue_owners.remove(&queued.id);
         }
         state.queue_held = !state.queue.is_empty();
         state.wake_route_if_ready();
@@ -126,28 +166,20 @@ impl Thread {
         }
     }
 
-    pub(crate) async fn cancel_queued(
-        &self,
-        queue_id: &str,
-        device: &str,
-        discard: bool,
-    ) -> Result<bool> {
+    pub(crate) async fn cancel_queued(&self, queue_id: &str) -> Result<bool> {
         // Native edit and cancel must be able to see steering_queue while
         // the send holds operations. Test and remove under one state lock.
         {
             let mut state = self.state.lock().unwrap();
             if !state.managed && !state.queue_ops.contains_key(queue_id) {
-                return self.remove_queue_entry(&mut state, queue_id, device, discard);
+                return self.remove_queue_entry(&mut state, queue_id);
             }
         }
         let _operation = self.operations.lock().await;
         let (seq, removed) = {
             let mut state = self.state.lock().unwrap();
             let seq = state.queue_ops.get(queue_id).copied();
-            (
-                seq,
-                self.remove_queue_entry(&mut state, queue_id, device, discard)?,
-            )
+            (seq, self.remove_queue_entry(&mut state, queue_id)?)
         };
         if removed && let Some(seq) = seq {
             self.core().queued_transition(seq, None).await?;
@@ -155,26 +187,7 @@ impl Thread {
         Ok(removed)
     }
 
-    fn remove_queue_entry(
-        &self,
-        state: &mut Timeline,
-        queue_id: &str,
-        device: &str,
-        discard: bool,
-    ) -> Result<bool> {
-        if state.managed
-            && device != "local"
-            && !(discard && state.queue_stopped)
-            && state
-                .queue_owners
-                .get(queue_id)
-                .is_some_and(|owner| owner != device)
-        {
-            return Err(AgentError::new(
-                ErrorCode::Unauthorized,
-                "This queue entry belongs to another device",
-            ));
-        }
+    fn remove_queue_entry(&self, state: &mut Timeline, queue_id: &str) -> Result<bool> {
         if state.steering_queue.as_deref() == Some(queue_id) {
             return Err(AgentError::new(
                 ErrorCode::Busy,
@@ -189,7 +202,6 @@ impl Thread {
     pub(crate) async fn stop_and_send_queued(
         &self,
         queue_id: &str,
-        device: &str,
         guard: Option<&arco_proto::rpc::RelayInterruptParams>,
     ) -> Result<()> {
         let _gate = self
@@ -203,21 +215,11 @@ impl Thread {
             if !state.queue.iter().any(|q| q.id == queue_id) {
                 return Ok(());
             }
-            if device != "local"
-                && state
-                    .queue_owners
-                    .get(queue_id)
-                    .is_none_or(|owner| owner != device)
-            {
-                return Err(AgentError::new(
-                    ErrorCode::Unauthorized,
-                    "This queue entry belongs to another device",
-                ));
-            }
             if let Some(guard) = guard {
                 state.relay.check_turn(guard)?;
             }
-            if !state.active() || state.queue_held || state.blocking_input() {
+            let held = state.queue_held && !state.queue_rests;
+            if !state.active() || held || state.blocking_input() {
                 return Err(crate::conversation::busy());
             }
             let session = state
@@ -236,21 +238,79 @@ impl Thread {
         let thread = self.state.lock().unwrap().summary.id.clone();
         core.check_thread_visible(&thread)?;
         session.interrupt().await?;
-        let mut state = self.state.lock().unwrap();
-        if state.relay.turn.as_ref() == Some(&turn) {
-            state.relay.turn = None;
-        }
-        if let Some(index) = state.queue.iter().position(|q| q.id == queue_id)
-            && index > 0
-            && let Some(entry) = state.queue.remove(index)
-        {
-            state.queue.push_front(entry);
-            state.emit_queue(&core);
+        let ended = {
+            let mut state = self.state.lock().unwrap();
+            if state.relay.turn.as_ref() == Some(&turn) {
+                state.relay.turn = None;
+            }
+            if let Some(index) = state.queue.iter().position(|q| q.id == queue_id)
+                && index > 0
+                && let Some(entry) = state.queue.remove(index)
+            {
+                state.queue.push_front(entry);
+                state.emit_queue(&core);
+            }
+            state.wake_queue()
+        };
+        if ended {
+            self.drain_queue(&core).await;
         }
         Ok(())
     }
 
-    pub(crate) async fn steer_queued(&self, queue_id: &str, device: &str) -> Result<()> {
+    /// Delivers a queued message now: into the running turn, or with a turn of its own if nothing
+    /// runs. Returns whether it was still there.
+    pub(crate) async fn steer_queued(self: &Arc<Self>, queue_id: &str) -> Result<bool> {
+        let before = self.before_words();
+        let delivered = self.deliver_queued(queue_id).await?;
+        if delivered {
+            self.user_wrote(&before);
+            self.check_inbox();
+        }
+        Ok(delivered)
+    }
+
+    /// Begins a turn with a queued message, and the others follow it.
+    async fn begin_with_queued(self: &Arc<Self>, core: &Arc<Core>, queue_id: &str) -> Result<bool> {
+        let place = |state: &Timeline| state.queue.iter().position(|q| q.id == queue_id);
+        {
+            let state = self.state.lock().unwrap();
+            if place(&state).is_none() {
+                return Ok(false);
+            }
+            if state.managed || state.queue_stopped {
+                return Err(AgentError::new(
+                    ErrorCode::Busy,
+                    "Resume or discard stopped messages before sending again.",
+                ));
+            }
+        }
+        let session = self.attach(None).await?;
+        {
+            let mut state = self.state.lock().unwrap();
+            // The session can turn out to be at work.
+            if state.active() || session.has_active_turn() {
+                return Err(stays_queued());
+            }
+            // The user can have taken the message back meanwhile.
+            let Some(entry) = place(&state).and_then(|at| state.queue.remove(at)) else {
+                return Ok(false);
+            };
+            state.queue.push_front(entry);
+            state.queue_rests = false;
+            state.queue_held = false;
+        }
+        self.drain_queue(core).await;
+        if place(&self.state.lock().unwrap()).is_some() {
+            return Err(AgentError::new(
+                ErrorCode::Busy,
+                "The message was not sent. It remains queued.",
+            ));
+        }
+        Ok(true)
+    }
+
+    async fn deliver_queued(self: &Arc<Self>, queue_id: &str) -> Result<bool> {
         let _gate = self
             .route_gate
             .try_read()
@@ -259,6 +319,9 @@ impl Thread {
         let core = self.core();
         let summary = self.state.lock().unwrap().summary.clone();
         core.check_thread_visible(&summary.id)?;
+        if !self.state.lock().unwrap().active() {
+            return self.begin_with_queued(&core, queue_id).await;
+        }
         let steer = core
             .agent_info(&summary.agent_id)
             .await?
@@ -267,31 +330,16 @@ impl Thread {
         let (session, content, managed, codex_turn) = {
             let mut state = self.state.lock().unwrap();
             let Some(entry) = state.queue.iter().find(|item| item.id == queue_id) else {
-                return Ok(());
+                return Ok(false);
             };
-            if state.managed
-                && device != "local"
-                && state
-                    .queue_owners
-                    .get(queue_id)
-                    .is_none_or(|owner| owner != device)
-            {
-                return Err(AgentError::new(
-                    ErrorCode::Unauthorized,
-                    "This queue entry belongs to another device",
-                ));
-            }
             let Some(session) = state.session.as_ref().filter(|session| {
                 steer
                     && state.summary.resumable
                     && state.active()
-                    && !state.queue_held
+                    && (!state.queue_held || state.queue_rests)
                     && session.can_send_during_turn(&entry.content, state.blocking_input())
             }) else {
-                return Err(AgentError::new(
-                    ErrorCode::Busy,
-                    "The current turn cannot receive this message. It remains queued.",
-                ));
+                return Err(stays_queued());
             };
             let managed = if state.managed {
                 let seq = *state
@@ -343,6 +391,13 @@ impl Thread {
                 state.wake_route_if_ready();
             }
         }
-        result
+        result.map(|()| true)
     }
+}
+
+fn stays_queued() -> AgentError {
+    AgentError::new(
+        ErrorCode::Busy,
+        "The current turn cannot receive this message. It remains queued.",
+    )
 }

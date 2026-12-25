@@ -11,6 +11,7 @@ use std::{
 use arco_agent_api::{
     AgentError, AgentOptions, EventSink, ItemDraft, Result, Session, SessionEvent, Transcript,
     WireLog, async_trait,
+    children::{self, ToolServer},
     jsonrpc::{Error, Id, RemoteError},
     process::SpawnSpec,
 };
@@ -84,6 +85,8 @@ pub(crate) struct AcpSession {
     responses: AsyncMutex<()>,
     state: Mutex<State>,
     initial_options: OnceLock<AgentOptions>,
+    /// Names the tool server that it was started with.
+    pub tools: Option<String>,
     log: Arc<WireLog>,
 }
 
@@ -102,6 +105,8 @@ struct State {
     goose: bool,
     turbo: bool,
     permission_preset: Option<ConfigOption>,
+    /// Whether the agent may start child sessions in Arco, if it can take the tools for that.
+    child_tools: Option<bool>,
     commands: Vec<SlashCommand>,
     title: Option<String>,
     open: Option<Message>,
@@ -146,6 +151,8 @@ struct Turn {
     pending: usize,
     observed: bool,
     autonomous: bool,
+    /// The agent was told to stop it.
+    stopping: bool,
     reply_closed: bool,
     settle_gen: u64,
     active_tools: HashSet<String>,
@@ -153,6 +160,14 @@ struct Turn {
     user_item_id: Option<String>,
     usage: Option<TokenUsage>,
     steering: Steering,
+}
+
+impl Turn {
+    /// Whether a message can join it. The agent would go on with one that comes after the stop, or
+    /// drop it with the turn.
+    fn takes_input(&self) -> bool {
+        !self.autonomous && !self.stopping
+    }
 }
 
 #[derive(Default)]

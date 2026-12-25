@@ -26,7 +26,6 @@ import type {
   SlashCommand,
   ThreadEvent,
   ThreadOpenResult,
-  ThreadStatus,
   ThreadSummary,
   ThreadUsage,
   UpdateCheckResult,
@@ -38,6 +37,7 @@ import { harnessOf } from "~/lib/agents";
 import { pageVisible } from "~/lib/pageVisible";
 import { normalizePathKey } from "~/lib/format";
 import { lowerBound } from "~/lib/lowerBound";
+import { alwaysListed, busyParents, childInHand, hasUnseenFailure, isCatalogStub, isRunning, keepsUnread, liftThreads, needsUser, tellsUser, type Opened, type Places } from "~/lib/sidebarPlaces";
 import { randomId } from "~/lib/utils";
 import {
   type NotificationKind,
@@ -174,6 +174,8 @@ interface State {
   open: Record<string, OpenThread>;
   remote: RemoteStatus | null;
   route: Route;
+  /** Where the sidebar had the open conversation, which keeps that place. */
+  opened: Opened | null;
   filters: Filters;
   projectExpanded: Record<string, boolean>;
   rightDrawer: RightDrawer | null;
@@ -206,7 +208,7 @@ interface State {
   updateCheck: UpdateCheckResult | null;
   updateChecking: boolean;
   updateInstalling: boolean;
-  updateConfirm: string | null;
+  updateConfirm: boolean;
   updateProgress: { stage: string; downloadedBytes: number; totalBytes: number | null; done: boolean; error: string | null } | null;
 }
 
@@ -280,6 +282,8 @@ function initialDrawer(panel: string | null): RightDrawer | null {
   return null;
 }
 
+const firstRoute = routeFromLocation();
+
 export const useStore = create<State>(() => ({
   connection: "connecting",
   detachPrompt: null,
@@ -294,7 +298,8 @@ export const useStore = create<State>(() => ({
   threadsLoaded: false,
   open: {},
   remote: null,
-  route: routeFromLocation(),
+  route: firstRoute,
+  opened: firstRoute.view === "thread" ? { threadId: firstRoute.threadId, above: null } : null,
   filters: sanitizeFilters(getPrefs().filters),
   projectExpanded: getPrefs().projectExpanded ?? {},
   rightDrawer: initialDrawer(new URLSearchParams(location.search).get("panel")),
@@ -322,7 +327,7 @@ export const useStore = create<State>(() => ({
   updateCheck: null,
   updateChecking: false,
   updateInstalling: false,
-  updateConfirm: null,
+  updateConfirm: false,
   updateProgress: null,
 }));
 
@@ -363,19 +368,26 @@ function patchOpen(threadId: string, patch: (thread: OpenThread) => Partial<Open
 }
 
 const BUSY = new Set<ThreadSummary["status"]>(["running", "awaiting_input"]);
-const ACTIVE_ORDER: Partial<Record<ThreadStatus, number>> = { awaiting_input: 0, error: 1, running: 2 };
-
-export function hasUnseenFailure(thread: ThreadSummary) {
-  return thread.status === "error" && !!thread.unseenFailureId;
-}
 
 export function needsThreadAttention(thread: ThreadSummary) {
   return BUSY.has(thread.status) || hasUnseenFailure(thread);
 }
 
+/** The open conversation, and the child that the drawer beside it shows. */
+function shownThreads() {
+  const { route, rightDrawer } = get();
+  if (route.view !== "thread" || !pageVisible()) return [];
+  return rightDrawer?.kind === "child" ? [route.threadId, rightDrawer.threadId] : [route.threadId];
+}
+
 function isThreadVisible(threadId: string) {
-  const route = get().route;
-  return route.view === "thread" && route.threadId === threadId && pageVisible();
+  return shownThreads().includes(threadId);
+}
+
+/** What the host opens is on its own screen, which can be far from here. */
+function sayOpenedThere() {
+  const { app } = get();
+  if (app?.remoteClient) toast.info(translate(resolvedLanguage(usePrefs.getState().language), "open.there", { computer: app.hostname }));
 }
 
 function alertThread(thread: ThreadSummary, kind: NotificationKind, key: "notify.finished" | "notify.needsInput" | "notify.failed") {
@@ -389,34 +401,46 @@ function alertThread(thread: ThreadSummary, kind: NotificationKind, key: "notify
     .catch(() => undefined);
 }
 
+function markUnread(threadId: string) {
+  if (isThreadVisible(threadId) || get().unreadCompleted[threadId]) return;
+  badgeClearedOnFocus = false;
+  const unreadCompleted = { ...get().unreadCompleted, [threadId]: true };
+  set({ unreadCompleted });
+  saveUnreadCompleted(unreadCompleted);
+}
+
 function noticeCompletion(thread: ThreadSummary) {
-  if (!get().threadsLoaded || thread.parent || isExcludedCodexThread(thread)) return;
+  if (!get().threadsLoaded || !tellsUser(thread) || isExcludedCodexThread(thread)) return;
   const current = get().threads[thread.id] ?? get().open[thread.id]?.summary;
   if (thread.archived || current?.archived) return;
   const notif = resolvedNotificationSettings(get().settings);
   const visible = isThreadVisible(thread.id);
-  if (!visible && !get().unreadCompleted[thread.id]) {
-    badgeClearedOnFocus = false;
-    const unreadCompleted = { ...get().unreadCompleted, [thread.id]: true };
-    set({ unreadCompleted });
-    saveUnreadCompleted(unreadCompleted);
-  }
+  markUnread(thread.id);
   if (notif.onComplete && (!notif.backgroundOnly || !visible)) {
     alertThread(thread, "complete", "notify.finished");
   }
 }
+
+/** One shows again when Arco takes back a message of its own that the agent did not want yet. */
+const alertedFailures = new Set<string>();
 
 function noticeTransitions(threads: ThreadSummary[]) {
   if (!get().threadsLoaded) return;
   const notif = resolvedNotificationSettings(get().settings);
   for (const thread of threads) {
     const before = get().threads[thread.id] ?? get().open[thread.id]?.summary;
-    if (!before || before.status === thread.status || thread.parent) continue;
+    if (!before) continue;
+    // The answer can be read now. An alert waits for the end of the turn, which a hook can still
+    // put off.
+    if (thread.afterAnswer && !before.afterAnswer && !thread.archived && tellsUser(thread)) markUnread(thread.id);
+    // An answer has to come from the user, whoever started the session.
+    if (before.status === thread.status || (!tellsUser(thread) && thread.status !== "awaiting_input")) continue;
     const visible = isThreadVisible(thread.id);
     const shouldAlert = !notif.backgroundOnly || !visible;
     if (thread.status === "awaiting_input") {
       if (notif.onInput && shouldAlert) alertThread(thread, "input", "notify.needsInput");
-    } else if (hasUnseenFailure(thread)) {
+    } else if (hasUnseenFailure(thread) && !alertedFailures.has(thread.unseenFailureId!)) {
+      alertedFailures.add(thread.unseenFailureId!);
       if (notif.onError && shouldAlert) alertThread(thread, "error", "notify.failed");
     }
   }
@@ -428,6 +452,27 @@ function clearUnread(threadId: string) {
   delete unreadCompleted[threadId];
   set({ unreadCompleted });
   saveUnreadCompleted(unreadCompleted);
+}
+
+const seenFailures = new Set<string>();
+
+/** The user looks at these conversations: nothing has to remind of their answer or failure. */
+function seeOpen() {
+  const { threads, connection } = get();
+  for (const threadId of shownThreads()) {
+    clearUnread(threadId);
+    const thread = threads[threadId];
+    const failureId = thread && hasUnseenFailure(thread) ? thread.unseenFailureId : null;
+    if (!thread || !failureId || seenFailures.has(failureId) || connection !== "open") continue;
+    seenFailures.add(failureId);
+    void acknowledgeFailure(thread.id, failureId).catch(() => undefined);
+  }
+}
+
+async function acknowledgeFailure(threadId: string, failureId: string) {
+  const { thread } = await client().request("threads.acknowledgeFailure", { threadId, failureId });
+  const current = get().threads[threadId] ?? get().open[threadId]?.summary;
+  if (current?.unseenFailureId === failureId) mergeSummaries([thread]);
 }
 
 let summaryVersion = 0;
@@ -708,7 +753,8 @@ async function refreshThreads(generation: number, sidebarReady?: Promise<void>) 
   }
 
   const extraById = new Map<string, ThreadSummary>();
-  let extraScanComplete = !listParams.sources && listParams.includeInternal && page.nextCursor === null;
+  // The lists above have no children, so what they lack can still exist.
+  let extraScanComplete = false;
   const knownIds = new Set<string>([
     ...page.threads.map((thread) => thread.id),
     ...active.threads.map((thread) => thread.id),
@@ -718,13 +764,13 @@ async function refreshThreads(generation: number, sidebarReady?: Promise<void>) 
       .filter(([id, flag]) => flag && !knownIds.has(id) && (summaryUpdatedAt.get(id) ?? 0) <= startedVersion)
       .map(([id]) => id),
   );
-  if (missingUnread.size > 0 && !extraScanComplete) {
+  if (missingUnread.size > 0) {
     let cursor: string | undefined;
     for (let pages = 0; pages < 4 && missingUnread.size > 0; pages++) {
       const scan = await api
         .request("threads.list", {
           includeArchived: true,
-          includeChildren: false,
+          includeChildren: true,
           includeInternal: true,
           limit: FIRST_PAGE,
           ...(cursor ? { cursor } : {}),
@@ -781,7 +827,7 @@ async function refreshThreads(generation: number, sidebarReady?: Promise<void>) 
     if (!flag) continue;
     const verified = map[id] ?? (extraById.has(id) ? keepNewer(extraById.get(id)!) : undefined);
     if (verified) {
-      if (verified.archived || verified.parent || isExcludedCodexThread(verified)) {
+      if (verified.archived || !keepsUnread(verified) || isExcludedCodexThread(verified)) {
         delete unreadCompleted[id];
         unreadChanged = true;
       } else {
@@ -847,28 +893,6 @@ async function loadLists() {
     loadThreads(sidebarReady),
     api.request("voice.status", {}).then((voice) => set({ voice })).catch(() => undefined),
   ]);
-}
-
-export function isCatalogStub(thread: Pick<ThreadSummary, "origin">) {
-  return !!thread.origin?.startsWith("Codex desktop catalog (");
-}
-
-export function isActiveRootThread(
-  thread: ThreadSummary,
-  filters: Pick<Filters, "showArchived" | "showInternal">,
-  unreadCompleted: Record<string, boolean> = get().unreadCompleted,
-) {
-  return (
-    !thread.parent &&
-    (needsThreadAttention(thread) || !!unreadCompleted[thread.id]) &&
-    !isCatalogStub(thread) &&
-    (BUSY.has(thread.status) || filters.showArchived || !thread.archived) &&
-    (thread.live || !thread.internal || filters.showInternal)
-  );
-}
-
-export function compareActive(a: ThreadSummary, b: ThreadSummary) {
-  return (ACTIVE_ORDER[a.status] ?? 9) - (ACTIVE_ORDER[b.status] ?? 9) || b.updatedAt - a.updatedAt;
 }
 
 export function isExcludedCodexThread(thread: Pick<ThreadSummary, "agentId" | "origin" | "source">) {
@@ -993,6 +1017,15 @@ export function startSync() {
     if (state.app !== previous.app || state.connection !== previous.connection ||
         state.threads !== previous.threads || state.unreadCompleted !== previous.unreadCompleted ||
         state.settings !== previous.settings) syncBadge();
+    if (state.route === previous.route && state.threads === previous.threads && state.rightDrawer === previous.rightDrawer &&
+        state.unreadCompleted === previous.unreadCompleted && state.connection === previous.connection) return;
+    // What was under way when the connection ended may not have arrived.
+    if (state.connection !== previous.connection) seenFailures.clear();
+    const { opened, threads } = state;
+    const open = opened?.above ? threads[opened.threadId] : undefined;
+    // Working again, it goes to its project, and stays there when it is done.
+    if (opened && open && isRunning(open)) set({ opened: { ...opened, above: null } });
+    seeOpen();
   });
   const unlock = () => unlockNotificationAudio();
   window.addEventListener("pointerdown", unlock, { once: true, passive: true });
@@ -1000,8 +1033,17 @@ export function startSync() {
   const api = client();
   api.onEvent(handleEvent);
   api.onStatus((status, { info, reconnected }) => {
-    const drafts = info?.remoteClient && !get().app ? restorePairedDrafts() : undefined;
+    const previous = get().app;
+    const drafts = info?.remoteClient && !previous ? restorePairedDrafts() : undefined;
     set({ connection: status, ...(info ? { app: info } : {}), ...(drafts ? { drafts } : {}) });
+    if (info && previous) {
+      // An update ends the core that reported on it. A download that goes on reports again.
+      set({ updateProgress: null, updateInstalling: false });
+      if (info.version !== previous.version) {
+        updateCheckDone = false;
+        set({ updateCheck: null });
+      }
+    }
     if (status === "closed") {
       authApi()
         .session()
@@ -1024,10 +1066,10 @@ export function startSync() {
     syncBadge();
     void syncLists().catch((error) => toast.error(errorMessage(error)));
     if (useWorkflows.getState().loaded) void workflowActions.load();
-    if (info && !info.remoteClient && !updateCheckDone && !updateCheckTimer) {
+    if (info && hasFullAccess(info) && !updateCheckDone && !updateCheckTimer) {
       updateCheckTimer = setTimeout(() => {
         updateCheckTimer = null;
-        if (get().connection !== "open" || get().app?.remoteClient) return;
+        if (get().connection !== "open" || !hasFullAccess(get().app)) return;
         void actions.checkUpdate(true).then((result) => {
           if (!result) return;
           updateCheckDone = true;
@@ -1042,9 +1084,7 @@ export function startSync() {
   });
   api.start();
   window.addEventListener("popstate", () => {
-    const route = routeFromLocation();
-    set(routePatch(route));
-    if (route.view === "thread" && pageVisible()) clearUnread(route.threadId);
+    set(routePatch(routeFromLocation()));
   });
   const seen = () => {
     if (!pageVisible()) return;
@@ -1059,8 +1099,7 @@ export function startSync() {
         syncBadge();
       }
     }
-    const route = get().route;
-    if (route.view === "thread") clearUnread(route.threadId);
+    seeOpen();
   };
   document.addEventListener("visibilitychange", seen);
   document.addEventListener("visibilitychange", reportPresence);
@@ -1085,9 +1124,11 @@ function reportPresence() {
 
 /** What else changes when the route does: child drawers and find belong to the thread they were opened on. */
 function routePatch(route: Route): Partial<State> {
-  const find = get().find;
+  const { find, opened } = get();
+  const threadId = route.view === "thread" ? route.threadId : null;
   return {
     route,
+    opened: threadId === null ? null : opened?.threadId === threadId ? opened : openedNow(threadId),
     mobileSidebarOpen: false,
     ...(leavesChildDrawer(get().route, route) ? { rightDrawer: null } : {}),
     ...(find && (route.view !== "thread" || route.threadId !== find.threadId) ? { find: null } : {}),
@@ -1162,38 +1203,46 @@ function threadCwd(threadId: string) {
   return get().open[threadId]?.summary.cwd ?? get().threads[threadId]?.cwd ?? null;
 }
 
-/** Root threads in sidebar order — the Active list (same rule as the sidebar) first, then newest
- * restricted to what the sidebar would list. Backs Alt+Arrow cycling and Alt+1..9 jumps. */
+function places(): Places {
+  const { filters, unreadCompleted, opened } = get();
+  return { unreadCompleted, showArchived: filters.showArchived, showInternal: filters.showInternal, opened };
+}
+
+function openedNow(threadId: string): Opened {
+  const { threads } = get();
+  const thread = threads[threadId];
+  return { threadId, above: thread ? needsUser(thread, places(), busyParents(threads).has(threadId)) : null };
+}
+
+/** Threads in sidebar order: those above the projects (same rule as the sidebar), then the pinned
+ * and the newest, restricted to what the sidebar would list. Backs Alt+Arrow cycling and Alt+1..9
+ * jumps. */
 function sidebarOrder() {
   const { threads, filters, projects, settings } = get();
   const prefs = usePrefs.getState();
   const hidden = hiddenProjectKeys(projects);
   const disabled = (agentId: string) =>
     prefs.hideDisabledAgentHistory && settings?.agents[agentId]?.enabled === false && !filters.agentIds.includes(agentId);
+  const { waiting, finished } = liftThreads(threads, places());
+  const lifted = [...waiting, ...finished];
+  const above = new Set(lifted.map((thread) => thread.id));
   const listed = Object.values(threads)
     .filter(
       (thread) =>
         !thread.parent &&
-        !needsThreadAttention(thread) &&
-        !get().unreadCompleted[thread.id] &&
-        (prefs.sidebarScope === "all" || thread.source === "arco") &&
-        (filters.showArchived || !thread.archived) &&
-        (filters.agentIds.length === 0 || filters.agentIds.includes(thread.agentId)) &&
-        (filters.sources.length === 0 || filters.sources.includes(thread.source)) &&
-        (!thread.internal || filters.showInternal || filters.sources.includes("exec")) &&
-        (!isCatalogStub(thread) || filters.showInternal) &&
-        (filters.showHidden || !hidden.has(normalizePathKey(thread.cwd))) &&
-        !disabled(thread.agentId),
+        !above.has(thread.id) &&
+        (alwaysListed(thread) ||
+          ((prefs.sidebarScope === "all" || thread.source === "arco") &&
+            (filters.showArchived || !thread.archived) &&
+            (filters.agentIds.length === 0 || filters.agentIds.includes(thread.agentId)) &&
+            (filters.sources.length === 0 || filters.sources.includes(thread.source)) &&
+            (!thread.internal || filters.showInternal || filters.sources.includes("exec")) &&
+            (!isCatalogStub(thread) || filters.showInternal) &&
+            (filters.showHidden || !hidden.has(normalizePathKey(thread.cwd))) &&
+            !disabled(thread.agentId))),
     )
-    .sort((a, b) => b.updatedAt - a.updatedAt);
-  return [...activeThreads(), ...listed];
-}
-
-function activeThreads() {
-  const { threads, filters } = get();
-  return Object.values(threads)
-    .filter((thread) => isActiveRootThread(thread, filters))
-    .sort(compareActive);
+    .sort((a, b) => Number(b.pinned) - Number(a.pinned) || b.updatedAt - a.updatedAt);
+  return { lifted, listed };
 }
 
 const opening = new Map<string, Promise<void>>();
@@ -1371,12 +1420,12 @@ export const actions = {
     if (replace) history.replaceState(null, "", url);
     else if (url !== `${location.pathname}${location.search}`) history.pushState(null, "", url);
     set(routePatch(route));
-    if (route.view === "thread" && pageVisible()) clearUnread(route.threadId);
   },
 
-  /** Alt+ArrowUp/Down: previous/next sidebar-listed thread (Active first, then recent). */
+  /** Alt+ArrowUp/Down: previous/next sidebar-listed thread. */
   cycleThread(delta: 1 | -1) {
-    const order = sidebarOrder();
+    const { lifted, listed } = sidebarOrder();
+    const order = [...lifted, ...listed];
     if (order.length === 0) return;
     const route = get().route;
     const current = route.view === "thread" ? order.findIndex((thread) => thread.id === route.threadId) : -1;
@@ -1384,9 +1433,10 @@ export const actions = {
     if (route.view !== "thread" || next.id !== route.threadId) actions.navigate({ view: "thread", threadId: next.id });
   },
 
-  /** Alt+1..9: jump straight to the nth Active (awaiting_input/error/running) thread. */
+  /** Alt+1..9: jump straight to the nth thread that waits for the user, finished or works. */
   jumpToActive(index: number) {
-    const thread = activeThreads()[index];
+    const { lifted, listed } = sidebarOrder();
+    const thread = [...lifted, ...listed.filter(isRunning)][index];
     if (thread) actions.navigate({ view: "thread", threadId: thread.id });
   },
 
@@ -1421,13 +1471,18 @@ export const actions = {
     setSidebarCollapsed(!usePrefs.getState().sidebarCollapsed);
   },
 
-  markSeen(threadId: string) {
-    clearUnread(threadId);
+  /** All that the sidebar lists as finished goes back to its project, also what is open. */
+  readFinished() {
+    const { threads, opened } = get();
+    const unreadCompleted = { ...get().unreadCompleted };
+    for (const { id } of liftThreads(threads, places()).finished) delete unreadCompleted[id];
+    set({ unreadCompleted, opened: opened?.above === "finished" ? { ...opened, above: null } : opened });
+    saveUnreadCompleted(unreadCompleted);
   },
 
   restoreUnread(threadId: string) {
     const thread = get().threads[threadId];
-    if (!thread || thread.archived || thread.parent || isThreadVisible(threadId) || get().unreadCompleted[threadId]) return;
+    if (!thread || thread.archived || !keepsUnread(thread) || isThreadVisible(threadId) || get().unreadCompleted[threadId]) return;
     badgeClearedOnFocus = false;
     const unreadCompleted = { ...get().unreadCompleted, [threadId]: true };
     set({ unreadCompleted });
@@ -1584,6 +1639,9 @@ export const actions = {
 
   async send(threadId: string, content: ContentBlock[], mode: ThreadSendMode) {
     patchOpen(threadId, (thread) => ({ scrollSignal: thread.scrollSignal + 1 }));
+    // The user writes on where the header names a child that failed, and has seen it by then.
+    const child = childInHand(Object.values(get().threads), threadId);
+    if (child?.unseenFailureId) void acknowledgeFailure(child.id, child.unseenFailureId).catch(() => undefined);
     await submitDraft(threadId, threadId, (receipt) =>
       client().request("threads.send", { threadId, content, mode, ...receipt }),
     );
@@ -1679,9 +1737,11 @@ export const actions = {
   async setOption(threadId: string, optionId: string, value: string) {
     if (get().changingOptions[threadId]) return false;
     set({ changingOptions: { ...get().changingOptions, [threadId]: true } });
+    const shown = get().open[threadId]?.options;
     try {
       const { options } = await client().request("threads.setOption", { threadId, optionId, value });
-      patchOpen(threadId, () => ({ options }));
+      // A report that arrived meanwhile is at least as new as this answer.
+      patchOpen(threadId, (thread) => (thread.options === shown ? { options } : {}));
       return options.some((option) => option.id === optionId && option.currentValue === value);
     } catch (error) {
       toast.error(errorMessage(error));
@@ -1719,9 +1779,7 @@ export const actions = {
 
   async acknowledgeFailure(threadId: string, failureId: string) {
     try {
-      const { thread } = await client().request("threads.acknowledgeFailure", { threadId, failureId });
-      const current = get().threads[threadId] ?? get().open[threadId]?.summary;
-      if (current?.unseenFailureId === failureId) mergeSummaries([thread]);
+      await acknowledgeFailure(threadId, failureId);
     } catch (error) {
       toast.error(errorMessage(error));
     }
@@ -1847,6 +1905,7 @@ export const actions = {
   async openExternal(cwd: string, target: OpenTarget, path?: string, line?: number) {
     await client()
       .request("workspace.openExternal", { cwd, target, ...(path ? { path } : {}), ...(line ? { line } : {}) })
+      .then(sayOpenedThere)
       .catch((error) => toast.error(errorMessage(error)));
   },
 
@@ -2116,20 +2175,28 @@ export const actions = {
   },
 
   dismissUpdateConfirm() {
-    set({ updateConfirm: null });
+    set({ updateConfirm: false });
   },
 
   async installUpdate(force = false) {
-    if (get().updateInstalling) return;
-    set({ updateInstalling: true, updateProgress: null, updateConfirm: null });
+    const { app, updateCheck, updateInstalling } = get();
+    if (updateInstalling) return;
+    if (app?.remoteClient && !force) {
+      // The host asks nothing on its own screen then, because nobody may be there.
+      if (updateCheck?.canAutoInstall) set({ updateConfirm: true });
+      else if (updateCheck?.releaseUrl) window.open(updateCheck.releaseUrl, "_blank", "noopener,noreferrer");
+      return;
+    }
+    set({ updateInstalling: true, updateProgress: null, updateConfirm: false });
     try {
       const result = await client().request("app.installUpdate", force ? { force } : {});
+      if (result.openedExternal) sayOpenedThere();
       if (!result.restarting) {
         set({ updateInstalling: false });
       }
     } catch (error) {
       if (!force && error instanceof RpcFailure && error.code === "background_work") {
-        set({ updateInstalling: false, updateConfirm: error.message });
+        set({ updateInstalling: false, updateConfirm: true });
       } else {
         set({ updateInstalling: false });
         toast.error(errorMessage(error));
@@ -2152,7 +2219,20 @@ export function useHiddenFilter() {
   return (thread: ThreadSummary) => showHidden || !hidden.has(normalizePathKey(thread.cwd));
 }
 
-/** The desktop's own window, not a paired phone: only it may open folders, editors and terminals. */
+/** The host's own window, not another device: what opens on the host is in front of this user. */
 export function useIsLocalDesktop() {
   return useStore((s) => s.app !== null && !s.app.remoteClient);
+}
+
+/** Whether the host does for this device whatever it does for its own window. One with an older Arco
+ *  keeps its settings, its programs and what opens on its screen to itself. */
+export const hasFullAccess = (app: AppInfo | null) => app !== null && (!app.remoteClient || app.fullAccess);
+
+export function useFullAccess() {
+  return useStore((s) => hasFullAccess(s.app));
+}
+
+/** The host's settings can only be read. Nothing is said about a host that has not answered yet. */
+export function useReadOnlyHost() {
+  return useStore((s) => s.app !== null && !hasFullAccess(s.app));
 }

@@ -88,7 +88,7 @@ pub(crate) struct Tools<'a> {
     pub open_file: &'a mut Option<String>,
     pub catalog: &'a [ThreadSummary],
     pub catalog_ids: &'a HashMap<String, usize>,
-    pub navigate: &'a mut Option<crate::child::Navigation>,
+    pub chosen: &'a mut Option<crate::child::Action>,
     pub active_child: Option<&'a str>,
     pub agents: &'a [arco_proto::AgentInfo],
     pub unobserved_before: Option<u64>,
@@ -170,20 +170,24 @@ impl Tools<'_> {
                 *self.open_file = result.open_file;
             }
         }
-        Self::show_children(
-            ui,
-            tool,
-            running,
-            children::Links {
-                parent: self.selected,
-                projection,
-                catalog: self.catalog,
-                catalog_ids: self.catalog_ids,
-                agents: self.agents,
-                active_child: self.active_child,
-                navigate: self.navigate,
-            },
-        );
+        let links = children::Links {
+            parent: self.selected,
+            settled: self.unobserved_before.is_some_and(|end| ordinal <= end),
+            projection,
+            catalog: self.catalog,
+            catalog_ids: self.catalog_ids,
+            agents: self.agents,
+            active_child: self.active_child,
+            chosen: self.chosen,
+        };
+        if step {
+            // In a card of steps its line starts where the others do.
+            let inset = crate::work_header::STEP_INSET;
+            let row = ui.column().w_fill().px(inset);
+            row.children(|ui| Self::show_children(ui, tool, running, links));
+        } else {
+            Self::show_children(ui, tool, running, links);
+        }
         picture
     }
 
@@ -209,7 +213,10 @@ pub(crate) struct Now {
 /// run. Its mark is the only one that moves in the conversation. Returns whether the reader wants
 /// to see the step itself.
 pub(crate) fn working(ui: &mut Ui<'_>, inset: f32, since: std::time::Instant, now: &Now) -> bool {
-    use crate::work_header::{RAIL, TEXT};
+    use crate::work_header::RAIL;
+    // As wide as the mark of the agent above its answer, whose name starts where this line does.
+    const MARK: f32 = 24.;
+    const GAP: f32 = 8.;
     let elapsed = since.elapsed();
     let seconds = elapsed.as_secs();
     let time = ui.local(("working", seconds), || {
@@ -222,15 +229,16 @@ pub(crate) fn working(ui: &mut Ui<'_>, inset: f32, since: std::time::Instant, no
     let scale = theme.text_scale;
     let line = |ui: &mut Ui<'_>, hot: bool| {
         // The time stays beside a long name.
-        let room = (ui.available_width() - (TEXT + 96.) * scale).max(64.);
+        let room = (ui.available_width() - (MARK + GAP + 96.) * scale).max(64.);
         let name = if now.detail.is_empty() { 1. } else { 0.6 };
         ui.row()
             .w_fill()
             .h(WORKING * scale)
             .items_center()
-            .gap((TEXT - RAIL) * scale)
+            .gap(GAP * scale)
             .children(|ui| {
-                crate::activity::working(ui, RAIL * scale);
+                let mark = ui.row().size(MARK * scale, MARK * scale).center();
+                mark.children(|ui| crate::activity::working(ui, RAIL * scale));
                 ui.row().max_w(room * name).children(|ui| {
                     ui.text(&now.text)
                         .font_medium()
@@ -256,8 +264,8 @@ pub(crate) fn working(ui: &mut Ui<'_>, inset: f32, since: std::time::Instant, no
     let mut open = false;
     ui.column()
         .w_fill()
-        .pl(inset + 20.)
-        .pr(inset + 24.)
+        .pl(inset + crate::conversation_view::ROW_PAD)
+        .pr(inset + crate::conversation_view::ROW_PAD)
         .children(|ui| {
             if now.step.is_none() {
                 line(ui, false);
@@ -311,6 +319,8 @@ struct Summary {
     label: String,
     title: String,
     parts: Vec<words::Part>,
+    /// The group only thought.
+    thoughts: bool,
     failure: Option<String>,
 }
 
@@ -340,7 +350,8 @@ impl Summary {
                 label.push_str(&format!(" ({plus} {minus})"));
             }
         }
-        let title = if stats.thoughts == stats.items {
+        let thoughts = stats.thoughts == stats.items;
+        let title = if thoughts {
             assets::t("item.thought").to_owned()
         } else {
             title
@@ -349,21 +360,36 @@ impl Summary {
             label,
             title,
             parts,
+            thoughts,
             failure,
         }
     }
 
     fn show(&self, ui: &mut Ui<'_>, ink: cpui::Color) {
         let theme = ui.theme();
-        let quiet = theme.muted_foreground.alpha(0.6);
+        let quiet = theme.muted_foreground;
+        // Steps that no part counts, such as thoughts, go by their number.
+        let other = if self.thoughts { "sparkles" } else { "wrench" };
+        let names = self.parts.iter().map(|part| part.icon);
+        let names = names.chain(self.parts.is_empty().then_some(other));
+        let side = 14. * theme.text_scale;
+        let icons = names.map(|name| assets::icon_color_at(ui, name, false, quiet, side));
+        let icons = icons.collect::<Vec<_>>();
         ui.rich_text::<()>(|rich| {
+            let mark = |rich: &mut cpui::RichTextUi<'_, '_, ()>, at: usize| {
+                // A word joiner holds the icon and copies as nothing visible.
+                rich.inline_image("\u{2060}", &icons[at], side, side, side * 0.82);
+                rich.text("  ");
+            };
             if self.parts.is_empty() {
+                mark(rich, 0);
                 rich.text(&self.title);
             }
             for (at, part) in self.parts.iter().enumerate() {
                 if at > 0 {
-                    rich.text("  ·  ").text_color(quiet);
+                    rich.text("     ");
                 }
+                mark(rich, at);
                 rich.text(&part.text);
                 if let Some((plus, minus)) = &part.changes {
                     rich.text("  ");
@@ -377,7 +403,7 @@ impl Summary {
                 }
             }
             if let Some(failed) = &self.failure {
-                rich.text("  ·  ").text_color(quiet);
+                rich.text("     ");
                 rich.text(failed)
                     .text_color(crate::work_header::token("errorForeground"));
             }

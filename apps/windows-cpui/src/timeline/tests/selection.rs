@@ -107,11 +107,9 @@ fn ambiguous_repartition_detaches_instead_of_selecting_a_different_occurrence() 
 fn a_pending_cross_message_copy_uses_its_completed_gesture_snapshot_after_detachment() {
     let mut timeline = Timeline::default();
     let mut first = item(1, false, "");
-    first.kind = ItemKind::UserMessage {
-        content: vec![arco_proto::ContentBlock::Text {
-            text: "first original".into(),
-        }],
-    };
+    first.kind = ItemKind::user(vec![arco_proto::ContentBlock::Text {
+        text: "first original".into(),
+    }]);
     timeline.set(first.clone());
     timeline.set(item(2, false, "second original"));
     let selected = range([1, 0, 0], 0, [2, 0, 0], 15);
@@ -120,11 +118,9 @@ fn a_pending_cross_message_copy_uses_its_completed_gesture_snapshot_after_detach
         (None, None)
     );
     assert_eq!(timeline.selection_snapshot_builds, 1);
-    first.kind = ItemKind::UserMessage {
-        content: vec![arco_proto::ContentBlock::Text {
-            text: "first replacement".into(),
-        }],
-    };
+    first.kind = ItemKind::user(vec![arco_proto::ContentBlock::Text {
+        text: "first replacement".into(),
+    }]);
     timeline.set(first);
     let (mapped, copied) = timeline.selection_update(Some((selected, false)), Some(selected));
     assert_eq!(mapped, Some(None));
@@ -206,11 +202,9 @@ fn the_shared_document_hook_copies_the_old_cross_message_text_before_clearing_a_
 fn verify_selection_copy() {
     let mut timeline = Timeline::default();
     let mut first = item(1, false, "");
-    first.kind = ItemKind::UserMessage {
-        content: vec![arco_proto::ContentBlock::Text {
-            text: "first original".into(),
-        }],
-    };
+    first.kind = ItemKind::user(vec![arco_proto::ContentBlock::Text {
+        text: "first original".into(),
+    }]);
     timeline.set(first.clone());
     timeline.set(item(2, false, "second original"));
     let mut driver = crate::test_driver::Driver::new(SelectionPage {
@@ -233,11 +227,9 @@ fn verify_selection_copy() {
         "first original\nsecond original"
     );
     driver.app.first = "first replacement".into();
-    first.kind = ItemKind::UserMessage {
-        content: vec![arco_proto::ContentBlock::Text {
-            text: driver.app.first.clone(),
-        }],
-    };
+    first.kind = ItemKind::user(vec![arco_proto::ContentBlock::Text {
+        text: driver.app.first.clone(),
+    }]);
     driver.app.timeline.set(first);
     driver.ctx.input.keys.push(cpui::Key::Copy);
     let first_copy = driver.frame().clipboard;

@@ -45,11 +45,8 @@ pub(super) async fn exercise_lan(
     let session = paired.body["session"].as_str().unwrap();
     let mut phone = Client::connect(lan, session, &origin).await;
     assert_eq!(phone.call("app.hello", hello()).await["remoteClient"], true);
-    assert_eq!(
-        phone.request("remote.set", json!({"enabled": false})).await["error"]["code"],
-        "unauthorized"
-    );
-    // A paired device asks side questions like the desktop. The thread checks still apply.
+    let another = phone.call("remote.createPairing", json!({})).await;
+    assert!(another["code"].as_str().is_some_and(|new| new != code));
     let side = phone
         .request(
             "threads.sideChat",
@@ -181,10 +178,15 @@ async fn reopen_lan(desktop: &mut Client, session: &str, remembered: &impl Fn() 
     let lan: SocketAddr = origin.trim_start_matches("http://").parse().unwrap();
     let mut phone = Client::connect(lan, session, &origin).await;
     assert_eq!(phone.call("app.hello", hello()).await["remoteClient"], true);
-    let stopped = desktop.call("remote.set", json!({"enabled": false})).await;
+    // The phone turns the access off that it uses itself.
+    phone
+        .send_request("remote.set", json!({"enabled": false}))
+        .await;
+    phone.wait_closed().await;
+    let stopped = desktop.call("remote.status", json!({})).await;
+    assert_eq!(stopped["enabled"], false);
     assert!(stopped["lanUrl"].is_null());
     assert!(remembered().is_null());
-    phone.wait_closed().await;
     assert!(TcpStream::connect(lan).await.is_err());
     let id = stopped["devices"]
         .as_array()

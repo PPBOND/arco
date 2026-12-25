@@ -56,6 +56,146 @@ async fn idle_history_work_stops_when_nothing_changes() {
     assert_eq!(protocol.listed(), 3);
 }
 
+/// What agy says about its conversations once it runs is news for the list, but not a reason to
+/// read their files again. That happened to all of them at every start of Arco.
+#[cfg(feature = "antigravity-store")]
+#[tokio::test]
+async fn an_answer_of_agy_changes_a_summary_and_not_the_index() {
+    let root = tempfile::tempdir().unwrap();
+    let store = root.path().join("antigravity-cli");
+    let file = store.join("conversations/conversation.db");
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    fs::write(&file, b"db").unwrap();
+    let mut listed = record("conversation");
+    listed.resumable = false;
+    let agent = CountingAgent::new("antigravity", vec![listed]);
+    let erased: Arc<dyn Agent> = agent.clone();
+    let registry = Registry::new([erased.clone()])
+        .unwrap()
+        .watch_history("antigravity", vec![store]);
+    let home = Home::open(root.path().join(".arco"), root.path().into()).unwrap();
+    let core = Core::new(home, registry);
+    let registry = core.registry();
+    let round = async || {
+        let past = PastReads::default();
+        let mut synced = core
+            .scan(&registry, &erased, true, true, &past)
+            .await
+            .unwrap();
+        core.drain(&registry, &erased, &mut synced, None)
+            .await
+            .unwrap();
+        let reads = agent.reads();
+        let thread = core.store.get("antigravity:conversation").unwrap();
+        (reads, thread.unwrap())
+    };
+    let change = |change: fn(&mut SessionRecord)| change(&mut agent.listing.lock().unwrap()[0]);
+
+    assert_eq!(round().await.0, 1);
+    change(|record| {
+        record.resumable = true;
+        record.model = Some("Gemini".into());
+        record.updated_at += 5;
+        record.title = "Named".into();
+    });
+    for _ in 0..2 {
+        let (reads, thread) = round().await;
+        assert_eq!((reads, thread.resumable), (1, true));
+        assert_eq!(thread.title, "Named");
+    }
+    // Arco starts again and has not asked agy yet.
+    change(|record| record.resumable = false);
+    assert_eq!(round().await.0, 1);
+    // Agy can write a command first and list its end afterwards.
+    change(|record| record.updated_at = crate::now());
+    assert_eq!(round().await.0, 2);
+    change(|record| record.updated_at += 5);
+    assert_eq!(round().await.0, 3);
+    assert_eq!(round().await.0, 3);
+    change(|record| record.updated_at = 1);
+    assert_eq!(round().await.0, 3);
+    // Calls are indexed with the folder they ran in.
+    change(|record| record.cwd = Some("another/path".into()));
+    assert_eq!(round().await.0, 4);
+    fs::write(&file, b"more steps").unwrap();
+    assert_eq!(round().await.0, 5);
+    fs::write(file.with_extension("db-wal"), b"wal").unwrap();
+    assert_eq!(round().await.0, 6);
+    assert_eq!(round().await.0, 6);
+    // A file that could not be read is tried again when anything about it changes.
+    agent.read_error.store(true, Ordering::SeqCst);
+    fs::write(&file, b"even more steps").unwrap();
+    assert_eq!(round().await.0, 7);
+    agent.read_error.store(false, Ordering::SeqCst);
+    change(|record| record.resumable = true);
+    assert_eq!(round().await.0, 8);
+    assert_eq!(round().await.0, 8);
+}
+
+/// Codex goes on listing conversations whose files are gone. Every round read each of them, and
+/// looked for the folder of all the others.
+#[cfg(feature = "codex")]
+#[tokio::test]
+async fn codex_conversations_that_have_nothing_new_are_left_alone() {
+    let root = tempfile::tempdir().unwrap();
+    let native = root.path().join("codex");
+    fs::create_dir(&native).unwrap();
+    let state = rusqlite::Connection::open(native.join("state_5.sqlite")).unwrap();
+    state
+        .execute_batch(
+            "CREATE TABLE threads(id TEXT PRIMARY KEY, source TEXT, title TEXT, updated_at_ms INTEGER);
+             INSERT INTO threads VALUES ('gone', 'cli', 'Gone', 1000);",
+        )
+        .unwrap();
+    let agent = CountingAgent::new("codex", Vec::new());
+    let erased: Arc<dyn Agent> = agent.clone();
+    let registry = Registry::new([erased.clone()])
+        .unwrap()
+        .watch_history("codex", vec![native]);
+    let home = Home::open(root.path().join(".arco"), root.path().into()).unwrap();
+    let core = Core::new(home, registry);
+    let registry = core.registry();
+    let mut past = PastReads::default();
+    let mut round = async |explicit: bool| {
+        if explicit {
+            past = PastReads::default();
+        }
+        let mut synced = core
+            .scan(&registry, &erased, false, explicit, &past)
+            .await
+            .unwrap();
+        let queued = synced.queue.len();
+        core.drain(&registry, &erased, &mut synced, None)
+            .await
+            .unwrap();
+        past.record(&mut synced);
+        (queued, core.store.get("codex:gone").unwrap().unwrap())
+    };
+    assert_eq!(round(false).await.0, 1);
+    assert_eq!(round(false).await.0, 0);
+    state
+        .execute("UPDATE threads SET title='Renamed'", [])
+        .unwrap();
+    let (queued, thread) = round(false).await;
+    assert_eq!((queued, thread.title.as_str()), (1, "Renamed"));
+    assert_eq!(round(false).await.0, 0);
+    // The user asks for everything again.
+    assert_eq!(round(true).await.0, 1);
+    let started_here = |here: bool| {
+        let change = |state: &mut crate::home::State| {
+            let thread = state.threads.entry("codex:gone".into()).or_default();
+            thread.created_here = here;
+        };
+        core.home.change_state(change).unwrap();
+    };
+    for here in [true, false] {
+        started_here(here);
+        let source = round(false).await.1.source;
+        assert_eq!(source == ThreadSource::Arco, here);
+        assert_eq!(round(false).await.1.source, source);
+    }
+}
+
 #[tokio::test]
 async fn cold_scan_marks_threads_in_batches_and_indexes_every_one() {
     let root = tempfile::tempdir().unwrap();
@@ -326,4 +466,102 @@ fn transcript_size_counts_tool_output_and_a_fixed_cost_per_item() {
     // The id, the title, `command` with `ls`, `stdout` with its text, and the terminal text.
     let text = 1 + 3 + 9 + 6 + (1 << 20) + (1 << 20);
     assert_eq!(transcript_bytes(&transcript), ITEM_BYTES + text);
+}
+
+/// What is read for the index can lack pictures, and an open conversation shows what is written.
+#[tokio::test]
+async fn a_conversation_that_was_opened_after_its_read_is_read_again() {
+    let root = tempfile::tempdir().unwrap();
+    let home = Home::open(root.path().join(".arco"), root.path().into()).unwrap();
+    let agent = Arc::new(InventoryAgent {
+        id: "kiro",
+        auth: Mutex::new(None),
+        initial_usage: None,
+        listing: Mutex::new(Ok(SessionPage::default())),
+    });
+    let core = Core::new(home, Registry::new([agent as Arc<dyn Agent>]).unwrap());
+    let start = ThreadStartParams {
+        parent_id: None,
+        agent_id: "kiro".into(),
+        cwd: root.path().to_string_lossy().into_owned(),
+        options: BTreeMap::new(),
+        content: Vec::new(),
+        client_message_id: None,
+        recover_only: None,
+    };
+    let (open, _actor) = core.start(start).await.unwrap();
+    let closed = crate::service::summary("kiro", record("closed"));
+    let mut batch = ReadBatch::default();
+    for thread in [&open, &closed] {
+        let transcript = Transcript {
+            brief: true,
+            ..Transcript::default()
+        };
+        let read = (thread.clone(), "mark".to_owned(), transcript);
+        batch.histories.push(read);
+    }
+    let mut synced = Synced::default();
+    core.write_batch("kiro", &mut batch, None, &mut synced)
+        .await
+        .unwrap();
+    let again: Vec<_> = synced.queue.iter().map(|(thread, _)| &thread.id).collect();
+    assert_eq!(again, [&open.id]);
+    assert_eq!(synced.indexed, 1);
+}
+
+/// A read that finds nothing says so only of a conversation that had no file to begin with.
+#[cfg(feature = "codex")]
+#[tokio::test]
+async fn a_codex_file_that_was_away_for_a_moment_is_read_later() {
+    let root = tempfile::tempdir().unwrap();
+    let native = root.path().join("codex");
+    let sessions = native.join("sessions");
+    fs::create_dir_all(&sessions).unwrap();
+    let id = "019b0000-0000-7000-8000-000000000001";
+    let file = sessions.join(format!("rollout-2026-12-04T10-00-00-{id}.jsonl"));
+    let rows = [
+        json!({"timestamp":"2026-12-04T10:00:00Z","type":"session_meta",
+            "payload":{"id":id,"source":"cli","cwd":"C:/work"}}),
+        json!({"timestamp":"2026-12-04T10:00:01Z","type":"event_msg",
+            "payload":{"type":"user_message","message":"findneedle"}}),
+    ];
+    let rows: String = rows.iter().map(|row| format!("{row}\n")).collect();
+    fs::write(&file, rows).unwrap();
+    let state = rusqlite::Connection::open(native.join("state_5.sqlite")).unwrap();
+    state
+        .execute_batch(&format!(
+            "CREATE TABLE threads(id TEXT PRIMARY KEY, rollout_path TEXT, source TEXT, title TEXT,
+                updated_at_ms INTEGER);
+             INSERT INTO threads VALUES ('{id}', '{}', 'cli', 'Moved', 1000);",
+            file.display()
+        ))
+        .unwrap();
+    let agent: Arc<dyn Agent> = CountingAgent::new("codex", Vec::new());
+    let registry = Registry::new([agent.clone()])
+        .unwrap()
+        .watch_history("codex", vec![native]);
+    let home = Home::open(root.path().join(".arco"), root.path().into()).unwrap();
+    let core = Core::new(home, registry);
+    let registry = core.registry();
+    let mut past = PastReads::default();
+    let away = root.path().join("away.jsonl");
+    for round in 0..3 {
+        let mut synced = core
+            .scan(&registry, &agent, false, false, &past)
+            .await
+            .unwrap();
+        assert_eq!(synced.queue.len(), usize::from(round < 2), "{round}");
+        if round == 0 {
+            fs::rename(&file, &away).unwrap();
+        }
+        core.drain(&registry, &agent, &mut synced, None)
+            .await
+            .unwrap();
+        if round == 0 {
+            fs::rename(&away, &file).unwrap();
+        }
+        past.record(&mut synced);
+    }
+    let query = serde_json::from_value(json!({"query":"findneedle"})).unwrap();
+    assert_eq!(core.search(query).unwrap().hits.len(), 1);
 }

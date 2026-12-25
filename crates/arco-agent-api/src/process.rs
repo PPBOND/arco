@@ -317,6 +317,15 @@ impl Process {
         self.stdin.lock().unwrap().take();
     }
 
+    /// What the process wrote to its error output, once it has ended.
+    pub async fn stderr_text(&self) -> String {
+        let mut drained = self.stderr_drained.clone();
+        let _ = tokio::time::timeout(GRACE_PERIOD, drained.wait_for(|done| *done)).await;
+        let lines = self.stderr.snapshot();
+        let lines: Vec<_> = lines.into_iter().map(|entry| entry.text).collect();
+        lines.join("\n")
+    }
+
     /// Waits for the process status. Pipe readers may still be draining buffered output.
     pub fn wait(&self) -> impl Future<Output = io::Result<ExitStatus>> + Send + 'static {
         let mut exited = self.exited.clone();
@@ -356,6 +365,20 @@ impl Drop for Process {
     }
 }
 
+/// Whether a variable decides which code runs or whom it trusts. Neither a sign-in nor an MCP server
+/// has a need to set one.
+pub fn decides_code(variable: &str) -> bool {
+    let name = variable.to_ascii_uppercase();
+    ["LD_", "DYLD_", "SSL_CERT_", "PYTHON", "NODE_"]
+        .iter()
+        .any(|start| name.starts_with(start))
+        || name.ends_with("_PROXY")
+        || matches!(
+            name.as_str(),
+            "PATH" | "PATHEXT" | "COMSPEC" | "BASH_ENV" | "ENV" | "SHELL" | "PERL5OPT" | "RUBYOPT"
+        )
+}
+
 /// What a short command printed, and how it ended.
 #[derive(Debug)]
 pub struct Output {
@@ -384,14 +407,10 @@ pub async fn run(spec: SpawnSpec, deadline: Duration) -> io::Result<Output> {
             return Err(io::ErrorKind::TimedOut.into());
         }
     };
-    let mut drained = process.stderr_drained.clone();
-    let _ = tokio::time::timeout(GRACE_PERIOD, drained.wait_for(|done| *done)).await;
-    let errors = process.stderr.snapshot();
-    let errors: Vec<_> = errors.into_iter().map(|entry| entry.text).collect();
     Ok(Output {
         status,
         stdout: lines,
-        stderr: errors.join("\n"),
+        stderr: process.stderr_text().await,
     })
 }
 

@@ -106,12 +106,14 @@ impl Conversation {
         ui.row()
             .w_fill()
             .gap(12)
+            .pl(4)
             .pt(8)
             .pb(12)
             .items_center()
             .children(|ui| {
                 ui.column().w_fill().gap(2).children(|ui| {
                     ui.text(assets::t("custom.title"))
+                        .text_size(13.)
                         .font_semibold()
                         .line_height(20)
                         .w_fill();
@@ -448,7 +450,7 @@ impl Conversation {
         self.product.settings = value;
         self.product.notices.configure(&self.product.settings);
         self.product.sidebar.dirty = true;
-        self.restore_new_target();
+        self.each_pane(Self::restore_new_target);
     }
 
     pub(crate) fn custom_agents_failed(&mut self) {

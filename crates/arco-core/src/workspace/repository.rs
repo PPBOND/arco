@@ -113,13 +113,7 @@ impl Repository {
         if output.status.success() {
             return Ok(());
         }
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let message = stderr
-            .lines()
-            .map(str::trim)
-            .rfind(|line| !line.is_empty())
-            .unwrap_or("Git command failed");
-        Err(internal(message))
+        Err(failure(&output.stderr))
     }
 
     /// Local branches, most recently committed first, and the one checked out here.
@@ -128,7 +122,7 @@ impl Repository {
     }
 
     /// The full id of the commit `base` names, preferring a local branch of that name, or of HEAD.
-    pub(super) async fn commit_of(&self, base: Option<&str>) -> Result<String> {
+    pub(crate) async fn commit_of(&self, base: Option<&str>) -> Result<String> {
         let Some(base) = base.map(str::trim).filter(|base| !base.is_empty()) else {
             let head = self
                 .run(&["rev-parse", "--verify", "--quiet", "HEAD^{commit}"], 128)
@@ -168,6 +162,17 @@ impl Repository {
             .filter(|name| !name.is_empty() && name != "." && name != "..");
         Ok(name.unwrap_or_else(|| "repository".into()))
     }
+}
+
+/// The last line that Git printed about what went wrong.
+pub(super) fn failure(stderr: &[u8]) -> arco_agent_api::AgentError {
+    let stderr = String::from_utf8_lossy(stderr);
+    let message = stderr
+        .lines()
+        .map(str::trim)
+        .rfind(|line| !line.is_empty())
+        .unwrap_or("Git command failed");
+    internal(message)
 }
 
 /// Adds a worktree of the repository at `cwd` in `<slot>/<repository name>`, with a detached HEAD

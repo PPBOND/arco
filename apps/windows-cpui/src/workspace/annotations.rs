@@ -2,6 +2,7 @@ use super::{
     Color, Conversation, Pending, Ui, assets, bottom_notice, decimal_digits, expand_strip, json,
 };
 use crate::application::WorkspaceRequest;
+use arco_proto::rpc::{GitReviewRow, GitReviewRowKind};
 use serde_json::Value;
 struct DiffLayout<'a> {
     pitch: f32,
@@ -9,6 +10,7 @@ struct DiffLayout<'a> {
     text_width: cpui::Sizing,
     language: &'a str,
     selection_generation: (u64, usize),
+    rows: &'a [GitReviewRow],
 }
 
 impl Conversation {
@@ -253,10 +255,8 @@ impl Conversation {
     pub(super) fn diff_ui(&mut self, ui: &mut Ui<'_>) {
         let review = std::mem::take(&mut self.workspace.review);
         Self::binary_notice(ui, &review);
-        let rows = review["rows"]
-            .as_array()
-            .map(Vec::as_slice)
-            .unwrap_or_default();
+        let owned = std::mem::take(&mut self.workspace.patch.rows);
+        let rows = owned.as_slice();
         Self::empty_diff(ui, &review, rows);
         let (code_theme, wrap, number_width, content_width) = self.diff_geometry(ui, rows);
         let pitch = code_theme.control_height_sm;
@@ -286,6 +286,7 @@ impl Conversation {
                 number_width,
                 language: &language,
                 selection_generation,
+                rows,
             };
             let list = list.show(|ui, i| {
                 self.expand_context(ui, i, &review);
@@ -293,22 +294,25 @@ impl Conversation {
                     self.diff_row(ui, i, row, &layout);
                 }
             });
-            if let Some((side, line)) = &self.workspace.note_jump {
-                let field = if side == "old" { "oldLine" } else { "newLine" };
-                if let Some(index) = rows
-                    .iter()
-                    .position(|row| row[field].as_u64() == Some(*line as u64))
-                {
-                    ui.set_top_row(&list, index, 0.);
-                    self.workspace.note_jump = None;
-                }
+            if let Some((side, line)) = &self.workspace.note_jump
+                && let Some(index) = rows.iter().position(|row| {
+                    (if side == "old" {
+                        row.old_line
+                    } else {
+                        row.new_line
+                    }) == Some(*line)
+                })
+            {
+                ui.set_top_row(&list, index, 0.);
+                self.workspace.note_jump = None;
             }
         });
         self.finish_diff(ui, &review, rows, selection_generation);
+        self.workspace.patch.rows = owned;
         self.workspace.review = review;
     }
 
-    fn empty_diff(ui: &mut Ui<'_>, review: &Value, rows: &[Value]) {
+    fn empty_diff(ui: &mut Ui<'_>, review: &Value, rows: &[GitReviewRow]) {
         if rows.is_empty() && review["binary"] != true && review["truncated"] != true {
             ui.text(assets::t("changes.noText"))
                 .text_sm()
@@ -332,11 +336,10 @@ impl Conversation {
     fn diff_geometry(
         &mut self,
         ui: &mut Ui<'_>,
-        rows: &[Value],
+        rows: &[GitReviewRow],
     ) -> (cpui::Theme, bool, f32, Option<f32>) {
-        // Rows run in line order, so the widest number is the last one on each side.
-        let last = |field: &str| rows.iter().rev().find_map(|row| row[field].as_u64());
-        let last = last("oldLine").max(last("newLine")).unwrap_or(0);
+        let [old, new] = self.workspace.patch.largest;
+        let last = old.max(new);
         // Diff rows are virtualized. Keep the user's wrap setting for long patches too.
         let wrap = self.product.prefs["codeWrap"] != false;
         if !wrap {
@@ -374,7 +377,7 @@ impl Conversation {
         &mut self,
         ui: &mut Ui<'_>,
         review: &Value,
-        rows: &[Value],
+        rows: &[GitReviewRow],
         selection_generation: (u64, usize),
     ) {
         if review["truncated"] == true {
@@ -383,7 +386,7 @@ impl Conversation {
         self.note_drag_end(ui);
         if let Some(range) = ui.take_selection_copy(("diff", selection_generation)) {
             ui.copy_text(crate::code_view::copy(
-                rows.iter().map(|row| row["text"].as_str().unwrap_or("")),
+                rows.iter().map(|row| row.text.as_str()),
                 range,
             ));
         }
@@ -406,49 +409,52 @@ impl Conversation {
             self.rpc("workspace.gitReviewContext",json!({"cwd":self.workspace.cwd,"path":self.workspace.path,"oldPath":self.workspace.old_path,"snapshot":review["snapshot"],"oldLine":gap["oldLine"],"newLine":gap["newLine"],"count":count}),Pending::Workspace(WorkspaceRequest::Context{generation:self.workspace.detail_revision,snapshot:review["snapshot"].as_str().unwrap_or("").into(),old_line:gap["oldLine"].as_u64().unwrap_or(0) as u32,new_line:gap["newLine"].as_u64().unwrap_or(0) as u32,count}));
         }
     }
-    fn diff_row(&mut self, ui: &mut Ui<'_>, i: usize, row: &Value, layout: &DiffLayout<'_>) {
+    fn diff_row(&mut self, ui: &mut Ui<'_>, i: usize, row: &GitReviewRow, layout: &DiffLayout<'_>) {
         let DiffLayout {
             pitch,
             number_width,
             language,
             text_width,
             selection_generation,
+            ..
         } = *layout;
         let p = assets::current_palette();
-        let text = row["text"].as_str().unwrap_or("");
+        let text = row.text.as_str();
         // Web: hunk and meta rows are muted text; changed rows get the diff fill and a +/− marker.
-        let (fill, marker, marker_color) = match row["kind"].as_str().unwrap_or("") {
-            "added" => (
+        let (fill, marker, marker_color) = match row.kind {
+            GitReviewRowKind::Added => (
                 assets::color(&p["diffAddition"]),
                 "+",
                 assets::color(&p["diffAdditionForeground"]),
             ),
-            "removed" => (
+            GitReviewRowKind::Removed => (
                 assets::color(&p["diffDeletion"]),
                 "−",
                 assets::color(&p["diffDeletionForeground"]),
             ),
-            "hunk" | "meta" => {
+            GitReviewRowKind::Hunk | GitReviewRowKind::Meta => {
                 Self::diff_heading(ui, i, text, pitch, selection_generation);
                 return;
             }
             _ => (Color::hex(0).alpha(0.), " ", Color::hex(0).alpha(0.)),
         };
         // Web: `border-s-2` in the marker colour at 60%, transparent on context rows.
-        ui.row()
+        let (text, line) = ui
+            .row()
             .w_fill()
             .min_h(pitch)
             .bg(fill)
             .items_stretch()
-            .children(|ui| {
+            .children_with_response(|ui| {
                 ui.column()
                     .w(2)
                     .bg(marker_color.alpha(0.6))
                     .children(|_| {});
-                ui.row().w_fill().min_h(pitch).items_start().children(|ui| {
-                    for (field, side) in [("oldLine", "old"), ("newLine", "new")] {
-                        if let Some(line) = row[field].as_u64() {
-                            self.review_gutter(ui, side, line as u32, number_width);
+                let texts = ui.row().w_fill().min_h(pitch).items_start();
+                texts.children(|ui| {
+                    for (number, side) in [(row.old_line, "old"), (row.new_line, "new")] {
+                        if let Some(line) = number {
+                            self.review_gutter(ui, side, line, number_width);
                         } else {
                             ui.text("").w(number_width);
                         }
@@ -461,10 +467,27 @@ impl Conversation {
                         .w(16);
                     ui.selection_block(("diff", selection_generation), [i as u64, 0, 0], |ui| {
                         let runs = self.workspace.code.line(text, language);
-                        crate::code_view::paint(ui, runs, text_width);
-                    });
-                });
+                        crate::code_view::paint(ui, runs, text_width)
+                    })
+                })
             });
+        let number = row.new_line.map(|line| ("new", line));
+        if let Some((side, number)) = number.or(row.old_line.map(|line| ("old", line))) {
+            for target in [&text, &line] {
+                ui.context_menu(target).children(|ui| {
+                    self.comment_action(ui, side, number, number);
+                    let group = ("diff", selection_generation);
+                    let selected = ui.document_selection(group).map(|(range, _)| range);
+                    let copy = assets::t("common.copy");
+                    if assets::context_action(ui, "copy", copy, selected.is_some(), false)
+                        && let Some(range) = selected
+                    {
+                        let rows = layout.rows.iter().map(|row| row.text.as_str());
+                        ui.copy_text(crate::code_view::copy(rows, range));
+                    }
+                });
+            }
+        }
     }
     fn diff_heading(
         ui: &mut Ui<'_>,

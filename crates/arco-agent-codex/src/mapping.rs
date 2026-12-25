@@ -255,9 +255,9 @@ pub(crate) use messages::item;
 pub(crate) use messages::millis;
 pub(crate) use messages::plan_text;
 pub(crate) use messages::transcript;
-pub use messages::user_content;
-pub(crate) use messages::without_file_hints;
+pub use messages::{command_line, recorded_item, user_content};
 pub(crate) use messages::{record, worker_title};
+pub(crate) use messages::{without_file_hints, words};
 #[path = "mapping/tools.rs"]
 mod tools;
 pub(crate) use tools::diffs;
@@ -265,4 +265,4 @@ pub(crate) use tools::locations;
 pub(crate) use tools::notice;
 pub(crate) use tools::plan_steps;
 use tools::*;
-pub use tools::{recorded_child_call, recorded_file_change, recorded_image};
+pub use tools::{is_child_call, recorded_child_call, recorded_file_change, recorded_image};

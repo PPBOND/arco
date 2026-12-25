@@ -1,17 +1,22 @@
 //! The image viewer: a picture from a conversation in a lightbox fitted to the window. A click on
-//! the image, the toolbar, the keyboard or Ctrl with the wheel zooms it, and dragging pans it.
+//! the image, the toolbar, the keyboard or Ctrl with the wheel zooms it, and dragging pans it. The
+//! arrows lead through all pictures of the conversation.
 
 use crate::{
     assets,
     document::Picture,
     inline_images::{Act, Images, Key, Opening, Preview},
 };
-use cpui::{Bitmap, CursorIcon, Response, Shortcut, Ui};
+use cpui::{Bitmap, Color, CursorIcon, Response, Shortcut, Ui};
 use std::{
     cell::RefCell,
     rc::Rc,
     time::{Duration, Instant},
 };
+
+#[path = "image_viewer/slides.rs"]
+mod slides;
+pub(crate) use slides::{Slide, slides};
 
 /// The dialog every opening site shares.
 const KEY: &str = "image";
@@ -21,10 +26,10 @@ const MARGIN: f32 = 32.;
 const PAD: f32 = 8.;
 /// The image's corners; the frame's are this plus `PAD`, so the two curves run together.
 const RADIUS: f32 = 8.;
-const TOOLBAR: f32 = 28.;
-const GAP: f32 = 8.;
-/// The smallest viewport: a tiny image sits in its middle, and the toolbar fits above it.
-const MIN_VIEW: (f32, f32) = (320., 160.);
+const TOOLBAR: f32 = 44.;
+const GAP: f32 = 12.;
+/// The smallest viewport: a tiny image sits in its middle, and the toolbar fits below it.
+const MIN_VIEW: (f32, f32) = (520., 160.);
 /// The zoom levels the toolbar and the keyboard step through.
 const STEPS: [f32; 13] = [
     0.25, 0.33, 0.5, 0.67, 0.75, 1., 1.25, 1.5, 2., 3., 4., 6., 8.,
@@ -54,6 +59,9 @@ pub(crate) struct Viewer {
     /// Focus moved into the dialog once it showed.
     focused: bool,
     scaled: crate::document::Scaled,
+    /// The pictures of the conversation, and which of them shows. Empty for a single picture.
+    slides: Vec<Slide>,
+    at: usize,
 }
 
 enum Copying {
@@ -120,6 +128,9 @@ enum Action {
     Step(bool),
     Pinch(f32, (f32, f32)),
     Fit,
+    /// To another picture of the conversation.
+    Go(usize),
+    Close,
 }
 
 /// Sizes in logical pixels of an image `size` pixels large at a zoom.
@@ -203,12 +214,68 @@ impl Viewer {
         self.copying = None;
     }
 
+    /// Shows one of the pictures of a conversation, from which the arrows lead to the others.
+    pub(crate) fn open_among(&mut self, ui: &mut Ui<'_>, opening: Opening, slides: Vec<Slide>) {
+        let at = slides.iter().position(|slide| slide.shows(&opening));
+        let at = at.filter(|_| !opening.copy && slides.len() > 1);
+        self.open(ui, opening);
+        if let Some(at) = at {
+            (self.slides, self.at) = (slides, at);
+        }
+    }
+
+    /// Puts another picture of the conversation in place of the one that shows.
+    fn go(&mut self, to: usize, images: &Images) {
+        let Some(slide) = self.slides.get(to).cloned() else {
+            return;
+        };
+        let (picture, whole, size) = match slide {
+            Slide::Shown(picture) => (Some(picture), None, None),
+            // The smaller copy that the conversation shows stands in until it is read.
+            Slide::Read(key) => {
+                let (picture, size) = images.copy_of(&key).unzip();
+                (picture, Some(Reading::new(key)), size.flatten())
+            }
+        };
+        *self = Self {
+            picture,
+            whole,
+            size,
+            copying: self.copying.take(),
+            focused: self.focused,
+            slides: std::mem::take(&mut self.slides),
+            at: to,
+            ..Self::default()
+        };
+    }
+
+    /// The picture that the arrow keys lead to. Zoomed in they scroll instead.
+    fn step_key(&self, ui: &mut Ui<'_>) -> Option<Action> {
+        if self.slides.len() < 2 || self.zoom.is_some() {
+            return None;
+        }
+        let last = self.slides.len() - 1;
+        let to = if ui.take_key(cpui::Key::Left) {
+            self.at.checked_sub(1)?
+        } else if ui.take_key(cpui::Key::Right) {
+            self.at + 1
+        } else if ui.take_key(cpui::Key::Home) {
+            0
+        } else if ui.take_key(cpui::Key::End) {
+            last
+        } else {
+            return None;
+        };
+        (to <= last && to != self.at).then_some(Action::Go(to))
+    }
+
     /// Shows a picture fitted to the window, or copies it.
     pub(crate) fn open(&mut self, ui: &mut Ui<'_>, opening: impl Into<Opening>) {
         let Opening {
             picture,
             whole,
             copy,
+            ..
         } = opening.into();
         if copy {
             self.copying = Some(match whole {
@@ -252,7 +319,7 @@ impl Viewer {
     pub(crate) fn show(&mut self, ui: &mut Ui<'_>, images: &mut Images) {
         self.poll_copy(ui, images);
         if !ui.is_dialog_open(KEY) {
-            if self.picture.is_some() {
+            if self.picture.is_some() || !self.slides.is_empty() {
                 *self = Self {
                     copying: self.copying.take(),
                     ..Self::default()
@@ -261,12 +328,17 @@ impl Viewer {
             return;
         }
         self.read_whole(ui, images);
-        let Some(picture) = self.picture.clone() else {
+        if self.picture.is_none() && self.slides.is_empty() {
             return;
-        };
-        let frame = picture.borrow_mut().frame(Instant::now(), ui.waker());
-        let loading = picture.borrow().loading();
-        let retry = picture.borrow().retry();
+        }
+        let picture = self.picture.clone();
+        let frame = picture
+            .as_ref()
+            .and_then(|picture| picture.borrow_mut().frame(Instant::now(), ui.waker()));
+        let held = picture.as_ref().map(|picture| picture.borrow());
+        let loading = self.whole.is_some() || held.as_ref().is_some_and(|held| held.loading());
+        let retry = held.as_ref().and_then(|held| held.retry());
+        drop(held);
         let window = ui.window_size();
         let shown = frame.map(|(bitmap, delay)| {
             if let Some(delay) = delay {
@@ -284,18 +356,29 @@ impl Viewer {
             || MIN_VIEW.0.min(largest_view(window).0),
             |(_, geometry)| geometry.view.0,
         );
-        let mut theme = ui.theme();
-        theme.surface = assets::color(&assets::current_palette()["popover"]);
+        // The picture stands on the darkened window by itself, with its controls below it.
+        let page = ui.theme();
+        let clear = Color::hex(0).alpha(0.);
+        let mut theme = page;
+        theme.surface = clear;
+        theme.border = clear;
+        theme.shadow = clear;
+        theme.scrim = Color::hex(0x0b0c12).alpha(0.8);
         theme.radius_lg = RADIUS + PAD;
-        let close = ui.with_theme(theme, |ui| {
-            ui.dialog(KEY)
-                .title(assets::t("item.image"))
-                .compact()
-                .w(view + 2. * PAD)
-                .children(|ui| self.body(ui, shown.as_ref(), loading))
-        });
-        if close == Some(true) {
+        let (close, go) = ui
+            .with_theme(theme, |ui| {
+                ui.dialog(KEY)
+                    .title(assets::t("item.image"))
+                    .compact()
+                    .w(view + 2. * PAD)
+                    .children(|ui| ui.with_theme(page, |ui| self.body(ui, shown.as_ref(), loading)))
+            })
+            .unwrap_or_default();
+        if close {
             ui.close_dialog(KEY);
+        } else if let Some(to) = go {
+            self.go(to, images);
+            ui.request_repaint_after(Duration::ZERO);
         }
         if !ui.is_dialog_open(KEY) {
             *self = Self {
@@ -305,89 +388,157 @@ impl Viewer {
         }
     }
 
-    /// The toolbar over the image; returns whether to close.
-    fn body(&mut self, ui: &mut Ui<'_>, shown: Option<&(Bitmap, Geometry)>, loading: bool) -> bool {
-        ui.column()
-            .w_fill()
-            .p(PAD)
-            .gap(GAP)
-            .items_center()
-            .children(|ui| {
-                let (action, close) = self.toolbar(ui, shown);
-                match shown {
-                    Some((bitmap, geometry)) => {
-                        let (offset, picked) = self.stage(ui, bitmap, *geometry);
-                        if let Some(action) = action.or(picked).or(keyboard(ui)) {
-                            self.apply(ui, action, *geometry, offset);
-                        }
-                    }
-                    None => placeholder(ui, loading),
+    /// The image over its toolbar; returns whether to close, and which picture to go to.
+    fn body(
+        &mut self,
+        ui: &mut Ui<'_>,
+        shown: Option<&(Bitmap, Geometry)>,
+        loading: bool,
+    ) -> (bool, Option<usize>) {
+        let key = self.step_key(ui);
+        let frame = ui.column().w_fill().p(PAD).gap(GAP).items_center();
+        let ((close, go), frame) = frame.children_with_response(|ui| {
+            let staged = match shown {
+                Some((bitmap, geometry)) => Some(self.stage(ui, bitmap, *geometry)),
+                None => {
+                    placeholder(ui, loading);
+                    None
                 }
-                close
-            })
+            };
+            let (action, close) = self.toolbar(ui, shown, loading);
+            let picked = staged.and_then(|(_, picked)| picked);
+            let action = key.or(action).or(picked).or_else(|| keyboard(ui));
+            match (action, shown, staged) {
+                (Some(Action::Go(to)), ..) => return (close, Some(to)),
+                (Some(Action::Close), ..) => return (true, None),
+                (Some(action), Some((_, geometry)), Some((offset, _))) => {
+                    self.apply(ui, action, *geometry, offset);
+                }
+                _ => {}
+            }
+            (close, None)
+        });
+        // Nothing shows where the frame ends, so beside the picture is outside.
+        (close || frame.clicked(), go)
     }
 
-    /// The image's size, its zoom and the controls; returns what they ask for, and whether to
-    /// close.
+    /// The controls below the image, on one dark capsule in every theme: the way to the other
+    /// pictures, the zoom, and what can be done with this one. Returns what they ask for, and
+    /// whether to close.
     fn toolbar(
         &mut self,
         ui: &mut Ui<'_>,
         shown: Option<&(Bitmap, Geometry)>,
+        loading: bool,
     ) -> (Option<Action>, bool) {
         let mut action = None;
         let mut close = false;
-        ui.row()
-            .w_fill()
-            .h(TOOLBAR)
-            .pl(4)
-            .gap(2)
-            .items_center()
-            .children(|ui| {
-                let size = match shown {
-                    _ if self.failed => assets::t("native.imageUnavailable").to_owned(),
-                    Some((_, geometry)) => format!("{} × {}", geometry.size.0, geometry.size.1),
-                    None => String::new(),
-                };
-                let reading = self.whole.is_some();
-                ui.row().w_fill().gap(8).items_center().children(|ui| {
-                    ui.text(size).text_sm().muted().truncate();
-                    if reading {
-                        crate::activity::loading(ui, 13.);
+        let mut theme = ui.theme();
+        theme.foreground = Color::hex(0xf4f5fa);
+        theme.muted_foreground = Color::hex(0xc3c6d4);
+        theme.muted = theme.foreground.alpha(0.12);
+        theme.radius = 9.;
+        theme.radius_sm = 9.;
+        theme.control_height_sm = 32.;
+        let line = theme.foreground.alpha(0.16);
+        ui.with_theme(theme, |ui| {
+            let capsule = ui.row().h(TOOLBAR).px(7).gap(1).items_center().rounded(15);
+            // It takes the clicks between its buttons, which would close the viewer otherwise.
+            capsule
+                .bg(Color::hex(0x1b1c24).alpha(0.96))
+                .border(1, theme.foreground.alpha(0.1))
+                .children_with_response(|ui| {
+                    if self.slides.len() > 1 {
+                        action = self.steps(ui);
+                        separator(ui, line);
                     }
-                });
-                if let Some((bitmap, geometry)) = shown {
-                    let smallest = geometry.zoom <= smallest_zoom(geometry.fit) * 1.001;
-                    if tool(ui, "zoom-out", assets::t("native.zoomOut"), smallest) {
-                        action = Some(Action::Step(false));
+                    if let Some((_, geometry)) = shown {
+                        action = action.or(self.zoom_controls(ui, *geometry));
+                        separator(ui, line);
                     }
-                    ui.text(format!("{:.0}%", geometry.zoom * 100.))
-                        .text_sm()
-                        .muted()
-                        .w(44)
-                        .text_align(cpui::Align::Center);
-                    let largest = geometry.zoom >= MAX_ZOOM * 0.999;
-                    if tool(ui, "zoom-in", assets::t("native.zoomIn"), largest) {
-                        action = Some(Action::Step(true));
-                    }
-                    // The workspace file preview's toggle: it names the zoom it goes to.
-                    let label = if self.zoom.is_some() {
-                        assets::t("native.fitImage")
-                    } else {
-                        "100%"
+                    let size = match shown {
+                        _ if self.failed => assets::t("native.imageUnavailable").to_owned(),
+                        Some((_, geometry)) => {
+                            format!("{} × {}", geometry.size.0, geometry.size.1)
+                        }
+                        None => String::new(),
                     };
-                    let same = self.zoom.is_none() && geometry.fit >= 1.;
-                    if ui.button(label).ghost().small().disabled(same).clicked() {
-                        action = Some(Action::Toggle(None));
+                    // In a narrow window the controls need the room.
+                    let roomy = largest_view(ui.window_size()).0 >= MIN_VIEW.0;
+                    if !size.is_empty() && (roomy || self.failed) {
+                        ui.row().px(8).children(|ui| {
+                            let text = ui.text(size).text_size(12.);
+                            text.tabular_nums(true).muted().truncate();
+                        });
                     }
-                    if tool(ui, "copy", assets::t("common.copy"), reading)
-                        || !reading && ui.shortcut_pressed(Shortcut::command('c'))
+                    let reading = self.whole.is_some();
+                    if reading || loading {
+                        ui.row().w(20).justify_center().children(|ui| {
+                            crate::activity::loading(ui, 13.);
+                        });
+                    }
+                    if let Some((bitmap, _)) = shown
+                        && (tool(ui, "copy", assets::t("common.copy"), reading)
+                            || !reading && ui.shortcut_pressed(Shortcut::command('c')))
                     {
                         copy_bitmap(ui, bitmap);
                     }
-                }
-                close = tool(ui, "x", assets::t("common.close"), false);
-            });
+                    close = tool(ui, "x", assets::t("common.close"), false);
+                });
+        });
         (action, close)
+    }
+
+    /// `‹ 25/27 ›`
+    fn steps(&self, ui: &mut Ui<'_>) -> Option<Action> {
+        let count = self.slides.len();
+        let mut action = None;
+        let previous = assets::t("native.previousImage");
+        if arrow(ui, "chevron-left", previous, self.at == 0) {
+            action = Some(Action::Go(self.at - 1));
+        }
+        // The widest the count gets, so that the arrows stay under the pointer.
+        let widest = format!("{count}/{count}");
+        let font = cpui::Font::ui(ui.theme().text_size(13.)).tabular_nums();
+        let width = ui.font_system().measure(font, &widest).ceil() + 10.;
+        ui.text(format_args!("{}/{count}", self.at + 1))
+            .text_size(13.)
+            .tabular_nums(true)
+            .w(width)
+            .text_align(cpui::Align::Center);
+        let next = assets::t("native.nextImage");
+        if arrow(ui, "chevron-right", next, self.at + 1 == count) {
+            action = Some(Action::Go(self.at + 1));
+        }
+        action
+    }
+
+    fn zoom_controls(&self, ui: &mut Ui<'_>, geometry: Geometry) -> Option<Action> {
+        let mut action = None;
+        let smallest = geometry.zoom <= smallest_zoom(geometry.fit) * 1.001;
+        if tool(ui, "zoom-out", assets::t("native.zoomOut"), smallest) {
+            action = Some(Action::Step(false));
+        }
+        ui.text(format!("{:.0}%", geometry.zoom * 100.))
+            .text_size(13.)
+            .tabular_nums(true)
+            .w(46)
+            .text_align(cpui::Align::Center);
+        let largest = geometry.zoom >= MAX_ZOOM * 0.999;
+        if tool(ui, "zoom-in", assets::t("native.zoomIn"), largest) {
+            action = Some(Action::Step(true));
+        }
+        // The workspace file preview's toggle: it names the zoom it goes to.
+        let label = if self.zoom.is_some() {
+            assets::t("native.fitImage")
+        } else {
+            "100%"
+        };
+        let same = self.zoom.is_none() && geometry.fit >= 1.;
+        if ui.button(label).ghost().small().disabled(same).clicked() {
+            action = Some(Action::Toggle(None));
+        }
+        action
     }
 
     /// The image in its viewport, which scrolls once the image is larger. Returns the viewport's
@@ -400,7 +551,6 @@ impl Viewer {
     ) -> ((f32, f32), Option<Action>) {
         let (image_w, image_h) = geometry.image;
         let (view_w, view_h) = geometry.view;
-        let backdrop = ui.theme().muted;
         let display = if self.picture.as_ref().is_some_and(|p| p.borrow().is_still()) {
             self.scaled.display(ui, bitmap, geometry.image)
         } else {
@@ -411,16 +561,20 @@ impl Viewer {
             .both_axes()
             .size(view_w, view_h)
             .rounded(RADIUS)
-            .bg(backdrop)
             .children_with_response(|ui| {
                 ui.column()
                     .size(image_w.max(view_w), image_h.max(view_h))
                     .center()
                     .children(|ui| {
-                        ui.image(display)
-                            .size(image_w, image_h)
-                            .button(assets::t("item.image"))
-                            .response()
+                        // A picture narrower than the viewport has corners of its own.
+                        let round = RADIUS.min(image_w.min(image_h) / 12.);
+                        let corners = ui.column().size(image_w, image_h).rounded(round);
+                        corners.overflow_hidden().children(|ui| {
+                            ui.image(display)
+                                .size(image_w, image_h)
+                                .button(assets::t("item.image"))
+                                .response()
+                        })
                     })
             });
         if self.whole.is_none() {
@@ -455,6 +609,7 @@ impl Viewer {
             });
         }
         let action = Self::zoom_action(ui, &image, &area, geometry, offset, moved, zoomable);
+        let action = action.or(area.clicked().then_some(Action::Close));
         (offset, action)
     }
 
@@ -542,6 +697,7 @@ impl Viewer {
                 )
             }
             Action::Fit => (None, None),
+            Action::Go(_) | Action::Close => return,
         };
         // A zoom that equals the fit is the fit, which follows the window as it is resized.
         let zoom = zoom.filter(|zoom| *zoom != geometry.fit);
@@ -585,33 +741,54 @@ fn pressed<const N: usize>(ui: &Ui<'_>, keys: [Shortcut; N]) -> bool {
 
 /// What shows while the picture decodes, or once it cannot.
 fn placeholder(ui: &mut Ui<'_>, loading: bool) {
+    let light = Color::hex(0xc3c6d4);
     ui.column().w_fill().h(MIN_VIEW.1).center().children(|ui| {
         if loading {
             crate::activity::loading(ui, 20.);
         } else {
             ui.text(assets::t("native.imageUnavailable"))
                 .text_sm()
-                .muted();
+                .text_color(light);
         }
     });
 }
 
-/// A toolbar icon button, as `assets::button` draws one, that can be disabled.
+/// A toolbar icon button that can be disabled.
 fn tool(ui: &mut Ui<'_>, icon: &str, label: &str, disabled: bool) -> bool {
-    let icon = assets::icon(ui, icon, false);
-    let mut theme = ui.theme();
-    theme.font_size_sm = 14.;
-    theme.muted = assets::color(&assets::current_palette()["accent"]);
-    ui.with_theme(theme, |ui| {
-        ui.button(label)
-            .icon(&icon)
-            .icon_only()
-            .ghost()
-            .small()
-            .tooltip(label)
-            .disabled(disabled)
-            .clicked()
+    let icon = assets::icon_color_at(ui, icon, false, ui.theme().foreground, 17.);
+    ui.button(label)
+        .icon(&icon)
+        .icon_size(17.)
+        .icon_only()
+        .ghost()
+        .small()
+        .tooltip(label)
+        .disabled(disabled)
+        .clicked()
+}
+
+/// To the next picture or back. The pointer rests on it for many of them, so no tooltip comes up,
+/// which would also take the Escape that closes the viewer.
+fn arrow(ui: &mut Ui<'_>, icon: &str, label: &str, disabled: bool) -> bool {
+    let theme = ui.theme();
+    let icon = assets::icon_color_at(ui, icon, false, theme.foreground, 18.);
+    ui.row().w(32).disabled(disabled).children(|ui| {
+        let draw = |ui: &mut Ui<'_>, response: &Response| {
+            let hot = response.hovered() && !disabled;
+            let fill = theme.muted.alpha(if hot { theme.muted.a } else { 0. });
+            let button = ui.row().w_fill().h(32).center().rounded(9).bg(fill);
+            button.children(|ui| {
+                ui.image(&icon).size(18, 18);
+            });
+        };
+        ui.action_row(label, None, draw).clicked()
     })
+}
+
+fn separator(ui: &mut Ui<'_>, ink: Color) {
+    ui.row()
+        .px(6)
+        .children(|ui| ui.column().w(1).h(18).bg(ink).children(|_| {}));
 }
 
 /// The largest viewport the window has room for.

@@ -10,6 +10,7 @@ rust-version.workspace = true
 [dependencies]
 getrandom = "0.3.4"
 serde_json.workspace = true
+shlex = "2.0.1"
 tokio = { version = "1", features = ["rt", "sync", "time"] }
 arco-agent-api = { path = "../arco-agent-api" }
 arco-proto = { path = "../arco-proto" }

@@ -37,6 +37,117 @@ fn restart_keeps_the_latest_open_even_if_new_is_clicked_before_the_next_frame() 
     assert_eq!(app.selected, "codex:resume");
 }
 
+/// Where the open conversations stand, with the one that has the focus marked.
+fn arranged(app: &mut Conversation) -> Vec<String> {
+    let focused = app.selected.clone();
+    let mut open = Vec::new();
+    app.each_pane(|view| open.push(view.selected.clone()));
+    open.sort();
+    for thread in &mut open {
+        if *thread == focused {
+            thread.push('*');
+        }
+    }
+    open
+}
+
+#[test]
+fn restart_shows_the_conversations_of_a_split_window_again() {
+    use crate::backend::Command as Request;
+    let home = Fixture::new();
+    let wake = || cpui::Waker::new(|| {});
+    let opens = |requests: &mut tokio::sync::mpsc::UnboundedReceiver<Request>| {
+        let mut opens = Vec::new();
+        while let Ok(command) = requests.try_recv() {
+            if let Request::Open(generation, thread) = command {
+                opens.push((generation, thread));
+            }
+        }
+        opens
+    };
+    {
+        let (mut app, _requests) = startup(&home.0);
+        app.open("codex:one".into());
+        opened(&mut app, "codex:one");
+        for thread in ["claude:two", "codex:three"] {
+            app.open_beside(thread.into());
+            opened(&mut app, thread);
+        }
+        app.open("claude:two".into());
+        app.poll_drafts(wake());
+    }
+    let (mut app, mut requests) = startup(&home.0);
+    app.restore_last_thread();
+    app.return_split();
+    // The one with the focus is read first.
+    let first = opens(&mut requests);
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].1, "claude:two");
+    opened(&mut app, "claude:two");
+    app.return_split();
+    let shown = ["claude:two*", "codex:one", "codex:three"];
+    assert_eq!(arranged(&mut app), shown);
+    let rest = opens(&mut requests);
+    assert_eq!(rest.len(), 2);
+    app.poll_drafts(wake());
+    assert_eq!(load(&home.0).unwrap().split, app.changed_layout_for_test());
+
+    // One of them is gone by now.
+    let gone = rest.iter().find(|(_, thread)| thread == "codex:three");
+    let gone = crate::backend::Update::ThreadFailed(gone.unwrap().0, "not_found".into(), "".into());
+    app.deliver(gone);
+    assert_eq!(arranged(&mut app), ["claude:two*", "codex:one"]);
+    app.close_split_of("codex:one");
+    app.poll_drafts(wake());
+    drop(app);
+    assert!(load(&home.0).unwrap().split.is_none());
+
+    // The user has gone elsewhere before the others were back.
+    let (mut app, _requests) = startup(&home.0);
+    app.open("codex:one".into());
+    app.open_beside("claude:two".into());
+    app.poll_drafts(wake());
+    drop(app);
+    let (mut app, _requests) = startup(&home.0);
+    app.restore_last_thread();
+    app.open("codex:chosen".into());
+    opened(&mut app, "codex:chosen");
+    app.return_split();
+    assert_eq!(arranged(&mut app), ["codex:chosen*"]);
+
+    // The page of a new conversation had the focus, in the place of another one.
+    let (mut app, _requests) = startup(&home.0);
+    app.open("codex:one".into());
+    opened(&mut app, "codex:one");
+    for thread in ["claude:two", "codex:three"] {
+        app.open_beside(thread.into());
+        opened(&mut app, thread);
+    }
+    app.poll_drafts(wake());
+    app.new_thread(None);
+    app.poll_drafts(wake());
+    drop(app);
+    let (mut app, _requests) = startup(&home.0);
+    app.restore_last_thread();
+    let first = app.selected.clone();
+    opened(&mut app, &first);
+    app.return_split();
+    let shown: Vec<_> = arranged(&mut app);
+    let shown: Vec<_> = shown.iter().map(|id| id.trim_end_matches('*')).collect();
+    assert_eq!(shown, ["claude:two", "codex:one"]);
+
+    // The first one is read twice, because its file had grown since it was indexed.
+    let (mut app, _requests) = startup(&home.0);
+    app.restore_last_thread();
+    app.reopen();
+    app.return_split();
+    assert_eq!(arranged(&mut app).len(), 1);
+    let first = app.selected.clone();
+    opened(&mut app, &first);
+    app.return_split();
+    assert_eq!(arranged(&mut app).len(), 2);
+}
+
 #[test]
 fn restart_opens_the_last_main_thread_once_even_outside_the_first_page() {
     use crate::backend::Command as Request;
@@ -244,6 +355,7 @@ fn restart_uses_embedded_preferences_and_opens_once_before_background_services()
         home_dir: "C:/fixture".into(),
         data_dir: "C:/fixture/.arco".into(),
         remote_client: false,
+        full_access: true,
         content_connections: false,
         relay_actions_v1: false,
     };

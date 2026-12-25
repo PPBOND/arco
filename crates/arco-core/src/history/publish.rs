@@ -63,7 +63,7 @@ impl Core {
         let mut projects = !changes.removed.is_empty();
         for summary in changes.upserted {
             if let Some(actor) = self.sessions.get(&summary.id) {
-                actor.refresh_links(&summary);
+                actor.show_links(&summary);
             }
             projects |= summary.cwd.is_some();
             upserted.push(self.overlay_with_live(summary));

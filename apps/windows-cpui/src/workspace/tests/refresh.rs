@@ -1,6 +1,122 @@
 use super::*;
 
 #[test]
+#[ignore]
+fn perf_native_context() {
+    let line = |n: u32| json!({"kind":"context","text":format!("review line {n:06} with a little more context"),"oldLine":n,"newLine":n});
+    for n in [1053, 12000] {
+        let before = n / 2;
+        let at = before + 1;
+        let rows: Vec<_> = (1..=n)
+            .map(|i| line(if i <= before { i } else { i + 100 }))
+            .collect();
+        let base = json!({"snapshot":"test","path":"a","binary":false,"truncated":false,"notes":[],"rows":rows,"gaps":[{"beforeRow":before,"oldLine":at,"newLine":at,"count":100}]});
+        let additions = json!((at..at + 100).map(line).collect::<Vec<_>>());
+        let mut expected: GitReviewResult = serde_json::from_value(base.clone()).unwrap();
+        expand_context(
+            &mut expected,
+            at,
+            at,
+            100,
+            serde_json::from_value(additions.clone()).unwrap(),
+        )
+        .unwrap();
+        crate::conversation_perf_tests::compare(&format!("expand_{n}"), |fast| {
+            let mut workspace = Workspace::default();
+            workspace.set_review(base.clone());
+            let extra = additions.clone();
+            let start = std::time::Instant::now();
+            if fast {
+                workspace.insert_context(at, at, 100, extra).unwrap();
+            } else {
+                let mut review: GitReviewResult = serde_json::from_value(base.clone()).unwrap();
+                let add: Vec<GitReviewRow> = serde_json::from_value(extra).unwrap();
+                workspace
+                    .code
+                    .inserted(add.iter().map(|r| r.text.clone()).collect());
+                expand_context(&mut review, at, at, 100, add).unwrap();
+                workspace.review = json!(review);
+                workspace.index_gaps();
+            }
+            let elapsed = start.elapsed();
+            let mut value = workspace.review;
+            if fast {
+                value["rows"] = json!(workspace.patch.rows);
+            }
+            assert!(
+                value == json!(expected),
+                "review mismatch after expanding {n} rows, fast={fast}"
+            );
+            elapsed
+        });
+    }
+}
+
+#[test]
+fn invalid_patch_stays_readable_but_rejects_context_like_the_full_decoder() {
+    let mut workspace = Workspace::default();
+    let value = json!({"path":"a","snapshot":"s","binary":false,"truncated":false,"notes":[],"rows":[{"text":"legacy"}],"gaps":[{"beforeRow":0,"oldLine":1,"newLine":1,"count":1}]});
+    let error = serde_json::from_value::<GitReviewResult>(value.clone())
+        .unwrap_err()
+        .to_string();
+    workspace.set_review(value);
+    assert_eq!(workspace.insert_context(1, 1, 1, json!([])), Err(error));
+    assert_eq!(workspace.patch.rows[0].text, "legacy");
+    assert_eq!(workspace.context_rows, 0);
+}
+
+#[test]
+fn typed_context_matches_full_rebuild_and_restores_the_cached_base() {
+    use arco_proto::rpc::{GitReviewResult, GitReviewRow, GitReviewRowKind};
+    let row = |n| GitReviewRow {
+        old_line: Some(n),
+        new_line: Some(n + 7),
+        text: format!("内容 {n}"),
+        kind: GitReviewRowKind::Context,
+    };
+    let mut seed = 29u32;
+    for round in 0..8 {
+        let mut app = Conversation::default();
+        app.read_diff("a".into(), None, None);
+        let base = json!({"snapshot":"test","path":"a","binary":false,"truncated":false,"notes":[],"rows":[row(1),row(82)],"gaps":[{"beforeRow":1,"oldLine":2,"newLine":9,"count":80}]});
+        app.receive_reply(app.product.next, base.clone());
+        let mut full: GitReviewResult = serde_json::from_value(base.clone()).unwrap();
+        for step in 0..48 {
+            if full.gaps.is_empty() {
+                break;
+            }
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            let gap = &full.gaps[seed as usize % full.gaps.len()];
+            let remaining = gap.count.unwrap();
+            let at = (seed >> 8) % remaining;
+            let start = gap.old_line + at;
+            let count = (1 + (seed >> 16) % 7).min(remaining - at);
+            let mut additions: Vec<_> = (start..start + count).map(row).collect();
+            if (step + round) % 5 == 0 {
+                additions[0].new_line = None;
+            }
+            let result = app
+                .workspace
+                .insert_context(start, start + 7, count, json!(additions));
+            let expected = expand_context(&mut full, start, start + 7, count, additions);
+            assert_eq!(result, expected.map(|_| ()));
+            assert_eq!(app.workspace.patch.rows, full.rows);
+            assert_eq!(app.workspace.patch.largest, largest_lines(&full.rows));
+            assert_eq!(app.workspace.review["gaps"], json!(full.gaps));
+            if step % 3 == 0 {
+                app.workspace_reply("workspace:review",app.workspace.detail_revision,json!({"snapshot":"test","path":"a","binary":false,"truncated":true,"rows":[],"gaps":[],"notes":[]}));
+                assert_eq!(app.workspace.patch.rows, full.rows);
+            }
+        }
+        app.read_file("b".into());
+        app.read_diff("a".into(), None, None);
+        assert_eq!(json!(app.workspace.patch.rows), base["rows"]);
+        assert_eq!(app.workspace.review["gaps"], base["gaps"]);
+        assert_eq!(app.workspace.patch.largest, [82, 89]);
+    }
+}
+
+#[test]
 fn reopening_a_diff_shows_the_recent_result_and_reuses_rows_for_its_snapshot() {
     let mut app = Conversation::default();
     let (backend, mut commands) = crate::backend::Backend::recording();
@@ -38,7 +154,7 @@ fn reopening_a_diff_shows_the_recent_result_and_reuses_rows_for_its_snapshot() {
     app.read_file("other.rs".into());
     while commands.try_recv().is_ok() {}
     app.read_diff("a.rs".into(), None, None);
-    assert_eq!(app.workspace.review["rows"], rows);
+    assert_eq!(json!(app.workspace.patch.rows), rows);
     assert_eq!(app.workspace.gaps.len(), 1);
     let crate::backend::Command::Rpc(_, "workspace.gitReview", params) =
         commands.try_recv().unwrap()
@@ -50,7 +166,7 @@ fn reopening_a_diff_shows_the_recent_result_and_reuses_rows_for_its_snapshot() {
         app.product.next,
         json!({"path":"a.rs","snapshot":"s1","rows":[],"gaps":[],"notes":[],"truncated":true}),
     );
-    assert_eq!(app.workspace.review["rows"], rows);
+    assert_eq!(json!(app.workspace.patch.rows), rows);
     assert_eq!(app.workspace.review["truncated"], true);
     app.read_diff("a.rs".into(), None, None);
     assert_eq!(app.workspace.review["truncated"], true);
@@ -59,28 +175,34 @@ fn reopening_a_diff_shows_the_recent_result_and_reuses_rows_for_its_snapshot() {
         app.product.next,
         json!({"path":"a.rs","snapshot":"s2","rows":changed,"gaps":[]}),
     );
-    assert_eq!(app.workspace.review["rows"], changed);
+    assert_eq!(json!(app.workspace.patch.rows), changed);
 }
 
 #[test]
 fn cached_patch_restores_latest_notes_and_original_rows_after_expansion() {
     let mut app = Conversation::default();
     app.read_diff("a".into(), None, None);
-    let base = json!({"snapshot":"s","rows":[{"text":"base"}],"gaps":[{"beforeRow":0}]});
+    let base = json!({"path":"a","snapshot":"s","rows":[{"kind":"context","text":"base","oldLine":2,"newLine":2}],"gaps":[{"beforeRow":0,"oldLine":1,"newLine":1,"count":1}],"binary":false,"truncated":false,"notes":[]});
     app.receive_reply(app.product.next, base.clone());
-    let expanded = json!({"snapshot":"s","rows":[{"text":"expanded"}],"gaps":[]});
-    app.workspace.install_expanded_review(expanded, 1);
+    app.workspace
+        .insert_context(
+            1,
+            1,
+            1,
+            json!([{"kind":"context","text":"expanded","oldLine":1,"newLine":1}]),
+        )
+        .unwrap();
     let notes = json!([{"id":"recent","text":"look here"}]);
     app.workspace_reply(
         "workspace:review",
         app.workspace.detail_revision,
         json!({"snapshot":"s","rows":[],"gaps":[],"notes":notes,"truncated":true}),
     );
-    assert_eq!(app.workspace.review["rows"][0]["text"], "expanded");
+    assert_eq!(app.workspace.patch.rows[0].text, "expanded");
     app.read_file("other".into());
     app.read_diff("a".into(), None, None);
     assert_eq!(app.workspace.review["notes"], notes);
-    assert_eq!(app.workspace.review["rows"], base["rows"]);
+    assert_eq!(json!(app.workspace.patch.rows), base["rows"]);
     assert_eq!(app.workspace.review["gaps"], base["gaps"]);
     assert_eq!(app.workspace.context_rows, 0);
     assert_eq!(app.workspace.gaps.len(), 1);
@@ -217,13 +339,13 @@ fn unchanged_refresh_preserves_expanded_rows_and_changed_snapshot_resets_them() 
         json!({"snapshot":"old","rows":[],"gaps":[],"notes":[]}),
     );
     app.workspace.context_rows = 12;
-    app.workspace.review["rows"] = json!([{"text":"expanded"}]);
+    app.workspace.set_review(json!({"snapshot":"old","rows":[{"kind":"context","text":"expanded"}],"gaps":[],"notes":[]}));
     app.refresh_git();
     app.receive_reply(
         app.product.next,
         json!({"snapshot":"old","rows":[],"gaps":[],"notes":[]}),
     );
-    assert_eq!(app.workspace.review["rows"][0]["text"], "expanded");
+    assert_eq!(app.workspace.patch.rows[0].text, "expanded");
     assert_eq!(app.workspace.context_rows, 12);
     app.refresh_open_workspace();
     app.receive_reply(
@@ -231,7 +353,7 @@ fn unchanged_refresh_preserves_expanded_rows_and_changed_snapshot_resets_them() 
         json!({"snapshot":"new","rows":[],"gaps":[],"notes":[]}),
     );
     assert_eq!(app.workspace.context_rows, 0);
-    assert_eq!(app.workspace.review["rows"], json!([]));
+    assert!(app.workspace.patch.rows.is_empty());
 }
 
 #[test]

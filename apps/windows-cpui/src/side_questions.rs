@@ -29,6 +29,16 @@ pub(crate) struct State {
     share: Option<f32>,
 }
 
+/// The side chat beside one conversation of a split window, while another one is in the view.
+#[derive(Default)]
+pub(crate) struct Shown(Option<Box<Panel>>);
+
+impl Shown {
+    pub(crate) fn open(&self) -> bool {
+        self.0.is_some()
+    }
+}
+
 struct Entry {
     id: u64,
     question: String,
@@ -154,6 +164,15 @@ impl Panel {
 }
 
 impl State {
+    pub(crate) fn exchange(&mut self, other: &mut Shown) {
+        std::mem::swap(&mut self.panel, &mut other.0);
+    }
+
+    /// Whether the open conversation has a side chat beside it.
+    pub(crate) fn shown(&self) -> bool {
+        self.panel.is_some()
+    }
+
     pub(crate) fn background_threads(&self) -> impl Iterator<Item = &String> {
         self.background.iter().map(|panel| &panel.thread)
     }

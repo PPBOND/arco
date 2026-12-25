@@ -1,6 +1,7 @@
 use super::*;
+use std::sync::atomic::{AtomicU64, Ordering};
 
-impl Live {
+impl Stream {
     pub(crate) fn notification(&self, method: &str, params: &Value) {
         let mut state = self.state.lock().unwrap();
         if state.closed {
@@ -31,6 +32,10 @@ impl Live {
             }
             "thread/tokenUsage/updated" => {
                 self.emit(SessionEvent::Usage(state.usage.clone()));
+            }
+            "hook/started" | "hook/completed" => {
+                self.stop_hook(&state, method, params, turn);
+                self.item_notification(&mut state, method, params, turn);
             }
             _ => self.item_notification(&mut state, method, params, turn),
         }
@@ -114,6 +119,25 @@ impl Live {
         self.emit(SessionEvent::Status(status(state, native)));
     }
 
+    /// Codex runs the user's Stop hooks once the model needs no further step, so its answer is
+    /// complete from then on. The phase of a message does not say that, because more can follow a
+    /// final one. A hook that blocks sends the model back to work.
+    fn stop_hook(&self, state: &State, method: &str, params: &Value, turn: Option<&str>) {
+        let run = &params["run"];
+        if run["eventName"] != "stop"
+            || run["executionMode"] == "async"
+            || turn.is_none()
+            || turn != state.active.as_deref()
+        {
+            return;
+        }
+        if method == "hook/started" {
+            self.emit(SessionEvent::AfterAnswer(Some("Stop hook".into())));
+        } else if run["status"] == "blocked" {
+            self.emit(SessionEvent::AfterAnswer(None));
+        }
+    }
+
     fn turn_failed(&self, state: &mut State, params: &Value, now: Instant, turn: Option<&str>) {
         if turn.is_some() && state.active.as_deref() != turn {
             return;
@@ -121,7 +145,6 @@ impl Live {
         if params["willRetry"] == true {
             state.recovery.progress(now);
             self.turn_notice(
-                state,
                 turn,
                 arco_proto::NoticeLevel::Info,
                 "Codex is retrying the request.",
@@ -152,10 +175,6 @@ impl Live {
                 }
             }
         }
-        state.settings_revision += 1;
-        if settings["model"].is_string() {
-            state.model_revision = state.settings_revision;
-        }
         state.inference.observe(settings, "effort");
         for (id, value) in [
             ("model", &settings["model"]),
@@ -172,9 +191,7 @@ impl Live {
         update_access(&mut state.selected, settings, "sandboxPolicy");
         state.child_edits_at_start &= state.allows_child_edits();
         self.emit(SessionEvent::Model(state.selected.get("model").cloned()));
-        self.emit(SessionEvent::Options(
-            state.catalog.options(&state.selected),
-        ));
+        self.emit(SessionEvent::Options(state.options()));
     }
 
     fn plan_delta(&self, state: &mut State, params: &Value, turn: Option<&str>) {
@@ -254,24 +271,22 @@ impl Live {
             "item/plan/delta" => self.plan_delta(state, params, turn),
             "turn/plan/updated" => {
                 if let Some(turn) = turn {
-                    self.emit(SessionEvent::Item(draft(
+                    let plan = draft(
                         &format!("{turn}:plan"),
                         Some(turn),
                         ItemKind::Plan {
                             entries: mapping::plan_steps(&params["plan"]),
                         },
-                    )));
+                    );
+                    // No history holds it, so whoever listens later gets it from here.
+                    state.items.insert(plan.id.clone(), plan.clone());
+                    self.emit(SessionEvent::Item(plan));
                 }
             }
             "serverRequest/resolved" => self.resolve_request(state, params),
             _ => {
                 if let Some(kind) = mapping::notification_notice(method, params) {
-                    state.counter += 1;
-                    self.emit(SessionEvent::Item(draft(
-                        &format!("notice:{}", state.counter),
-                        turn,
-                        kind,
-                    )));
+                    self.emit(SessionEvent::Item(draft(&notice_id(), turn, kind)));
                 }
             }
         }
@@ -279,23 +294,21 @@ impl Live {
 
     pub(super) fn turn_notice(
         &self,
-        state: &mut State,
         turn: Option<&str>,
         level: arco_proto::NoticeLevel,
         message: &str,
     ) {
-        state.counter += 1;
-        self.emit(SessionEvent::Item(draft(
-            &format!("notice:{}", state.counter),
-            turn,
-            mapping::notice(level, message, &Value::Null),
-        )));
+        let kind = mapping::notice(level, message, &Value::Null);
+        self.emit(SessionEvent::Item(draft(&notice_id(), turn, kind)));
     }
 
     pub(super) fn turn_error(&self, state: &mut State, turn: Option<&str>, message: &str) {
         if state.reported_error.as_deref() != Some(message) {
             state.reported_error = Some(message.to_owned());
-            self.turn_notice(state, turn, arco_proto::NoticeLevel::Error, message);
+            let kind = mapping::notice(arco_proto::NoticeLevel::Error, message, &Value::Null);
+            // The history gives the reason why a turn failed under the same id.
+            let id = turn.map_or_else(notice_id, |turn| format!("{turn}:error"));
+            self.emit(SessionEvent::Item(draft(&id, turn, kind)));
         }
     }
 
@@ -343,7 +356,22 @@ impl Live {
             state.active = None;
             state.turn_inference = None;
             state.cancelling = false;
+            self.drop_steered(state);
         }
         self.emit(SessionEvent::Status(status(state, &Value::Null)));
     }
+
+    /// Codex forgets what it had accepted and not taken up when a turn is stopped.
+    pub(super) fn drop_steered(&self, state: &mut State) {
+        for item_id in std::mem::take(&mut state.steered) {
+            state.pending_users.retain(|id| *id != item_id);
+            self.emit(SessionEvent::Unread { item_id });
+        }
+    }
+}
+
+/// Notices are in no history. A stream can begin anew while the ones before it still show.
+fn notice_id() -> String {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    format!("notice:{}", NEXT.fetch_add(1, Ordering::Relaxed))
 }

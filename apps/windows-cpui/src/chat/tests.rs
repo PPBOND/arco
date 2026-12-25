@@ -45,6 +45,19 @@ fn resumable_session_keeps_a_model_trigger_during_option_discovery_and_retry() {
     assert!(app.model_chip_text(&id).is_none());
 }
 #[test]
+fn an_effort_that_only_the_agent_knows_has_no_name_in_the_model_control() {
+    let mut app = crate::render_tests::conversation_fixture();
+    let id = app.product.thread.as_ref().unwrap().id.clone();
+    app.selected = id.clone();
+    for (current, shown) in [("ultra", Some("Ultra")), ("", None)] {
+        let option = serde_json::from_value(json!({"id":"effort","name":"Reasoning effort",
+            "category":"thought_level","currentValue":current,
+            "choices":[{"value":"medium","name":"medium"},{"value":"ultra","name":"ultra"}]}));
+        app.product.replace_options(vec![option.unwrap()]);
+        assert_eq!(app.model_chip_text(&id).unwrap().effort.as_deref(), shown);
+    }
+}
+#[test]
 fn a_queued_message_without_text_is_named_by_what_it_carries() {
     let image = || ContentBlock::Image {
         mime_type: "image/png".into(),

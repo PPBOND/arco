@@ -5,8 +5,8 @@ use crate::{
 use cpui::{Align, Font, Ui};
 
 /// A block inside lists and quotes. A bullet is a small muted dot, a hollow ring when nested, and
-/// a number sits muted and right-aligned before the text; a quote has a thin rule and quieter
-/// text.
+/// a number sits muted and right-aligned before the text. A task has a box, and its text goes
+/// quiet once it is done. A quote has a bar in the accent color and quieter text.
 pub(crate) fn markup<R>(
     ui: &mut Ui<'_>,
     layout: &Markup,
@@ -41,10 +41,12 @@ pub(crate) fn markup_with_line<R>(
     let theme = ui.theme();
     let mut quiet = theme;
     quiet.foreground = theme.muted_foreground;
-    let quoted = layout
-        .path
-        .iter()
-        .any(|entry| matches!(entry, Indent::Quote { .. }));
+    let done = |marker: &crate::document::Marker| matches!(marker.kind, MarkerKind::Task(true));
+    let quieter = layout.markers.iter().any(done)
+        || layout
+            .path
+            .iter()
+            .any(|entry| matches!(entry, Indent::Quote { .. }));
     ui.column()
         .w_fill()
         .pt(layout.before.unwrap_or(0.))
@@ -56,7 +58,7 @@ pub(crate) fn markup_with_line<R>(
                     .w_fill()
                     .max_w((available - indent).max(1.))
                     .pt(layout.inner_before)
-                    .children(|ui| match quoted {
+                    .children(|ui| match quieter {
                         true => ui.with_theme(quiet, draw),
                         false => draw(ui),
                     })
@@ -64,29 +66,35 @@ pub(crate) fn markup_with_line<R>(
         })
 }
 
+/// A quote's bar, and where its text starts.
+const BAR: f32 = 3.;
+const QUOTE: f32 = 16.;
+
 fn indent_markers(ui: &mut Ui<'_>, layout: &Markup, size: f32, line: f32, available: f32) -> f32 {
     // Keep a readable text column even inside deeply quoted lists.
     let theme = ui.theme();
     let budget = (available - 6. * size).max(0.);
+    let bar = if theme.is_dark() { 0.7 } else { 0.42 };
+    let bar = theme.background.mix(theme.accent, bar);
     let mut indent = 0.;
     let mut markers = layout.markers.iter().peekable();
     for (index, entry) in layout.path.iter().enumerate() {
         match entry {
             Indent::Quote { .. } => {
-                if indent + 14.8 > budget {
+                if indent + QUOTE > budget {
                     break;
                 }
-                indent += 14.8;
+                indent += QUOTE;
                 ui.column()
-                    .w(2)
+                    .w(BAR)
                     .mt(if index < layout.continuing {
                         0.
                     } else {
                         layout.inner_before
                     })
-                    .bg(theme.foreground.alpha(0.16))
+                    .bg(bar)
                     .children(|_| {});
-                ui.column().w(12.8).children(|_| {});
+                ui.column().w(QUOTE - BAR).children(|_| {});
             }
             Indent::List { ordered, .. } => {
                 let width = size * if *ordered { 1.8667 } else { 1.7333 };
@@ -129,26 +137,19 @@ fn list_marker(ui: &mut Ui<'_>, kind: MarkerKind, size: f32, line: f32, top: f32
                 .h(5)
                 .rounded(2.5);
             match nested {
-                true => dot.border(1, theme.muted_foreground.alpha(0.7)),
-                false => dot.bg(theme.foreground.alpha(0.28)),
+                true => dot.border(1, theme.muted_foreground.alpha(0.85)),
+                false => dot.bg(theme.foreground.alpha(0.42)),
             }
             .children(|_| {});
             return;
         }
+        MarkerKind::Task(done) => return task_box(ui, done, size, top + line / 2.),
         MarkerKind::Ordered(number) => format!("{number}."),
-        MarkerKind::Task(false) => "☐".into(),
-        MarkerKind::Task(true) => "☑".into(),
     };
-    let ordered = matches!(kind, MarkerKind::Ordered(_));
-    let marker_font = Font::new(font, size * theme.text_scale);
-    let marker_font = if ordered {
-        marker_font.tabular_nums()
-    } else {
-        marker_font
-    };
+    let marker_font = Font::new(font, size * theme.text_scale).tabular_nums();
     let measured = ui.font_system().measure(marker_font, &value).ceil() + 2.;
     // The text ends 1.2 em into the indent, leaving two thirds of an em before the item.
-    let width = size * if ordered { 1.8667 } else { 1.7333 };
+    let width = size * 1.8667;
     ui.row()
         .absolute()
         .right(width - size * 1.2)
@@ -163,8 +164,38 @@ fn list_marker(ui: &mut Ui<'_>, kind: MarkerKind, size: f32, line: f32, top: f32
                 .line_height(line)
                 .text_color(theme.muted_foreground)
                 .text_align(Align::End)
-                .tabular_nums(ordered);
+                .tabular_nums(true);
         });
+}
+
+/// A task's box around `middle`, open or filled with a check.
+fn task_box(ui: &mut Ui<'_>, done: bool, size: f32, middle: f32) {
+    let theme = ui.theme();
+    let side = (size * 1.07).round();
+    let glyph = (side * 0.74).round();
+    let check =
+        done.then(|| assets::icon_color_at(ui, "check", false, theme.accent_foreground, glyph));
+    let frame = ui
+        .row()
+        .absolute()
+        .left(0)
+        .top(middle - side / 2.)
+        .w(side)
+        .h(side)
+        .rounded(side * 0.28)
+        .items_center()
+        .justify_center();
+    if let Some(check) = check {
+        frame.bg(theme.accent).children(|ui| {
+            ui.image(&check).size(glyph, glyph).aria_label("☑");
+        });
+    } else {
+        frame
+            .border(1.5, theme.muted_foreground.alpha(0.6))
+            .children(|ui| {
+                ui.text("").aria_label("☐");
+            });
+    }
 }
 
 #[path = "document_view/tests.rs"]

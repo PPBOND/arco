@@ -293,10 +293,18 @@ fn switch_row(ui: &mut Ui<'_>, label: &str, hint: Option<&str>, value: &mut bool
 // the colored category badge. Custom rows supply their own leading content.
 fn setting_glyph(key: &str) -> Option<&'static str> {
     Some(match key {
-        "settings.language" | "voice.language" => "globe",
-        "settings.externalEditor" => "code",
+        "settings.language" | "voice.language" | "links.confirm" => "globe",
+        "settings.externalEditor" | "voice.developerTerms" => "code",
+        "links.mode" => "external-link",
+        "links.sites" => "history",
+        "voice.removeFillers" => "sparkles",
         "settings.idleRelease" | "settings.activityWindow" => "history",
-        "settings.keepRunning" | "settings.notificationsBackgroundOnly" => "layers",
+        "settings.keepRunning"
+        | "settings.notificationsBackgroundOnly"
+        | "settings.childSessions" => "layers",
+        "settings.childWorking" => "bot",
+        "settings.childWakes" => "bell",
+        "settings.childOpen" => "archive",
         "settings.launchAtLogin" => "zap",
         "settings.runningSend" => "arrow-up",
         "settings.composerShowLimits" => "sliders-horizontal",

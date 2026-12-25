@@ -27,7 +27,21 @@ Arco used `pi-acp` before, which runs Pi's RPC mode behind a second Node.js proc
 | Question cards | Dialogs of extensions |
 | Copy a conversation | The whole conversation. A copy from an earlier turn is not offered. |
 
-Pi reports itself as an ACP agent to Arco's clients (`AgentKind::Acp`), because older clients reject a kind they do not know. It asks for no approvals of its own, so Arco has no access choice to show for it.
+Pi refuses messages while it compacts the conversation, also in the middle of a turn. News about [child sessions](../ARCHITECTURE.md#child-sessions) and the words of a parent wait for the end of that. A stop clears Pi's queue first, and the adapter reports what Pi had not read as `Unread`.
+
+Pi reports itself as an ACP agent to Arco's clients (`AgentKind::Acp`), because older clients reject a kind they do not know.
+
+## Permissions
+
+Pi runs every tool without asking. Arco adds the choice with an [extension](../../crates/arco-agent-pi/src/access.ts) that it passes with `--extension`. The extension holds each tool call, also those that scripts and other extensions make, and Arco decides ([access.rs](../../crates/arco-agent-pi/src/access.rs)).
+
+| Level | Runs without a question |
+| --- | --- |
+| Ask every time (`ask`) | Reading and searching |
+| Accept edits (`accept-edits`) | Also edits in the conversation's folder, except in `.git` and `.pi` |
+| Never ask (`never`) | Everything, as Pi does by itself. This is the default. |
+
+The level can change during a turn. **Never ask** also lets waiting calls go. **Allow for this session** on an edit moves the level to **Accept edits**, and on another call it remembers that tool and command. If the extension does not load, only **Never ask** is offered. After a switch from another agent Pi may do no more than that agent could.
 
 ## Model services
 

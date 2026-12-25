@@ -16,14 +16,14 @@ pub(crate) struct RawEntry {
     pub key: u64,
     pub entry: arco_proto::RawEntry,
     clock: String,
-    lines: Lines,
+    lines: std::cell::OnceCell<Lines>,
 }
 impl RawEntry {
     fn new(key: u64, entry: arco_proto::RawEntry) -> Self {
         Self {
             key,
             clock: clock(entry.ts),
-            lines: Lines::new(&entry.text),
+            lines: Default::default(),
             entry,
         }
     }
@@ -32,7 +32,10 @@ impl RawEntry {
             ui.text(&self.clock).mono().text_size(11.5).muted();
             ui.badge(assets::t(direction_key(self.entry.direction)));
         });
-        self.lines.show(ui, &self.entry.text, group);
+        self.lines().show(ui, &self.entry.text, group);
+    }
+    fn lines(&self) -> &Lines {
+        self.lines.get_or_init(|| Lines::new(&self.entry.text))
     }
 }
 fn direction_key(direction: arco_proto::RawDirection) -> &'static str {
@@ -394,6 +397,7 @@ pub(crate) struct Tool {
     view: Option<Views>,
     summary: std::cell::OnceCell<crate::tool_diff::Summary>,
     caption: std::cell::OnceCell<String>,
+    line: std::cell::OnceCell<String>,
 }
 struct Views {
     id: u64,

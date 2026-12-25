@@ -446,10 +446,7 @@ fn time_reopen(w: &mut Window, big: &str, record: &mut impl FnMut(&str, f64)) {
     w.app().show_workspace_at("changes", big.to_owned());
     let mut spent = start.elapsed() + w.frame();
     for _ in 0..12 {
-        if w.app().workspace.review["rows"]
-            .as_array()
-            .is_some_and(|rows| !rows.is_empty())
-        {
+        if !w.app().workspace.patch.rows.is_empty() {
             break;
         }
         let (_, reply) = w.answer();

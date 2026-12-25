@@ -86,10 +86,37 @@ fn render(
     };
     let changed = summary.0 + summary.1 > 0;
     let after = if changed { 86. } else { 0. } + status_room(tool);
+    // A step says what it runs or which file it is about. Its icon says the rest.
+    let line = if step && command {
+        tool.command_line()
+    } else {
+        ""
+    };
+    let file = if step { super::words::file(tool) } else { None };
     let response = header.show(
         ui,
         after,
         |ui, ink| {
+            if !line.is_empty() {
+                ui.text(line)
+                    .mono()
+                    .text_size(12.5)
+                    .line_height(20.)
+                    .text_color(if failed {
+                        crate::work_header::token("errorForeground")
+                    } else {
+                        ink
+                    })
+                    .truncate();
+                return;
+            }
+            if let Some((name, folder)) = &file {
+                caption_label(ui, name, failed, ink);
+                if !folder.is_empty() {
+                    ui.text(folder).text_size(12.).muted().truncate();
+                }
+                return;
+            }
             let short = tool.caption();
             // An icon says what kind of step it is. Without one the words do.
             let phrase = if running {
@@ -239,10 +266,12 @@ pub(super) fn details(
     options: crate::tool_log::Options<'_>,
     (state, kind, command): (&mut Disclosure, &str, bool),
 ) -> BodyResult {
-    let inset = crate::work_header::TEXT * ui.theme().text_scale;
+    use crate::work_header::{STEP_INSET, TEXT};
+    let inset = TEXT * ui.theme().text_scale;
     ui.column()
         .w_fill()
-        .pl(inset)
+        .pl(inset + STEP_INSET)
+        .pr(STEP_INSET)
         .pt(2)
         .pb(8)
         .gap(8)
@@ -262,18 +291,27 @@ fn command_preview(ui: &mut Ui<'_>, tool: &Tool, command: bool) {
                     }
 }
 fn raw_toggle(ui: &mut Ui<'_>, tool: &Tool, kind: &str, state: &mut Disclosure) {
-    if (tool.call.input.is_some() || tool.call.output.is_some())
-        && ui
-            .button(format!(
-                "{} ({})",
-                assets::t("item.raw"),
-                tool.call.name.as_deref().unwrap_or(kind)
-            ))
+    if tool.call.input.is_none() && tool.call.output.is_none() {
+        return;
+    }
+    // The way to the raw data stays behind the result it belongs to.
+    let mut theme = ui.theme();
+    theme.font_size_sm = 12.;
+    theme.control_height_sm = 24.;
+    theme.foreground = theme.muted_foreground;
+    let name = tool.call.name.as_deref().unwrap_or(kind);
+    let label = format!("{} ({name})", assets::t("item.raw"));
+    let icon = assets::icon_color_at(ui, "code", false, theme.muted_foreground, 13.);
+    let clicked = ui.with_theme(theme, |ui| {
+        ui.button(label)
+            .icon(&icon)
+            .icon_size(13.)
             .ghost()
             .small()
             .expanded(state.raw)
             .clicked()
-    {
+    });
+    if clicked {
         state.raw = !state.raw;
         ui.request_repaint_after(std::time::Duration::ZERO);
     }

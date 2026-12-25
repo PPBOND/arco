@@ -26,7 +26,12 @@ fn charge(event: &SessionEvent) -> usize {
         SessionEvent::ChildTool { call, .. } => match call {
             ChildCall::Start { prompt, .. } => prompt.len(),
             ChildCall::Message { text, .. } => text.len(),
-            ChildCall::Read { id, .. } | ChildCall::Stop { id } => id.len(),
+            ChildCall::Read { id, .. } | ChildCall::Stop { id, .. } => id.len(),
+            ChildCall::Agents { agent } => agent.as_ref().map_or(0, String::len),
+            ChildCall::List { .. } => 0,
+            ChildCall::Archive { ids, except, .. } => {
+                ids.iter().chain(except).map(String::len).sum()
+            }
         },
         SessionEvent::TextDelta { item_id, delta } => item_id.len() + delta.len(),
         SessionEvent::Item(item) | SessionEvent::SuggestedEcho(item) => match &item.kind {

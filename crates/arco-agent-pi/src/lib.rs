@@ -12,6 +12,7 @@ use std::{
 use arco_agent_api::{
     Agent, AgentError, AgentOptions, EventSink, Result, Session, SessionEvent, SessionPage, SignIn,
     StartRequest, Transcript, async_trait,
+    children::{self as tools, ToolServer},
     process::{self, SpawnSpec},
 };
 use arco_proto::{
@@ -20,7 +21,9 @@ use arco_proto::{
 use serde_json::Value;
 use tokio::sync::{OnceCell, mpsc, oneshot};
 
+mod access;
 mod account;
+mod children;
 mod history;
 mod items;
 mod options;
@@ -28,7 +31,8 @@ mod rpc;
 mod services;
 mod session;
 
-pub use history::{agent_folder, record, session_files, session_id, sessions_folder};
+pub use history::{Follower, agent_folder, record, session_files, session_id, sessions_folder};
+use services::place;
 pub use services::{KeyOf, Services, addresses, is_built_in};
 use session::{Launch, PiSession};
 
@@ -42,12 +46,17 @@ struct Prepared {
     created: Instant,
     cwd: PathBuf,
     options: BTreeMap<String, String>,
+    /// Names the tool server that it was started with.
+    tools: Option<String>,
     ready: oneshot::Receiver<Ready>,
 }
 
 impl Prepared {
     fn fits(&self, cwd: &Path, options: &BTreeMap<String, String>) -> bool {
-        self.created.elapsed() < DRAFT && self.cwd == cwd && &self.options == options
+        self.created.elapsed() < DRAFT
+            && self.cwd == cwd
+            && &self.options == options
+            && ToolServer::fits(self.tools.as_deref())
     }
 }
 
@@ -113,6 +122,8 @@ impl PiAgent {
             )));
         }
         let mut spec = self.program()?;
+        access::attach(&mut spec, self.services.folder())?;
+        children::attach(&mut spec, self.services.folder())?;
         self.services.attach(&mut spec)?;
         let names = self.services.names();
         let session = PiSession::launch(spec, cwd, mode, options, names, sink).await?;
@@ -139,6 +150,7 @@ impl PiAgent {
                 created: Instant::now(),
                 cwd: cwd.into(),
                 options: options.clone(),
+                tools: ToolServer::offered().map(|server| server.token),
                 ready,
             });
         }
@@ -294,15 +306,29 @@ impl Agent for PiAgent {
             .map(Path::to_owned)
             .or(home)
             .ok_or_else(|| bad_request("Pi needs a folder to start in"))?;
-        if let Some(options) = self.prepare(&cwd, selected).await? {
-            return Ok(options);
-        }
-        // A process for this folder is starting. Its options would take a second one to read here.
-        let (sink, _events) = mpsc::unbounded_channel();
-        let session = self.launch(Some(cwd), Launch::New, selected, sink).await?;
-        let options = session.agent_options();
-        session.detach().await;
-        Ok(options)
+        let (allowed, selected) = tools::take(selected)?;
+        let mut found = match self.prepare(&cwd, &selected).await? {
+            Some(options) => options,
+            // A process for this folder is starting. Its options would take a second one to read here.
+            None => {
+                let (sink, _events) = mpsc::unbounded_channel();
+                let launch = self.launch(Some(cwd), Launch::New, &selected, sink);
+                let session = ToolServer::offer(None, launch).await?;
+                let options = session.agent_options();
+                session.detach().await;
+                options
+            }
+        };
+        tools::show(&mut found.options, allowed);
+        Ok(found)
+    }
+
+    fn defaults_revision(&self) -> Option<String> {
+        arco_agent_api::file_revision(&Path::new(&self.folder()?).join("settings.json"))
+    }
+
+    fn keeps_settings(&self) -> bool {
+        true
     }
 
     async fn list(&self, _cursor: Option<String>) -> Result<SessionPage> {
@@ -339,17 +365,19 @@ impl Agent for PiAgent {
         native_id: Option<&str>,
         options: &BTreeMap<String, String>,
     ) -> Result<()> {
+        let (_, options) = tools::take(options)?;
         if let Some(cwd) = cwd.filter(|_| native_id.is_none()) {
-            self.prepare(cwd, options).await?;
+            self.prepare(cwd, &options).await?;
         }
         Ok(())
     }
 
     async fn start(&self, req: StartRequest, sink: EventSink) -> Result<Arc<dyn Session>> {
         arco_agent_api::preparing_prompt();
+        let (_, options) = tools::take(&req.options)?;
         let held = self.prepared.lock().unwrap().take();
         let ready = match held {
-            Some(held) if held.fits(&req.cwd, &req.options) => held.ready.await.ok(),
+            Some(held) if held.fits(&req.cwd, &options) => held.ready.await.ok(),
             _ => None,
         };
         let session = match ready.filter(|(session, _)| !session.closed()) {
@@ -358,7 +386,7 @@ impl Agent for PiAgent {
                 session
             }
             None => {
-                self.launch(Some(req.cwd), Launch::New, &req.options, sink)
+                self.launch(Some(req.cwd), Launch::New, &options, sink)
                     .await?
             }
         };

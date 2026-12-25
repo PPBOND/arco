@@ -10,9 +10,20 @@ deflate?: boolean,
  * it on its connection, so pictures, files and older pages can travel beside the main one. The
  * host sends it no events and answers only [`reads_content`] methods and `app.ping`.
  */
-contentOnly?: boolean,
+contentOnly?: boolean, 
+/**
+ * The client passes over events it does not know, so the host may send it newer ones. Without
+ * this a relay leaves out `agents.signIn` and `harnesses.updated`, on which older clients give
+ * up the connection.
+ */
+newEvents?: boolean, 
 /**
  * The session string from `POST /api/auth/local` or `/api/auth/pair`. A connection can call nothing
  * else until a hello with a valid session succeeded.
  */
-session?: string, };
+session?: string, 
+/**
+ * This client behind a relay shows only the title and state of a tool. Its input and output are
+ * left out of pages and events, which keep their IDs and sequence numbers.
+ */
+toolSummaries?: boolean, };

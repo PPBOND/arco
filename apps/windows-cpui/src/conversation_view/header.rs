@@ -5,7 +5,9 @@ impl Conversation {
         // Budget the icon buttons before the breadcrumb and title. A truncated
         // title still has a minimum width, so omit it in the smallest slot.
         let room = width - right;
-        let compact = room < 236.;
+        // In a split window there is a button more, and the title says which conversation it is.
+        let split = self.split.many();
+        let compact = room < if split { 330. } else { 236. };
         ui.row()
             .w_fill()
             .h(48)
@@ -13,7 +15,7 @@ impl Conversation {
             .pl(if compact { 8. } else { 18. })
             .pr(right)
             .gap(0)
-            .drag_window()
+            .when(!self.split.below, |row| row.drag_window())
             .children(|ui| {
                 if room >= 136. {
                     if let Some(parent) = self
@@ -26,19 +28,30 @@ impl Conversation {
                         })
                         && header_button(ui, "arrow-left", assets::t("thread.openParent"))
                     {
-                        self.open(parent.thread_id.clone());
+                        self.open_from(ui, parent.thread_id.clone());
                         return;
                     }
                     if let Some((agent, project)) = self.header_place() {
-                        Self::breadcrumb(ui, &agent, project.as_deref(), room >= 380.);
+                        const PROJECT_MAX: f32 = 104.;
+                        const PARENT_MAX: f32 = 176.;
+                        let place = match self.header_parent() {
+                            Some(parent) => Some((parent, PARENT_MAX)),
+                            None => project.map(|project| (project, PROJECT_MAX)),
+                        };
+                        let place = place.filter(|_| room >= if split { 500. } else { 380. });
+                        Self::breadcrumb(ui, &agent, place);
                     }
                     let title = self.product.thread.as_ref().map_or_else(
-                        || "Arco".into(),
+                        || self.untitled().into(),
                         |t| single_line(&self.title_owner(t).title),
                     );
-                    Self::conversation_title(ui, &title);
+                    let quiet = split && !self.has_focus();
+                    Self::conversation_title(ui, &title, quiet);
                 } else {
                     ui.spacer();
+                }
+                if room >= 345. {
+                    self.worktree_button(ui, room >= 560.);
                 }
                 if room >= 345.
                     && let Some(count) = self
@@ -64,19 +77,50 @@ impl Conversation {
                 self.header_controls(ui, compact);
             });
     }
-    fn breadcrumb(ui: &mut Ui<'_>, agent: &str, project: Option<&str>, roomy: bool) {
+    /// Says in which folder of its own a child works, and opens that.
+    fn worktree_button(&mut self, ui: &mut Ui<'_>, named: bool) {
+        let child = self.product.thread.as_ref();
+        let Some(folder) = child.and_then(|child| self.worktree_of(child)) else {
+            return;
+        };
+        let folder = folder.to_owned();
+        let badge = assets::t("worktree.badge");
+        let label = match crate::child::directory::worktree_name(&folder) {
+            Some(name) => [badge, " ", name].concat(),
+            None => badge.to_owned(),
+        };
+        let icon = assets::icon(ui, "folder-git-2", false);
+        let button = ui.button(&label).small().icon(&icon).ghost();
+        let button = if named { button } else { button.icon_only() };
+        if button.tooltip(&folder).clicked() {
+            let place = serde_json::json!({"cwd":folder,"target":"folder"});
+            self.action("workspace.openExternal", place);
+        }
+    }
+
+    /// What the header says without a conversation, or before anything is known of it.
+    fn untitled(&self) -> &'static str {
+        if !self.selected.is_empty() {
+            "Arco"
+        } else if self.product.new_parent().is_some() {
+            assets::t("thread.newChild")
+        } else {
+            assets::t("sidebar.newThread")
+        }
+    }
+
+    fn breadcrumb(ui: &mut Ui<'_>, agent: &str, place: Option<(String, f32)>) {
         ui.row().gap(6).pr(6).items_center().children(|ui| {
             let icon = assets::icon(ui, agent, true);
             ui.image(&icon).size(18, 18);
-            if let Some(project) = project.filter(|_| roomy) {
+            if let Some((name, widest)) = place {
                 let font = cpui::Font::ui(ui.theme().text_size(14.));
-                const PROJECT_MAX: f32 = 104.;
-                let clipped = ui.font_system().measure(font, project) > PROJECT_MAX + 0.5;
-                ui.row().max_w(PROJECT_MAX).children(|ui| {
-                    let text = ui.text(project).text_size(14.).muted().truncate();
+                let clipped = ui.font_system().measure(font, &name) > widest + 0.5;
+                ui.row().max_w(widest).children(|ui| {
+                    let text = ui.text(&name).text_size(14.).muted().truncate();
                     // Only a name cut short repeats itself in a tooltip.
                     if clipped {
-                        text.tooltip(project);
+                        text.tooltip(&name);
                     }
                 });
                 let chevron = assets::icon_color_at(
@@ -90,17 +134,17 @@ impl Conversation {
             }
         });
     }
-    fn conversation_title(ui: &mut Ui<'_>, title: &str) {
+    /// `quiet` for the conversations of a split window that do not have the focus.
+    fn conversation_title(ui: &mut Ui<'_>, title: &str, quiet: bool) {
         // A title is often the whole first prompt; wrapped, it overflows the 48-pixel
         // header and paints under the timeline, which has no background of its own.
         // Leave the last third of the title slot clear. The project and window
         // actions keep their intrinsic widths even as the pane is resized.
         let shown = ui.row().w_fill().gap(0).items_center().children(|ui| {
-            ui.text(title)
-                .font_medium()
-                .w(cpui::Sizing::Percent(2. / 3.))
-                .truncate()
-                .response()
+            let text = ui.text(title).font_medium();
+            let text = text.w(cpui::Sizing::Percent(2. / 3.)).truncate();
+            let text = if quiet { text.muted() } else { text };
+            text.response()
         });
         // Only a title cut short repeats itself in a tooltip.
         let font = cpui::Font::ui(ui.theme().font_size).weight(cpui::FontWeight::MEDIUM);
@@ -131,9 +175,32 @@ impl Conversation {
         }
     }
     fn header_controls(&mut self, ui: &mut Ui<'_>, compact: bool) {
+        let theme = ui.theme();
+        let share = if theme.is_dark() { 0.055 } else { 0.04 };
+        ui.row()
+            .h(32)
+            .px(2)
+            .gap(0)
+            .items_center()
+            .rounded(10)
+            .bg(theme.foreground.alpha(share))
+            .children(|ui| self.header_group(ui, compact));
+    }
+
+    fn header_group(&mut self, ui: &mut Ui<'_>, compact: bool) {
         if !compact {
             self.header_actions(ui, false);
         }
+        let mut theme = ui.theme();
+        theme.control_height = HEADER_BUTTON;
+        theme.radius = 8.;
+        ui.with_theme(theme, |ui| self.header_more(ui, compact));
+        #[cfg(windows)]
+        self.side_panel_button(ui);
+        self.close_split_button(ui);
+    }
+
+    fn header_more(&mut self, ui: &mut Ui<'_>, compact: bool) {
         let more_icon = assets::icon(ui, "ellipsis", false);
         let more = ui
             .button(crate::assets::t("thread.more"))
@@ -150,10 +217,19 @@ impl Conversation {
             }
             self.thread_menu(ui);
         });
-        #[cfg(windows)]
-        self.side_panel_button(ui);
     }
     fn thread_menu(&mut self, ui: &mut Ui<'_>) {
+        let split = assets::icon(ui, "columns-2", false);
+        let full = self.split.full();
+        if ui
+            .menu_item(assets::t("split.new"))
+            .icon(&split)
+            .disabled(full)
+            .clicked()
+        {
+            self.start_beside();
+            return;
+        }
         let children = assets::icon(ui, "layers", false);
         if let Some(thread) = &self.product.thread
             && let Some(cwd) = &thread.cwd

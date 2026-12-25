@@ -2,10 +2,13 @@ use super::{
     AgentError, Arc, ContentBlock, Core, ErrorCode, Instant, NoticeLevel, Result, Session, Thread,
     ThreadSendMode, ThreadStatus, bad_request, take_ready_reply,
 };
+use arco_agent_api::ChildInput;
 
 pub(super) enum Input<'a> {
     Message(Option<ThreadSendMode>),
     Suggestion(&'a super::ThreadRespondParams),
+    /// The user did not write it. It begins a turn, or nothing happens.
+    FromArco,
 }
 
 impl Thread {
@@ -24,24 +27,66 @@ impl Thread {
             .route_gate
             .try_read()
             .map_err(|_| crate::conversation::busy())?;
-        self.state.lock().unwrap().child_wakes = 0;
-        self.send_inner(content, mode, attempt, false).await
+        let before = self.before_words();
+        let sent = self.send_inner(content, mode, attempt, false).await;
+        // A client can ask again about a message that is here already.
+        if matches!(sent, Ok(true)) {
+            self.user_wrote(&before);
+            self.check_inbox();
+        }
+        sent
     }
 
-    /// Sends a message that the user did not write: a parent's to its child, or news about a
-    /// child to its parent. A conversation with a budget needs the key for its receipt.
-    pub(super) async fn send_from_arco(
+    /// Puts a message that the user did not write into the running turn. `Busy` says that the
+    /// agent does not have it.
+    pub(super) async fn join_turn(
         self: &Arc<Self>,
-        text: String,
-        mode: Option<ThreadSendMode>,
-    ) -> Result<bool> {
-        let _gate = self
-            .route_gate
-            .try_read()
-            .map_err(|_| crate::conversation::busy())?;
-        let key = ("arco".to_owned(), crate::home::secret(16)?);
-        self.send_inner(vec![ContentBlock::Text { text }], mode, Some(key), false)
+        core: &Arc<Core>,
+        bound: bool,
+        session: Arc<dyn Session>,
+        turn: String,
+        content: Vec<ContentBlock>,
+    ) -> Result<()> {
+        // A conversation with a budget needs the key for its receipt.
+        let key = arco_key()?;
+        if bound
+            && let Some((seq, expected)) = self.admit_message(core, &content, Some(&key)).await?
+        {
+            self.state.lock().unwrap().managed = true;
+            return self
+                .steer_once(seq, expected, session, turn, content, false)
+                .await;
+        }
+        let agent = self.state.lock().unwrap().summary.agent_id.clone();
+        let steer = self.steer_current(core, &agent, session, turn, content);
+        arco_agent_api::SUBMISSION_TRACE
+            .scope(Default::default(), steer)
             .await
+    }
+
+    /// Begins a turn with a message that the user did not write. `Busy` says that the agent does
+    /// not have it, because something else came first.
+    pub(super) async fn begin_turn(
+        self: &Arc<Self>,
+        core: &Arc<Core>,
+        id: &str,
+        bound: bool,
+        content: Vec<ContentBlock>,
+        operation: tokio::sync::MutexGuard<'_, ()>,
+    ) -> Result<()> {
+        core.check_thread_visible(id)?;
+        let key = Some(arco_key()?);
+        if bound {
+            self.submit_bound(core, id, content, Input::FromArco, key, Some(operation))
+                .await?;
+            return Ok(());
+        }
+        let begin = self.dispatch_input(content, Input::FromArco, key);
+        arco_agent_api::SUBMISSION_TRACE
+            .scope(Default::default(), begin)
+            .await?;
+        drop(operation);
+        Ok(())
     }
 
     pub(crate) async fn send_inner(
@@ -90,7 +135,15 @@ impl Thread {
         )>,
     ) -> Result<bool> {
         let core = self.core();
-        let id = self.state.lock().unwrap().summary.id.clone();
+        let (id, led) = {
+            let state = self.state.lock().unwrap();
+            let led = state.session.is_none() && state.summary.parent_led;
+            (state.summary.id.clone(), led)
+        };
+        if led {
+            // What is passed on to this child shows among all of its messages, not on one page.
+            self.materialize_history().await?;
+        }
         let bound = !managed && core.membership_ready(&id).await;
         let operation = self.operations.lock().await;
         core.check_thread_visible(&id)?;
@@ -134,7 +187,7 @@ impl Thread {
                 None if summary.can_accept_direct_input.is_some() => {
                     return Err(AgentError::new(
                         ErrorCode::Busy,
-                        "Cannot confirm the worker's direct input capability",
+                        "The parent conversation does not answer for this child. Try again",
                     ));
                 }
                 None => None,
@@ -143,15 +196,14 @@ impl Thread {
             None
         };
         if let Some((summary, activity)) = confirmed_worker {
-            {
-                let mut state = self.state.lock().unwrap();
-                state.summary.resumable = activity.direct_input;
-                state.summary.can_accept_direct_input = Some(activity.direct_input);
+            activity.apply_input(&mut self.state.lock().unwrap().summary);
+            if activity.input == ChildInput::Relayed && activity.works() && !managed {
+                return self.pass_on(&core, &summary, content, attempt).await;
             }
-            if !activity.direct_input {
+            if activity.input != ChildInput::Direct {
                 return Err(AgentError::new(
                     ErrorCode::NotResumable,
-                    "Codex does not accept direct input for this worker",
+                    "This child is done. Only its parent can give it more work",
                 ));
             }
             if matches!(mode, Some(ThreadSendMode::Steer)) {
@@ -362,6 +414,7 @@ impl Thread {
     ) -> Result<bool> {
         let params = match input {
             Input::Message(mode) => return self.dispatch_content(content, mode, attempt).await,
+            Input::FromArco => return self.dispatch_from_arco(content, attempt).await,
             Input::Suggestion(params) => params,
         };
         // Admission and acquiring the provider lease can both yield to a new autonomous turn.
@@ -451,6 +504,22 @@ impl Thread {
         result.map(|_| true)
     }
 
+    /// Past the queue of the user, which this neither resumes nor joins.
+    async fn dispatch_from_arco(
+        self: &Arc<Self>,
+        content: Vec<ContentBlock>,
+        attempt: Option<(String, String)>,
+    ) -> Result<bool> {
+        let core = self.core();
+        let session = self.attach(None).await?;
+        if self.state.lock().unwrap().active() || session.has_active_turn() {
+            return Err(crate::conversation::busy());
+        }
+        self.send_next_turn(&core, session, content).await?;
+        self.state.lock().unwrap().record_send(attempt);
+        Ok(true)
+    }
+
     pub(super) async fn dispatch_content(
         self: &Arc<Self>,
         content: Vec<ContentBlock>,
@@ -487,7 +556,8 @@ impl Thread {
                     active && steer && session.can_send_during_turn(&content, awaiting_input)
                 });
             let jump_queue = can_steer && matches!(mode, Some(ThreadSendMode::Steer));
-            let behind_queue = !state.queue.is_empty() && !jump_queue;
+            // What rests since a stop follows this message.
+            let behind_queue = !state.queue.is_empty() && !jump_queue && !state.queue_rests;
             if state.session.is_some() && active && (behind_queue || !can_steer) {
                 state.enqueue(&core, content, attempt)?;
                 if state.managed && matches!(mode, Some(ThreadSendMode::Steer)) {
@@ -647,10 +717,14 @@ impl Thread {
         session: Arc<dyn Session>,
         content: Vec<ContentBlock>,
     ) -> Result<()> {
-        let (generation, was_active, agent_id, managed, suggested_reply) = {
+        let from_arco = arco_agent_api::ARCO_MESSAGE.try_with(|_| ()).is_ok();
+        let (generation, was_active, before, agent_id, managed, suggested_reply) = {
             let mut state = self.state.lock().unwrap();
             state.last_activity = Instant::now();
             let was_active = state.active();
+            let last_turn = state.summary.last_turn.clone();
+            let unseen = state.summary.unseen_failure_id.clone();
+            let before = (state.status, last_turn, unseen);
             if (takeover && state.has_work()) || (state.managed && was_active) {
                 return Err(crate::conversation::busy());
             }
@@ -663,12 +737,14 @@ impl Thread {
             (
                 state.generation,
                 was_active,
+                before,
                 state.summary.agent_id.clone(),
                 state.managed,
                 state.suggested_reply.clone(),
             )
         };
-        let result = if managed {
+        // Nobody looks whether a message of Arco arrived, so it goes out once and no more.
+        let result = if managed || from_arco {
             core.submit_once(&core.registry(), &agent_id, || session.send(content))
                 .await
         } else {
@@ -678,13 +754,29 @@ impl Thread {
         if let Err(error) = result {
             let agent_id = {
                 let mut state = self.state.lock().unwrap();
-                if generation == state.generation {
+                if from_arco && error.code == ErrorCode::Busy {
+                    // Something else came first. The message waits for that and is not lost.
+                    let works = was_active || session.has_active_turn();
+                    if generation == state.generation && !works {
+                        state.relay.turn = None;
+                        // No turn has run, so a failure from before is still one, seen or not.
+                        let (status, last_turn, unseen) = before;
+                        state.status = status;
+                        state.summary.last_turn = last_turn;
+                        state.summary.unseen_failure_id = unseen;
+                        state.update_status();
+                        state.changed_without_bump(core);
+                    }
+                } else if generation == state.generation {
                     let status_before = state.status;
                     if !was_active && state.status == ThreadStatus::Running {
                         state.status = ThreadStatus::Error;
                     }
                     let notice = state.notice(error.message.clone());
                     state.emit(core, notice);
+                    if state.status != status_before {
+                        state.note_unconfirmed(before.1, !from_arco);
+                    }
                     state.update_live_status(status_before);
                     state.changed(core);
                 }
@@ -700,4 +792,8 @@ impl Thread {
         }
         Ok(())
     }
+}
+
+fn arco_key() -> Result<(String, String)> {
+    Ok(("arco".to_owned(), crate::home::secret(16)?))
 }

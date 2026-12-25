@@ -182,6 +182,28 @@ impl<F: FnMut(Value)> Server<F> {
         (self.send)(json!({"id": message["id"], "result": {
             "turn": {"id": "turn-other", "status": "inProgress"}
         }}));
+        // Only the Stop hooks of this turn that Codex waits for run after its answer.
+        for (method, turn, name, mode, status) in [
+            (
+                "hook/started",
+                "turn-other",
+                "preToolUse",
+                "sync",
+                "running",
+            ),
+            ("hook/started", "turn-other", "stop", "async", "running"),
+            ("hook/started", "prior", "stop", "sync", "running"),
+            ("hook/started", "turn-other", "stop", "sync", "running"),
+            ("hook/completed", "turn-other", "stop", "sync", "blocked"),
+            ("hook/started", "turn-other", "stop", "sync", "running"),
+            ("hook/completed", "turn-other", "stop", "sync", "completed"),
+        ] {
+            (self.send)(event(
+                method,
+                json!({"threadId":"thread-2", "turnId":turn, "run":{"eventName":name,
+                    "executionMode":mode,"status":status,"entries":[]}}),
+            ));
+        }
         (self.send)(event(
             "turn/completed",
             json!({

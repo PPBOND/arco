@@ -1256,6 +1256,7 @@ async fn delayed_cold_catalogue_preserves_prepared_choices() {
         cwd: Some(dir.path().to_string_lossy().into_owned()),
         selected: None,
         prepare: Some(prepare),
+        thread_id: None,
     };
     let (cold, fresh) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
         tokio::join!(core.agent_options(params(false)), async {

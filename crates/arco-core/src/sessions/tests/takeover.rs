@@ -127,17 +127,11 @@ async fn native_queue_edits_are_immediate_during_a_slow_steer() {
     let thread = Arc::new(Thread::new(&core, state));
     let _slow_send = thread.operations.lock().await;
     tokio::time::timeout(Duration::from_millis(250), async {
-        for discard in [false, true] {
-            assert_eq!(
-                thread
-                    .cancel_queued("q:1", "paired", discard)
-                    .await
-                    .unwrap_err()
-                    .code,
-                ErrorCode::Busy
-            );
-        }
-        assert!(thread.cancel_queued("q:2", "paired", false).await.unwrap());
+        assert_eq!(
+            thread.cancel_queued("q:1").await.unwrap_err().code,
+            ErrorCode::Busy
+        );
+        assert!(thread.cancel_queued("q:2").await.unwrap());
     })
     .await
     .unwrap();
@@ -289,7 +283,7 @@ async fn stopped_managed_queue_allows_desktop_control_and_resume() {
     assert!(thread.resume_takeover().await.is_err());
     assert_eq!(thread.reservation.load(Ordering::Acquire), 2);
     assert!(thread.queue_blocked());
-    assert!(thread.cancel_queued("q:1", "local", false).await.unwrap());
+    assert!(thread.cancel_queued("q:1").await.unwrap());
     thread.resume_takeover().await.unwrap();
     assert_eq!(thread.reservation.load(Ordering::Acquire), 1);
     thread.reset_management();

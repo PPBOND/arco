@@ -6,7 +6,7 @@
 //! paints at most one tick per pixel row, however long the thread is.
 
 use crate::assets;
-use arco_proto::{ContentBlock, Item, ItemKind, RequestBody};
+use arco_proto::{ContentBlock, Item, ItemKind, MessageSource, RequestBody};
 use cpui::{CursorIcon, Key, Sizing, Ui, accesskit::Role};
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::rc::Rc;
@@ -63,7 +63,12 @@ impl Rail {
 
     pub(crate) fn set(&mut self, item: &Item) {
         let marker = match &item.kind {
-            ItemKind::UserMessage { content } => Some(Marker {
+            // News is no place that the user wrote at.
+            ItemKind::UserMessage {
+                from: Some(MessageSource::Arco { .. }),
+                ..
+            } => None,
+            ItemKind::UserMessage { content, .. } => Some(Marker {
                 approval: false,
                 turn: item.turn_id.as_deref().map(Rc::from),
                 label: label(
@@ -432,9 +437,7 @@ mod tests {
             ordinal,
             ts: None,
             turn_id: Some(turn.into()),
-            kind: ItemKind::UserMessage {
-                content: vec![ContentBlock::Text { text: text.into() }],
-            },
+            kind: ItemKind::user(vec![ContentBlock::Text { text: text.into() }]),
         }
     }
 

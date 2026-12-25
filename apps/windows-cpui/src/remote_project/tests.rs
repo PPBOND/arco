@@ -241,7 +241,7 @@ struct Opened(Conversation, bool);
 impl cpui::App for Opened {
     fn ui(&mut self, ui: &mut Ui<'_>) {
         if !std::mem::replace(&mut self.1, true) {
-            self.0.choose_computer_folder(ui);
+            self.0.choose_on_host(ui, Purpose::Project);
         }
         self.0.render(ui)
     }

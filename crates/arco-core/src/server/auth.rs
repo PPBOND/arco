@@ -248,16 +248,6 @@ impl Client {
                 .log(&format!("Could not record remote connection: {error}")),
         }
     }
-
-    pub(super) fn desktop(&self) -> Result<()> {
-        if self.remote() {
-            return Err(AgentError::new(
-                ErrorCode::Unauthorized,
-                "Local authentication required",
-            ));
-        }
-        Ok(())
-    }
 }
 
 #[derive(Deserialize)]
@@ -378,17 +368,17 @@ pub(super) fn status(state: &HttpState, client: Option<&Client>) -> RemoteStatus
         state
             .devices
             .values()
-            .filter_map(|device| {
+            .map(|device| {
                 let mut details = device.details.clone();
                 details.current =
                     matches!(client, Some(Client::Remote { id, .. }) if *id == details.id);
-                (!client.is_some_and(Client::remote) || details.current).then_some(details)
+                details
             })
             .collect()
     });
     let (relay_profile_id, relay_pairing, relay_online, relay_registration_ms) =
         state.auth.relay.status(client, &mut devices);
-    let saved = client.filter(|c| !c.remote()).and_then(|_| {
+    let saved = client.and_then(|_| {
         let id = relay_profile_id.clone().or_else(|| {
             state.core.home.read_state(|home| {
                 home.saved_relay
@@ -418,7 +408,6 @@ pub(super) fn status(state: &HttpState, client: Option<&Client>) -> RemoteStatus
         lan_url: remote.lan_url(),
         resume_error: remote.resume_error.clone(),
         pairing_expires_at: client
-            .filter(|client| !client.remote())
             .and(remote.pairing.as_ref())
             .map(|pairing| pairing.expires_at),
         devices,
@@ -426,11 +415,6 @@ pub(super) fn status(state: &HttpState, client: Option<&Client>) -> RemoteStatus
 }
 
 pub(super) fn revoke(state: &HttpState, client: &Client, device_id: &str) -> Result<RemoteStatus> {
-    if client.remote() && client.device_key() != device_id {
-        return Err(bad_request(
-            "A paired device can only revoke its own session",
-        ));
-    }
     if device_id.starts_with("relay:") {
         state.auth.relay.revoke(state, device_id)?;
     } else if device_id == "local" {

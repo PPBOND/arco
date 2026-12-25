@@ -86,7 +86,7 @@ pub(super) fn strip_prior_handoffs(
         return Ok(());
     }
     for item in &mut s.items {
-        let ItemKind::UserMessage { content } = &mut item.kind else {
+        let ItemKind::UserMessage { content, .. } = &mut item.kind else {
             continue;
         };
         let Some(ContentBlock::Text { text }) = content.first_mut() else {

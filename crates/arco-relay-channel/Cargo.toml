@@ -28,8 +28,9 @@ url = "2"
 wasm-bindgen = { version = "0.2", optional = true }
 serde-wasm-bindgen = { version = "0.6.5", optional = true }
 js-sys = { version = "0.3", optional = true }
-[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 miniz_oxide = "0.9"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 snow = { version = "=0.10.3", default-features = false, features = ["std", "use-curve25519", "ring-resolver"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]

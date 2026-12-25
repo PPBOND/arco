@@ -29,6 +29,16 @@ pub(super) fn xs_theme(ui: &Ui<'_>) -> cpui::Theme {
 }
 
 impl Conversation {
+    /// In the menu of a line or a block: a comment on these lines.
+    pub(super) fn comment_action(&mut self, ui: &mut Ui<'_>, side: &str, start: u32, end: u32) {
+        let label = assets::t("review.add");
+        if assets::context_action(ui, "message-square-text", label, true, false)
+            && !self.defer_review_click(ui, side, start, end)
+        {
+            self.workspace.selection = Some((side.to_owned(), start, end));
+        }
+    }
+
     pub(super) fn source_line_menu(
         &mut self,
         ui: &mut Ui<'_>,
@@ -38,18 +48,31 @@ impl Conversation {
         lines: &[String],
     ) {
         ui.context_menu(target).children(|ui| {
-            if assets::context_action(
-                ui,
-                "history",
-                assets::t("git.traceLine").replace("{line}", &line.to_string()),
-                true,
-                false,
-            ) {
-                self.trace_source_line(line);
-            }
             let selection = ui
                 .document_selection(("source", generation))
                 .map(|(range, _)| range);
+            let last = self.workspace.file["review"]["lastLine"].as_u64();
+            if last.is_some_and(|last| u64::from(line) <= last) {
+                // Selected lines count together if the click is on one of them.
+                let chosen = selection.map(|range| {
+                    let [first, last] = [range.start, range.end].map(|at| at.order[0] as u32 + 1);
+                    (first, last)
+                });
+                let chosen = chosen.filter(|(first, last)| (*first..=*last).contains(&line));
+                let (start, end) = chosen.unwrap_or((line, line));
+                self.comment_action(ui, "source", start, end);
+            }
+            if self.workspace.repo_file_path().is_some()
+                && assets::context_action(
+                    ui,
+                    "history",
+                    assets::t("git.traceLine").replace("{line}", &line.to_string()),
+                    true,
+                    false,
+                )
+            {
+                self.trace_source_line(line);
+            }
             if assets::context_action(
                 ui,
                 "copy",

@@ -1,4 +1,4 @@
-import { steerableThread } from "~/lib/turnRunning";
+import { guidedChild, steerableThread } from "~/lib/turnRunning";
 import { Dialog } from "@base-ui/react/dialog";
 import { useEffect, useRef, useState } from "react";
 import type { WorkflowRun } from "~/api/bindings/WorkflowRun";
@@ -108,7 +108,7 @@ function SessionBody({ run, state, threadId }: Pick<Props, "run" | "state"> & { 
   const supportsSteer = useStore((s) => s.agents.some((a) => steerableThread(summary) && a.id === summary?.agentId && a.capabilities.midTurnInput));
   const busy = summary?.status === "running" || summary?.status === "awaiting_input";
   const active = ["queued", "running", "awaiting_input"].includes(state.status);
-  const readOnly = !!summary && !summary.resumable && !summary.live;
+  const readOnly = !!summary && !summary.resumable && !summary.live && !guidedChild(summary);
   const ready = connected && !!thread && !readOnly && !sending && !!draft.trim();
   const attention = run.attention.find((a) => a.stepId === state.stepId);
   const canResume = attention?.remedy === "continue" || (attention?.remedy === "raise_limit" && state.sendBackUsed < MAX_SEND_BACK_LIMIT);

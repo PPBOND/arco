@@ -9,6 +9,7 @@ impl Server {
         let listener = bind_loopback(configured).await.map_err(internal)?;
         let address = listener.local_addr().map_err(internal)?;
         let (stop, stopping) = watch::channel(false);
+        core.child_tools.listen(address);
         let state = Arc::new(HttpState {
             core,
             auth: auth::Auth::new(),
@@ -57,6 +58,7 @@ impl Server {
             .route("/api/auth/pair", post(auth::pair))
             .route("/api/auth/session", get(auth::session))
             .route("/api/ws", get(upgrade))
+            .route(crate::sessions::CHILD_TOOLS_PATH, post(child_tools))
             .fallback(static_ui)
             .layer(middleware::from_fn_with_state(state.clone(), check_origin))
             .with_state(self.state);
@@ -191,6 +193,33 @@ pub(super) fn authority(headers: &HeaderMap) -> Option<Authority> {
     }
     let host: Authority = headers.get(header::HOST)?.to_str().ok()?.parse().ok()?;
     (!host.as_str().contains('@')).then_some(host)
+}
+
+/// The child tools, for agents that Arco started on this computer.
+pub(super) async fn child_tools(
+    State(state): State<Arc<HttpState>>,
+    axum::Extension(host): axum::Extension<RequestHost>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    let token = headers
+        .get(header::AUTHORIZATION)
+        .filter(|_| matches!(host, RequestHost::Local))
+        .and_then(|value| value.to_str().ok()?.strip_prefix("Bearer "));
+    let Some(grant) = token.and_then(|token| state.core.child_tools.find(token)) else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
+    let Ok(message) = serde_json::from_slice(&body) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let core = state.core.clone();
+    // A client that gives up must not leave a child that was started only halfway.
+    let answer = tokio::spawn(async move { core.answer_child_client(&grant, message).await });
+    match answer.await {
+        Ok(Some(answer)) => Json(answer).into_response(),
+        Ok(None) => StatusCode::ACCEPTED.into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
 }
 
 pub(super) async fn upgrade(

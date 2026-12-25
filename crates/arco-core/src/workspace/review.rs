@@ -275,7 +275,8 @@ fn hunk_range(range: &str, prefix: char) -> Option<(u32, u32)> {
     (count == 0 || start > 0).then_some((start, start.checked_add(count)?))
 }
 
-fn hunk(line: &str) -> Option<((u32, u32), (u32, u32))> {
+/// The old and the new lines of a hunk, each from its first line to the one after its last.
+pub(super) fn hunk(line: &str) -> Option<((u32, u32), (u32, u32))> {
     let mut words = line.strip_prefix("@@ ")?.split_whitespace();
     let old = hunk_range(words.next()?, '-')?;
     let new = hunk_range(words.next()?, '+')?;

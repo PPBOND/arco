@@ -1,5 +1,9 @@
+#[cfg(feature = "codex")]
+mod codex;
 mod fingerprints;
 mod paging;
+#[cfg(feature = "pi")]
+mod pi;
 mod projections;
 mod queue;
 mod stores;

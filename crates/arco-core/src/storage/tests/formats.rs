@@ -355,3 +355,49 @@ fn reopening_current_generation_performs_no_data_reconciliation() {
         1
     );
 }
+
+/// Projects are counted again after every change of a conversation.
+#[test]
+fn projects_are_counted_without_reading_summaries() {
+    let index = Index::temporary();
+    for n in 0..3 {
+        let mut thread = batch_thread(n);
+        thread.cwd = (n < 2).then(|| "/project".into());
+        index.mark(&thread, None, "mark", &thread.title).unwrap();
+    }
+    let counted = index.projects("{}").unwrap();
+    assert_eq!((counted.len(), counted[0].thread_count), (1, 2));
+    let query = format!("EXPLAIN QUERY PLAN {}", index.projects_query("{}"));
+    let conn = index.0.lock().unwrap();
+    let mut plan = conn.prepare(&query).unwrap();
+    let steps = collect(&mut plan, ["{}"], |row| row.get::<_, String>(3)).unwrap();
+    let covered = |step: &String| step.contains("COVERING INDEX threads_projects");
+    assert!(steps.iter().any(covered), "{steps:?}");
+}
+
+/// The indexes of projects and failures read every summary once, and one that is no JSON prevents
+/// them.
+#[test]
+fn a_broken_summary_costs_no_other_conversation() {
+    let root = tempfile::tempdir().unwrap();
+    let mut healthy = batch_thread(1);
+    healthy.cwd = Some("/project".into());
+    {
+        let index = Index::open(root.path()).unwrap();
+        index.mark(&healthy, None, "mark", &healthy.title).unwrap();
+        let conn = index.0.lock().unwrap();
+        conn.execute_batch(
+            "DROP INDEX threads_projects;
+             DROP INDEX threads_failed;
+             INSERT INTO threads(id,agent,cwd,source,updated,archived,summary)
+             VALUES ('pi:broken','pi','/project','cli',1,0,'no JSON');",
+        )
+        .unwrap();
+    }
+    let index = Index::open(root.path()).unwrap();
+    assert_eq!(
+        index.get(&healthy.id).unwrap().unwrap().title,
+        healthy.title
+    );
+    assert_eq!(index.projects("{}").unwrap()[0].thread_count, 2);
+}

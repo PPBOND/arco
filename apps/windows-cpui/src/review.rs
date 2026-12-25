@@ -100,6 +100,8 @@ impl Draft {
                     .unwrap_or_default();
                 format!("{path}:{range}{commit}")
             }
+            // A comment on a whole page quotes nothing.
+            Self::Web { page, quote, .. } if quote.preview().is_empty() => page.clone(),
             Self::Web { page, quote, .. } if agent => match quote {
                 WebQuote::Text(selection) => {
                     format!("{page}\n> {}", selection.replace('\n', "\n> "))
@@ -132,7 +134,7 @@ pub(crate) enum Destination {
     },
     Composer {
         focus: bool,
-        image: bool,
+        hint: &'static str,
         editing: bool,
     },
 }

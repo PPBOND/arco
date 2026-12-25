@@ -25,6 +25,7 @@ fn delegated_start_returns_to_parent_and_keeps_its_draft() {
     d.click(Role::MenuItem, t("thread.newChild"));
     settle(&mut d);
     assert_eq!(d.app.0.product.new_parent(), Some(owner.as_str()));
+    assert!(d.app.0.product.composer.focused);
     let key = d.app.0.draft_owner().to_owned();
     assert!(d.app.0.drafts.get(&key).is_none_or(String::is_empty));
     let prefs = d.app.0.product.prefs.clone();
@@ -73,7 +74,9 @@ fn delegated_start_returns_to_parent_and_keeps_its_draft() {
     d.app.0.opening = false;
     settle(&mut d);
     save(&mut d, "delegate-result");
-    assert_eq!(d.app.0.product.catalogue.latest_child[&owner], child.id);
+    // It is done already. The sidebar and the header lead to it.
+    assert_eq!(d.app.0.product.catalogue.delegated[&owner], [child.id]);
+    assert!(d.app.0.child_in_hand().is_none());
     d.app.0.new_thread(Some(CWD.into()));
     assert!(d.app.0.product.new_parent().is_none());
 }
@@ -172,6 +175,37 @@ fn continuation_is_opt_in_and_never_submits_existing_draft_content() {
             .unwrap()
             .contains("避免重复")
     );
+}
+
+/// A stop leaves the queue in place, and the task can go on before that.
+#[test]
+fn a_stopped_task_can_go_on_before_what_was_queued() {
+    use arco_proto::{Item, ItemKind, StopReason};
+    let (mut d, mut rx) = existing_picker(true);
+    let app = &mut d.app.0;
+    app.drafts.clear();
+    app.timeline.set(Item {
+        id: "end".into(),
+        ordinal: 10,
+        ts: None,
+        turn_id: Some("stopped".into()),
+        kind: ItemKind::TurnEnd {
+            stop_reason: StopReason::Cancelled,
+            usage: None,
+            duration_ms: Some(15000),
+        },
+    });
+    app.product.queue.push(arco_proto::QueuedMessage {
+        id: "later".into(),
+        content: vec![arco_proto::ContentBlock::Text {
+            text: "later".into(),
+        }],
+    });
+    settle(&mut d);
+    d.click(Role::Button, "继续任务");
+    settle(&mut d);
+    let sends = rpcs(&mut rx).into_iter();
+    assert_eq!(sends.filter(|(_, m, _)| *m == "threads.send").count(), 1);
 }
 
 #[test]

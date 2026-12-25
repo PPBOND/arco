@@ -1,9 +1,15 @@
+mod child_manage;
+mod child_tools;
+mod follow;
+mod native_children;
 mod ordering;
 mod projection;
 mod relay;
 mod replay;
 mod retention;
+mod settings;
 mod side_chat;
+mod stopped_queue;
 mod takeover;
 
 use super::*;
@@ -65,9 +71,7 @@ fn user(id: &str, turn_id: Option<&str>, text: &str) -> ItemDraft {
         id: id.into(),
         ts: None,
         turn_id: turn_id.map(Into::into),
-        kind: ItemKind::UserMessage {
-            content: vec![ContentBlock::Text { text: text.into() }],
-        },
+        kind: ItemKind::user(vec![ContentBlock::Text { text: text.into() }]),
     }
 }
 
@@ -131,7 +135,7 @@ fn dormant(id: &str, text_bytes: usize, used: Instant) -> Arc<Thread> {
         state: Mutex::new(state),
         core: Weak::new(),
         index_writer: Mutex::new(live_index::Cache::default()),
-        raw_generation: Arc::new(Mutex::new(0)),
+        raw_save: Default::default(),
     })
 }
 
@@ -266,9 +270,9 @@ async fn child_activity_tracks_exact_parent_without_attaching_or_replaying_a_tur
     assert!(
         apply(arco_agent_api::ChildThreadState {
             status: Some(ThreadStatus::Running),
-            direct_input: None,
             model: Some("chosen".into()),
-            effort: Some(Some("persistent".into()))
+            effort: Some(Some("persistent".into())),
+            ..Default::default()
         })
         .is_some()
     );
@@ -326,12 +330,12 @@ async fn child_activity_tracks_exact_parent_without_attaching_or_replaying_a_tur
     assert_eq!(options[1].current_value, "persistent");
     assert!(!core.overlay_with_live(summary.clone()).resumable);
     let change = apply(arco_agent_api::ChildThreadState {
-        direct_input: Some(true),
+        input: Some(arco_agent_api::ChildInput::Direct),
         ..Default::default()
     })
     .unwrap();
     assert!(
-        !change.1,
+        !change.settings_changed,
         "changing input eligibility must not replace the option catalogue"
     );
     assert!(core.overlay_with_live(summary.clone()).resumable);

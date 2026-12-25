@@ -19,7 +19,8 @@ impl Conversation {
         let mut switched = false;
         let title = &agent.name;
         let back = assets::t("settings.agents");
-        if item::header(ui, back, id, title, line.trim(), |ui| {
+        let mark = item::Mark::Agent(id);
+        if item::header(ui, back, mark, title, line.trim(), |ui| {
             ui.row().disabled(read_only).children(|ui| {
                 switched = toggle(ui, &mut enabled, title);
             });
@@ -63,6 +64,7 @@ impl Conversation {
     fn setup_group(&mut self, ui: &mut Ui<'_>, agent: &AgentInfo, enabled: bool, read_only: bool) {
         sub_title(ui, assets::t("agents.setup"), false);
         let mut open = false;
+        let mut show = None;
         group(ui, |ui| {
             if !read_only {
                 self.name_row(ui, agent);
@@ -73,13 +75,16 @@ impl Conversation {
                 row_divider(ui);
                 let hint = assets::t("agents.folderHint");
                 let label = assets::t("agents.folder");
-                item::path_row(ui, label, hint, folder, !read_only);
+                show = item::path_row(ui, label, hint, folder, !read_only).then_some(folder);
             }
             if !read_only {
                 row_divider(ui);
                 self.launch_settings(ui, agent, enabled);
             }
         });
+        if let Some(folder) = show {
+            self.show_on_host(folder);
+        }
         if open {
             self.open_settings(format!("harnesses/{}", harness_of(&agent.id)));
         }

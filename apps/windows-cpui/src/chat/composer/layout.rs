@@ -60,7 +60,7 @@ impl Conversation {
             });
         }
         let mut picked = picked_attachment_files(ui, selected);
-        if !creating {
+        if !creating && self.takes_drop(ui) {
             picked.extend_from_slice(ui.dropped_files());
         }
         if !picked.is_empty() {
@@ -76,7 +76,7 @@ impl Conversation {
                     .outline()
                     .clicked()
                 {
-                    ui.open_dialog((crate::instance::scope(), "recover-send"));
+                    ui.open_dialog((crate::instance::view(), "recover-send"));
                 }
             });
         }
@@ -115,6 +115,9 @@ impl Conversation {
     }
 
     pub(super) fn draft_placeholder(&self, selected: &str) -> String {
+        if self.guided_child() {
+            return assets::t("composer.guideChild").into();
+        }
         let destination = self.product.continuity.routes.get(selected);
         let agent_id = destination
             .map(|s| s.target.agent_id.as_str())

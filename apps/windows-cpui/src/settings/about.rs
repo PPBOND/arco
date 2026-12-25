@@ -57,12 +57,7 @@ impl Conversation {
         let available = update["available"] == true;
         let auto = update["canAutoInstall"] == true;
         let status = update_status(update, &self.product.prefs, busy);
-        let remote = self
-            .product
-            .host
-            .app_info
-            .as_ref()
-            .is_some_and(|app| app.remote_client);
+        let read_only = self.settings_read_only();
         let title = assets::t("update.title");
         row_with(
             ui,
@@ -94,7 +89,7 @@ impl Conversation {
                             self.fetch("app.checkUpdate", json!({}), "update");
                         }
                         if available
-                            && !remote
+                            && !read_only
                             && ui
                                 .button(caption(if auto {
                                     "update.installRestart"
@@ -106,11 +101,26 @@ impl Conversation {
                                 .disabled(busy)
                                 .clicked()
                         {
-                            self.action("app.installUpdate", json!({}));
+                            self.install_update();
                         }
                     });
             },
         );
+    }
+    /// Another computer asks nothing on its own screen, because nobody may be there. Here the
+    /// question comes before the download, and a release page opens where it can be read.
+    fn install_update(&mut self) {
+        if !self.remote_files() {
+            return self.action("app.installUpdate", json!({}));
+        }
+        let update = &self.product.updates.status;
+        if update["canAutoInstall"] == true {
+            let question = assets::t("update.thereConfirm").replace("{computer}", self.host_name());
+            let params = json!({"force": true});
+            self.product.dialogs.confirm = Some(("app.installUpdate", params, question));
+        } else if let Some(url) = update["releaseUrl"].as_str().map(str::to_owned) {
+            self.open_link(&url);
+        }
     }
     fn update_progress(&self, ui: &mut Ui<'_>, busy: bool) {
         let progress = &self.product.updates.status["progress"];

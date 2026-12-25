@@ -34,8 +34,10 @@ impl Conversation {
             self.product.composer.stopping = None;
         }
         let stopping = running && self.stopping();
-        let show_send =
-            !running || has_content || self.product.pending_sends.contains(&frame.selected);
+        // Once the agent has answered, the next message is what the composer waits for.
+        let show_send = !crate::work_projection::at_work(self.product.thread.as_ref())
+            || has_content
+            || self.product.pending_sends.contains(&frame.selected);
         let chip = self.model_chip_text(&frame.selected);
         let available = ui.available_width() - 24.;
         #[cfg(windows)]
@@ -73,7 +75,10 @@ impl Conversation {
                     } else {
                         left
                     };
-                    self.add_controls(ui, frame, room);
+                    // A child that its parent leads takes words alone, and keeps its settings.
+                    if !self.guided_child() {
+                        self.add_controls(ui, frame, room);
+                    }
                     if let Some(chip) = &chip {
                         self.model_chip(ui, chip, chip_width - 6.);
                     }
@@ -151,17 +156,26 @@ impl Conversation {
                 // The estimate holds the line before the first layout;
                 // after it, the row's own width is exact.
                 let available = available.min(ui.available_width());
-                let plus =
-                    assets::icon_color_at(ui, "plus", false, ui.theme().muted_foreground, 16.);
-                let add = ui.with_theme(composer_style::controls(ui), |ui| {
-                    ui.button(assets::t("composer.add"))
-                        .icon(&plus)
-                        .icon_size(16.)
-                        .icon_only()
-                        .small()
-                        .ghost()
-                        .tooltip(assets::t("composer.add"))
-                        .response()
+                let theme = ui.theme();
+                let ink = theme.muted_foreground.mix(theme.foreground, 0.3);
+                let plus = assets::icon_color_at(ui, "plus", false, ink, 16.);
+                let mut round = composer_style::controls(ui);
+                round.radius = 14.;
+                round.muted = theme.foreground.alpha(0.07);
+                let add = ui.with_theme(round, |ui| {
+                    ui.row()
+                        .rounded(14)
+                        .bg(theme.foreground.alpha(0.045))
+                        .children(|ui| {
+                            ui.button(assets::t("composer.add"))
+                                .icon(&plus)
+                                .icon_size(16.)
+                                .icon_only()
+                                .small()
+                                .ghost()
+                                .tooltip(assets::t("composer.add"))
+                                .response()
+                        })
                 });
                 ui.dropdown_menu(&add)
                     .side(cpui::Side::Top)
@@ -291,7 +305,7 @@ impl Conversation {
         {
             frame.send = true;
         }
-        if show_send && can_steer && !side_command {
+        if show_send && can_steer && !side_command && !self.guided_child() {
             self.send_options(ui, frame, has_content);
         }
     }

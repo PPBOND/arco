@@ -2,6 +2,7 @@ import type { HarnessInfo } from "~/api/bindings/HarnessInfo";
 import type {
   AgentInfo,
   ConfigOption,
+  ChildTurn,
   ContentBlock,
   Item,
   ItemOf,
@@ -18,6 +19,45 @@ import type {
 } from "~/api/types";
 
 export const HOME = "C:\\Users\\Alex";
+
+/** A reply with everything that one can be written with, for a look at all of it. */
+const WRITTEN = `# The markdown pipeline
+
+The site renders markdown in two passes: \`remark\` parses and transforms the AST, then \`rehype\` turns it into HTML. See [unified](https://unifiedjs.com).
+
+## How a page is built
+
+1. Read the file and its **front matter**
+2. Run the \`remark\` plugins on the tree
+3. Turn it into HTML and highlight the code
+
+### Before a release
+
+- [x] Build every page once
+- [ ] Check the links
+- Also worth knowing
+  - Drafts are skipped
+  - \`*.mdx\` files need their own loader
+
+> Plugins run in the order they are listed.
+> A plugin that adds nodes belongs before one that reads them.
+
+\`\`\`ts
+export function render(source: string): string {
+  const tree = remark.parse(source); // the AST
+  return rehype.stringify(rehype.run(tree));
+}
+\`\`\`
+
+| Step | Library | Time |
+| --- | --- | ---: |
+| Parse | remark | 4 ms |
+| Transform | rehype | 11 ms |
+| Highlight | shiki | **38 ms** |
+
+---
+
+Run \`pnpm build\` to see it at work.`;
 const now = Date.now();
 const MIN = 60_000;
 const HOUR = 60 * MIN;
@@ -333,6 +373,16 @@ export const agentOptions: Record<string, { options: ConfigOption[]; commands: S
   },
 };
 
+/** Pi never asks by itself. Arco adds what it may do. */
+agentOptions.pi = {
+  options: [
+    { id: "model", name: "Model", description: null, category: "model", currentValue: "lab/claude-opus-5-6", choices: [choice("lab/claude-opus-5-6", "Claude Opus 5.6"), choice("openai-codex/gpt-5.5", "GPT-5.5")] },
+    { id: "thought_level", name: "Thinking", description: null, category: "thought_level", currentValue: "high", choices: [choice("off", "Off"), choice("medium", "Medium"), choice("high", "High")] },
+    { id: "access", name: "Permissions", description: null, category: "mode", currentValue: "never", choices: [choice("ask", "Ask every time"), choice("accept-edits", "Accept edits"), choice("never", "Never ask", null, null, true)] },
+  ],
+  commands: [{ name: "compact", description: "Summarize the conversation", inputHint: null }],
+};
+
 export const projects: Project[] = [
   { path: "D:\\Dev\\Projects\\arco", name: "arco", exists: true, pinned: true, hidden: false, added: false, threadCount: 0, lastActivityAt: null, rootThreadCount: 0, lastRootActivityAt: null },
   { path: "D:\\Dev\\Projects\\atlas-api", name: "atlas-api", exists: true, pinned: false, hidden: false, added: false, threadCount: 0, lastActivityAt: null, rootThreadCount: 0, lastRootActivityAt: null },
@@ -621,6 +671,14 @@ function mainThread(): MockThread {
       input: { id: "VET-42" },
       output: { id: "VET-42", title: "Raw log panel", state: "In Progress" },
     })
+    .tool({
+      kind: "mcp",
+      name: "read",
+      title: "files: read",
+      input: { path: "crates/arco-core/src/sessions/wire_log.rs" },
+      output: { content: [{ type: "text", text: CARGO_TEST_OUTPUT.repeat(8) }] },
+      content: [{ type: "text", text: CARGO_TEST_OUTPUT.repeat(8) }],
+    })
     .notice("warning", "Codex compacted the conversation to stay within the context window.")
     .agent("All 23 `arco-core` tests pass, including `raw::tests::rotates_at_size_cap`. Nothing else changed.")
     .end(41_000, usage(61_904, 812));
@@ -722,7 +780,8 @@ function childThreads(): { parent: MockThread; child: MockThread } {
       b.tool(image("imageGeneration", `C:/generated/${season}.png`)).tool(image("imageView", `C:/work/${season}-check.png`));
     }
     b.tool(image("imageView", "C:/work/wide-overview.png")).tool(image("imageView", "C:/work/missing.png"))
-      .agent("All four are done. This is the one for winter:\n\n![Winter](C:/generated/winter.png)");
+      .agent(["All four are done:", ...["Spring", "Summer", "Autumn", "Winter"].map((season, n) =>
+        `### ${n + 1}. ${season}\n\nWhat grows and what rests in ${season.toLowerCase()}.\n\n![${season}](C:/generated/${season.toLowerCase()}.png)`)].join("\n\n"));
   }
   b.user("Review the ACP adapter for anything that could inject text into the prompt. Ask Codex for a second opinion too.")
     .reasoning("I'll read the adapter, then run `codex exec` with a focused review prompt so the second opinion is independent.")
@@ -847,6 +906,85 @@ function childThreads(): { parent: MockThread; child: MockThread } {
     raw: [],
   };
   return { parent, child };
+}
+
+/** A Codex conversation whose own children only it gives work: one is at it, the other done. */
+function ledThreads(): MockThread[] {
+  const id = "codex:019b-release-review";
+  const led = { agentId: "codex", cwd: ARCO, source: "desktop", origin: "Codex Desktop", model: "gpt-5.5-codex" } as const;
+  const start = (name: string, title: string): Partial<ToolCall> & Pick<ToolCall, "kind" | "title"> => ({
+    kind: "agent", name: "spawnAgent", callId: `spawn-${name}`, title, status: "completed", childThreadIds: [`codex:019b-${name}`],
+  });
+  const child = (name: string, title: string, status: ThreadSummary["status"], prompt: string, reply: string) => {
+    const thread = simpleThread({
+      ...led, id: `codex:019b-${name}`, nativeId: `019b-${name}`, title, preview: reply, updatedAt: now - 2 * MIN, status,
+      resumable: false, canAcceptDirectInput: false, parentLed: true,
+      parent: { threadId: id, delegated: false, callId: `spawn-${name}`, confidence: "exact" },
+    }, prompt, reply);
+    if (status === "running") thread.items.pop();
+    return thread;
+  };
+  const parent = simpleThread({
+    ...led, id, nativeId: "019b-release-review", title: "Check the release notes", preview: "Two reviews are under way", updatedAt: now - 1 * MIN,
+    status: "running", live: true, resumable: true, childCount: 2,
+  }, "Check the release notes against the changes. Split the work.", "I start two reviews and compare what they find.",
+  (b) => b.tool(start("docs", "Compare the notes with the commits")).tool(start("links", "Check the links")));
+  parent.items.pop();
+  return [
+    parent,
+    child("docs", "Compare the notes with the commits", "running", "Compare the notes with the commits since the last tag.", "Reading the commits since v1.1.12."),
+    child("links", "Check the links", "idle", "Check every link in the notes.", "All 14 links work."),
+  ];
+}
+
+/** A conversation that gave work to other agents, and what they did with it. */
+function familyThreads(): MockThread[] {
+  const id = "claude:71d0f2aa-import-resume";
+  const start = now - 40 * MIN;
+  const child = (native: string, agentId: string, title: string, reply: string, more: Partial<ThreadSummary> = {}) => {
+    const thread = simpleThread({
+      id: `${agentId}:${native}`, agentId, nativeId: native, title, preview: reply, cwd: ARCO, source: "arco", origin: "arco", resumable: true,
+      live: true, model: null, updatedAt: start + 20 * MIN,
+      lastTurn: more.status ? undefined : { stopReason: "end_turn", endedAt: start + 20 * MIN },
+      parent: { threadId: id, delegated: true, callId: `start-${native}`, confidence: "exact" }, ...more,
+    }, `${title}. Report what you find, and change nothing outside of the import.`, reply);
+    for (const item of thread.items) if (item.type === "user_message") item.from = { type: "parent", threadId: id };
+    if (more.status === "running" || more.status === "awaiting_input") thread.items.pop();
+    return thread;
+  };
+  const children = [
+    child("7c1e-wording", "antigravity", "Check the wording", "Three labels differ between the two clients."),
+    child("7c1e-tests", "codex", "Add the missing tests", "Writing a test that stops the import halfway.",
+      { status: "running", cwd: "C:\\Users\\you\\.arco\\worktrees\\3f2a\\arco", updatedAt: now - MIN }),
+    child("7c1e-plan", "pi", "Choose how to migrate old imports", "Two ways are possible.", { status: "awaiting_input", updatedAt: now - 3 * MIN }),
+    child("7c1e-notes", "claude", "Update the release notes", "The build of the notes failed.",
+      { status: "error", lastTurn: { stopReason: "error", endedAt: start + 20 * MIN, error: "The notes link to a tag that does not exist." } }),
+    child("7c1e-survey", "codex", "Survey other importers", "Four of them can resume.", { archived: true, updatedAt: start }),
+  ];
+  const [wording, , , notes] = children;
+  const starts = children.map(({ summary }): Parameters<Builder["tool"]>[0] => ({
+    kind: "agent", name: "arco_start_child", callId: summary.parent!.callId!, title: summary.title, childThreadIds: [summary.id],
+  }));
+  const parent = simpleThread({
+    id, agentId: "claude", nativeId: "71d0f2aa-import-resume", title: "Resume an interrupted import", preview: "The wording differs in three places", cwd: ARCO,
+    source: "arco", origin: "arco", resumable: true, live: true, model: "claude-opus-5-5", updatedAt: now - 2 * MIN, childCount: children.length,
+  }, "Make the import continue where it stopped. Ask others for the wording, the tests and the notes.", "I gave the parts to others and go on with the import itself.",
+  (b) => { for (const call of starts) b.tool(call); });
+  const news = new Builder(start + 21 * MIN, "news");
+  const tell = (text: string, children: ChildTurn[]) => {
+    news.user(text);
+    const item = news.items.at(-1);
+    if (item?.type === "user_message") item.from = { type: "arco", children };
+  };
+  tell(`Arco: the child session "Check the wording" (${wording!.summary.id}) has ended turn 1. Read its reply with arco_read_child.`,
+    [{ threadId: wording!.summary.id, turn: 1, result: "ended" }]);
+  news.agent("The wording differs in three places. I take the labels of the desktop.").end(21_000, null);
+  tell(`Arco: 2 child sessions ended. Read each with arco_read_child:\n- "Update the release notes" (${notes!.summary.id}) failed in turn 2\n- "Build the large repository" (starting:5d0c11aa) failed`,
+    [{ threadId: notes!.summary.id, turn: 2, result: "failed" }, { threadId: "starting:5d0c11aa", turn: null, result: "failed" }]);
+  news.agent("Both failed for the same reason: the notes link to a tag that does not exist yet. I leave them for the release.").end(34_000, null);
+  const last = parent.items.at(-1)!.ordinal;
+  parent.items.push(...news.items.map((item) => ({ ...item, ordinal: item.ordinal + last })));
+  return [parent, ...children];
 }
 
 function pendingThread(): MockThread {
@@ -1158,6 +1296,8 @@ export function buildThreads(): MockThread[] {
   return [
     mainThread(),
     pendingThread(),
+    ...ledThreads(),
+    ...familyThreads(),
     questionThread(),
     parent,
     child,
@@ -1212,7 +1352,7 @@ export function buildThreads(): MockThread[] {
         model: "gemini-3-flash",
       },
       "How does the markdown pipeline work in this repo?",
-      "The site renders markdown in two passes: `remark` parses and transforms the AST, then `rehype` turns it into HTML with syntax highlighting.",
+      WRITTEN,
     ),
     simpleThread(
       {
@@ -1346,6 +1486,8 @@ export const settings: Settings = {
   },
   customAcpAgents: [{ id: "goose", name: "Goose", command: "goose", args: ["acp"], env: {} }],
   idleReleaseMinutes: 15,
+  childSessions: true,
+  childLimits: { working: 8, wakes: 20, open: 0 },
   closeToTray: true,
   remoteResume: false,
   port: 47600,

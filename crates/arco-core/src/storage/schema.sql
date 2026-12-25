@@ -11,6 +11,8 @@ CREATE TABLE IF NOT EXISTS threads (
 CREATE INDEX IF NOT EXISTS threads_message_range ON threads(last_message,first_message)
     WHERE last_message IS NOT NULL;
 CREATE INDEX IF NOT EXISTS threads_agent ON threads(agent);
+-- Every scan reads the marks of all of an agent's threads, but not their summaries.
+CREATE INDEX IF NOT EXISTS threads_marks ON threads(agent, id, mark, indexed);
 CREATE INDEX IF NOT EXISTS threads_updated ON threads(updated DESC, id);
 CREATE INDEX IF NOT EXISTS threads_hint ON threads(hint);
 CREATE INDEX IF NOT EXISTS threads_source ON threads(agent, source);

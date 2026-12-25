@@ -72,6 +72,7 @@ pub(crate) fn options(
     model: Option<&Model>,
     levels: &[String],
     level: &str,
+    access: ConfigOption,
     provider: impl Fn(&str) -> String,
 ) -> Vec<ConfigOption> {
     let mut options = Vec::new();
@@ -119,6 +120,7 @@ pub(crate) fn options(
             choices,
         ));
     }
+    options.push(access);
     options
 }
 
@@ -163,6 +165,8 @@ pub(crate) fn compact_instructions(text: &str) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::access::Access;
+    use arco_proto::ACCESS_OPTION;
     use serde_json::json;
 
     fn model(provider: &str, id: &str) -> Model {
@@ -174,8 +178,13 @@ mod tests {
     fn a_model_is_chosen_by_provider_and_id() {
         let models = [model("openrouter", "z-ai/glm-5"), model("openai", "gpt-6")];
         let levels = ["off".to_owned(), "high".to_owned()];
-        let provider = |id: &str| id.to_uppercase();
-        let shown = options(&models, Some(&models[1]), &levels, "high", provider);
+        let options = |models: &[Model], model, levels: &[String], level| {
+            let access = Access::default().option(true);
+            let mut all = options(models, model, levels, level, access, |id| id.to_uppercase());
+            assert_eq!(all.pop().unwrap().id, ACCESS_OPTION);
+            all
+        };
+        let shown = options(&models, Some(&models[1]), &levels, "high");
         assert_eq!(shown[0].current_value, "openai/gpt-6");
         assert_eq!(shown[0].choices[0].group.as_deref(), Some("OPENROUTER"));
         let value = &shown[0].choices[0].value;
@@ -186,9 +195,9 @@ mod tests {
         );
         // The model in use is listed although its provider is signed out.
         let gone = model("xai", "grok");
-        let with_gone = options(&models, Some(&gone), &[], "", provider);
+        let with_gone = options(&models, Some(&gone), &[], "");
         assert_eq!(with_gone[0].choices.len(), 3);
-        assert!(options(&[], None, &["off".into()], "off", provider).is_empty());
+        assert!(options(&[], None, &["off".into()], "off").is_empty());
         assert!(Model::read(&json!({"provider":"unknown","id":"unknown"})).is_none());
     }
 

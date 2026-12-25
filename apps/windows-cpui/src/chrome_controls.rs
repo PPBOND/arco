@@ -13,6 +13,8 @@ pub(super) fn status_kind(status: &str) -> (&'static str, &'static str, u64) {
         "voice.empty",
         "composer.editQueuedUnknown",
         "composer.editQueuedImageUnavailable",
+        "split.full",
+        "split.narrow",
     ]
     .into_iter()
     .any(|key| status == assets::t(key));
@@ -55,12 +57,14 @@ pub(super) fn notice_row(ui: &mut Ui<'_>, level: arco_proto::NoticeLevel, text: 
     .line(ui, work_header::token(text_color));
 }
 
-/// An icon button in the conversation header, at the original's full control size.
+/// An icon button in the capsule of the conversation header.
 pub(super) fn header_button(ui: &mut Ui<'_>, name: &str, label: &str) -> bool {
     let icon = assets::icon(ui, name, false);
     let mut theme = ui.theme();
     // CPUI hovers ghost buttons with `muted`; the original UI uses the `accent` token.
-    theme.muted = assets::color(&assets::current_palette()["accent"]);
+    theme.muted = theme.foreground.alpha(0.07);
+    theme.control_height = HEADER_BUTTON;
+    theme.radius = 8.;
     ui.with_theme(theme, |ui| {
         ui.button(label)
             .icon(&icon)

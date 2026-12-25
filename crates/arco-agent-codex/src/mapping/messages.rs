@@ -21,6 +21,15 @@ pub(crate) fn command_text(command: &str) -> String {
     command.to_owned()
 }
 
+/// The command of a stored item. Codex writes its words into the file, and shows them on one line.
+pub fn command_line(command: &Value) -> Option<String> {
+    if let Some(line) = command.as_str() {
+        return Some(line.to_owned());
+    }
+    let words: Option<Vec<_>> = command.as_array()?.iter().map(Value::as_str).collect();
+    shlex::try_join(words?).ok()
+}
+
 pub(crate) fn array(value: &Value) -> &[Value] {
     value.as_array().map_or(&[], Vec::as_slice)
 }
@@ -63,6 +72,22 @@ pub(crate) fn input(content: Vec<ContentBlock>) -> Result<Value> {
         })
         .collect();
     Ok(json!(items?))
+}
+
+/// The text of a message for a place that holds nothing else.
+pub(crate) fn words(content: Vec<ContentBlock>) -> Result<String> {
+    let mut words = Vec::new();
+    for block in without_file_hints(content) {
+        match block {
+            ContentBlock::Text { text } => words.push(text),
+            _ => return Err(bad_request("A child at work takes text only")),
+        }
+    }
+    let text = words.join("\n\n");
+    if text.trim().is_empty() {
+        return Err(bad_request("The message has no text"));
+    }
+    Ok(text)
 }
 
 pub fn image_content(url: &str) -> ContentBlock {
@@ -196,6 +221,13 @@ pub(crate) fn transcript(thread: &Value) -> Transcript {
     }
 }
 
+/// An item of a saved history, shown as it was while the agent worked.
+pub fn recorded_item(raw: &Value, turn_id: Option<String>, ts: Option<i64>) -> Option<ItemDraft> {
+    let mut item = item(raw, turn_id.as_deref(), false)?;
+    item.ts = ts.or(item.ts);
+    Some(item)
+}
+
 pub(crate) fn item(raw: &Value, turn_id: Option<&str>, streaming: bool) -> Option<ItemDraft> {
     let item_type = raw["type"].as_str()?;
     let Some(id) = raw["id"].as_str() else {
@@ -203,12 +235,12 @@ pub(crate) fn item(raw: &Value, turn_id: Option<&str>, streaming: bool) -> Optio
         return None;
     };
     let kind = match item_type {
-        "userMessage" => ItemKind::UserMessage {
-            content: array(&raw["content"])
+        "userMessage" => ItemKind::user(
+            array(&raw["content"])
                 .iter()
                 .filter_map(user_content)
                 .collect(),
-        },
+        ),
         "agentMessage" => ItemKind::AgentMessage {
             text: string(raw, "text").filter(|text| !text.is_empty())?,
             streaming,

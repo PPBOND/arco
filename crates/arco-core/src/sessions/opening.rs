@@ -1,3 +1,4 @@
+use super::last_turn::{forget_outdated, prompted_at};
 use super::{
     AgentError, Arc, Core, ItemKind, Result, Thread, ThreadEvent, ThreadFindParams,
     ThreadFindResult, ThreadItemsParams, ThreadItemsResult, ThreadOpenResult, ThreadRawParams,
@@ -5,6 +6,7 @@ use super::{
     bad_request, handoff_item, internal, new_summary, page_limit, project_handoff, split_id,
 };
 use crate::not_found;
+use crate::transcript::page::{ToolOutput, summarize_tools};
 use arco_proto::rpc::{FilePreviewContent, ThreadImageParams};
 
 impl Core {
@@ -28,10 +30,12 @@ impl Core {
         self: &Arc<Self>,
         id: &str,
         limit: Option<u32>,
-        defer: bool,
+        output: impl Into<ToolOutput>,
     ) -> Result<(ThreadOpenResult, Arc<Thread>)> {
         self.check_thread_visible(id)?;
-        let (snapshot, thread) = if let Some(paged) = self.open_paged(id, limit, defer).await? {
+        let output = output.into();
+        self.follow_child(id).await;
+        let (snapshot, thread) = if let Some(paged) = self.open_paged(id, limit, output).await? {
             paged
         } else {
             let thread = match self.open_kept(id).await? {
@@ -41,7 +45,10 @@ impl Core {
                         .log(&format!("Opening {id} failed ({:?}): {error}", error.code));
                 })?,
             };
-            (thread.snapshot_with_page(limit, None, defer, false), thread)
+            (
+                thread.snapshot_with_page(limit, None, output, false),
+                thread,
+            )
         };
         let mut snapshot = self.with_current_options(snapshot).await?;
         if let Some(activity) = self.inspect_child(&snapshot.thread).await {
@@ -49,8 +56,7 @@ impl Core {
             activity.apply_options(&mut snapshot.options);
             let mut state = thread.state.lock().unwrap();
             if state.session.is_none() {
-                state.summary.resumable = activity.direct_input;
-                state.summary.can_accept_direct_input = Some(activity.direct_input);
+                activity.apply_input(&mut state.summary);
             }
         }
         Ok((snapshot, thread))
@@ -63,14 +69,7 @@ impl Core {
         self: &Arc<Self>,
         mut snapshot: ThreadOpenResult,
     ) -> Result<ThreadOpenResult> {
-        if !snapshot.thread.live
-            && self
-                .detected_options_version(&snapshot.thread.agent_id)
-                .is_none()
-        {
-            snapshot.options.clear();
-            snapshot.commands.clear();
-        } else if !snapshot.thread.live {
+        if !snapshot.thread.live {
             let core = self.clone();
             snapshot = tokio::task::spawn_blocking(move || {
                 let (cached, _) = core.cached_thread_options(&snapshot.thread);
@@ -92,7 +91,7 @@ impl Core {
         if let Some(thread) = self.sessions.get(id) {
             return Ok(thread);
         }
-        self.open_paged(id, Some(1), true)
+        self.open_paged(id, Some(1), ToolOutput::Deferred)
             .await?
             .map(|(_, t)| t)
             .ok_or_else(|| bad_request("Open this conversation before switching models"))
@@ -267,7 +266,7 @@ impl Core {
         self: &Arc<Self>,
         id: &str,
         limit: Option<u32>,
-        defer: bool,
+        output: ToolOutput,
     ) -> Result<Option<(ThreadOpenResult, Arc<Thread>)>> {
         if !Self::supports_paging(id) {
             return Ok(None);
@@ -299,7 +298,7 @@ impl Core {
             match &view {
                 Some(reader) => reader.clone().page(u64::MAX, size).await,
                 None => Ok(self
-                    .read_history_page(&summary, u64::MAX, size, defer)
+                    .read_history_page(&summary, u64::MAX, size, output != ToolOutput::Full)
                     .await),
             }
         };
@@ -329,6 +328,7 @@ impl Core {
             };
             let (children, usage) = metadata.map_err(internal)??;
             let mut state = Timeline::new(summary);
+            self.introduce(&mut state);
             state.set_children(children);
             state.usage = view.as_ref().map_or(usage, |v| v.usage());
             let needs_usage = view.is_none() && state.usage == ThreadUsage::default();
@@ -357,7 +357,7 @@ impl Core {
             (page, thread)
         };
         Ok(Some((
-            thread.snapshot_with_page(limit, Some(page), defer, false),
+            thread.snapshot_with_page(limit, Some(page), output, false),
             thread,
         )))
     }
@@ -416,12 +416,14 @@ impl Core {
     /// The timeline of a conversation without a session, built from its stored history.
     fn stored_timeline(
         &self,
-        summary: arco_proto::ThreadSummary,
+        mut summary: arco_proto::ThreadSummary,
         transcript: arco_agent_api::Transcript,
     ) -> Result<Timeline> {
+        forget_outdated(&mut summary, prompted_at(&transcript.items));
         let (cached, _) = self.cached_thread_options(&summary);
         let children = self.store.children(&summary.id)?;
         let mut state = Timeline::new(summary);
+        self.introduce(&mut state);
         state.options = cached.options;
         state.commands = cached.commands;
         state.set_children(children);
@@ -466,9 +468,9 @@ impl Core {
                 }
                 None => return Ok(None),
             };
-            if summary.status != ThreadStatus::Idle
-                || self.registry().get(&summary.agent_id).is_err()
-            {
+            // A run that a refusal ended needs its history to say so.
+            let refused = summary.status != ThreadStatus::Idle && !summary.failed();
+            if refused || self.registry().get(&summary.agent_id).is_err() {
                 return Ok(None);
             }
             summary
@@ -487,25 +489,36 @@ impl Core {
         self: &Arc<Self>,
         params: ThreadItemsParams,
     ) -> Result<ThreadItemsResult> {
-        let defer = params.defer_terminal_output == Some(true);
+        let output = ToolOutput::from(params.defer_terminal_output == Some(true));
+        self.thread_page_with_output(params, output).await
+    }
+
+    pub(crate) async fn thread_page_with_output(
+        self: &Arc<Self>,
+        params: ThreadItemsParams,
+        output: ToolOutput,
+    ) -> Result<ThreadItemsResult> {
         self.check_thread_visible(&params.thread_id)?;
         if let Some(thread) = self.sessions.get(&params.thread_id)
-            && let Some(page) = thread
+            && let Some(mut page) = thread
                 .read_page(
                     params.before,
                     page_limit(params.limit, 200, 2000),
                     params.snapshot_seq,
-                    defer,
+                    output != ToolOutput::Full,
                 )
                 .await?
         {
+            if output == ToolOutput::Summary {
+                summarize_tools(&mut page.items);
+            }
             return Ok(page);
         }
         self.shown_thread(&params.thread_id).await?.items(
             params.before,
             params.limit,
             params.snapshot_seq,
-            defer,
+            output,
         )
     }
 

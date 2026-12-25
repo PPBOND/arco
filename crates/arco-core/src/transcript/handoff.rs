@@ -7,8 +7,8 @@ use arco_proto::{ContentBlock, Item, ItemKind, ToolCall, ToolContent, ToolKind, 
 /// or diff just to throw it away after taking the thread lock.
 pub(crate) fn handoff_item(item: &Item) -> Option<Item> {
     let kind = match &item.kind {
-        ItemKind::UserMessage { content } => ItemKind::UserMessage {
-            content: content
+        ItemKind::UserMessage { content, .. } => ItemKind::user(
+            content
                 .iter()
                 .map(|block| match block {
                     ContentBlock::Image { mime_type, .. } => ContentBlock::Image {
@@ -25,7 +25,7 @@ pub(crate) fn handoff_item(item: &Item) -> Option<Item> {
                     },
                 })
                 .collect(),
-        },
+        ),
         ItemKind::AgentMessage {
             text,
             streaming: false,

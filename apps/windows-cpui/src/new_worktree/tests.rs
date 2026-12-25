@@ -42,7 +42,7 @@ fn worktree_labels_prefer_the_branch_then_the_short_commit_then_the_folder() {
 }
 
 #[test]
-fn new_worktree_mode_needs_a_local_repository_and_resets_its_base_with_the_project() {
+fn new_worktree_mode_needs_a_repository_and_resets_its_base_with_the_project() {
     let mut app = Conversation::default();
     app.product.worktrees.draft.new = true;
     assert!(!app.wants_new_worktree());
@@ -63,12 +63,15 @@ fn new_worktree_mode_needs_a_local_repository_and_resets_its_base_with_the_proje
         home_dir: String::new(),
         data_dir: String::new(),
         remote_client: true,
+        full_access: true,
         content_connections: false,
         relay_actions_v1: false,
     });
+    assert!(app.wants_new_worktree());
+    app.product.host.app_info.as_mut().unwrap().full_access = false;
     assert!(
         !app.wants_new_worktree(),
-        "remote clients cannot create one"
+        "an older host keeps this to itself"
     );
     app.product.host.app_info = None;
     app.product.worktrees.draft.base = Some("dev".into());

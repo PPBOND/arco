@@ -1,6 +1,12 @@
-//! Desktop-only Codex management. The render thread only reads snapshots.
-use crate::{Conversation, assets};
-use arco_core::service::codex_cli::{Change, Snapshot, latest_version};
+//! The copies of the Codex CLI on the host. The host does the work, and the page shows what it said
+//! last.
+use crate::{
+    Conversation,
+    application::{Asked, Refusal},
+    assets,
+};
+use arco_core::service::codex_cli::{Change, Snapshot, auto_change};
+use arco_proto::rpc::CodexLatestResult;
 use cpui::Ui;
 use serde_json::json;
 use std::path::Path;
@@ -8,7 +14,6 @@ use std::{
     collections::BTreeMap,
     time::{Duration, Instant},
 };
-use tokio::sync::oneshot;
 #[path = "codex_manager/view.rs"]
 mod view;
 
@@ -33,7 +38,7 @@ fn build_label(path: &Path, managed: bool, zh: bool) -> String {
     {
         return "npm".into();
     }
-    if zh { "本机".into() } else { "Local".into() }
+    if zh { "系统".into() } else { "System".into() }
 }
 
 #[derive(Default)]
@@ -41,7 +46,7 @@ pub(crate) struct Manager {
     profiles: BTreeMap<String, Panel>,
     next_scan: Option<Instant>,
     next_poll: Option<Instant>,
-    running: Option<(String, oneshot::Receiver<Outcome>)>,
+    running: Option<(String, Running)>,
 }
 
 #[derive(Default)]
@@ -70,32 +75,38 @@ enum Outcome {
     Failed(String),
 }
 
-async fn run(
-    core: std::sync::Arc<arco_core::Core>,
-    id: String,
-    task: Task,
-    expected: Option<String>,
-) -> Outcome {
-    use arco_proto::rpc::ErrorCode;
-    let result = match task {
-        Task::Scan => core.codex_cli_snapshot(id).await.map(Outcome::Scan),
-        Task::Online => latest_version().await.map(Outcome::Latest),
-        Task::Apply(mut change) => {
-            if let Change::Install(version) = &change {
-                match core.install_codex_cli(version.clone()).await {
-                    Ok(p) => change = Change::Pin(p),
-                    Err(e) => return Outcome::Failed(e.message),
-                }
-            }
-            match core.switch_codex_cli(id, expected, change.clone()).await {
-                Err(e) if matches!(e.code, ErrorCode::Busy | ErrorCode::BackgroundWork) => {
-                    return Outcome::Waiting(change);
-                }
-                r => r.map(Outcome::Changed),
+/// A request to the host.
+enum Running {
+    Scan(Asked<Snapshot>),
+    Online(Asked<CodexLatestResult>),
+    Change(Change, Asked<Snapshot>),
+}
+
+impl Running {
+    fn start(app: &mut Conversation, task: Task, expected: Option<String>) -> Self {
+        match task {
+            Task::Scan => Self::Scan(app.ask("harnesses.codex", json!({}))),
+            Task::Online => Self::Online(app.ask("harnesses.codexLatest", json!({}))),
+            Task::Apply(change) => {
+                let params = json!({"expected": expected, "change": change});
+                Self::Change(change, app.ask("harnesses.changeCodex", params))
             }
         }
-    };
-    result.unwrap_or_else(|e| Outcome::Failed(e.message))
+    }
+
+    fn poll(&mut self) -> Option<Outcome> {
+        let outcome = match self {
+            Self::Scan(asked) => asked.poll()?.map(Outcome::Scan),
+            Self::Online(asked) => asked.poll()?.map(|latest| Outcome::Latest(latest.version)),
+            Self::Change(change, asked) => match asked.poll()? {
+                Err(Refusal { code, .. }) if matches!(&*code, "busy" | "background_work") => {
+                    Ok(Outcome::Waiting(change.clone()))
+                }
+                answer => answer.map(Outcome::Changed),
+            },
+        };
+        Some(outcome.unwrap_or_else(|refusal| Outcome::Failed(refusal.message)))
+    }
 }
 
 impl Manager {
@@ -148,12 +159,14 @@ impl Manager {
 }
 
 impl Panel {
-    fn finish(&mut self, outcome: Outcome, now: Instant, zh: bool) -> bool {
+    /// `own` is this computer's Codex. Only its own desktop changes it without being asked.
+    fn finish(&mut self, outcome: Outcome, now: Instant, own: bool, zh: bool) -> bool {
         let panel = self;
         match outcome {
             Outcome::Scan(snapshot) => {
-                if let Some(change) =
-                    snapshot.auto_change(panel.snapshot.as_ref().unwrap_or(&snapshot))
+                if own
+                    && let Some(change) =
+                        auto_change(&snapshot, panel.snapshot.as_ref().unwrap_or(&snapshot))
                     && (change != Change::Follow || snapshot.automatic != panel.skipped)
                 {
                     panel.task = Some(Task::Apply(change));
@@ -197,23 +210,23 @@ impl Panel {
     }
 }
 impl Manager {
-    fn poll_result(&mut self, now: Instant, zh: bool) -> std::task::Poll<Option<String>> {
-        let manager = self;
-        let mut updated = None;
-        if let Some((id, rx)) = &mut manager.running {
-            let outcome = match rx.try_recv() {
-                Ok(r) => r,
-                Err(oneshot::error::TryRecvError::Empty) => return std::task::Poll::Pending,
-                Err(_) => Outcome::Failed("Codex manager stopped".into()),
-            };
-            let id = id.clone();
-            manager.running = None;
-            let panel = manager.profiles.entry(id.clone()).or_default();
-            if panel.finish(outcome, now, zh) {
-                updated = Some(id);
-            }
-        }
-        std::task::Poll::Ready(updated)
+    /// Pending while the host works. Otherwise the agent that has just changed, if one has.
+    fn poll_result(
+        &mut self,
+        now: Instant,
+        own: bool,
+        zh: bool,
+    ) -> std::task::Poll<Option<String>> {
+        let Some((_, running)) = &mut self.running else {
+            return std::task::Poll::Ready(None);
+        };
+        let Some(outcome) = running.poll() else {
+            return std::task::Poll::Pending;
+        };
+        let (id, _) = self.running.take().unwrap();
+        let panel = self.profiles.entry(id.clone()).or_default();
+        let changed = panel.finish(outcome, now, own, zh);
+        std::task::Poll::Ready(changed.then_some(id))
     }
 }
 impl Manager {
@@ -241,19 +254,24 @@ impl Conversation {
             ui.request_repaint_after(at - now);
             return;
         }
-        let (Some(runtime), Some(core)) = (&self.core_runtime, self.core.upgrade()) else {
+        // Another computer looks after its Codex by itself. From here it is asked only while the
+        // page is open.
+        let own = !self.remote_files();
+        let page = self.product.settings_page.as_deref();
+        if !self.full_access() || !own && page != Some("harnesses/codex") {
             return;
-        };
+        }
         if !self.product.ready || !self.product.connected || self.product.agents.is_empty() {
             return;
         }
         let zh = assets::language(&self.product.prefs).starts_with("zh");
         let manager = &mut self.codex_manager;
-        let std::task::Poll::Ready(updated) = manager.poll_result(now, zh) else {
+        let std::task::Poll::Ready(updated) = manager.poll_result(now, own, zh) else {
             return;
         };
         manager.schedule_scans(now, &self.product.agents);
         let mut delay = manager.next_scan.unwrap().saturating_duration_since(now);
+        let mut next = None;
         for (id, panel) in &mut manager.profiles {
             if let Some(at) = panel.retry
                 && now < at
@@ -271,18 +289,15 @@ impl Conversation {
                 continue;
             }
             panel.retry = None;
-            let (tx, rx) = oneshot::channel();
             let expected = panel.snapshot.as_ref().and_then(|s| s.configured.clone());
-            let wake = ui.waker();
-            let profile = id.clone();
-            manager.running = Some((profile.clone(), rx));
-            runtime.spawn(async move {
-                let _ = tx.send(run(core, profile, task, expected).await);
-                wake.wake();
-            });
+            next = Some((id.clone(), task, expected));
             break;
         }
-        manager.next_poll = manager.running.is_none().then_some(now + delay);
+        manager.next_poll = next.is_none().then_some(now + delay);
+        if let Some((id, task, expected)) = next {
+            let running = Running::start(self, task, expected);
+            self.codex_manager.running = Some((id, running));
+        }
         ui.request_repaint_after(delay);
         if let Some(id) = updated {
             self.refresh_profile(&id);

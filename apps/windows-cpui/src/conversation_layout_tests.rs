@@ -38,9 +38,7 @@ fn user(ordinal: u64, text: &str) -> Item {
         ordinal,
         ts: Some(1_700_000_000_000),
         turn_id: Some(format!("turn-{ordinal}")),
-        kind: ItemKind::UserMessage {
-            content: vec![ContentBlock::Text { text: text.into() }],
-        },
+        kind: ItemKind::user(vec![ContentBlock::Text { text: text.into() }]),
     }
 }
 

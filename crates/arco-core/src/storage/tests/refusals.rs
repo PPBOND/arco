@@ -59,6 +59,7 @@ fn a_refused_run_stays_failed_until_its_history_is_read_again() {
             hint: None,
             mark: mark.into(),
             title: thread.title.clone(),
+            indexed: false,
         };
         index.mark_many(&[mark]).unwrap();
     };

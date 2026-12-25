@@ -52,11 +52,9 @@ fn fixture(font_size: f32, dark: bool) -> Page {
     let mut index = Index::default();
     index.set(&item(
         1,
-        ItemKind::UserMessage {
-            content: vec![ContentBlock::Text {
-                text: MESSAGE.into(),
-            }],
-        },
+        ItemKind::user(vec![ContentBlock::Text {
+            text: MESSAGE.into(),
+        }]),
     ));
     index.set(&item(
         2,
@@ -177,8 +175,9 @@ fn assert_action_layout(
             (r.width() - size).abs() < 0.1 && (r.height() - size).abs() < 0.1,
             "{label}: {r:?}"
         );
-        // The answer's actions start at the text's left edge, 20 in; the user's end 24 in.
-        assert!(r.x0 >= 20. && r.x1 <= f64::from(width) - 24. + 0.1);
+        // The answer's actions start where its text does, and the user's end where theirs does.
+        let inset = f64::from(crate::conversation_view::ROW_PAD);
+        assert!(r.x0 >= inset - 0.1 && r.x1 <= f64::from(width) - inset + 0.1);
     }
     assert!(
         (header.height() - 28.).abs() < 0.1 && (footer.height() - 28.).abs() < 0.1,

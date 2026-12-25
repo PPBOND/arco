@@ -7,15 +7,17 @@ use std::{
 };
 
 use arco_agent_acp::{AcpAgent, QuotaCommand, SpawnSpec};
-use arco_agent_api::{Agent, SessionEvent, StartRequest};
+use arco_agent_api::{Agent, SessionEvent, StartRequest, children::ToolServer};
 use arco_proto::{
-    AuthState, ContentBlock, ItemKind, RequestBody, RequestResolution, StopReason, ToolStatus,
-    rpc::ErrorCode,
+    AuthState, CHILD_SESSIONS_OPTION, ContentBlock, ItemKind, RequestBody, RequestResolution,
+    StopReason, ToolStatus, rpc::ErrorCode,
 };
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
 const PROMPT: &str = "  Keep this exactly.\r\n\t汉字 👋\n";
+const TOOLS: &str = "http://127.0.0.1:4777/api/child-tools";
+const TOKEN: &str = "token-of-one-session";
 const DEVIN_CHUNKS: [&str; 5] = [
     "发现你已经",
     "切到了新版 `arco-desktop-new.exe`（PID 34260）并关掉了旧",

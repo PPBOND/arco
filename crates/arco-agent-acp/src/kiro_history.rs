@@ -228,7 +228,7 @@ fn apply_turn_event(
 
 fn reconcile_turns(transcript: &mut Transcript, turns: &[NativeTurn]) {
     let replay_turns = transcript.items.iter().filter_map(|item| match &item.kind {
-        ItemKind::UserMessage { content } => Some((
+        ItemKind::UserMessage { content, .. } => Some((
             item.turn_id.as_deref(),
             content
                 .iter()

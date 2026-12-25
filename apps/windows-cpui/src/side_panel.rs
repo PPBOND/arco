@@ -72,7 +72,8 @@ impl Conversation {
             "panel.show"
         });
         let mut theme = browser::chrome_theme(ui.theme());
-        theme.control_height_sm = 30.;
+        theme.control_height_sm = crate::HEADER_BUTTON;
+        theme.radius = 8.;
         theme.radius_sm = 8.;
         let icon = assets::icon_color_at(
             ui,
@@ -100,7 +101,7 @@ impl Conversation {
         }
     }
 
-    fn panel_launcher(&mut self, ui: &mut Ui<'_>) {
+    pub(crate) fn panel_launcher(&mut self, ui: &mut Ui<'_>) {
         let theme = browser::chrome_theme(ui.theme());
         let web = self.link_ui.available != Some(false);
         let mut chosen = None;
@@ -333,11 +334,9 @@ mod tests {
             ordinal: 0,
             ts: None,
             turn_id: None,
-            kind: arco_proto::ItemKind::UserMessage {
-                content: vec![arco_proto::ContentBlock::Text {
-                    text: "能一边聊天，一边查看项目文档吗？".into(),
-                }],
-            },
+            kind: arco_proto::ItemKind::user(vec![arco_proto::ContentBlock::Text {
+                text: "能一边聊天，一边查看项目文档吗？".into(),
+            }]),
         });
         app.timeline.set(arco_proto::Item{id:"a".into(),ordinal:1,ts:None,turn_id:None,kind:arco_proto::ItemKind::AgentMessage{streaming:false,text:"可以。点击右上角的 **侧边面板**，选择「网页」就能在右侧打开文档。\n\n你可以拖动中间的分隔线调整宽度，也可以选中网页文字添加批注。".into()}});
         app.drafts

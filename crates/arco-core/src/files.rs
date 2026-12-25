@@ -115,26 +115,6 @@ fn hidden(path: &Path) -> bool {
         .is_some_and(|name| name.to_string_lossy().starts_with('.'))
 }
 
-/// Refuses a path that is not on a drive of this computer, before anything opens it. Windows signs
-/// in to the server that a network path names.
-pub(crate) fn check_on_drive(path: &Path) -> Result<()> {
-    #[cfg(windows)]
-    let on_drive = {
-        use std::path::{Component, Prefix};
-        matches!(path.components().next(), Some(Component::Prefix(prefix))
-            if matches!(prefix.kind(), Prefix::Disk(_)))
-    };
-    #[cfg(not(windows))]
-    let on_drive = path.is_absolute();
-    if on_drive {
-        return Ok(());
-    }
-    Err(bad_request(format!(
-        "Expected an existing absolute directory: {}",
-        path.display()
-    )))
-}
-
 /// The path of a new folder in `parent`. The name works on every system.
 pub(crate) fn new_folder(parent: &Path, name: &str) -> Result<PathBuf> {
     let name = name.trim();
@@ -214,7 +194,7 @@ fn file_search_keeps_backslashes_inside_posix_file_names() {
 
 #[cfg(test)]
 #[test]
-fn a_project_is_chosen_among_visible_folders_on_a_drive() {
+fn a_project_is_chosen_among_visible_folders() {
     let temp = tempfile::tempdir().unwrap();
     for dir in ["app", "Docs", ".cache"] {
         fs::create_dir(temp.path().join(dir)).unwrap();
@@ -224,16 +204,6 @@ fn a_project_is_chosen_among_visible_folders_on_a_drive() {
     let names: Vec<_> = result.entries.iter().map(|e| e.name.as_str()).collect();
     assert_eq!(names, ["app", "Docs"]);
     assert!(result.parent.is_some());
-    assert!(check_on_drive(temp.path()).is_ok());
-    for path in [
-        "",
-        "app",
-        r"\\server\share\app",
-        r"\\?\UNC\server\share",
-        r"\\.\pipe\x",
-    ] {
-        assert!(check_on_drive(Path::new(path)).is_err(), "{path}");
-    }
     #[cfg(windows)]
     assert!(!folders(Path::new("")).unwrap().entries.is_empty());
 
@@ -289,5 +259,12 @@ fn file_search_ranks_names_first_and_lists_hidden_entries_in_repositories() {
     let plain = tempfile::tempdir().unwrap();
     fs::create_dir_all(plain.path().join(".cache")).unwrap();
     fs::write(plain.path().join(".cache/ci.yml"), "").unwrap();
-    assert!(search(plain.path(), "ci.yml").is_empty());
+    // CI may put the temporary directory inside a checkout.
+    let inside = plain.path().ancestors().any(|p| p.join(".git").exists());
+    let expected = if inside {
+        vec![".cache/ci.yml"]
+    } else {
+        vec![]
+    };
+    assert_eq!(search(plain.path(), "ci.yml"), expected);
 }

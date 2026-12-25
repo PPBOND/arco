@@ -7,7 +7,7 @@ import { client } from "~/api/client";
 import { type Translate, useT } from "~/i18n";
 import { ACCOUNT_HARNESSES, harnessOf } from "~/lib/agents";
 import { relativeTime } from "~/lib/format";
-import { actions, useStore } from "~/state/store";
+import { actions, useIsLocalDesktop, useReadOnlyHost, useStore } from "~/state/store";
 import { errorMessage, toast } from "~/state/toast";
 import { useNow } from "../hooks";
 import { Button } from "../ui/button";
@@ -40,7 +40,7 @@ function run(harness: string, action: HarnessAction) {
 /** The harnesses, and asking their makers for newer versions. */
 function useHarnesses() {
   const harnesses = useStore((s) => s.harnesses);
-  const remoteClient = useStore((s) => s.app?.remoteClient ?? false);
+  const readOnly = useReadOnlyHost();
   const connected = useStore((s) => s.connection === "open");
   const [checking, setChecking] = useState(false);
   const [failed, setFailed] = useState<string | null>(null);
@@ -59,13 +59,13 @@ function useHarnesses() {
       .request("harnesses.list", {})
       .then(({ harnesses }) => {
         useStore.setState({ harnesses });
-        if (asked || remoteClient || Date.now() - checkedAt(harnesses) < STALE_MS) return;
+        if (asked || readOnly || Date.now() - checkedAt(harnesses) < STALE_MS) return;
         asked = true;
         check();
       })
       .catch((error) => toast.error(errorMessage(error)));
-  }, [connected, remoteClient, check]);
-  return { harnesses, readOnly: remoteClient, checking, failed, check };
+  }, [connected, readOnly, check]);
+  return { harnesses, readOnly, checking, failed, check };
 }
 
 export function HarnessSection({ item }: { item?: string }) {
@@ -152,6 +152,7 @@ function HarnessRow({ harness, readOnly }: { harness: HarnessInfo; readOnly: boo
 
 function TaskRow({ harness, task, readOnly }: { harness: HarnessInfo; task: HarnessTask; readOnly: boolean }) {
   const t = useT();
+  const local = useIsLocalDesktop();
   const end = () => void client().request("harnesses.cancel", { harness: harness.id }).catch((error) => toast.error(errorMessage(error)));
   return (
     <div className="flex items-start gap-2.5 px-4 py-3">
@@ -159,7 +160,7 @@ function TaskRow({ harness, task, readOnly }: { harness: HarnessInfo; task: Harn
       <div className="min-w-0 flex-1">
         <div className={task.error ? "text-sm font-medium text-destructive-foreground" : "text-sm font-medium"}>{t(task.error ? failedTitle(task.action) : runningText(task.action))}</div>
         <p className="mt-0.5 text-xs break-words whitespace-pre-wrap text-muted-foreground">
-          {task.error ?? task.output ?? (task.action === "install" ? t("harness.inTerminal") : harness.command)}
+          {task.error ?? task.output ?? (task.action === "install" ? t(local ? "harness.inTerminal" : "harness.inTerminalThere") : harness.command)}
         </p>
       </div>
       {readOnly ? null : <Button size="sm" variant="ghost" onClick={end}>{t(task.error ? "common.close" : "common.cancel")}</Button>}

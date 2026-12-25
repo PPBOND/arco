@@ -18,9 +18,11 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 
 use crate::{bad_request, files, internal, not_found};
 
-pub mod branch_card;
+pub(crate) mod branch_card;
 mod native;
 pub(crate) mod review;
+mod turn_changes;
+pub(crate) use turn_changes::{apply_turn_changes, repository as repository_state};
 
 #[cfg(target_os = "linux")]
 mod system_open;
@@ -146,6 +148,8 @@ fn contained_path(root: &Path, path: &Path) -> Result<PathBuf> {
     }
 }
 
+#[cfg(test)]
+pub(crate) mod test_repo;
 #[path = "workspace/tests.rs"]
 #[cfg(test)]
 mod tests;
@@ -153,6 +157,8 @@ mod tests;
 #[path = "workspace/repository.rs"]
 mod repository;
 pub(crate) use repository::create_worktree;
+mod uncommitted;
+pub(crate) use uncommitted::{Uncommitted, discard_worktree};
 #[path = "workspace/preview.rs"]
 mod preview;
 pub(crate) use preview::preview_relative;
@@ -160,10 +166,10 @@ pub(crate) use preview::read_file;
 #[cfg(test)]
 pub(crate) use preview::read_inline_image;
 use preview::*;
-pub use preview::{LocalPicture, local_picture};
+pub use preview::{LocalPicture, embedded_size, local_picture};
 pub(crate) use preview::{
-    Private, embedded_image, inline_image, inside, names_location, read_scaled, read_shared,
-    scaling,
+    MEASURED, Private, embedded_image, image_size, inline_image, inside, names_location,
+    read_scaled, scaling,
 };
 #[path = "workspace/asset.rs"]
 mod asset;

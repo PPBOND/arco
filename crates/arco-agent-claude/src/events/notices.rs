@@ -110,20 +110,34 @@ impl Timeline {
         (id, level, text)
     }
 
-    /// Notifications that arrived during a turn are stored as queued prompts.
-    pub fn queued_notification(
+    /// What Claude took up during a turn is stored as a queued prompt: notifications, and what the
+    /// user or Arco wrote.
+    pub fn queued_prompt(
         &mut self,
         row: &Value,
         parent: Option<&str>,
         events: &mut Vec<SessionEvent>,
     ) {
-        let prompt = &row["attachment"]["prompt"];
-        if row["attachment"]["type"] != "queued_command" {
+        let queued = &row["attachment"];
+        if queued["type"] != "queued_command" {
             return;
         }
-        if let Some(task @ InjectedUser::Task(_)) = injected_user(prompt, &user_content(prompt)) {
-            let (id, ts) = (string(row, "uuid"), timestamp(row));
-            self.injected_notice(task, id, parent, ts, events);
+        let blocks = user_content(&queued["prompt"]);
+        let (id, ts) = (string(row, "uuid"), timestamp(row));
+        match injected_user(&queued["prompt"], &blocks) {
+            Some(task @ InjectedUser::Task(_)) => {
+                self.injected_notice(task, id, parent, ts, events);
+            }
+            None if parent.is_none() && typed(queued) && !blocks.is_empty() => {
+                let Some(id) = string(queued, "source_uuid").or(id) else {
+                    return;
+                };
+                if self.users.insert(id.into()) {
+                    let draft = self.draft(id.into(), ts, ItemKind::user(blocks));
+                    self.emit(draft, None, events);
+                }
+            }
+            _ => {}
         }
     }
 

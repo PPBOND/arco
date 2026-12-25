@@ -32,6 +32,7 @@ impl ClaudeSession {
         id: String,
         sink: EventSink,
     ) -> Result<Arc<Self>> {
+        let (_, choices) = children::take(&choices)?;
         for (key, value) in &choices {
             if value.is_empty() || value.starts_with('-') {
                 return Err(bad_request(format!(
@@ -55,6 +56,23 @@ impl ClaudeSession {
             spec.args.push(flag.into());
             spec.args.push(value.into());
         }
+        let tools = ToolServer::offered();
+        if let Some(server) = &tools {
+            let token = format!("Bearer ${{{}}}", ToolServer::TOKEN);
+            // Claude shows only the names of tools that come from servers and has the model look
+            // for the rest. These are few, and the model is to know that they are there.
+            let config = json!({"mcpServers": {ToolServer::NAME: {
+                "type": "http", "url": server.url, "headers": {"Authorization": token},
+                "alwaysLoad": true,
+            }}});
+            spec.env
+                .insert(ToolServer::TOKEN.into(), server.token.clone().into());
+            spec.args.extend([
+                format!("--mcp-config={config}").into(),
+                // The option for child sessions allows these.
+                format!("--allowedTools=mcp__{}", ToolServer::NAME).into(),
+            ]);
+        }
         spec.args.extend(extra_args);
         let (process, stdout) = Process::start(
             spec,
@@ -71,6 +89,7 @@ impl ClaudeSession {
             effort: choices.get("effort").cloned().unwrap_or_default(),
             speed: choices.get("speed").cloned().unwrap_or_default(),
             ultracode: choices.get("ultracode").map(|v| ultracode(v)).transpose()?,
+            child_tools: tools.is_some(),
             ..State::default()
         };
         let session = Arc::new_cyclic(|weak| Self {
@@ -496,7 +515,14 @@ impl ClaudeSession {
             .message(row, string(row, "parent_tool_use_id"), events);
     }
 
-    fn apply_system(state: &mut State, row: &Value, events: &mut Vec<SessionEvent>) {
+    pub(super) fn apply_system(state: &mut State, row: &Value, events: &mut Vec<SessionEvent>) {
+        // Claude leaves its plan mode in the middle of a turn, when the user approves the plan.
+        if row["subtype"] == "status"
+            && let Some(mode) = string(row, "permissionMode").filter(|mode| *mode != state.mode)
+        {
+            state.mode = mode.into();
+            events.push(SessionEvent::Options(state.options()));
+        }
         match string(row, "subtype") {
             Some("init") => {
                 if let Some(model) = string(row, "model") {
@@ -534,10 +560,29 @@ impl ClaudeSession {
                 state.commands = slash_commands(&row["commands"]);
                 events.push(SessionEvent::Commands(state.commands.clone()));
             }
-            _ => state
-                .timeline
-                .notice(row, string(row, "parent_tool_use_id"), events),
+            // Claude Code runs these once the model has nothing more to do.
+            Some("hook_started") if main_lane(row) && row["hook_event"] == "Stop" => {
+                events.push(SessionEvent::AfterAnswer(Some("Stop hook".into())));
+            }
+            subtype => {
+                if subtype == Some("hook_response") && Self::sends_back(row) {
+                    events.push(SessionEvent::AfterAnswer(None));
+                }
+                state
+                    .timeline
+                    .notice(row, string(row, "parent_tool_use_id"), events);
+            }
         }
+    }
+
+    /// Whether a Stop hook has the agent go on.
+    fn sends_back(row: &Value) -> bool {
+        main_lane(row)
+            && row["hook_event"] == "Stop"
+            && (row["exit_code"] == 2
+                || string(row, "stdout")
+                    .and_then(|reply| serde_json::from_str::<Value>(reply).ok())
+                    .is_some_and(|reply| reply["decision"] == "block"))
     }
 
     pub fn closed(&self) -> bool {

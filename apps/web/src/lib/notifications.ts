@@ -1,4 +1,5 @@
 import type { NotificationMode, NotificationSettings, Settings, ThreadSummary } from "~/api/types";
+import { keepsUnread, tellsUser } from "./sidebarPlaces";
 
 export const DEFAULT_NOTIFICATION_SETTINGS: NotificationSettings = {
   mode: "notifications",
@@ -98,9 +99,8 @@ export function computeBadgeCount(
   if (!settings.badgeEnabled) return 0;
   const counted = new Set<string>();
   for (const thread of Object.values(threads)) {
-    if (thread.parent) continue;
-    if (thread.status === "awaiting_input") counted.add(thread.id);
-    else if (settings.badgeScope === "attention" && !thread.archived && unreadCompleted[thread.id]) counted.add(thread.id);
+    if (thread.status === "awaiting_input" && tellsUser(thread)) counted.add(thread.id);
+    else if (settings.badgeScope === "attention" && !thread.archived && keepsUnread(thread) && unreadCompleted[thread.id]) counted.add(thread.id);
   }
   return counted.size;
 }

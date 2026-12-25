@@ -186,7 +186,7 @@ impl SessionHistory {
                     self.transcript.items.push(draft(
                         format!("devin:user:{node_id}"),
                         ts,
-                        ItemKind::UserMessage { content },
+                        ItemKind::user(content),
                     ));
                 }
             }

@@ -1,4 +1,6 @@
 use super::*;
+use crate::message_source::Source;
+use arco_proto::MessageSource;
 use std::borrow::Cow;
 
 pub(crate) fn prepare_answer(text: &str) -> Vec<PreparedBlock> {
@@ -8,7 +10,10 @@ pub(crate) fn prepare_answer(text: &str) -> Vec<PreparedBlock> {
 pub(crate) fn prepare(kind: ItemKind) -> Vec<PreparedBlock> {
     match kind {
         ItemKind::AgentMessage { text, .. } => prepare_answer(&text),
-        ItemKind::UserMessage { content } => prepare_user(content.into_iter().map(Cow::Owned)),
+        ItemKind::UserMessage { content, from } => {
+            let source = from.map(|from| Source::of(&from, &content));
+            prepare_message(source, content.into_iter().map(Cow::Owned))
+        }
         ItemKind::ToolCall(call) => vec![Block::Tool(call.title)],
         ItemKind::Reasoning { text, .. } => vec![Block::Thought(text)],
         ItemKind::Notice { level, text, .. } => vec![Block::Notice(level, text)],
@@ -34,8 +39,26 @@ pub(crate) fn prepare(kind: ItemKind) -> Vec<PreparedBlock> {
     }
 }
 
-pub(crate) fn prepare_history_user(content: &[ContentBlock]) -> Vec<PreparedBlock> {
-    prepare_user(content.iter().map(Cow::Borrowed))
+pub(crate) fn prepare_history_user(
+    content: &[ContentBlock],
+    from: Option<&MessageSource>,
+) -> Vec<PreparedBlock> {
+    let source = from.map(|from| Source::of(from, content));
+    prepare_message(source, content.iter().map(Cow::Borrowed))
+}
+
+/// News shows what it is about and not the words for the agent. A parent is named above its own.
+fn prepare_message<'a>(
+    source: Option<Source>,
+    content: impl Iterator<Item = Cow<'a, ContentBlock>>,
+) -> Vec<PreparedBlock> {
+    match source {
+        None => prepare_user(content),
+        Some(news @ Source::News(_)) => vec![Block::From(news)],
+        Some(parent) => std::iter::once(Block::From(parent))
+            .chain(prepare_user(content))
+            .collect(),
+    }
 }
 
 // Record the original attachment index before sorting for display. History

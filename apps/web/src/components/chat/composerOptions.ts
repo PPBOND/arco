@@ -2,6 +2,9 @@ import type { ConfigOption } from "~/api/types";
 import type { Translate } from "~/i18n";
 import { CHILD_SESSIONS_OPTION } from "../../lib/childSessions.ts";
 
+/** What an agent that never asks by itself may do without asking. The core sees to it. */
+const ACCESS_OPTION = "access";
+
 const DANGER_TERMS = [
   "bypass",
   "yolo",
@@ -22,6 +25,14 @@ const DANGER_TERMS = [
 
 /** Arco adds this option itself, so its text follows the interface language. */
 export function localizeOption(option: ConfigOption, t: Translate): ConfigOption {
+  if (option.id === ACCESS_OPTION) {
+    const texts = { ask: ["access.ask", "access.askHint"], "accept-edits": ["access.edits", "access.editsHint"], never: ["access.never", "access.neverHint"] } as const;
+    const choices = option.choices.map((choice) => {
+      const known = texts[choice.value as keyof typeof texts];
+      return known ? { ...choice, name: t(known[0]), description: t(known[1]) } : choice;
+    });
+    return { ...option, name: t("access.title"), choices };
+  }
   if (option.id !== CHILD_SESSIONS_OPTION) return option;
   const choices = option.choices.map((choice) => choice.value === "enabled"
     ? { ...choice, name: t("option.childSessionsOn"), description: t("option.childSessionsHint") }

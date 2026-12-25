@@ -131,7 +131,7 @@ impl Conversation {
                     self.workspace.note_blocked = self.workspace.selection.is_some();
                     self.workspace.context_pending = false;
                     self.workspace.context_rows = 0;
-                    self.workspace.unexpanded_rows = None;
+                    self.workspace.patch = Default::default();
                     self.workspace.review = Value::Null;
                     self.workspace.gaps.clear();
                     self.workspace.note_marks = Default::default();

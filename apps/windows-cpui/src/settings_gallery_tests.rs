@@ -99,6 +99,7 @@ pub(super) fn app(language: &str, dark: bool, zoom: f64) -> Conversation {
         home_dir: "C:/Users/fixture".into(),
         data_dir: "C:/Users/fixture/.arco".into(),
         remote_client: false,
+        full_access: true,
         relay_actions_v1: false,
         content_connections: false,
     });
@@ -356,6 +357,7 @@ fn computer_view(card: &str, name: &str, home: &std::path::Path, title: &str) ->
         home_dir: "C:/Users/remote".into(),
         data_dir: "C:/Users/remote/.arco".into(),
         remote_client: true,
+        full_access: true,
         relay_actions_v1: true,
         content_connections: false,
     });
@@ -647,141 +649,6 @@ fn dialog_fixtures() -> [(&'static str, Setup); 8] {
 }
 
 #[test]
-fn mcp_marketplace_native_install() {
-    use crate::backend::{Backend, Command};
-    use cpui::accesskit::Role;
-    let mut app = app("zh", false, 1.);
-    let (backend, mut commands) = Backend::recording();
-    app.backend = Some(backend);
-    app.product.connected = true;
-    app.product.settings_page = Some("mcp".into());
-    let mut d = crate::test_driver::Driver::with_size(Gallery { app, open: vec![] }, 1040., 900.);
-    for _ in 0..4 {
-        d.frame();
-    }
-    d.click(Role::Button, "插件市场");
-    for _ in 0..6 {
-        d.frame();
-    }
-    crate::render_tests::save(&d.r, "mcp-market");
-    d.click(Role::Button, "预览安装 · HTTP");
-    for _ in 0..3 {
-        d.frame();
-    }
-    crate::render_tests::save(&d.r, "mcp-preview");
-    while let Ok(cmd) = commands.try_recv() {
-        assert!(!matches!(cmd, Command::Rpc(_, "settings.update", _)))
-    }
-    d.click(Role::Button, "安装并启用");
-    d.frame();
-    d.app.app.confirm_mcp_fixture();
-    d.frame();
-    assert_eq!(
-        d.app.app.product.settings["agents"]["codex"]["mcpServers"][0]["name"],
-        "hindsight"
-    );
-    d.click(Role::Button, "插件市场");
-    d.frame();
-    assert_eq!(
-        d.nodes()
-            .iter()
-            .filter(|(_, n)| n.role() == Role::Button && n.label() == Some("预览安装 · HTTP"))
-            .count(),
-        2
-    );
-}
-
-#[test]
-fn mcp_settings_native_flow() {
-    use crate::backend::{Backend, Command};
-    use cpui::accesskit::Role;
-    let home = tempfile::tempdir().unwrap();
-    let mut app = app("zh", false, 1.);
-    let (backend, mut commands) = Backend::recording();
-    app.backend = Some(backend);
-    app.product.connected = true;
-    app.product.settings_page = Some("general".into());
-    app.product.settings = json!({"agents":{"codex":{"enabled":true,"env":{"CODEX_HOME":home.path()},"mcpServers":[
-        {"name":"hindsight","enabled":true,"url":"http://127.0.0.1:8888/mcp"},
-        {"name":"docs","enabled":false,"command":"uvx","args":["example-docs"]}
-    ]}}});
-    let mut d = crate::test_driver::Driver::with_size(Gallery { app, open: vec![] }, 1024., 760.);
-    for _ in 0..4 {
-        d.frame();
-    }
-    assert!(d.app.app.product.mcp.is_none());
-    d.click(Role::Link, "MCP");
-    for _ in 0..5 {
-        d.frame();
-    }
-    crate::render_tests::save(&d.r, "mcp-list");
-    d.click(Role::Button, "+ 添加服务器");
-    for _ in 0..3 {
-        d.frame();
-    }
-    crate::render_tests::save(&d.r, "mcp-form");
-    d.click(Role::Button, "取消");
-    d.frame();
-    d.click(Role::Switch, "hindsight");
-    d.frame();
-    d.app.app.confirm_mcp_fixture();
-    d.frame();
-    let mut writes = vec![];
-    while let Ok(cmd) = commands.try_recv() {
-        if let Command::Rpc(_, "settings.update", params) = cmd {
-            writes.push(params)
-        }
-    }
-    assert_eq!(writes.len(), 1);
-    assert_eq!(
-        writes[0]["patch"]["agents"]["codex"]["mcpServers"][0]["enabled"],
-        false
-    );
-    assert!(writes[0]["patch"]["agents"]["codex"].get("env").is_none());
-    d.click(Role::Button, "移除");
-    d.frame();
-    d.click(Role::Button, "确认移除");
-    d.frame();
-    d.app.app.confirm_mcp_fixture();
-    d.frame();
-    assert_eq!(
-        d.app.app.product.settings["agents"]["codex"]["mcpServers"]
-            .as_array()
-            .unwrap()
-            .len(),
-        1
-    );
-    d.click(Role::Button, "Claude Code");
-    d.frame();
-    assert!(d.app.app.product.settings["agents"]["claude"].is_null());
-    d.click(Role::Button, "+ 添加服务器");
-    d.frame();
-    d.click(Role::Button, "HTTP");
-    d.frame();
-    d.click(Role::TextInput, "名称");
-    d.type_text("local-memory");
-    d.click(Role::TextInput, "服务地址");
-    d.type_text("http://127.0.0.1:8888/mcp");
-    d.click(Role::Button, "添加并启用");
-    d.frame();
-    d.app.app.confirm_mcp_fixture();
-    d.frame();
-    let server = &d.app.app.product.settings["agents"]["claude"]["mcpServers"][0];
-    assert_eq!(server["name"], "local-memory");
-    assert_eq!(server["enabled"], true);
-    assert_eq!(server["url"], "http://127.0.0.1:8888/mcp");
-    assert_eq!(
-        d.app.app.product.settings["agents"]["codex"]["mcpServers"]
-            .as_array()
-            .unwrap()
-            .len(),
-        1
-    );
-    d.app.app.product.prefs["theme"] = json!("dark");
-    shoot(&mut d.app, 560., 740., "mcp-narrow");
-}
-
-#[test]
 fn settings_navigation_uses_one_sidebar_and_preserves_chat_preferences() {
     use cpui::accesskit::Role;
     for (width, dark, zoom) in [(1152., false, 1.), (900., true, 1.5)] {
@@ -863,7 +730,7 @@ fn rapid_category_clicks_show_the_destination_without_an_extra_layout() {
     use cpui::accesskit::Role;
     let mut app = app("zh", false, 1.);
     app.product.settings_page = Some("general".into());
-    app.product.host.autostart = Some(true);
+    app.product.host.autostart = Some(Some(true));
     let mut d = crate::test_driver::Driver::with_size(Gallery { app, open: vec![] }, 1152., 780.);
     for _ in 0..4 {
         d.frame();
@@ -886,7 +753,7 @@ fn rapid_category_clicks_show_the_destination_without_an_extra_layout() {
             "{page} took {} passes",
             d.ctx.frame_times().passes
         );
-        assert_eq!(d.app.app.product.host.autostart, Some(true));
+        assert_eq!(d.app.app.product.host.autostart, Some(Some(true)));
         crate::render_tests::save(&d.r, &format!("tabs-{page}"));
     }
     d.click(Role::Link, crate::assets::t("settings.remote"));
@@ -908,7 +775,7 @@ fn settings_frame_cost() {
         app: app("zh", false, 1.),
         open: Vec::new(),
     };
-    gallery.app.product.host.autostart = Some(false);
+    gallery.app.product.host.autostart = Some(Some(false));
     let fonts = crate::assets::fonts(&gallery.app.product.prefs);
     let mut target = Offscreen::with_fonts(1152., 780., 1.25, &fonts).unwrap();
     let mut context = Context::new(Theme {

@@ -5,10 +5,7 @@ use crate::{
     timeline::Timeline,
     timeline_view, work_log, work_projection,
 };
-use arco_proto::{
-    ThreadEvent, ThreadStatus, ToolCall, ToolStatus,
-    rpc::{ThreadItemsResult, ThreadOpenResult},
-};
+use arco_proto::{ThreadEvent, ThreadStatus, ToolCall, ToolStatus};
 use cpui::Ui;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -20,6 +17,8 @@ pub(crate) struct State {
     pub from_parent: Option<String>,
     nested: Option<NestedLaunch>,
     pub list: Option<String>,
+    /// The conversation whose archived children the list shows.
+    unfolded: Option<String>,
     pub sheet_opened: bool,
     pub(crate) queued: usize,
     options: Vec<arco_proto::ConfigOption>,
@@ -63,6 +62,9 @@ enum ErrorKind {
     Response(String),
 }
 impl State {
+    pub(crate) fn new_pictures(&mut self) -> &mut Vec<String> {
+        &mut self.timeline.new_pictures
+    }
     pub(crate) fn ready_to_send(&self) -> bool {
         !self.id.is_empty()
             && !self.opening
@@ -125,9 +127,13 @@ impl State {
     }
 }
 
-pub(crate) enum Navigation {
+/// What the user does with a child where another conversation shows it.
+pub(crate) enum Action {
     Open(String),
     Preview(String),
+    Stop(String),
+    /// Puts it away, or brings it back.
+    Archive(String, bool),
 }
 
 pub(crate) enum Read {
@@ -150,6 +156,8 @@ pub(crate) enum Read {
 struct Directory {
     members: HashSet<String>,
     children: Vec<String>,
+    /// How many of them are not archived. The others follow.
+    kept: usize,
     calls: HashMap<String, (u64, String)>,
     call_revision: Option<(u64, u64)>,
     revision: Option<(u64, u64, u64)>,
@@ -176,7 +184,7 @@ impl Directory {
                         || changes.get(&t.id).is_some_and(|&at| at > started))
             })
             .collect();
-        children.sort_by_key(|t| t.created_at.unwrap_or(t.updated_at));
+        self.kept = directory::arrange(&mut children);
         self.children = children.into_iter().map(|t| t.id.clone()).collect();
         self.refresh_calls(timeline, generation);
         self.revision = Some(revision);
@@ -261,10 +269,33 @@ pub(crate) fn task_description(call: &ToolCall) -> Option<&str> {
     None
 }
 
-pub(crate) fn is_spawn(call: &ToolCall) -> bool {
+/// What Codex reports about a child that it runs itself, such as "started" or "completed".
+fn report(call: &ToolCall) -> Option<&str> {
+    let output = call
+        .output
+        .as_ref()
+        .filter(|_| call.kind == arco_proto::ToolKind::Agent)?;
+    output["agentThreadId"]
+        .is_string()
+        .then_some(call.title.as_str())
+}
+
+/// The line of a child says how it ended, so the report of that needs no row.
+pub(crate) fn is_end(call: &ToolCall) -> bool {
+    matches!(report(call), Some("completed" | "interrupted"))
+}
+
+/// Codex waits for the children that it runs itself.
+pub(crate) fn is_wait(call: &ToolCall) -> bool {
     call.kind == arco_proto::ToolKind::Agent
-        && (matches!(call.name.as_deref(), Some("spawnAgent" | "spawn_agent"))
-            || matches!(call.title.as_str(), "spawnAgent" | "spawn_agent"))
+        && matches!(call.name.as_deref(), Some("wait" | "waitAgent"))
+}
+
+pub(crate) fn is_spawn(call: &ToolCall) -> bool {
+    report(call) == Some("started")
+        || call.kind == arco_proto::ToolKind::Agent
+            && (matches!(call.name.as_deref(), Some("spawnAgent" | "spawn_agent"))
+                || matches!(call.title.as_str(), "spawnAgent" | "spawn_agent"))
 }
 
 /// A call that only starts a session. One that failed keeps its own row, which holds the reason.
@@ -296,6 +327,10 @@ pub(crate) enum Outcome {
     Failed,
     ChildError,
     Cancelled,
+    /// Its reply is not whole, because the agent hit the output limit.
+    CutShort,
+    /// The model declined the task.
+    Refused,
     Waiting,
     Running,
     Completed,
@@ -319,11 +354,6 @@ fn outcome(
     call: Option<&ToolCall>,
     running: bool,
 ) -> Option<Outcome> {
-    // Stopping the parent ends its wait. The child that Arco hosts goes on.
-    let hosted = call.is_some_and(|c| c.name.as_deref() == Some(arco_proto::START_CHILD_TOOL));
-    if hosted && let Some(own) = status.and_then(Outcome::of).filter(|own| own.unfinished()) {
-        return Some(own);
-    }
     if call.is_some_and(|c| c.status == ToolStatus::Failed) {
         Some(Outcome::Failed)
     } else if status == Some(ThreadStatus::Error) {
@@ -437,9 +467,107 @@ impl crate::work_projection::Projection {
             .map(|(_, value)| *value)
     }
 }
-pub(crate) fn reported_status(thread: &arco_proto::ThreadSummary) -> Option<ThreadStatus> {
-    (thread.live || thread.can_accept_direct_input.is_some() || thread.status != ThreadStatus::Idle)
-        .then_some(thread.status)
+/// The status of a child as far as anybody knows it. What a turn started does not run for ever
+/// after it ended in a conversation that nobody runs here, which is `settled`.
+pub(crate) fn known_status(
+    thread: Option<&arco_proto::ThreadSummary>,
+    settled: bool,
+) -> Option<ThreadStatus> {
+    let thread = thread?;
+    let known = settled
+        || thread.live
+        || thread.can_accept_direct_input.is_some()
+        || thread.status != ThreadStatus::Idle;
+    known.then_some(thread.status)
+}
+
+/// Whether the user is told how a conversation ends. A child that an agent started tells that
+/// agent, unless the user began the turn. One that the user started is theirs like any other.
+pub(crate) fn tells_user(thread: &arco_proto::ThreadSummary) -> bool {
+    let began = thread.last_turn.as_ref().is_some_and(|turn| turn.for_user);
+    let parent = thread.parent.as_ref();
+    parent.is_none_or(|parent| parent.delegated && (parent.call_id.is_none() || began))
+}
+
+/// Whether a conversation can be marked as finished while nobody looked. The child of an agent gets
+/// that mark only where the user is told, and has it until they look, also while its parent goes on
+/// with it. What an agent runs inside of its own session shows nowhere else.
+pub(crate) fn keeps_unread(thread: &arco_proto::ThreadSummary) -> bool {
+    let parent = thread.parent.as_ref();
+    parent.is_none_or(|parent| parent.delegated)
+}
+
+/// Whether a session is at work where Arco can stop it.
+pub(crate) fn stoppable(thread: &arco_proto::ThreadSummary) -> bool {
+    (thread.live || thread.parent_led)
+        && matches!(
+            thread.status,
+            ThreadStatus::Running | ThreadStatus::AwaitingInput
+        )
+}
+
+/// Stops a child from a line about it. The red Stop stays with the conversation itself.
+pub(crate) fn stop_button(ui: &mut Ui<'_>) -> bool {
+    let label = assets::t("item.stopChild");
+    let mut theme = ui.theme();
+    let icon = assets::icon_color_at(ui, "composer-stop", false, theme.muted_foreground, 14.);
+    // CPUI paints the hover of such a button with this color.
+    theme.muted = theme.background.mix(theme.danger, 0.12);
+    ui.with_theme(theme, |ui| {
+        ui.button(label)
+            .icon(&icon)
+            .icon_size(14.)
+            .icon_only()
+            .ghost()
+            .small()
+            .tooltip(label)
+            .clicked()
+    })
+}
+
+/// How a child fares that Arco runs, as the child itself says.
+fn own_outcome(thread: &arco_proto::ThreadSummary) -> Option<Outcome> {
+    use arco_proto::StopReason;
+    let now = Outcome::of(thread.status);
+    // The last turn can have gone well before the agent could not be reached.
+    if now.is_some_and(Outcome::unfinished) || thread.failed() {
+        return now;
+    }
+    match thread.last_turn.as_ref().map(|turn| turn.stop_reason) {
+        Some(StopReason::EndTurn) => Some(Outcome::Completed),
+        Some(StopReason::Cancelled) => Some(Outcome::Cancelled),
+        Some(StopReason::MaxTokens) => Some(Outcome::CutShort),
+        Some(StopReason::Refusal) => Some(Outcome::Refused),
+        Some(StopReason::Error) => Some(Outcome::ChildError),
+        // Arco did not always keep that, but it only ever kept a reply that was complete.
+        None => now.or(thread.preview.as_ref().map(|_| Outcome::Completed)),
+    }
+}
+
+/// How a child fares, for a line about it. The step that started a child of Arco only says that it
+/// did, and neither its end nor that of the parent is that of the child.
+pub(crate) fn child_outcome(
+    thread: Option<&arco_proto::ThreadSummary>,
+    settled: bool,
+    call: Option<&ToolCall>,
+    running: bool,
+    activity: Option<Outcome>,
+) -> Option<Outcome> {
+    let started = call.is_some_and(|c| c.name.as_deref() == Some(arco_proto::START_CHILD_TOOL));
+    let parent = thread.and_then(|thread| thread.parent.as_ref());
+    if !started && !parent.is_some_and(|parent| parent.delegated) {
+        return resolved_outcome(known_status(thread, settled), call, running, activity);
+    }
+    thread.and_then(own_outcome).or_else(|| match call?.status {
+        ToolStatus::Failed => Some(Outcome::Failed),
+        ToolStatus::Cancelled => Some(Outcome::Cancelled),
+        _ => (running && thread.is_none()).then_some(Outcome::Running),
+    })
+}
+
+/// What went wrong last in a session.
+pub(crate) fn failure(thread: Option<&arco_proto::ThreadSummary>) -> Option<&str> {
+    thread?.last_turn.as_ref()?.error.as_deref()
 }
 
 pub(crate) fn resolved_outcome(
@@ -468,20 +596,23 @@ pub(crate) fn resolved_outcome(
 }
 pub(crate) fn outcome_icon(
     ui: &mut Ui<'_>,
-    status: Option<ThreadStatus>,
+    thread: Option<&arco_proto::ThreadSummary>,
+    settled: bool,
     call: Option<&ToolCall>,
     running: bool,
     activity: Option<Outcome>,
 ) -> Option<&'static str> {
-    let outcome = resolved_outcome(status, call, running, activity)?;
-    draw_outcome(ui, outcome, call, false)
+    let outcome = child_outcome(thread, settled, call, running, activity)?;
+    draw_outcome(ui, outcome, call, failure(thread), false)
 }
 
-/// `still` for a session that runs while its parent's own mark moves beside it.
+/// `why` says more where the mark does not. `still` is for a session that runs while its parent's
+/// own mark moves beside it.
 pub(crate) fn draw_outcome(
     ui: &mut Ui<'_>,
     outcome: Outcome,
     call: Option<&ToolCall>,
+    why: Option<&str>,
     still: bool,
 ) -> Option<&'static str> {
     if outcome == Outcome::Running {
@@ -496,6 +627,12 @@ pub(crate) fn draw_outcome(
         Outcome::Failed => ("circle-alert", "error", assets::t("item.launchFailed")),
         Outcome::ChildError => ("circle-alert", "error", assets::t("item.failed")),
         Outcome::Cancelled => ("ban", "mutedForeground", assets::t("item.stop.cancelled")),
+        Outcome::CutShort => (
+            "triangle-alert",
+            "warningForeground",
+            assets::t("item.stop.max_tokens"),
+        ),
+        Outcome::Refused => ("ban", "warningForeground", assets::t("item.stop.refusal")),
         Outcome::Waiting => (
             "hand",
             "warningForeground",
@@ -513,18 +650,30 @@ pub(crate) fn draw_outcome(
         label.push_str(&assets::t("item.exitCode").replace("{code}", &code.to_string()));
     }
     let image = assets::icon_color_at(ui, icon, false, crate::work_header::token(token), 14.);
-    ui.image(&image).size(14., 14.).aria_label(label);
+    let mark = ui.image(&image).size(14., 14.).aria_label(label);
+    if let Some(why) = why {
+        mark.tooltip(why);
+    }
     Some(description)
 }
 
-/// What Arco's own child tools do. The one that starts a child shows its task instead.
-pub(crate) fn tool_title(name: Option<&str>) -> Option<&'static str> {
-    Some(assets::t(match name? {
-        arco_proto::READ_CHILD_TOOL => "item.readChild",
-        arco_proto::MESSAGE_CHILD_TOOL => "item.messageChild",
-        arco_proto::STOP_CHILD_TOOL => "item.stopChild",
+/// What a step does with a child, for Arco's own tools and for those of Codex. The one that starts
+/// a child shows its task instead.
+pub(crate) fn tool_title(call: &ToolCall) -> Option<String> {
+    if is_wait(call) {
+        return Some(assets::t("now.children").to_owned());
+    }
+    let key = match call.name.as_deref() {
+        Some(arco_proto::READ_CHILD_TOOL) => "item.readChild",
+        Some(arco_proto::MESSAGE_CHILD_TOOL) => "item.messageChild",
+        Some(arco_proto::STOP_CHILD_TOOL) => "item.stopChild",
+        Some(arco_proto::LIST_AGENTS_TOOL) => "item.listAgents",
+        Some(arco_proto::LIST_CHILDREN_TOOL) => "item.listChildren",
+        Some(arco_proto::ARCHIVE_CHILDREN_TOOL) => "item.archiveChildren",
+        _ if report(call) == Some("interacted") => "item.messageChild",
         _ => return None,
-    }))
+    };
+    Some(assets::t(key).to_owned())
 }
 
 /// A run outside Arco that ended at a tool nobody could approve. Its history shows the refused
@@ -534,6 +683,7 @@ pub(crate) fn refused(thread: &arco_proto::ThreadSummary) -> bool {
         && thread.status == ThreadStatus::Error
         && !thread.live
         && thread.unseen_failure_id.is_none()
+        && !thread.failed()
 }
 
 pub(crate) fn refused_note(ui: &mut Ui<'_>, thread: &arco_proto::ThreadSummary) {
@@ -647,6 +797,31 @@ fn month_day(ts: i64, _language: &'static str) -> String {
 }
 
 impl Conversation {
+    /// The child session that the line above the message box is about: one that needs the user, or
+    /// else one that works. How the others ended is at the steps that started them.
+    pub(crate) fn child_in_hand(&self) -> Option<&arco_proto::ThreadSummary> {
+        use crate::sidebar::model::{Mark, mark};
+        let catalogue = &self.product.catalogue;
+        let children = catalogue.delegated.get(&self.selected)?.iter();
+        let children = children.filter_map(|id| self.catalog.get(*catalogue.ids.get(id)?));
+        let ranked = children
+            .filter(|child| !child.archived)
+            .filter_map(|child| {
+                let mark = mark(child, &self.product.prefs).filter(|mark| *mark != Mark::Unread)?;
+                // The newest of several, by its start. All that work change all the time, and the
+                // line must stay with one.
+                let started = std::cmp::Reverse(child.created_at);
+                Some(((mark, started, &child.id), child))
+            });
+        let first = ranked.min_by_key(|(rank, _)| *rank);
+        first.map(|(_, child)| child)
+    }
+
+    pub(crate) fn stop_child(&mut self, id: &str) {
+        if self.product.connected {
+            self.action("threads.interrupt", json!({"threadId": id}));
+        }
+    }
     pub(crate) fn child_earlier(&mut self) {
         if self.child.list.is_some() {
             self.child_directory_page();
@@ -701,6 +876,8 @@ impl Conversation {
 #[path = "child_tests.rs"]
 mod tests;
 
+#[path = "child/directory.rs"]
+pub(crate) mod directory;
 #[path = "child/drawer.rs"]
 mod drawer;
 #[path = "child/requests.rs"]

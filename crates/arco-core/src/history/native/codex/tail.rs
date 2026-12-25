@@ -32,7 +32,8 @@ pub(in crate::history) fn read_tail(
                 |r| r.get(0),
             )
             .map_err(internal)?;
-        if projected {
+        // A child that has completed nothing yet has no items there, only what its parent knew.
+        if projected || matches!(reach(&conn, &thread.native_id)?, Reach::Line { .. }) {
             return Ok(None);
         }
     }
@@ -77,6 +78,9 @@ pub(in crate::history) fn read_tail(
             if c.records == 0
                 && (row["type"] != "session_meta"
                     || row["payload"]["id"].as_str() != Some(&thread.native_id)
+                    // It goes on from another file, or begins with what its parent knew.
+                    || row["payload"]["history_base"].is_object()
+                    || row["payload"]["subagent_history_start_ordinal"].is_i64()
                     || codex_web_source(&row["payload"]["source"]))
             {
                 return Ok(None);

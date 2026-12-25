@@ -1,4 +1,5 @@
 use super::{ContentBlock, Conversation, Pending, Value, assets, json};
+use std::sync::Arc;
 
 pub(crate) struct FirstSend {
     draft: OutgoingDraft,
@@ -8,7 +9,7 @@ pub(crate) struct FirstSend {
 
 struct OutgoingDraft {
     text: String,
-    attachments: Vec<ContentBlock>,
+    attachments: usize,
     reviews: Vec<crate::review::Draft>,
     replies: Vec<crate::replies::Reply>,
 }
@@ -17,10 +18,16 @@ impl OutgoingDraft {
     fn content(&self, app: &Conversation, thread: &str) -> Value {
         let Self {
             text,
-            attachments,
             reviews,
             replies,
+            ..
         } = self;
+        let attachments = app
+            .product
+            .composer
+            .attachments
+            .get(thread)
+            .map_or(&[][..], Vec::as_slice);
         if let Some(original) = app.product.continuity.recovered_blocks.get(thread)
             && replies.is_empty()
             && reviews.is_empty()
@@ -151,7 +158,7 @@ impl Conversation {
         });
         let draft = OutgoingDraft {
             text,
-            attachments: Vec::new(),
+            attachments: 0,
             reviews: Vec::new(),
             replies: Vec::new(),
         };
@@ -182,7 +189,7 @@ impl Conversation {
             receipt.clone(),
             (text.clone(), reviews.clone(), replies.clone()),
         );
-        if !attachments.is_empty() {
+        if attachments != 0 {
             self.product
                 .composer
                 .attachments
@@ -192,7 +199,9 @@ impl Conversation {
         self.product.pending_sends.insert(thread.clone());
         if self.draft_owner() == thread {
             self.product.composer.send_failure = None;
+            self.see_failed_child();
         }
+        let params = Arc::new(params);
         if self.draft_owner() == thread && !self.workflows_open() {
             self.show_outgoing(&thread, method, &params);
         }
@@ -204,39 +213,33 @@ impl Conversation {
         // dispatch_draft_rpc flushes this revision before sending. Do not
         // schedule a second autosave of the same pending body afterwards.
         self.mark_draft(&thread);
-        self.rpc(
+        self.send_rpc(Pending::Sent {
+            thread,
+            text,
+            cleared_text,
+            attachments,
+            reviews,
+            replies,
             method,
-            params.clone(),
-            Pending::Sent {
-                thread,
-                text,
-                cleared_text,
-                attachments,
-                reviews,
-                replies,
-                method,
-                params,
-                generation: self.generation,
-            },
-        );
+            params,
+            generation: self.generation,
+        });
     }
 
     /// Shows the message at the end of an idle conversation at once. Before an agent echoes it,
     /// Codex may resume the thread, start its MCP servers and run hooks, which can take seconds.
-    /// The core queues a message behind a turn or an earlier queued message, and the queue shows
-    /// it. A new conversation keeps its centred composer in place and shows the message when it
-    /// opens.
-    fn show_outgoing(&mut self, thread: &str, method: &str, params: &Value) {
+    /// The core queues a message behind a turn, and the queue shows it. One that follows a stop
+    /// goes before the queue. A new conversation keeps its centred composer in place and shows the
+    /// message when it opens.
+    fn show_outgoing(&mut self, thread: &str, method: &str, params: &Arc<Value>) {
         if !matches!(
             method,
             "threads.send" | "conversations.submit" | "conversations.preview"
         ) || crate::work_projection::running(self.product.thread.as_ref())
-            || !self.product.queue.is_empty()
         {
             return;
         }
-        let Ok(blocks) = <Vec<ContentBlock> as serde::Deserialize>::deserialize(&params["content"])
-        else {
+        let Some(blocks) = params["content"].as_array() else {
             return;
         };
         if blocks.is_empty() {
@@ -244,10 +247,7 @@ impl Conversation {
         }
         let texts: Vec<&str> = blocks
             .iter()
-            .filter_map(|block| match block {
-                ContentBlock::Text { text } => Some(text.as_str()),
-                _ => None,
-            })
+            .filter_map(|block| block["text"].as_str())
             .collect();
         let preview = preview(&texts.join("\n\n"));
         let attachments = blocks.len() - texts.len();
@@ -257,7 +257,7 @@ impl Conversation {
             .as_ref()
             .is_some_and(|thread| arco_proto::harness_of(&thread.agent_id) == "codex");
         let outgoing = super::state::Outgoing {
-            blocks,
+            params: params.clone(),
             drops_files,
             preview,
             attachments,
@@ -294,6 +294,7 @@ impl Conversation {
         let outgoing = &mut self.product.composer.outgoing;
         outgoing.retain(|thread, _| {
             pending.contains(thread)
+                || self.split.elsewhere(thread)
                 || (thread == &self.selected
                     && self
                         .product
@@ -426,8 +427,7 @@ impl Conversation {
             .composer
             .attachments
             .get(thread)
-            .cloned()
-            .unwrap_or_default();
+            .map_or(0, Vec::len);
         let reviews = self
             .product
             .composer
@@ -606,7 +606,7 @@ impl Conversation {
             selection.dismiss_review();
             selection.send_generation = fresh.then_some(self.generation);
             if fresh {
-                self.show_outgoing(thread, "conversations.preview", &intent);
+                self.show_outgoing(thread, "conversations.preview", &Arc::new(intent.clone()));
             }
             let pending = Pending::RoutePreview(
                 thread.to_owned(),
@@ -723,7 +723,7 @@ impl Conversation {
         let attachments = content
             .into_iter()
             .filter(|part| !matches!(part, ContentBlock::Text { .. }))
-            .collect();
+            .count();
         let (text, reviews, replies) = params["clientMessageId"]
             .as_str()
             .and_then(|id| self.product.composer.review_receipts.get(id))
@@ -733,23 +733,79 @@ impl Conversation {
         self.product.pending_sends.insert(thread.clone());
         // Before the request: a query refused at once stores the recovery again.
         self.product.recovery.remove(&thread);
-        self.rpc(
+        self.send_rpc(Pending::Sent {
+            thread: thread.clone(),
+            text,
+            cleared_text: false,
+            attachments,
+            reviews,
+            replies,
             method,
-            params.clone(),
-            Pending::Sent {
-                thread: thread.clone(),
-                text,
-                cleared_text: false,
-                attachments,
-                reviews,
-                replies,
-                method,
-                params,
-                generation: self.generation,
-            },
-        );
+            params: Arc::new(params),
+            generation: self.generation,
+        });
         self.mark_draft(&thread);
         true
+    }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+#[ignore]
+fn perf_native_send_picture() {
+    for bytes in [84522, 3197498] {
+        let mut app = crate::render_tests::conversation_fixture();
+        let id = app.selected.clone();
+        let image = ContentBlock::Image {
+            mime_type: "image/png".into(),
+            data: Some("a".repeat(bytes)),
+            uri: None,
+        };
+        app.product
+            .composer
+            .attachments
+            .insert(id.clone(), vec![image]);
+        let expected = json!(&app.product.composer.attachments[&id]);
+        crate::conversation_perf_tests::compare(&format!("send_picture_{bytes}"), |fast| {
+            app.product.composer.outgoing.clear();
+            let start = std::time::Instant::now();
+            if fast {
+                let draft = app.outgoing_draft(&id);
+                let content = draft.content(&app, &id);
+                let params = Arc::new(
+                    app.submission_request(&id, None, content, "test")
+                        .unwrap()
+                        .1,
+                );
+                app.show_outgoing(&id, "threads.send", &params);
+                let command =
+                    crate::backend::Command::Submission(1, "threads.send", params.clone());
+                let elapsed = start.elapsed();
+                std::hint::black_box(command);
+                assert_eq!(params["content"], expected);
+                assert!(Arc::ptr_eq(
+                    &app.product.composer.outgoing[&id].params,
+                    &params
+                ));
+                elapsed
+            } else {
+                let attachments = app.product.composer.attachments[&id].clone();
+                let content = json!(&attachments);
+                let params = app
+                    .submission_request(&id, None, content, "test")
+                    .unwrap()
+                    .1;
+                let echo =
+                    <Vec<ContentBlock> as serde::Deserialize>::deserialize(&params["content"])
+                        .unwrap();
+                let command = crate::backend::Command::Rpc(1, "threads.send", params.clone());
+                let elapsed = start.elapsed();
+                std::hint::black_box(command);
+                assert_eq!(params["content"], expected);
+                assert_eq!(echo, attachments);
+                elapsed
+            }
+        });
     }
 }
 

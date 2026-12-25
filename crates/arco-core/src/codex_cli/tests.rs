@@ -21,15 +21,15 @@ fn only_follow_upgrades_and_changed_catalogs_trigger_refresh() {
         }],
         ..Default::default()
     };
-    assert_eq!(v.auto_change(&v), None);
+    assert_eq!(auto_change(&v, &v), None);
     v.follow = true;
-    assert_eq!(v.auto_change(&v), Some(Change::Follow));
+    assert_eq!(auto_change(&v, &v), Some(Change::Follow));
     v.follow = false;
     let previous = v.clone();
     v.fingerprint = "changed".into();
-    assert_eq!(v.auto_change(&previous), Some(Change::Refresh));
+    assert_eq!(auto_change(&v, &previous), Some(Change::Refresh));
     v.configured = Some("other".into());
-    assert_eq!(v.auto_change(&previous), None);
+    assert_eq!(auto_change(&v, &previous), None);
 }
 #[test]
 fn catalog_diagnostics_never_rewrite_config() {

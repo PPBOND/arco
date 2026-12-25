@@ -1,3 +1,5 @@
+use arco_agent_api::children::ToolServer;
+
 use super::{
     AgentError, Arc, ErrorCode, ItemKind, NoticeLevel, Path, Result, RewindFilesResult,
     ServerEvent, SideQuestion, Thread, ThreadOpenResult, ThreadSummary, bad_request, now,
@@ -33,13 +35,17 @@ impl Thread {
         if managed {
             core.invalidate_coverage(summary.id.clone()).await?;
         }
+        let saved = core.home.saved_thread_options(&summary.id);
+        let tools = core.tools_for_resume(&summary, &saved).await?;
         core.user_agent_call_on(&registry, &summary.agent_id, || {
-            agent.rollback_conversation(
+            let edit = agent.rollback_conversation(
                 &summary.native_id,
                 summary.cwd.as_deref().map(Path::new),
                 before_turn_id,
                 &last_seen_native_id,
-            )
+            );
+            // Codex keeps the conversation loaded, with the tools that it gets here.
+            ToolServer::offer(tools.server(), edit)
         })
         .await?;
         if let Err(error) = core.home.change_state(|state| {
@@ -118,6 +124,8 @@ impl Thread {
                 Err(error) => Some(error),
             };
             state.history_reload_needed = error.is_some();
+            // That turn is among those which are gone.
+            state.summary.last_turn = None;
             state.update_status();
             state.index_pending.request_body();
             state.summary.updated_at = state.summary.updated_at.max(now());

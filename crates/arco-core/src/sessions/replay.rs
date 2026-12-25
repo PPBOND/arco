@@ -5,6 +5,10 @@ use super::{
 
 impl Timeline {
     pub(super) fn clear_items(&mut self) {
+        if self.family.parent.is_some() && !self.paged_history {
+            self.asks.stored = Some(self.unread_turns());
+            self.asks.unread.clear();
+        }
         self.size_cache = None;
         self.history_view = None;
         self.index_source += 1;
@@ -214,7 +218,7 @@ impl Timeline {
             .collect();
         let mut candidates: HashMap<&[ContentBlock], Matches<'_>> = HashMap::new();
         for (index, item) in self.items.iter().enumerate() {
-            if let ItemKind::UserMessage { content } = &item.kind {
+            if let ItemKind::UserMessage { content, .. } = &item.kind {
                 if history_ids.contains(&item.id) {
                     continue;
                 }
@@ -231,7 +235,7 @@ impl Timeline {
                 continue;
             }
             let index = match &draft.kind {
-                ItemKind::UserMessage { content } => {
+                ItemKind::UserMessage { content, .. } => {
                     candidates.get_mut(content.as_slice()).and_then(|matched| {
                         if let Some(turn) = draft.turn_id.as_deref() {
                             [None, Some(turn)]
@@ -279,8 +283,12 @@ impl Timeline {
         if self.summary.agent_id != "deepseek" {
             return false;
         }
-        let (ItemKind::UserMessage { content: stored }, ItemKind::UserMessage { content: live }) =
-            (stored, live)
+        let (
+            ItemKind::UserMessage {
+                content: stored, ..
+            },
+            ItemKind::UserMessage { content: live, .. },
+        ) = (stored, live)
         else {
             return false;
         };
@@ -380,9 +388,18 @@ impl Timeline {
         live: &arco_proto::Item,
         native_ids: &HashSet<&str>,
     ) -> bool {
+        // Only the core knows who wrote a message.
+        let same = match (&stored.kind, &live.kind) {
+            (
+                ItemKind::UserMessage {
+                    content: stored, ..
+                },
+                ItemKind::UserMessage { content: live, .. },
+            ) => stored == live,
+            (stored, live) => stored == live,
+        };
         stored.id == live.id
-            || ((stored.kind == live.kind
-                || self.matches_deepseek_image_message(&stored.kind, &live.kind))
+            || ((same || self.matches_deepseek_image_message(&stored.kind, &live.kind))
                 && !native_ids.contains(live.id.as_str())
                 && !self.by_id.contains_key(&stored.id))
     }

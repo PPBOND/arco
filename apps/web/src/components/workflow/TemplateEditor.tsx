@@ -17,7 +17,7 @@ import { Segmented } from "~/components/ui/segmented";
 import { useT } from "~/i18n";
 import { harnessOf } from "~/lib/agents";
 import { cn } from "~/lib/utils";
-import { actions, useStore } from "~/state/store";
+import { actions, useFullAccess, useStore } from "~/state/store";
 import { toast } from "~/state/toast";
 import { workflowActions } from "~/state/workflows";
 import { optionLabels, WorkflowCanvas, WorkflowMark } from "./WorkflowCanvas";
@@ -503,7 +503,7 @@ function parallelTitles(steps: WorkflowStep[]) {
 function StartPanel({ template, save, onClose }: { template: WorkflowTemplate; save: (navigate: boolean) => Promise<WorkflowTemplate | null>; onClose: () => void }) {
   const t = useT();
   const projects = useStore((s) => s.projects).filter((p) => p.exists && !p.hidden);
-  const remote = useStore((s) => s.app?.remoteClient ?? true);
+  const isolates = useFullAccess();
   const [cwd, setCwd] = useState(projects[0]?.path ?? "");
   const [task, setTask] = useState("");
   const [isolate, setIsolate] = useState(false);
@@ -520,7 +520,7 @@ function StartPanel({ template, save, onClose }: { template: WorkflowTemplate; s
     try {
       const saved = await save(false);
       if (!saved || !live.current) return;
-      const run = await workflowActions.start(saved, cwd, task, isolate && !remote && parallel.length > 0);
+      const run = await workflowActions.start(saved, cwd, task, isolate && isolates && parallel.length > 0);
       if (run && live.current) actions.navigate({ view: "workflow", runId: run.id, templateId: null });
     } finally {
       setBusy(false);
@@ -542,7 +542,7 @@ function StartPanel({ template, save, onClose }: { template: WorkflowTemplate; s
         <span className="text-xs text-muted-foreground">{t("workflow.runHint")}</span>
         <Textarea rows={3} value={task} onChange={(e) => setTask(e.target.value)} />
       </Label>
-      {parallel.length && !remote ? (
+      {parallel.length && isolates ? (
         <Label className="flex items-start justify-between gap-2">
           <span>
             {t("workflow.isolate")}

@@ -190,6 +190,8 @@ pub(crate) fn needs_sign_in(message: &str) -> bool {
 fn refusal(message: &str) -> AgentError {
     let code = if needs_sign_in(message) {
         ErrorCode::AuthRequired
+    } else if message.contains("compaction is in progress") {
+        ErrorCode::Busy
     } else {
         ErrorCode::BadRequest
     };

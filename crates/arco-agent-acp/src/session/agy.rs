@@ -17,7 +17,7 @@ impl State {
                 && !self.closed
                 && !self.detaching
                 && self.interactions.is_empty()
-                && !turn.autonomous
+                && turn.takes_input()
                 && turn.pending == 1
                 && turn.steering.agy.is_none()
         })

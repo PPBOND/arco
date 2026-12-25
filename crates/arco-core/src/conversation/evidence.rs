@@ -108,7 +108,7 @@ impl EvidenceCollector {
     fn collect(&mut self, item: &Item, cwd: Option<&str>) {
         self.occurrence = 0;
         match &item.kind {
-            UserMessage { content } => self.user(item, content),
+            UserMessage { content, .. } => self.user(item, content),
             Plan { entries } if !self.seen_plan => {
                 self.seen_plan = true;
                 for e in entries.iter().take(12) {

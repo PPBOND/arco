@@ -21,7 +21,7 @@ impl Core {
                 i.ordinal < terminal.ordinal && i.turn_id.is_some() && i.turn_id == terminal.turn_id
             })
             .find_map(|i| match &i.kind {
-                ItemKind::UserMessage { content } => digest(content)
+                ItemKind::UserMessage { content, .. } => digest(content)
                     .ok()
                     .map(|hash| (i.ordinal, hash, i.id.clone())),
                 _ => None,

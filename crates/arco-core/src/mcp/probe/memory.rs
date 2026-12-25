@@ -35,14 +35,14 @@ fn memory_errors_are_not_successful_reads() {
 #[test]
 #[ignore = "requires the existing local DevSessionArchive connector and authorized VM"]
 fn live_vm_hindsight() {
-    let server = catalog::connector().expect("Existing local connector");
+    let server = host::connector().expect("Existing local connector");
     tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async{
         let deadline=tokio::time::Instant::now()+Duration::from_secs(60);
         tokio::time::timeout_at(deadline,async{
-            let mut transport=Transport::open(&server,deadline).await.unwrap();
+            let mut transport=Transport::open(&server,Path::new(""),deadline).await.unwrap();
             let tools=transport.list(&server).await.unwrap();
             for (id,name,args) in [(30,"coding_rules",json!({})),(31,"recall",json!({"scope":"project","query":"Arco MCP connectivity check"}))]{
-                assert!(tools.iter().any(|t|t==name));
+                assert!(tools.iter().any(|t|t.name==name));
                 let request=json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":name,"arguments":args}});
                 let result=transport.send(&server,request,VERSION).await.unwrap();
                 assert!(read_ok(&result),"{name} read failed");

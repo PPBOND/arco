@@ -104,13 +104,14 @@ impl CodeView {
             self.source_measured = true;
         }
     }
-    pub(crate) fn measure_diff(&mut self, ui: &Ui<'_>, family: &str, rows: &[serde_json::Value]) {
+    pub(crate) fn measure_diff(
+        &mut self,
+        ui: &Ui<'_>,
+        family: &str,
+        rows: &[arco_proto::rpc::GitReviewRow],
+    ) {
         if self.metrics.as_ref() != Some(&metrics(ui, family)) || !self.diff_measured {
-            self.measure(
-                ui,
-                family,
-                widest(rows.iter().map(|row| row["text"].as_str().unwrap_or(""))),
-            );
+            self.measure(ui, family, widest(rows.iter().map(|row| row.text.as_str())));
             self.diff_measured = true;
             self.inserted.clear();
         } else if !self.inserted.is_empty() {
@@ -295,11 +296,13 @@ fn paint_inner(
         .font(FontKind::Mono)
         .line_height(line_height)
         .selectable();
-    if let Some(size) = size {
+    let response = if let Some(size) = size {
         paragraph.text_size(size).response()
     } else {
         paragraph.text_sm().response()
-    }
+    };
+    crate::rich_text::note_text(response);
+    response
 }
 
 pub(crate) fn theme(ui: &Ui<'_>) -> cpui::Theme {
@@ -381,23 +384,29 @@ mod tests {
     fn context_width_updates_measure_only_inserted_text_and_font_changes_rescan_once() {
         struct Page {
             code: CodeView,
-            rows: Vec<serde_json::Value>,
+            rows: Vec<arco_proto::rpc::GitReviewRow>,
         }
         impl cpui::App for Page {
             fn ui(&mut self, ui: &mut Ui<'_>) {
                 self.code.measure_diff(ui, "", &self.rows);
             }
         }
+        let row = |text| arco_proto::rpc::GitReviewRow {
+            kind: arco_proto::rpc::GitReviewRowKind::Context,
+            old_line: None,
+            new_line: None,
+            text,
+        };
         let mut d = crate::test_driver::Driver::new(Page {
             code: CodeView::default(),
-            rows: vec![serde_json::json!({"text":"initial"})],
+            rows: vec![row("initial".into())],
         });
         let mut expected = "initial".len();
         for page in 0..20 {
             let text = format!("new context {page}");
             expected += text.len();
             d.app.code.inserted(vec![text.clone()]);
-            d.app.rows.insert(0, serde_json::json!({"text":text}));
+            d.app.rows.insert(0, row(text));
             d.frame();
             d.frame();
             assert_eq!(d.app.code.measured_bytes, expected);

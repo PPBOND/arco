@@ -197,6 +197,7 @@ impl AcpAgent {
                 fork: supports("fork"),
                 logout: agent["auth"]["logout"].is_object(),
                 auth_status: agent["auth"]["status"].is_object(),
+                tool_servers: agent["mcpCapabilities"]["http"].as_bool() == Some(true),
                 quota: self.quota.clone().zip(self.resolved_spec().ok()),
             },
             methods,
@@ -350,7 +351,7 @@ impl AcpAgent {
                 .connection
                 .call_ordered(
                     "session/load",
-                    session_params(&native_id, &cwd),
+                    session_params(&native_id, &cwd, &runtime.capabilities),
                     move |reply| {
                         if reply.is_ok()
                             && let Some(session) = capture.upgrade()
@@ -385,7 +386,10 @@ impl AcpAgent {
         let result = runtime
             .call(
                 "session/new",
-                with_permissions(json!({ "cwd": cwd, "mcpServers": [] }), permissions),
+                with_permissions(
+                    json!({ "cwd": cwd, "mcpServers": tool_servers(&runtime.capabilities) }),
+                    permissions,
+                ),
             )
             .await?;
         let id = string(&result, "sessionId").ok_or_else(|| {
@@ -413,8 +417,12 @@ impl Runtime {
         let result = self.call("session/options", json!({"cwd":cwd})).await?;
         let mut config = mapping::Config::default();
         config.update(&result);
+        let mut options = config.options();
+        if self.capabilities.tool_servers {
+            children::show(&mut options, false);
+        }
         Ok(AgentOptions {
-            options: config.options(),
+            options,
             commands: Vec::new(),
         })
     }

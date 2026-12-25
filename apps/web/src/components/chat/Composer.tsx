@@ -11,11 +11,11 @@ import { outputRate, outputSpeedHint } from "~/lib/outputSpeed";
 import { quoteBlock } from "~/lib/quote";
 import { cn } from "~/lib/utils";
 import { usePrefs } from "~/state/prefs";
-import { type DraftAttachment, actions, emptyDraft, nextAttachmentId, useStore } from "~/state/store";
+import { type DraftAttachment, actions, emptyDraft, hasFullAccess, nextAttachmentId, useStore } from "~/state/store";
 import { Button } from "../ui/button";
 import { errorMessage, toast } from "~/state/toast";
 import { Menu, MenuItem, MenuItemHint, MenuPopup, MenuTrigger, Popover, PopoverPopup, PopoverTrigger, Tip } from "../ui/overlay";
-import { Spinner } from "../ui/primitives";
+import { Spinner, StopMark } from "../ui/primitives";
 import { OptionPicker, composerControlClass } from "./OptionPicker";
 import { localizeOption, partitionOptions } from "./composerOptions";
 import { RateLimitBadge, type UsageTone, rateLimitSource, usageChipClass, usageValueClass } from "./RateLimits";
@@ -56,7 +56,7 @@ function warmCodexDraft(input: HTMLTextAreaElement) {
   if (performance.now() < nextCodexWarmAt || !pageVisible() ||
       typeof window.requestIdleCallback !== "function") return;
   const { app, connection, route } = useStore.getState();
-  if (connection !== "open" || !app || app.remoteClient) return;
+  if (connection !== "open" || !hasFullAccess(app)) return;
   nextCodexWarmAt = Infinity;
   const warm = () => {
     const current = useStore.getState();
@@ -136,8 +136,12 @@ export interface ComposerProps {
   onEditQueued?: (entry: QueuedMessage) => Promise<boolean>;
   onSteerQueued?: (queueId: string, stopAndSend: boolean) => Promise<void>;
   running?: boolean;
+  /** The agent has answered. The turn still runs, for a hook of the user. */
+  answered?: boolean;
   midTurnInput?: boolean;
   imageInput: boolean;
+  /** For a child that its parent leads: words go to it at once, and nothing else can. */
+  wordsOnly?: boolean;
   readOnly?: boolean;
   sendBlocked?: string | null;
   placeholder: string;
@@ -234,7 +238,7 @@ export function Composer(props: ComposerProps) {
   const agentId = props.agent?.id ?? null;
   const codexDraft = agentId === "codex" && props.agent?.installed === true;
   const agy = !!agentId && harnessOf(agentId) === "antigravity";
-  const canTarget = !!agentId && !!props.agent?.capabilities.mentionTargets && (!!props.cwd || agy) && !props.readOnly;
+  const canTarget = !!agentId && !!props.agent?.capabilities.mentionTargets && (!!props.cwd || agy) && !props.readOnly && !props.wordsOnly;
   const targetKey = canTarget ? `${agentId}\n${props.cwd ?? ""}` : "";
   const targetsOpen = canTarget && trigger !== null && (!agy || trigger.kind === "command");
   const targetError = targetsOpen && targets.key === targetKey ? targets.error : undefined;
@@ -366,8 +370,8 @@ export function Composer(props: ComposerProps) {
   const unconfirmed = useStore((s) => !!s.unconfirmedDrafts[props.draftKey]);
   const runningSendMode = usePrefs((s) => s.runningSendMode);
   const canSteer = !!props.running && !!props.midTurnInput;
-  const defaultSendMode = canSteer ? runningSendMode : "queue";
-  const alternateSendMode = canSteer ? (defaultSendMode === "queue" ? "steer" : "queue") : null;
+  const defaultSendMode = canSteer ? (props.wordsOnly ? "steer" : runningSendMode) : "queue";
+  const alternateSendMode = canSteer && !props.wordsOnly ? (defaultSendMode === "queue" ? "steer" : "queue") : null;
 
   const reviewLabel = (note: (typeof reviews)[number], path = note.path) => {
     const end = note.startLine === note.endLine ? "" : `–${note.endLine}`;
@@ -421,10 +425,11 @@ export function Composer(props: ComposerProps) {
 
   const steerQueued = async (queueId: string) => {
     if (!props.onSteerQueued || steeringQueued || editingQueued) return;
-    if (!canSteer && !window.confirm(t("composer.confirmStopAndSend"))) return;
+    const stops = !!props.running && !canSteer;
+    if (stops && !window.confirm(t("composer.confirmStopAndSend"))) return;
     setSteeringQueued(queueId);
     try {
-      await props.onSteerQueued(queueId, !canSteer);
+      await props.onSteerQueued(queueId, stops);
     } finally {
       setSteeringQueued(null);
     }
@@ -447,7 +452,7 @@ export function Composer(props: ComposerProps) {
     }
   };
 
-  const { primary, extra } = useMemo(() => partitionOptions(props.options), [props.options]);
+  const { primary, extra } = useMemo(() => partitionOptions(props.wordsOnly ? [] : props.options), [props.options, props.wordsOnly]);
   const showStop = !!props.running && !!props.onStop;
   const contextUsed = props.usage?.lastTurn?.contextUsed ?? props.usage?.lastTurn?.input ?? null;
   const contextWindow = props.usage?.lastTurn?.contextWindow ?? props.usage?.total?.contextWindow ?? null;
@@ -457,9 +462,11 @@ export function Composer(props: ComposerProps) {
   const contextVisible = showContext && !!contextUsed && contextUsed > 0 && !!contextWindow && contextWindow > 0;
   const limitsVisible = showLimits && limits.limits.length > 0;
   const speed = props.usage?.outputSpeed && outputRate(props.usage.outputSpeed) !== null ? props.usage.outputSpeed : undefined;
-  const canMention = Boolean(props.cwd) && !props.readOnly;
-  const canCommand = !props.readOnly && (props.commands.length > 0 || canTarget);
+  const canMention = Boolean(props.cwd) && !props.readOnly && !props.wordsOnly;
+  const canCommand = !props.readOnly && !props.wordsOnly && (props.commands.length > 0 || canTarget);
 
+  // Without a turn the messages wait for the user, as after a stop.
+  const deliverQueued = !props.running ? "composer.send" : canSteer ? "composer.steer" : "composer.stopAndSend";
   const queuedPreview = (content: ContentBlock[]) => {
     const text = content
       .map((block) => (block.type === "text" ? block.text : block.type === "image" ? `[${t("item.image")}]` : `@${block.name ?? block.path}`))
@@ -508,12 +515,12 @@ export function Composer(props: ComposerProps) {
             >
               <span className="shrink-0 font-medium text-foreground/80">{t("composer.queued")}</span>
               <span className="min-w-0 flex-1 truncate">{queuedPreview(entry.content)}</span>
-              {props.running && props.onSteerQueued ? (
-                <Tip label={t(canSteer ? "composer.steer" : "composer.stopAndSend")}>
+              {props.onSteerQueued ? (
+                <Tip label={t(deliverQueued)}>
                   <Button
                     size="icon-xs"
                     variant="ghost"
-                    aria-label={t(canSteer ? "composer.steer" : "composer.stopAndSend")}
+                    aria-label={t(deliverQueued)}
                     disabled={steeringQueued !== null || editingQueued !== null}
                     onClick={() => void steerQueued(entry.id)}
                   >
@@ -553,8 +560,8 @@ export function Composer(props: ComposerProps) {
       ) : null}
       <div
         className={cn(
-          "@container relative isolate w-full rounded-2xl border border-(--composer-outline) bg-card/90 shadow-composer backdrop-blur-[var(--glass-blur)] transition-colors dark:bg-surface-raised/90 dark:shadow-[inset_0_1px_var(--composer-highlight),0_14px_32px_-18px_rgb(0_0_0/75%)]",
-          dragging && "border-primary/60 ring-2 ring-primary/20",
+          "composer-card @container relative isolate w-full",
+          dragging && "ring-2 ring-primary/40",
         )}
         onDragOver={(event) => {
           if ([...event.dataTransfer.items].some((item) => item.kind === "file")) {
@@ -734,9 +741,9 @@ export function Composer(props: ComposerProps) {
         />
         <div className="flex items-end gap-1.5 px-2 pt-1 pb-2">
           <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-0.5 gap-y-1">
-            <Menu>
+            {props.wordsOnly ? null : <Menu>
               <Tip label={t("composer.add")}>
-                <MenuTrigger disabled={props.readOnly} className={cn(composerControlClass, "px-1.5")} aria-label={t("composer.add")}>
+                <MenuTrigger disabled={props.readOnly} className={cn(composerControlClass, "size-8 justify-center rounded-full bg-foreground/[0.045] p-0")} aria-label={t("composer.add")}>
                   <PlusIcon />
                 </MenuTrigger>
               </Tip>
@@ -763,7 +770,7 @@ export function Composer(props: ComposerProps) {
                   </MenuItem>
                 ) : null}
               </MenuPopup>
-            </Menu>
+            </Menu>}
             {props.leading}
             {primary.map((option) => (
               <OptionPicker
@@ -820,11 +827,11 @@ export function Composer(props: ComposerProps) {
                   onClick={props.onStop}
                   className="flex size-9 shrink-0 cursor-pointer items-center justify-center rounded-full bg-destructive/90 text-white shadow-xs shadow-destructive/24 inset-shadow-[0_1px_rgb(255_255_255/16%)] transition-colors hover:bg-destructive sm:size-8"
                 >
-                  {stopIcon}
+                  <StopMark />
                 </button>
               </Tip>
             ) : null}
-            {!showStop || hasContent ? (
+            {!showStop || hasContent || props.answered ? (
               <ComposerSendButton running={props.running} defaultMode={defaultSendMode} alternateMode={alternateSendMode} disabled={!canSend}
                 sending={sending} blocked={props.sendBlocked} textarea={textareaRef} onSend={(mode) => void submit(mode)} />
             ) : null}
@@ -869,12 +876,6 @@ function OutputSpeedMeter({ speed }: { speed: NonNullable<ThreadUsage["outputSpe
     </>
   );
 }
-
-const stopIcon = (
-  <svg width="12" height="12" viewBox="0 0 12 12" fill="currentColor" aria-hidden="true">
-    <rect x="2" y="2" width="8" height="8" rx="1.5" />
-  </svg>
-);
 
 function ContextMeter({ used, window }: { used: number; window: number }) {
   const t = useT();

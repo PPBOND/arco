@@ -86,11 +86,12 @@ impl RolloutMeter {
     }
 }
 
-pub(super) fn read_rollouts(parts: &[PathBuf], id: &str) -> Result<Transcript> {
+/// Reads a conversation from its files alone.
+pub(super) fn read_rollouts(spans: &[Span], id: &str) -> Result<Transcript> {
     let mut projection = RolloutProjection::default();
-    for path in parts {
+    for span in spans {
         arco_agent_api::blocking::check()?;
-        projection.read_part(path, id)?;
+        projection.read_part(span, id)?;
     }
     arco_agent_api::blocking::check()?;
     Ok(Transcript {
@@ -98,6 +99,37 @@ pub(super) fn read_rollouts(parts: &[PathBuf], id: &str) -> Result<Transcript> {
         usage: projection.meter.usage,
         ..Transcript::default()
     })
+}
+
+/// The items and ends of turns that a file holds from a byte on, each with its line, and the byte
+/// where the first line that counts begins. The file can end in half a line.
+pub(super) fn read_on(path: &Path, from: u64, span: &Span) -> Result<(Vec<Placed>, Option<u64>)> {
+    static EVENT: std::sync::LazyLock<memchr::memmem::Finder<'static>> =
+        std::sync::LazyLock::new(|| memchr::memmem::Finder::new(b"\"event_msg\""));
+    let mut found = Vec::new();
+    let mut start = None;
+    let mut next = from;
+    for line in lines_from(path, from, u64::MAX)? {
+        let line = line?;
+        let at = next;
+        next += line.len() as u64 + 1;
+        let Some(number) = line_number(&line).filter(|number| span.holds(*number)) else {
+            continue;
+        };
+        start.get_or_insert(at);
+        // The kind of a record stands at its start. Most of them are no events.
+        if EVENT.find(&line[..line.len().min(256)]).is_none() {
+            continue;
+        }
+        let Ok(row) = serde_json::from_slice::<Value>(&line) else {
+            continue;
+        };
+        // One record is one item here, or the end of a turn with the reason why it failed.
+        let mut one = RolloutProjection::default();
+        one.update_turn(&row["payload"], timestamp(&row["timestamp"]));
+        found.extend(one.items.into_iter().map(|item| (number, item)));
+    }
+    Ok((found, start))
 }
 
 #[derive(Default)]
@@ -110,14 +142,22 @@ struct RolloutProjection {
 }
 
 impl RolloutProjection {
-    fn read_part(&mut self, path: &Path, id: &str) -> Result<()> {
+    fn read_part(&mut self, span: &Span, id: &str) -> Result<()> {
+        let Some(path) = &span.path else {
+            return Ok(());
+        };
         let part = path
             .file_name()
             .and_then(|name| name.to_str())
             .unwrap_or_default();
-        for (index, row) in json_lines::<Value>(path)?.enumerate() {
+        for (index, line) in lines(path, u64::MAX)?.enumerate() {
             arco_agent_api::blocking::check()?;
-            self.observe(row?, id, part, index);
+            let line = line?;
+            if line_number(&line).is_none_or(|number| span.holds(number))
+                && let Ok(row) = serde_json::from_slice(&line)
+            {
+                self.observe(row, id, part, index);
+            }
         }
         Ok(())
     }
@@ -172,8 +212,8 @@ impl RolloutProjection {
             return;
         }
         let kind = match payload["type"].as_str() {
-            Some("user_message") if row["type"] == "event_msg" => ItemKind::UserMessage {
-                content: string(payload, "message")
+            Some("user_message") if row["type"] == "event_msg" => ItemKind::user(
+                string(payload, "message")
                     .into_iter()
                     .map(|text| ContentBlock::Text { text })
                     .chain(
@@ -185,7 +225,7 @@ impl RolloutProjection {
                             .map(arco_agent_codex::image_content),
                     )
                     .collect(),
-            },
+            ),
             Some("agent_message") if row["type"] == "event_msg" => ItemKind::AgentMessage {
                 text: string(payload, "message").unwrap_or_default(),
                 streaming: false,
@@ -253,13 +293,20 @@ impl RolloutProjection {
     }
 
     fn finish_turn(&mut self, payload: &Value, ts: Option<i64>) {
+        let error = &payload["error"];
         let reason = match payload["type"].as_str() {
             Some("turn_failed") => StopReason::Error,
             Some("turn_aborted") => StopReason::Cancelled,
+            _ if !error.is_null() => StopReason::Error,
             _ => StopReason::EndTurn,
         };
         let previous = self.active_turn.take();
         if let Some(turn) = string(payload, "turn_id").or(previous) {
+            if reason == StopReason::Error
+                && let Some(error) = turn_error(&turn, ts, error)
+            {
+                upsert_rollout_item(&mut self.items, &mut self.positions, error);
+            }
             let item = ItemDraft::turn_end(
                 &turn,
                 reason,

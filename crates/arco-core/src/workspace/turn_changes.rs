@@ -1,6 +1,11 @@
-//! Worktree mutations are local, explicit and limited to a verified set of paths.
+//! Undoes, commits or publishes what one turn changed, only on the user's request and only for a
+//! verified set of paths.
+use super::review;
 use anyhow::{Context, Result, bail, ensure};
-use arco_proto::ToolContent;
+use arco_proto::{
+    ToolContent,
+    rpc::{RepositoryState, TurnChangesAction as Action, TurnChangesParams, TurnChangesResult},
+};
 #[cfg(test)]
 mod tests;
 use std::{
@@ -10,22 +15,34 @@ use std::{
     process::{Command, Stdio},
 };
 
-pub(super) type Edits = BTreeMap<String, Vec<ToolContent>>;
+type Edits = BTreeMap<String, Vec<ToolContent>>;
 
-#[derive(Clone, Copy, PartialEq)]
-pub(super) enum Action {
-    Undo,
-    Commit,
-    Publish,
+/// Git and the forge's command can take their time, so none of this runs on the runtime.
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T> + Send + 'static,
+) -> arco_agent_api::Result<T> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(crate::internal)?
+        .map_err(|error| crate::bad_request(format!("{error:#}")))
 }
 
-#[derive(PartialEq)]
-pub(super) struct Repo {
-    pub cwd: String,
-    pub branch: String,
-    pub github: Option<String>,
-    pub(super) head: String,
+pub(crate) async fn repository(cwd: String) -> arco_agent_api::Result<RepositoryState> {
+    blocking(move || inspect(cwd)).await
 }
+
+pub(crate) async fn apply_turn_changes(
+    params: TurnChangesParams,
+) -> arco_agent_api::Result<TurnChangesResult> {
+    let outcome = blocking(move || {
+        Repo(params.repository).execute(&params.edits, params.action, &params.title)
+    });
+    Ok(TurnChangesResult {
+        outcome: outcome.await?,
+    })
+}
+
+struct Repo(RepositoryState);
 
 fn command(program: &str, cwd: &str) -> Command {
     let mut cmd = Command::new(program);
@@ -92,15 +109,15 @@ fn github_remote(remote: &str) -> Option<String> {
         .then(|| slug.to_string())
 }
 
-pub(super) fn inspect(cwd: String) -> Result<Repo> {
-    ensure!(Path::new(&cwd).is_absolute(), "Missing local project");
+fn inspect(cwd: String) -> Result<RepositoryState> {
+    ensure!(Path::new(&cwd).is_absolute(), "Missing project");
     let git = |args: &[&str]| run(command("git", &cwd).args(args)).map(|s| s.trim().to_owned());
     let head = git(&["rev-parse", "--verify", "HEAD"])?;
     let branch = git(&["symbolic-ref", "--short", "HEAD"]).context("Check out a branch first")?;
     let github = git(&["remote", "get-url", "--push", "--all", "origin"])
         .ok()
         .and_then(|s| github_remote(&s));
-    Ok(Repo {
+    Ok(RepositoryState {
         cwd,
         head,
         branch,
@@ -202,19 +219,10 @@ fn hunks(before: &str, patch: &str) -> Result<String> {
         .peekable();
     ensure!(hunks.peek().is_some(), "No complete patch");
     while let Some(header) = hunks.next() {
-        let (mut old, mut new) = crate::tool_diff::hunk_lengths(header).context("Invalid patch")?;
-        let n: usize = header
-            .strip_prefix("@@ -")
-            .context("Invalid hunk")?
-            .split([',', ' '])
-            .next()
-            .unwrap()
-            .parse()?;
-        let start = if old == 0 {
-            n
-        } else {
-            n.checked_sub(1).context("Invalid range")?
-        };
+        let ((first, end), (new_first, new_end)) = review::hunk(header).context("Invalid patch")?;
+        let (mut old, mut new) = (end - first, new_end - new_first);
+        // A hunk without old lines names the line before it.
+        let start = if old == 0 { first } else { first - 1 } as usize;
         ensure!(start >= at, "Overlapping changes");
         while at < start {
             out.push_str(src.next().context("Short base file")?);
@@ -247,16 +255,9 @@ fn hunks(before: &str, patch: &str) -> Result<String> {
     Ok(out)
 }
 
-struct Index(PathBuf);
-impl Drop for Index {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
-}
-
 impl Repo {
     fn git(&self) -> Command {
-        command("git", &self.cwd)
+        command("git", &self.0.cwd)
     }
 
     fn blob(&self, spec: &str) -> Result<String> {
@@ -269,21 +270,26 @@ impl Repo {
         Ok(body.replace("\r\n", "\n"))
     }
 
-    pub fn execute(&self, edits: &Edits, action: Action, title: &str) -> Result<String> {
+    fn unchanged(&self) -> Result<bool> {
+        Ok(inspect(self.0.cwd.clone())? == self.0)
+    }
+
+    fn execute(&self, edits: &Edits, action: Action, title: &str) -> Result<String> {
         ensure!(
-            !edits.is_empty() && inspect(self.cwd.clone())? == *self,
+            !edits.is_empty() && self.unchanged()?,
             "Repository or branch changed"
         );
-        let index =
-            Index(std::env::temp_dir().join(format!("arco-index-{}", uuid::Uuid::new_v4())));
+        // An index of its own, so that what the user staged stays as it is.
+        let private = tempfile::Builder::new().prefix("arco-index-").tempdir()?;
+        let index = private.path().join("index");
         let staged = || {
             let mut cmd = self.git();
-            cmd.env("GIT_INDEX_FILE", &index.0);
+            cmd.env("GIT_INDEX_FILE", &index);
             cmd
         };
         let paths = edits.keys();
         for path in paths.clone() {
-            checked_path(&self.cwd, path)?;
+            checked_path(&self.0.cwd, path)?;
         }
         run(self
             .git()
@@ -321,14 +327,15 @@ impl Repo {
             );
         }
         let tree = run(staged().arg("write-tree"))?;
-        let branch = format!("arco/{}", uuid::Uuid::new_v4().simple());
+        let branch = format!("arco/{}", crate::home::secret(16)?);
         let mut target = None;
         if action == Action::Publish {
             let repo = self
+                .0
                 .github
                 .as_deref()
                 .context("Set a GitHub origin first")?;
-            run(command("gh", &self.cwd).args(["auth", "status", "--hostname", "github.com"]))
+            run(command("gh", &self.0.cwd).args(["auth", "status", "--hostname", "github.com"]))
                 .context("Sign in with gh auth login first")?;
             let fetch = run(self.git().args(["remote", "get-url", "origin"]))?;
             ensure!(
@@ -346,12 +353,12 @@ impl Repo {
             ensure!(
                 remote
                     .lines()
-                    .any(|s| s.strip_suffix("\tHEAD") == Some(&self.head)),
+                    .any(|s| s.strip_suffix("\tHEAD") == Some(&self.0.head)),
                 "Start from the current origin default branch to avoid publishing other commits"
             );
             target = Some((repo, base.to_owned()));
         }
-        ensure!(inspect(self.cwd.clone())? == *self, "Branch changed");
+        ensure!(self.unchanged()?, "Branch changed");
         run(staged().args(["diff", "--quiet", "--"]).args(paths.clone()))
             .context("Workspace changed during review")?;
         if action == Action::Undo {
@@ -397,12 +404,12 @@ impl Repo {
             .to_string();
         ensure!(
             run(self.git().args(["rev-parse", "HEAD^{tree}"]))? == tree
-                && run(self.git().args(["rev-parse", "HEAD^"]))?.trim() == self.head,
+                && run(self.git().args(["rev-parse", "HEAD^"]))?.trim() == self.0.head,
             "Commit differs from the reviewed tree. Nothing pushed"
         );
         if let Some((repo, base)) = target {
             ensure!(
-                inspect(self.cwd.clone())?.github == self.github,
+                inspect(self.0.cwd.clone())?.github == self.0.github,
                 "Origin changed after commit. Nothing pushed"
             );
             run(self.git().args([
@@ -412,7 +419,7 @@ impl Repo {
                 &format!("{commit}:refs/heads/{branch}"),
             ]))
             .with_context(|| format!("Committed on {branch}, push failed"))?;
-            let url = run(command("gh", &self.cwd).args([
+            let url = run(command("gh", &self.0.cwd).args([
                 "pr", "create", "--repo", repo, "--head", &branch, "--base", &base, "--title",
                 title, "--body", "",
             ]))

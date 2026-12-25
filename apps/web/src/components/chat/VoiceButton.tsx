@@ -5,7 +5,7 @@ import type { VoiceModelInfo } from "~/api/types";
 import { type Translate, useT } from "~/i18n";
 import { type RecordingSession, startRecording } from "~/lib/audioRecorder";
 import { cn, isMac, overlayOpen } from "~/lib/utils";
-import { actions, useIsLocalDesktop, useStore } from "~/state/store";
+import { actions, useFullAccess, useStore } from "~/state/store";
 import { errorMessage, toast } from "~/state/toast";
 import { Button } from "../ui/button";
 import { Popover, PopoverPopup, PopoverTrigger, Tip } from "../ui/overlay";
@@ -56,7 +56,7 @@ export function VoiceButton({
   const t = useT();
   const voice = useStore((s) => s.voice);
   const progress = useStore((s) => s.voiceProgress);
-  const localDesktop = useIsLocalDesktop();
+  const localDesktop = useFullAccess();
   const [phase, setPhase] = useState<"idle" | "starting" | "recording" | "transcribing">("idle");
   const [elapsed, setElapsed] = useState(0);
   const [level, setLevel] = useState(0);

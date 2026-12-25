@@ -32,7 +32,7 @@ pub(crate) fn without_images(event: Arc<ServerEvent>) -> Arc<ServerEvent> {
 fn may_embed(item: &Item) -> bool {
     let long = |text: &str| text.len() > INLINE_IMAGE_BYTES;
     match &item.kind {
-        ItemKind::UserMessage { content } => content.iter().any(|block| {
+        ItemKind::UserMessage { content, .. } => content.iter().any(|block| {
             matches!(block, ContentBlock::Image { data, uri, .. }
                 if [data, uri].into_iter().flatten().any(|text| long(text)))
         }),

@@ -75,7 +75,7 @@ import {
   setUsageDisplay,
   usePrefs,
 } from "~/state/prefs";
-import { type SettingsSection, actions, useStore } from "~/state/store";
+import { type SettingsSection, actions, useReadOnlyHost, useStore } from "~/state/store";
 import { errorMessage, toast } from "~/state/toast";
 import { AgentsSection } from "./AgentsSection";
 import { HarnessSection } from "./HarnessSection";
@@ -188,9 +188,9 @@ function VoiceSection() {
   const voice = useStore((s) => s.voice);
   const progress = useStore((s) => s.voiceProgress);
   const { settings, update } = useSettings();
-  const remoteClient = useStore((s) => s.app?.remoteClient ?? false);
+  const readOnly = useReadOnlyHost();
   const [pendingModel, setPendingModel] = useState<string | null>(null);
-  const editable = !remoteClient && !!settings;
+  const editable = !readOnly && !!settings;
 
   useEffect(() => {
     void actions.refreshVoice();
@@ -205,13 +205,13 @@ function VoiceSection() {
   const optional = (value: string) => value.trim() || null;
 
   const models = voice?.models ?? [];
-  const busy = remoteClient || installing;
+  const busy = readOnly || installing;
 
   return (
     <section className="flex flex-col gap-6">
       <div>
         <SectionTitle title={t("settings.voice")} action={voice?.mode === "endpoint" ? <Badge variant="info">{t("voice.endpointActive")}</Badge> : undefined} />
-        {remoteClient ? <p className="mb-3 text-xs text-muted-foreground">{t("settings.desktopOnly")}</p> : null}
+        {readOnly ? <p className="mb-3 text-xs text-muted-foreground">{t("settings.remoteReadOnly")}</p> : null}
         <SubTitle first>{t("voice.models")}</SubTitle>
         <Group>
           {models.length === 0 ? (
@@ -587,7 +587,9 @@ function PairedDevice({ device }: { device: import("~/api/bindings/RemoteDevice"
 function RemoteSection() {
   const t = useT();
   const remote = useStore((s) => s.remote);
-  const remoteClient = useStore((s) => s.app?.remoteClient ?? false);
+  const app = useStore((s) => s.app);
+  const readOnly = useReadOnlyHost();
+  const [stopping, setStopping] = useState(false);
   const [pairing, setPairing] = useState<Pairing | null>(null);
   const [externalUrl, setExternalUrl] = useState("");
   const [busy, setBusy] = useState(false);
@@ -618,6 +620,11 @@ function RemoteSection() {
       .finally(() => setBusy(false));
   };
 
+  const stop = () => {
+    setStopping(false);
+    set({ enabled: false, tailscaleServe: false, lan: false });
+  };
+
   const createPairing = () => {
     setError(null);
     setBusy(true);
@@ -634,7 +641,7 @@ function RemoteSection() {
   };
 
   const address = remote?.externalUrl ?? remote?.tailscale.serveUrl ?? remote?.lanUrl;
-  const tailscaleSetup = !!remote && !remoteClient && !address && !remote.tailscale.statusError && !tailscaleReady(remote.tailscale);
+  const tailscaleSetup = !!remote && !readOnly && !address && !remote.tailscale.statusError && !tailscaleReady(remote.tailscale);
   useEffect(() => {
     if (!tailscaleSetup) return;
     const recheck = () => {
@@ -647,11 +654,11 @@ function RemoteSection() {
     return () => window.removeEventListener("focus", recheck);
   }, [tailscaleSetup]);
   useEffect(() => {
-    if (address && !remoteClient && !requestedPairing.current && new URLSearchParams(location.search).get("pairing") === "1") {
+    if (address && !readOnly && !requestedPairing.current && new URLSearchParams(location.search).get("pairing") === "1") {
       requestedPairing.current = true;
       createPairing();
     }
-  }, [address, remoteClient]);
+  }, [address, readOnly]);
 
   if (!remote) return error ? (
     <div className="flex items-center justify-between gap-3">
@@ -663,7 +670,7 @@ function RemoteSection() {
   const visiblePairing = pairing && pairing.expiresAt === remote.pairingExpiresAt ? pairing : null;
   return (
     <section className="flex flex-col gap-6">
-      {!remoteClient ? <div>
+      {!readOnly ? <div>
         <SectionTitle title={t("settings.remote")} />
         {error ? <p role="alert" className="mb-3 rounded-lg border border-destructive/30 bg-error-surface px-3 py-2 text-sm text-destructive-foreground">{error}</p> : null}
         <Group>
@@ -674,7 +681,7 @@ function RemoteSection() {
               {remote.lanUrl ? <span className="mt-0.5 block text-warning-foreground">{t("settings.lanActiveHint")}</span> : null}
             </> : t("settings.tailscaleStopped")}
           >
-            <Button size="sm" variant="outline" disabled={busy} onClick={() => set({ enabled: false, tailscaleServe: false, lan: false })}>
+            <Button size="sm" variant="outline" disabled={busy} onClick={() => app?.remoteClient ? setStopping(true) : stop()}>
               {t("settings.remoteStop")}
             </Button>
           </Row> : null}
@@ -731,7 +738,7 @@ function RemoteSection() {
         </Group>
       </div> : null}
 
-      {!remoteClient && address ? <div>
+      {!readOnly && address ? <div>
         <SectionTitle
           title={t("settings.pairDevice")}
           action={
@@ -751,6 +758,18 @@ function RemoteSection() {
           {remote.devices.map((device) => <PairedDevice key={device.id} device={device} />)}
         </Group>
       </div>
+      <Dialog open={stopping} onOpenChange={setStopping}>
+        <DialogPopup className="max-w-sm">
+          <div className="flex flex-col gap-4 p-5">
+            <DialogTitle>{t("settings.remoteStop")}</DialogTitle>
+            <DialogDescription>{t("settings.remoteStopConfirm", { computer: app?.hostname ?? "" })}</DialogDescription>
+            <div className="flex justify-end gap-2">
+              <Button variant="ghost" onClick={() => setStopping(false)}>{t("common.cancel")}</Button>
+              <Button variant="destructive" onClick={stop}>{t("settings.remoteStop")}</Button>
+            </div>
+          </div>
+        </DialogPopup>
+      </Dialog>
     </section>
   );
 }
@@ -920,7 +939,7 @@ function GeneralSection() {
   const languageLabelId = useId();
   const language = usePrefs((s) => s.language);
   const { settings, update } = useSettings();
-  const remoteClient = useStore((s) => s.app?.remoteClient ?? false);
+  const readOnly = useReadOnlyHost();
   const idleMinutes = settings?.idleReleaseMinutes;
   const [idle, setIdle] = useState(() => idleMinutes === undefined ? "" : String(idleMinutes));
   useEffect(() => {
@@ -934,16 +953,16 @@ function GeneralSection() {
           <LanguageSelect value={language} labelledBy={languageLabelId} onChange={setLanguage} />
         </Row>
       </Group>
-      {remoteClient ? <p className="mt-4 mb-2 text-xs text-muted-foreground">{t("settings.desktopOnly")}</p> : null}
-      <Group className={remoteClient ? undefined : "mt-4"}>
+      {readOnly ? <p className="mt-4 mb-2 text-xs text-muted-foreground">{t("settings.remoteReadOnly")}</p> : null}
+      <Group className={readOnly ? undefined : "mt-4"}>
         <Row label={t("settings.externalEditor")} hint={t("settings.externalEditorHint")}>
-          <EditorSelect value={settings?.externalEditor ?? null} disabled={remoteClient || !settings} onChange={(externalEditor) => void update({ externalEditor })} />
+          <EditorSelect value={settings?.externalEditor ?? null} disabled={readOnly || !settings} onChange={(externalEditor) => void update({ externalEditor })} />
         </Row>
         <Row label={t("settings.idleRelease")} hint={t("settings.idleReleaseHint")}>
           <Input
             type="number"
             min={0}
-            disabled={remoteClient || !settings}
+            disabled={readOnly || !settings}
             value={idle}
             aria-label={t("settings.idleRelease")}
             onChange={(event) => setIdle(event.target.value)}
@@ -960,9 +979,45 @@ function GeneralSection() {
   );
 }
 
+const CHILD_LIMITS = [
+  { key: "working", label: "settings.childWorking" },
+  { key: "wakes", label: "settings.childWakes" },
+  { key: "open", label: "settings.childOpen" },
+] as const;
+
+/** One of the limits of child sessions. 0 sets none. */
+function ChildLimitRow({ label, hint, value, disabled, onChange }: {
+  label: string; hint: string; value: number | undefined; disabled: boolean; onChange: (limit: number) => Promise<unknown>;
+}) {
+  const [text, setText] = useState("");
+  useEffect(() => setText(value === undefined ? "" : String(value)), [value]);
+  return (
+    <Row label={label} hint={hint}>
+      <Input
+        type="number"
+        min={0}
+        max={999}
+        disabled={disabled || value === undefined}
+        value={text}
+        aria-label={label}
+        onChange={(event) => setText(event.target.value)}
+        onBlur={() => {
+          // 0 sets no limit, so an empty field must not count as that.
+          const limit = text.trim() ? Math.min(999, Math.max(0, Math.round(Number(text) || 0))) : value ?? 0;
+          setText(String(limit));
+          if (limit !== value) void onChange(limit).then((saved) => { if (!saved) setText(String(value)); });
+        }}
+        className="w-20 text-right tabular-nums"
+      />
+    </Row>
+  );
+}
+
 function ThreadsSection() {
   const t = useT();
   const runningSendMode = usePrefs((s) => s.runningSendMode);
+  const { settings, update } = useSettings();
+  const readOnly = useReadOnlyHost();
   const showLimits = usePrefs((s) => s.composerShowLimits);
   const usageDisplay = usePrefs((s) => s.usageDisplay);
   const showContext = usePrefs((s) => s.composerShowContext);
@@ -985,6 +1040,18 @@ function ThreadsSection() {
             ]}
           />
         </Row>
+        <Row label={t("settings.childSessions")} hint={t("settings.childSessionsHint")}>
+          <Switch
+            checked={settings?.childSessions ?? false}
+            disabled={readOnly || !settings}
+            aria-label={t("settings.childSessions")}
+            onCheckedChange={(childSessions) => void update({ childSessions })}
+          />
+        </Row>
+        {CHILD_LIMITS.map(({ key, label }) => (
+          <ChildLimitRow key={key} label={t(label)} hint={t(`${label}Hint`)} disabled={readOnly || !settings}
+            value={settings?.childLimits?.[key]} onChange={(limit) => update({ childLimits: { [key]: limit } })} />
+        ))}
       </Group>
       <SubTitle>{t("settings.usageLimits")}</SubTitle>
       <Group>
@@ -1231,9 +1298,10 @@ function AppearanceSection() {
 function NotificationsSection() {
   const t = useT();
   const { settings, update } = useSettings();
-  const remoteClient = useStore((s) => s.app?.remoteClient ?? false);
+  const app = useStore((s) => s.app);
+  const readOnly = useReadOnlyHost();
   const notif = resolvedNotificationSettings(settings);
-  const disabled = remoteClient || !settings;
+  const disabled = readOnly || !settings;
   const alertsOff = notif.mode === "off";
   const modes: NotificationMode[] = ["off", "notifications", "sound", "notifications_and_sound"];
   const modeLabel = (mode: NotificationMode) => t(`settings.notificationsMode.${mode}`);
@@ -1246,15 +1314,18 @@ function NotificationsSection() {
     }
     if (hasSound(notif.mode)) void playNotificationChime("complete");
     if (hasPopup(notif.mode)) {
-      if (!remoteClient) {
+      if (readOnly) {
+        toast.info(t("settings.remoteReadOnly"));
+      } else {
         void client()
           .request("app.notify", {
             title: t("app.name"),
             body: t("settings.notificationsTestBody"),
           })
+          .then(() => {
+            if (app?.remoteClient) toast.info(t("settings.notificationsTestThere", { computer: app.hostname }));
+          })
           .catch((error) => toast.error(errorMessage(error)));
-      } else {
-        toast.info(t("settings.desktopOnly"));
       }
     } else if (notif.mode === "sound") {
       toast.success(t("settings.notificationsTestSound"));
@@ -1271,7 +1342,7 @@ function NotificationsSection() {
           </Button>
         }
       />
-      {remoteClient ? <p className="mb-3 text-xs text-muted-foreground">{t("settings.desktopOnly")}</p> : null}
+      {readOnly ? <p className="mb-3 text-xs text-muted-foreground">{t("settings.remoteReadOnly")}</p> : null}
       <Group>
         <Row label={t("settings.notificationsMode")} hint={t("settings.notificationsHint")}>
           <Menu>
@@ -1388,7 +1459,7 @@ function AboutSection() {
   const updateInstalling = useStore((s) => s.updateInstalling);
   const updateConfirm = useStore((s) => s.updateConfirm);
   const updateProgress = useStore((s) => s.updateProgress);
-  const remoteClient = app?.remoteClient ?? false;
+  const readOnly = useReadOnlyHost();
 
   const progressPercent =
     updateProgress?.totalBytes && updateProgress.totalBytes > 0
@@ -1427,7 +1498,7 @@ function AboutSection() {
               {updateChecking ? <Spinner className="size-3.5" /> : <RefreshCwIcon className="size-3.5" />}
               {updateChecking ? t("update.checking") : t("update.check")}
             </Button>
-            {updateCheck?.available && !remoteClient ? (
+            {updateCheck?.available && !readOnly ? (
               <Button
                 size="sm"
                 disabled={updateInstalling}
@@ -1488,8 +1559,10 @@ function AboutSection() {
           <DialogPopup className="max-w-md">
             <div className="flex flex-col gap-4 p-5">
               <div className="flex flex-col gap-1.5 pe-8">
-                <DialogTitle>{t("update.activeWorkTitle")}</DialogTitle>
-                <DialogDescription>{t("update.activeWorkBody")}</DialogDescription>
+                <DialogTitle>{t(app?.remoteClient ? "update.installRestart" : "update.activeWorkTitle")}</DialogTitle>
+                <DialogDescription>
+                  {app?.remoteClient ? t("update.thereConfirm", { computer: app.hostname }) : t("update.activeWorkBody")}
+                </DialogDescription>
               </div>
               <div className="flex justify-end gap-2">
                 <Button variant="ghost" onClick={() => actions.dismissUpdateConfirm()}>
@@ -1502,7 +1575,7 @@ function AboutSection() {
                     void actions.installUpdate(true);
                   }}
                 >
-                  {t("update.activeWorkConfirm")}
+                  {t(app?.remoteClient ? "update.installRestart" : "update.activeWorkConfirm")}
                 </Button>
               </div>
             </div>

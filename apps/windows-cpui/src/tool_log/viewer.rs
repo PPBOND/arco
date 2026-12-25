@@ -80,6 +80,7 @@ impl Tool {
             view: None,
             summary: std::cell::OnceCell::new(),
             caption: std::cell::OnceCell::new(),
+            line: std::cell::OnceCell::new(),
         }
     }
 
@@ -102,6 +103,12 @@ impl Tool {
     pub fn caption(&self) -> &str {
         self.caption
             .get_or_init(|| crate::tool_terminal::caption(&self.call))
+    }
+
+    /// The whole command, on one line.
+    pub(crate) fn command_line(&self) -> &str {
+        self.line
+            .get_or_init(|| crate::tool_terminal::command_line(&self.call))
     }
 
     pub(super) fn prepare(&mut self) {

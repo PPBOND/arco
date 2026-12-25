@@ -8,7 +8,13 @@ impl Thread {
         self.state.lock().unwrap().subscribers += 1;
     }
     pub(crate) fn remove_subscriber(&self) {
-        self.state.lock().unwrap().subscribers -= 1;
+        let mut state = self.state.lock().unwrap();
+        state.subscribers -= 1;
+        if state.subscribers == 0
+            && let Some(core) = self.core.upgrade()
+        {
+            state.stop_following(&core);
+        }
     }
     pub(crate) fn events_after(&self, seq: u64) -> Option<Vec<Arc<ServerEvent>>> {
         let state = self.state.lock().unwrap();
@@ -27,7 +33,7 @@ impl Thread {
             state: Mutex::new(state),
             core: Arc::downgrade(core),
             index_writer: Mutex::new(live_index::Cache::default()),
-            raw_generation: Arc::new(Mutex::new(0)),
+            raw_save: Default::default(),
         }
     }
 
@@ -74,7 +80,8 @@ impl Thread {
 
     pub(crate) fn workflow_cursor(&self) -> arco_agent_api::Result<usize> {
         let state = self.state.lock().unwrap();
-        if state.active() || state.has_native_requests() || !state.queue.is_empty() {
+        let queued = !state.queue.is_empty() && !state.queue_rests;
+        if state.active() || state.has_native_requests() || queued {
             return Err(crate::conversation::busy());
         }
         Ok(state.items.len())
@@ -133,19 +140,24 @@ impl Thread {
     pub(crate) fn live_overlay_into(&self, summary: &mut ThreadSummary) {
         let state = self.state.lock().unwrap();
         let live = &state.summary;
-        if state.session.is_some() || live.status != ThreadStatus::Idle {
+        // The index can still be about to write how the last turn ended.
+        let ahead = summary.last_turn != live.last_turn;
+        if state.session.is_some() || live.status != ThreadStatus::Idle || ahead {
             summary.live = live.live;
             if state.session.is_some() {
                 summary.resumable = live.resumable;
                 summary.can_accept_direct_input = live.can_accept_direct_input;
+                summary.parent_led = live.parent_led;
             }
             summary.status = live.status;
+            summary.after_answer.clone_from(&live.after_answer);
             if live.parent.as_ref().is_some_and(|p| p.delegated) {
                 summary.preview.clone_from(&live.preview);
             }
             summary
                 .unseen_failure_id
                 .clone_from(&live.unseen_failure_id);
+            summary.last_turn.clone_from(&live.last_turn);
             if live.model.is_some() {
                 summary.model.clone_from(&live.model);
             }

@@ -2,11 +2,11 @@
 
 /**
  * A sign-in that an agent's own program is running. Arco passes on what the program asks for and
- * never sees the credentials. Paired devices are not told about it.
+ * never sees the credentials.
  */
 export type SignIn = { agentId: string, methodId: string, 
 /**
- * The page to sign in on. It is already open in this computer's browser.
+ * The page to sign in on. The client that asked for the sign-in has opened it already.
  */
 url: string | null, 
 /**

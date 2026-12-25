@@ -1,9 +1,13 @@
-use std::{borrow::Cow, collections::HashSet, io::Read};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, HashSet},
+    io::Read,
+};
 
 use arco_agent_api::{ItemDraft, Transcript, codex_internal_source, codex_web_source};
 use arco_proto::{
-    ContentBlock, Item, ItemKind, StopReason, ThreadUsage, TokenUsage, ToolCall, ToolContent,
-    ToolKind, ToolStatus, rpc::ThreadItemsResult,
+    ContentBlock, Item, ItemKind, NoticeLevel, StopReason, ThreadUsage, TokenUsage, ToolCall,
+    ToolContent, ToolKind, ToolStatus, rpc::ThreadItemsResult,
 };
 use arco_store_antigravity::sqlite::open_readonly_cancellable;
 use rusqlite::{Connection, OptionalExtension, Row};
@@ -42,7 +46,37 @@ pub(crate) fn thread_home(roots: &[PathBuf], id: &str) -> Result<Option<PathBuf>
     ))
 }
 
-#[derive(Default)]
+/// The model and reasoning effort that Codex resumes a conversation with, by option.
+pub(crate) fn kept_settings(roots: &[PathBuf], id: &str) -> Result<BTreeMap<String, String>> {
+    for root in roots {
+        let Some(path) = databases(root)?.state else {
+            continue;
+        };
+        let conn = open_readonly(&path).map_err(internal)?;
+        // The other columns can hold whole messages. An older store does not have both of these.
+        let both = conn.prepare("SELECT model, reasoning_effort FROM threads WHERE id=?1");
+        let one = || conn.prepare("SELECT model FROM threads WHERE id=?1");
+        let Ok(mut stmt) = both.or_else(|_| one()) else {
+            continue;
+        };
+        let names = [("model", "model"), ("effort", "reasoning_effort")];
+        let kept = stmt
+            .query_row([id], |row| {
+                Ok(names.map(|(option, name)| (option, column(row, name))))
+            })
+            .optional()
+            .map_err(internal)?;
+        if let Some(kept) = kept {
+            let kept = kept.into_iter();
+            return Ok(kept
+                .filter_map(|(option, value)| Some((option.to_owned(), value?)))
+                .collect());
+        }
+    }
+    Ok(BTreeMap::new())
+}
+
+#[derive(Clone, Default)]
 struct Databases {
     state: Option<PathBuf>,
     history: Option<PathBuf>,
@@ -55,6 +89,8 @@ struct RolloutTimestamp {
 
 mod cache;
 pub(crate) use cache::ProjectionCache;
+mod mail;
+use mail::*;
 mod resume;
 pub(crate) use resume::StoreCache;
 use resume::*;
@@ -82,11 +118,12 @@ struct UsagePayload {
     info: Value,
     turn_id: Option<String>,
     duration_ms: Option<u64>,
+    error: Option<serde::de::IgnoredAny>,
 }
 
 // Both history readers already walk the same events. Track one turn alongside
 // that pass so reopening a thread never needs a second scan or a wall clock.
-#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 struct RolloutMeter {
     usage: ThreadUsage,
     previous: Option<u64>,
@@ -103,7 +140,9 @@ pub(super) use inventory_read::inventory;
 use inventory_read::*;
 #[path = "codex/rollouts.rs"]
 mod rollouts;
+pub(in crate::history) use rollouts::conversation_files;
 pub(in crate::history) use rollouts::fallback;
+pub(in crate::history) use rollouts::has_tool;
 pub(super) use rollouts::rollout_record;
 pub(in crate::history) use rollouts::rollout_task;
 pub(in crate::history) use rollouts::usage;
@@ -115,3 +154,12 @@ use projection::*;
 #[path = "codex/items.rs"]
 mod items;
 use items::*;
+#[path = "codex/kept.rs"]
+mod kept;
+#[path = "codex/lineage.rs"]
+mod lineage;
+#[path = "codex/start.rs"]
+mod start;
+pub(in crate::history) use lineage::went_back;
+use lineage::*;
+use start::*;

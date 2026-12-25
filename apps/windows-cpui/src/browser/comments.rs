@@ -16,14 +16,23 @@ use webview2_com::{
 };
 use windows::core::{HSTRING, Interface, PWSTR, Result};
 mod image;
+mod pick;
 #[cfg(test)]
 mod tests;
+pub(super) use pick::Picking;
+
+/// Page scripts that say what lies at a place. See the files.
+const DESCRIBE: &str = include_str!("comments/target.js");
+const AT_POINT: &str = include_str!("comments/point.js");
 
 pub(super) type Inbox = Rc<Cell<Option<Selection>>>;
 pub(crate) struct Selection {
     pub(crate) point: windows::Win32::Foundation::POINT,
     pub(crate) page: String,
-    pub(crate) quote: WebQuote,
+    /// None for what lies under the pointer. The page is asked for its words.
+    pub(crate) quote: Option<WebQuote>,
+    /// The left, top and bottom edge in the page, in device pixels, if known.
+    pub(crate) place: Option<[f32; 3]>,
 }
 
 fn source(value: &str) -> Option<String> {
@@ -36,31 +45,25 @@ fn source(value: &str) -> Option<String> {
     Some(url.into())
 }
 
-fn selection(target: &ICoreWebView2ContextMenuTarget) -> Result<Option<Selection>> {
+/// What the right click is about: the selected words, a picture, or what lies under the pointer.
+/// An online document is editable as a whole, so that says nothing.
+fn selection(target: &ICoreWebView2ContextMenuTarget) -> Result<Selection> {
     let mut kind = Default::default();
-    let mut editable = Default::default();
     let mut value = PWSTR::null();
     // SAFETY: use the event's target synchronously on its UI thread. Each
     // successful string getter transfers one CoTaskMem buffer to take_pwstr.
     unsafe {
         target.Kind(&mut kind)?;
-        target.IsEditable(&mut editable)?;
-        if editable.as_bool() {
-            return Ok(None);
-        }
         let quote = match kind {
             COREWEBVIEW2_CONTEXT_MENU_TARGET_KIND_SELECTED_TEXT => {
                 target.SelectionText(&mut value)?;
                 let text = take_pwstr(value);
-                if text.trim().is_empty() {
-                    return Ok(None);
-                }
                 let mut chars = text.trim().chars();
                 let mut quote: String = chars.by_ref().take(8192).collect();
                 if chars.next().is_some() {
                     quote.push('…');
                 }
-                WebQuote::Text(quote)
+                (!quote.is_empty()).then_some(WebQuote::Text(quote))
             }
             COREWEBVIEW2_CONTEXT_MENU_TARGET_KIND_IMAGE => {
                 target.SourceUri(&mut value)?;
@@ -68,16 +71,17 @@ fn selection(target: &ICoreWebView2ContextMenuTarget) -> Result<Option<Selection
                 if source.len() > image::MAX_ENCODED + 128 {
                     source = String::new();
                 }
-                WebQuote::Image(source)
+                Some(WebQuote::Image(source))
             }
-            _ => return Ok(None),
+            _ => None,
         };
         target.PageUri(&mut value)?;
-        Ok(Some(Selection {
+        Ok(Selection {
             point: Default::default(),
             page: take_pwstr(value),
             quote,
-        }))
+            place: None,
+        })
     }
 }
 
@@ -106,9 +110,8 @@ pub(super) fn install(view: &wry::WebView, inbox: Inbox, wake: cpui::Waker) -> R
         webview.add_ContextMenuRequested(
             &ContextMenuRequestedEventHandler::create(Box::new(move |_, args| {
                 current.set(None);
-                if let Some(args) = args
-                    && let Some(mut pick) = selection(&args.ContextMenuTarget()?)?
-                {
+                if let Some(args) = args {
+                    let mut pick = selection(&args.ContextMenuTarget()?)?;
                     args.Location(&mut pick.point)?;
                     current.set(Some(pick));
                     args.MenuItems()?.InsertValueAtIndex(0, &item)?;
@@ -134,50 +137,71 @@ pub(crate) struct Editor {
     text: String,
     opened: bool,
     anchor: cpui::Rect,
-    measuring: Option<std::sync::mpsc::Receiver<cpui::Rect>>,
+    measuring: Option<std::sync::mpsc::Receiver<Found>>,
     pub(super) bounds: Option<cpui::Rect>,
     editing: Option<String>,
 }
 
-// The native menu gives the pointer, which can be on the first line of a
-// multi-line selection. Ask only for geometry and bound it to this WebView.
-fn measure(
-    view: &wry::WebView,
-    image: bool,
-    point: (i32, i32),
-    bounds: (i32, i32, u32, u32),
+/// Where the page says that the comment belongs, and the words there if they were asked for.
+struct Found {
+    anchor: Option<cpui::Rect>,
+    text: Option<String>,
+}
+
+/// The window's place for the edges of something in the page, as far as it shows.
+fn anchor(
+    [left, top, bottom]: [f32; 3],
+    (x, y, w, h): (i32, i32, u32, u32),
     scale: f32,
-) -> Option<std::sync::mpsc::Receiver<cpui::Rect>> {
-    let (x, y) = point;
-    let target = if image {
-        format!("document.elementFromPoint({x}/d,{y}/d)?.closest('img')")
-    } else {
-        "getSelection()?.rangeCount ? getSelection().getRangeAt(0) : null".to_owned()
-    };
-    let script = format!(
-        r#"(()=>{{
-        const d=devicePixelRatio, target={target};
-        const r=target?.getBoundingClientRect();
-        return r && r.height>0 ? [r.left*d,r.top*d,r.bottom*d] : null;
-    }})()"#
-    );
-    let (tx, rx) = std::sync::mpsc::channel();
-    view.evaluate_script_with_callback(&script, move |result| {
-        let Ok([left, top, bottom]) = serde_json::from_str::<[f32; 3]>(&result) else {
-            return;
-        };
-        let (ox, oy, w, h) = bounds;
-        let top = top.clamp(0., h as f32);
-        let bottom = bottom.clamp(0., h as f32);
-        if bottom <= top {
-            return;
-        }
-        let _ = tx.send(cpui::Rect::new(
-            (ox as f32 + left.clamp(0., w as f32)) / scale + 8.,
-            (oy as f32 + top) / scale - 6.,
+) -> Option<cpui::Rect> {
+    let top = top.clamp(0., h as f32);
+    let bottom = bottom.clamp(0., h as f32);
+    (bottom > top).then(|| {
+        cpui::Rect::new(
+            (x as f32 + left.clamp(0., w as f32)) / scale + 8.,
+            (y as f32 + top) / scale - 6.,
             1.,
             (bottom - top) / scale + 12.,
-        ));
+        )
+    })
+}
+
+// The native menu gives the pointer, which can be on the first line of a
+// multi-line selection. Ask the page for the rest and bound it to this WebView.
+fn measure(
+    view: &wry::WebView,
+    quote: Option<&WebQuote>,
+    (x, y): (i32, i32),
+    bounds: (i32, i32, u32, u32),
+    scale: f32,
+) -> Option<std::sync::mpsc::Receiver<Found>> {
+    let edges = |target: &str| {
+        format!(
+            r#"(()=>{{
+            const d=devicePixelRatio, target={target};
+            const r=target?.getBoundingClientRect();
+            return r && r.height>0 ? [r.left*d,r.top*d,r.bottom*d,null] : null;
+        }})()"#
+        )
+    };
+    let script = match quote {
+        None => format!("({AT_POINT})({x}/devicePixelRatio,{y}/devicePixelRatio,{DESCRIBE})"),
+        Some(WebQuote::Image(_)) => {
+            let picture = "document.elementFromPoint(X/d,Y/d)?.closest('img')";
+            let picture = picture.replace('X', &x.to_string());
+            edges(&picture.replace('Y', &y.to_string()))
+        }
+        Some(WebQuote::Text(_)) => {
+            edges("getSelection()?.rangeCount ? getSelection().getRangeAt(0) : null")
+        }
+    };
+    let (tx, rx) = std::sync::mpsc::channel();
+    view.evaluate_script_with_callback(&script, move |result| {
+        let found = serde_json::from_str::<(f32, f32, f32, Option<String>)>(&result);
+        if let Ok((left, top, bottom, text)) = found {
+            let anchor = anchor([left, top, bottom], bounds, scale);
+            let _ = tx.send(Found { anchor, text });
+        }
     })
     .ok()?;
     Some(rx)
@@ -201,6 +225,15 @@ impl Editor {
             measuring: None,
             bounds: None,
             editing: None,
+        }
+    }
+
+    fn found(&mut self, Found { anchor, text }: Found) {
+        if let Some(anchor) = anchor {
+            self.anchor = anchor;
+        }
+        if let (WebQuote::Text(quote), Some(text)) = (&mut self.quote, text) {
+            *quote = text;
         }
     }
 
@@ -229,7 +262,11 @@ impl Editor {
             &mut self.text,
             crate::review::Destination::Composer {
                 focus: !self.opened,
-                image,
+                hint: match &self.quote {
+                    WebQuote::Image(_) => "links.imageHint",
+                    WebQuote::Text(text) if text.is_empty() => "links.pageHint",
+                    WebQuote::Text(_) => "links.passageHint",
+                },
                 editing: self.editing.is_some(),
             },
             blocked,
@@ -239,6 +276,11 @@ impl Editor {
     fn header(&self, ui: &mut Ui<'_>) {
         let theme = ui.theme();
         let (label, badge) = match &self.quote {
+            WebQuote::Text(text) if text.is_empty() => {
+                let name = crate::document::image_name(&self.page);
+                let name = if name.is_empty() { &self.page } else { name };
+                (name.to_owned(), assets::t("links.wholePage").to_owned())
+            }
             WebQuote::Text(text) => {
                 let snippet = text.split_whitespace().collect::<Vec<_>>().join(" ");
                 (
@@ -349,9 +391,11 @@ impl Conversation {
     }
 
     pub(crate) fn start_page_comment(&mut self, ui: &mut Ui<'_>, mut pick: Selection) {
-        if self.web_comment.is_some() {
-            return;
-        }
+        // What is typed so far follows to the new place, as it does beside the lines of a file.
+        let before = self
+            .web_comment
+            .take()
+            .filter(|form| form.editing.is_none());
         let Some(tab) = self.browser.as_ref().and_then(|b| b.tabs.get(b.active)) else {
             return;
         };
@@ -372,7 +416,7 @@ impl Conversation {
         };
         let page = file(page);
         let mut loading = None;
-        if let WebQuote::Image(url) = &mut pick.quote {
+        if let Some(WebQuote::Image(url)) = &mut pick.quote {
             if self
                 .attachment_agent()
                 .is_some_and(|a| a.capabilities.image_input)
@@ -389,19 +433,22 @@ impl Conversation {
             (left + pick.point.x) as f32 / scale,
             (top + pick.point.y) as f32 / scale,
         );
-        let mut editor = Editor::new(self, page, pick.quote);
+        let mut editor = Editor::new(self, page, WebQuote::Text(String::new()));
         editor.loading = loading;
+        editor.text = before.map(|form| form.text).unwrap_or_default();
         let _ = view.focus_parent();
         ui.clear_focus();
         editor.anchor = cpui::Rect::new(at.0 + 10., at.1 - 16., 1., 40.);
         if let Some(bounds) = tab.bounds {
-            editor.measuring = measure(
-                view,
-                matches!(editor.quote, WebQuote::Image(_)),
-                (pick.point.x, pick.point.y),
-                bounds,
-                scale,
-            );
+            if let Some(place) = pick.place {
+                editor.anchor = anchor(place, bounds, scale).unwrap_or(editor.anchor);
+            } else {
+                let point = (pick.point.x, pick.point.y);
+                editor.measuring = measure(view, pick.quote.as_ref(), point, bounds, scale);
+            }
+        }
+        if let Some(quote) = pick.quote {
+            editor.quote = quote;
         }
         self.product.composer.request_focus = false;
         self.web_comment = Some(Box::new(editor));
@@ -460,7 +507,7 @@ impl Conversation {
         }
         if let Some(rx) = form.measuring.take() {
             match rx.try_recv() {
-                Ok(anchor) => form.anchor = anchor,
+                Ok(found) => form.found(found),
                 Err(std::sync::mpsc::TryRecvError::Empty)
                     if form.started.elapsed().as_millis() < 160 =>
                 {
@@ -468,6 +515,13 @@ impl Conversation {
                     self.web_comment = Some(form);
                     ui.request_repaint_after(std::time::Duration::from_millis(12));
                     return;
+                }
+                // A busy page can still say what the comment is about.
+                Err(std::sync::mpsc::TryRecvError::Empty)
+                    if form.started.elapsed().as_secs() < 3 =>
+                {
+                    form.measuring = Some(rx);
+                    ui.request_repaint_after(std::time::Duration::from_millis(100));
                 }
                 _ => {}
             }
@@ -531,14 +585,17 @@ impl Conversation {
 // A WebView2 child normally covers the CPUI surface beneath it. Exclude just
 // the card from that child's region so the main window paints and receives
 // input there. The rest of the live page stays visible without a screenshot.
+// `round` cuts the lower corners to those of the panel around the page.
 impl super::Tab {
-    pub(super) fn clip_comment(
+    pub(super) fn clip(
         &mut self,
         card: Option<cpui::Rect>,
+        round: [f32; 2],
         scale: f32,
     ) -> std::result::Result<(), String> {
         use windows::Win32::Graphics::Gdi::{
-            CombineRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject, RGN_DIFF, SetWindowRgn,
+            CombineRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject, RGN_AND, RGN_DIFF,
+            SetWindowRgn,
         };
         let (Some(view), Some((x, y, w, h))) = (&self.view, self.bounds) else {
             return Ok(());
@@ -551,21 +608,39 @@ impl super::Tab {
             (right > 0 && bottom > 0 && left < w as i32 && top < h as i32)
                 .then_some([left, top, right, bottom, w as i32, h as i32])
         });
-        if region == self.cutout {
+        let [left, right] = round.map(|radius| (radius * scale).round() as i32);
+        let shape = (left > 0 || right > 0).then_some([left, right, w as i32, h as i32]);
+        if region == self.cutout && shape == self.shape {
             return Ok(());
         }
         // SAFETY: both regions are created on the thread owning this child.
         // Windows takes ownership of the outer region only on success.
         unsafe {
-            let outer = if let Some([l, t, r, b, width, height]) = region {
-                let full = CreateRectRgn(0, 0, width, height);
-                let radius = (24. * scale).round() as i32;
-                let cut = CreateRoundRectRgn(l, t, r + 1, b + 1, radius, radius);
-                let ok = !full.is_invalid()
-                    && !cut.is_invalid()
-                    && CombineRgn(Some(full), Some(full), Some(cut), RGN_DIFF).0 != 0;
-                if !cut.is_invalid() {
-                    let _ = DeleteObject(cut.into());
+            let outer = if region.is_some() || shape.is_some() {
+                let full = CreateRectRgn(0, 0, w as i32, h as i32);
+                let combine = |part: windows::Win32::Graphics::Gdi::HRGN, how| {
+                    let ok = !full.is_invalid()
+                        && !part.is_invalid()
+                        && CombineRgn(Some(full), Some(full), Some(part), how).0 != 0;
+                    if !part.is_invalid() {
+                        let _ = DeleteObject(part.into());
+                    }
+                    ok
+                };
+                let mut ok = !full.is_invalid();
+                if let Some([l, t, r, b, ..]) = region {
+                    let radius = (24. * scale).round() as i32;
+                    let cut = CreateRoundRectRgn(l, t, r + 1, b + 1, radius, radius);
+                    ok = ok && combine(cut, RGN_DIFF);
+                }
+                if let Some([left, right, width, height]) = shape {
+                    // It reaches past the sides that keep their corners.
+                    let radius = left.max(right);
+                    let from = if left > 0 { 0 } else { -radius };
+                    let to = width + 1 + if right > 0 { 0 } else { radius };
+                    let (d, top) = (2 * radius, -2 * radius);
+                    let body = CreateRoundRectRgn(from, top, to, height + 1, d, d);
+                    ok = ok && combine(body, RGN_AND);
                 }
                 if !ok {
                     if !full.is_invalid() {
@@ -585,6 +660,7 @@ impl super::Tab {
             }
         }
         self.cutout = region;
+        self.shape = shape;
         Ok(())
     }
 }

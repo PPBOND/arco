@@ -35,6 +35,11 @@ impl Conversation {
             self.product.settings_page = None;
             return;
         }
+        if !refresh && self.go_to_open(&id) {
+            return;
+        }
+        // The sidebar keeps the rows of every open conversation in place.
+        self.product.sidebar.dirty |= self.split.many();
         let source = self.leave_thread(id);
         self.restore_thread(source);
         self.pinned = None;
@@ -93,7 +98,7 @@ impl Conversation {
         };
         self.timeline
             .projection
-            .set_running(crate::work_projection::running(
+            .set_running(crate::work_projection::at_work(
                 self.product.thread.as_ref(),
             ));
         self.open_error = None;
@@ -162,6 +167,7 @@ impl Conversation {
         // Unsubscribing also closes the server-side chat for that thread.
         for id in [&self.selected, &self.child.id]
             .into_iter()
+            .chain(self.split.threads())
             .chain(self.product.side_questions.background_threads())
         {
             if !id.is_empty() && !ids.contains(id) {

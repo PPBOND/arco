@@ -9,11 +9,14 @@ use std::{
     time::Duration,
 };
 
-use arco_agent_api::{Agent, ItemDraft, Session, SessionEvent, StartRequest, process::SpawnSpec};
-use arco_agent_pi::PiAgent;
+use arco_agent_api::{
+    Agent, ItemDraft, Session, SessionEvent, StartRequest, children::ToolServer, process::SpawnSpec,
+};
+use arco_agent_pi::{PiAgent, Services};
 use arco_proto::{
-    AuthState, ConfigCategory, ContentBlock, ItemKind, RequestBody, RequestResolution, StopReason,
-    ThreadStatus, ToolContent, ToolStatus, rpc::ErrorCode,
+    ACCESS_OPTION, AuthState, CHILD_SESSIONS_OPTION, ConfigCategory, ContentBlock, ItemKind,
+    RequestBody, RequestResolution, StopReason, ThreadStatus, ToolContent, ToolStatus,
+    rpc::ErrorCode,
 };
 use serde_json::{Value, json};
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
@@ -59,19 +62,28 @@ fn message(role: &str, at: i64, rest: Value) -> Value {
 struct Fake {
     model: Value,
     level: String,
+    /// Messages for a run that has not come to them yet.
+    queued: Vec<String>,
 }
 
 impl Fake {
     fn new(args: Vec<String>) -> Self {
         // The test reads what each process was started with.
         if let Some(log) = env::var_os("FAKE_ARGS") {
-            let line = format!("{}\n", args.join(" "));
+            let mut line = args.join(" ");
+            for name in ["ARCO_CHILD_TOOLS_URL", ToolServer::TOKEN] {
+                if let Ok(value) = env::var(name) {
+                    line = format!("{line} {name}={value}");
+                }
+            }
+            line.push('\n');
             let mut file = fs::OpenOptions::new().create(true).append(true).open(log);
             file.as_mut().unwrap().write_all(line.as_bytes()).unwrap();
         }
         Self {
             model: Self::models()[0].clone(),
             level: "off".into(),
+            queued: Vec::new(),
         }
     }
 
@@ -86,6 +98,12 @@ impl Fake {
     }
 
     fn serve(mut self) {
+        if env::args().any(|arg| arg.ends_with("access.ts")) {
+            say(
+                json!({"type":"extension_ui_request","id":"s1","method":"setStatus",
+                "statusKey":"arco:access","statusText":"on"}),
+            );
+        }
         for line in io::stdin().lock().lines() {
             let command: Value = serde_json::from_str(&line.unwrap()).unwrap();
             if let Err(error) = self.answer(&command) {
@@ -135,7 +153,10 @@ impl Fake {
                 self.level = command["level"].as_str().unwrap().into();
                 ok(Value::Null);
             }
-            "clear_queue" => ok(json!({"steering":[],"followUp":[]})),
+            "clear_queue" => {
+                let queued = std::mem::take(&mut self.queued);
+                ok(json!({"steering":queued,"followUp":[]}));
+            }
             "abort" => {
                 say(
                     json!({"type":"message_end","message":message("assistant", 900, json!({
@@ -162,12 +183,36 @@ impl Fake {
                         eprintln!("something broke");
                         std::process::exit(3);
                     }
+                    "later" => {
+                        self.queued.push(text.into());
+                        ok(json!({"disposition":"queued"}));
+                    }
+                    // As Pi does by itself when the conversation gets long.
+                    "fill" => {
+                        ok(json!({"disposition":"queued"}));
+                        say(json!({"type":"compaction_start","reason":"threshold"}));
+                    }
+                    "during" => {
+                        let error = "Cannot submit a prompt while compaction is in progress.";
+                        say(json!({"type":"response","id":command["id"],"command":name,
+                            "success":false,"error":error}));
+                        say(json!({"type":"compaction_end","reason":"threshold","result":null}));
+                    }
                     _ => {
                         let steers = command["streamingBehavior"] == "steer";
                         ok(json!({"disposition": if steers { "queued" } else { "started" }}));
                         self.run(text, command);
                     }
                 }
+            }
+            "extension_ui_response" if command["id"].as_str().unwrap().starts_with("held-") => {
+                let said = command["value"].as_str();
+                let result =
+                    json!({"content":[{"type":"text","text":said.unwrap_or("no answer")}]});
+                say(
+                    json!({"type":"tool_execution_end","toolCallId":"c9","toolName":"any","result":result,"isError":said != Some("allow")}),
+                );
+                say(json!({"type":"agent_settled","aborted":false}));
             }
             "extension_ui_response" => {
                 let answer = command["value"].as_str().unwrap_or("nothing").to_owned();
@@ -255,6 +300,24 @@ impl Fake {
                 "type":"extension_ui_request","id":"ui-1","method":"select","title":"Which?","options":["Left","Right"]
             })),
             "steer" => {}
+            // `use <tool> <argument>`, held by Arco's extension as the real one holds it.
+            held if held.starts_with("use ") => {
+                let mut words = held.splitn(3, ' ').skip(1);
+                let (tool, argument) = (words.next().unwrap(), words.next().unwrap());
+                let name = if tool == "bash" { "command" } else { "path" };
+                say(
+                    json!({"type":"tool_execution_start","toolCallId":"c9","toolName":tool,"args":{name: argument}}),
+                );
+                let mut call = json!({"id":"c9","tool":tool,"paths":[]});
+                match tool {
+                    "bash" => call["command"] = argument.into(),
+                    _ => call["paths"] = json!([argument]),
+                }
+                say(
+                    json!({"type":"extension_ui_request","id":format!("held-{argument}"),"method":"input",
+                    "title":"arco:access","placeholder":call.to_string()}),
+                );
+            }
             other => panic!("unexpected prompt {other}"),
         }
     }
@@ -335,9 +398,12 @@ async fn test() {
     };
     works_through_a_turn(&place).await;
     stops_steers_and_answers(&place).await;
+    waits_while_it_compacts(&place).await;
     changes_models(&place).await;
     reports_what_goes_wrong(&place).await;
     a_prepared_process_takes_the_first_message(&place).await;
+    asks_before_what_the_user_did_not_allow(&place).await;
+    child_tools_come_with_the_session(&place).await;
 }
 
 async fn start(
@@ -448,9 +514,24 @@ async fn stops_steers_and_answers(place: &Place) {
     until(&mut events, part).await;
     let turn = session.steerable_turn().unwrap();
     session.steer(&turn, text("steer")).await.unwrap();
+    session.steer(&turn, text("later")).await.unwrap();
     session.interrupt().await.unwrap();
-    let seen = until(&mut events, idle).await;
+    let mut seen = until(&mut events, idle).await;
     assert_eq!(ended(&seen), StopReason::Cancelled);
+    // It took the first message up and never read the second.
+    let later = seen.iter().find_map(|event| match event {
+        SessionEvent::Item(item) if item.kind == ItemKind::user(text("later")) => Some(&item.id),
+        _ => None,
+    });
+    let unread: Vec<_> = seen
+        .iter()
+        .filter_map(|event| match event {
+            SessionEvent::Unread { item_id } => Some(item_id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(unread, [later.unwrap()]);
+    seen.retain(|event| !matches!(event, SessionEvent::Unread { .. }));
     let steered = items(&seen)
         .into_iter()
         .find(|item| matches!(item.kind, ItemKind::UserMessage { .. }));
@@ -505,6 +586,32 @@ async fn stops_steers_and_answers(place: &Place) {
     session.detach().await;
 }
 
+/// Pi refuses messages while it shortens the conversation, and works on in the same turn after that.
+async fn waits_while_it_compacts(place: &Place) {
+    let agent = place.agent(&[]);
+    let (session, mut events) = start(&agent, place.folder.path(), text("wait")).await;
+    let part = |event: &SessionEvent| matches!(event, SessionEvent::Item(item) if matches!(item.kind, ItemKind::AgentMessage { .. }));
+    until(&mut events, part).await;
+    let turn = session.steerable_turn().unwrap();
+    session.steer(&turn, text("fill")).await.unwrap();
+    let begins = |event: &SessionEvent| matches!(event, SessionEvent::Item(item) if item.id.starts_with("compact:"));
+    until(&mut events, begins).await;
+    assert_eq!(session.steerable_turn(), None);
+    // One that crosses with it is refused, and Arco knows that Pi does not have it.
+    let refused = session.steer(&turn, text("during")).await.unwrap_err();
+    assert_eq!(refused.code, ErrorCode::Busy);
+    let done = |event: &SessionEvent| matches!(event, SessionEvent::Item(item) if matches!(&item.kind, ItemKind::Notice { text, .. } if text == "Compacting was stopped"));
+    let mut seen = until(&mut events, done).await;
+    while let Ok(event) = events.try_recv() {
+        seen.push(event);
+    }
+    let unread = |event: &SessionEvent| matches!(event, SessionEvent::Unread { .. });
+    assert!(seen.iter().any(unread), "a new try shows it again");
+    assert_eq!(session.steerable_turn(), Some(turn));
+    session.interrupt().await.unwrap();
+    session.detach().await;
+}
+
 async fn changes_models(place: &Place) {
     let agent = place.agent(&[]);
     let sessions = place.folder.path().join("sessions").join("--p--");
@@ -534,10 +641,9 @@ async fn changes_models(place: &Place) {
         .set_option("model", "openrouter/z-ai/glm")
         .await
         .unwrap();
-    assert_eq!(
-        (options.len(), options[0].current_value.as_str()),
-        (1, "openrouter/z-ai/glm")
-    );
+    let ids: Vec<_> = options.iter().map(|option| option.id.as_str()).collect();
+    assert_eq!(ids, ["model", ACCESS_OPTION, CHILD_SESSIONS_OPTION]);
+    assert_eq!(options[0].current_value, "openrouter/z-ai/glm");
     let error = session
         .set_option("model", "openrouter/gone")
         .await
@@ -647,7 +753,20 @@ async fn a_prepared_process_takes_the_first_message(place: &Place) {
         .options(Some(place.folder.path()), &BTreeMap::new())
         .await
         .unwrap();
-    assert_eq!(options.options.len(), 2);
+    let ids: Vec<_> = options
+        .options
+        .iter()
+        .map(|option| option.id.as_str())
+        .collect();
+    assert_eq!(
+        ids,
+        [
+            "model",
+            "thought_level",
+            ACCESS_OPTION,
+            CHILD_SESSIONS_OPTION
+        ]
+    );
     let (session, mut events) = start(&agent, place.folder.path(), text("/greet")).await;
     assert_eq!(
         place.started().len(),
@@ -671,4 +790,155 @@ async fn a_prepared_process_takes_the_first_message(place: &Place) {
     let _kept = start(&agent, folder, text("/greet")).await;
     assert_eq!(place.started().len(), before + 1);
     agent.shutdown().await;
+}
+
+async fn asks_before_what_the_user_did_not_allow(place: &Place) {
+    // Without the extension Pi offers what it does by itself, and nothing else can be chosen.
+    let (session, _events) = start(&place.agent(&[]), place.folder.path(), text("steer")).await;
+    let offered = |options: &[arco_proto::ConfigOption]| {
+        let access = options.iter().find(|option| option.id == ACCESS_OPTION);
+        let access = access.unwrap();
+        (access.current_value.clone(), access.choices.len())
+    };
+    let options = session.current_options().unwrap();
+    assert_eq!(offered(&options), ("never".into(), 1));
+    assert!(session.set_option(ACCESS_OPTION, "ask").await.is_err());
+    session.detach().await;
+
+    let services = Services::new(
+        Vec::new(),
+        place.folder.path().join("arco"),
+        Arc::new(|_| None),
+    );
+    let agent = place.agent(&[]).with_services(services);
+    let work = place.folder.path().join("work");
+    fs::create_dir_all(&work).unwrap();
+    let (session, mut events) = start(&agent, &work, text("use bash rm x")).await;
+    let asks =
+        |event: &SessionEvent| matches!(event, SessionEvent::Status(ThreadStatus::AwaitingInput));
+    let settled = |event: &SessionEvent| idle(event) || asks(event);
+    let asked = |seen: &[SessionEvent]| seen.last().is_some_and(asks);
+    // The text of the tool's result, and whether it failed.
+    let result = |seen: &[SessionEvent]| {
+        let mut calls = items(seen).into_iter().filter_map(|item| match &item.kind {
+            ItemKind::ToolCall(call) => Some((call.status == ToolStatus::Failed, call.clone())),
+            _ => None,
+        });
+        calls.next_back().unwrap().0
+    };
+    // Pi works as it does without Arco until the user chooses something else.
+    let seen = until(&mut events, settled).await;
+    assert!(!asked(&seen) && !result(&seen));
+    let options = session.set_option(ACCESS_OPTION, "ask").await.unwrap();
+    assert_eq!(offered(&options), ("ask".into(), 3));
+
+    let choose = async |id: &str, option: &str| {
+        let option_id = option.into();
+        let choice = RequestResolution::Selected { option_id };
+        session.respond(id, choice).await.unwrap();
+    };
+    session.send(text("use read a.txt")).await.unwrap();
+    assert!(!asked(&until(&mut events, settled).await));
+    session.send(text("use bash rm x")).await.unwrap();
+    let seen = until(&mut events, settled).await;
+    assert!(asked(&seen));
+    let request = items(&seen).into_iter().find_map(|item| match &item.kind {
+        ItemKind::Request(request) => Some(request.clone()),
+        _ => None,
+    });
+    let request = request.unwrap();
+    assert_eq!(request.detail.as_deref(), Some("rm x"));
+    assert_eq!(request.call_id.as_deref(), Some("c9"));
+    choose("held-rm x", "deny").await;
+    assert!(result(&until(&mut events, idle).await));
+
+    // Allowed for the session, the same command runs, and another one is asked about.
+    session.send(text("use bash rm x")).await.unwrap();
+    until(&mut events, asks).await;
+    choose("held-rm x", "always").await;
+    until(&mut events, idle).await;
+    session.send(text("use bash rm x")).await.unwrap();
+    assert!(!asked(&until(&mut events, settled).await));
+    session.send(text("use bash rm y")).await.unwrap();
+    assert!(asked(&until(&mut events, settled).await));
+    // Asking for nothing any more also answers what waits.
+    session.set_option(ACCESS_OPTION, "never").await.unwrap();
+    assert!(!result(&until(&mut events, idle).await));
+
+    // An allowed edit allows the others in the folder, and none outside of it.
+    session.set_option(ACCESS_OPTION, "ask").await.unwrap();
+    session.send(text("use write a.txt")).await.unwrap();
+    until(&mut events, asks).await;
+    choose("held-a.txt", "always").await;
+    until(&mut events, idle).await;
+    let options = session.current_options().unwrap();
+    assert_eq!(offered(&options).0, "accept-edits");
+    session.send(text("use edit b.txt")).await.unwrap();
+    assert!(!asked(&until(&mut events, settled).await));
+    session.send(text("use edit ../c.txt")).await.unwrap();
+    assert!(asked(&until(&mut events, settled).await));
+    session.interrupt().await.unwrap();
+    until(&mut events, idle).await;
+    session.detach().await;
+}
+
+async fn child_tools_come_with_the_session(place: &Place) {
+    let folder = place.folder.path();
+    let services = Services::new(Vec::new(), folder.join("arco"), Arc::new(|_| None));
+    let agent = place.agent(&[]).with_services(services);
+    for allow in [true, false] {
+        let mut options = BTreeMap::new();
+        if allow {
+            options.insert(CHILD_SESSIONS_OPTION.into(), "enabled".into());
+        }
+        let request = StartRequest {
+            cwd: folder.into(),
+            content: text("/greet"),
+            options,
+        };
+        let server = ToolServer {
+            url: "http://127.0.0.1:4777/api/child-tools".into(),
+            token: "token-of-one-session".into(),
+        };
+        let (sink, _events) = unbounded_channel();
+        let start = agent.start(request, sink);
+        let session = ToolServer::offer(allow.then_some(server), start);
+        let session = session.await.unwrap();
+        let started = place.started().pop().unwrap();
+        for part in [
+            "children.ts",
+            "ARCO_CHILD_TOOLS_URL=http://127.0.0.1:4777/api/child-tools",
+            "ARCO_CHILD_TOOLS_TOKEN=token-of-one-session",
+        ] {
+            assert_eq!(started.contains(part), allow, "{started}");
+        }
+        let options = session.current_options().unwrap();
+        let choice = options
+            .iter()
+            .find(|option| option.id == CHILD_SESSIONS_OPTION);
+        let expected = if allow { "enabled" } else { "disabled" };
+        assert_eq!(choice.unwrap().current_value, expected);
+        let log = session.wire_log().snapshot();
+        assert!(log.iter().all(|entry| !entry.text.contains("token-of")));
+        session.detach().await;
+    }
+    // What was prepared with the tools of a conversation serves this one, and no other.
+    let server = |token: &str| {
+        Some(ToolServer {
+            url: "http://127.0.0.1:4777/api/child-tools".into(),
+            token: token.into(),
+        })
+    };
+    for (token, processes) in [("token-of-this-one", 1), ("token-of-another", 2)] {
+        let before = place.started().len();
+        let options = BTreeMap::new();
+        let prepare = agent.options(Some(folder), &options);
+        ToolServer::offer(server("token-of-this-one"), prepare)
+            .await
+            .unwrap();
+        let start = start(&agent, folder, text("/greet"));
+        let (session, _events) = ToolServer::offer(server(token), start).await;
+        assert_eq!(place.started().len(), before + processes, "{token}");
+        session.detach().await;
+    }
 }

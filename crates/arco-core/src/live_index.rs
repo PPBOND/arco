@@ -311,7 +311,7 @@ impl Cache {
 
     fn observe_user(&mut self, item: &arco_proto::Item, index: usize) {
         let first = self.users.first().copied();
-        let user = matches!(&item.kind, ItemKind::UserMessage { content } if content.iter().any(|part| matches!(part, ContentBlock::Text { text } if !text.trim().is_empty())));
+        let user = matches!(&item.kind, ItemKind::UserMessage { content, .. } if content.iter().any(|part| matches!(part, ContentBlock::Text { text } if !text.trim().is_empty())));
         if user {
             self.users.insert(index);
         } else {

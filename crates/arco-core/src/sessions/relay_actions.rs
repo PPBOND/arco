@@ -21,6 +21,14 @@ impl Guards {
         }
         Ok(())
     }
+    pub(super) fn incarnation(&self) -> Option<String> {
+        self.incarnation.clone()
+    }
+    /// A child is answered in the session of its parent.
+    pub(super) fn follow(&mut self, incarnation: Option<String>) {
+        self.incarnation = incarnation;
+        self.actions.clear();
+    }
     pub(super) fn attach(&mut self, running: bool) {
         self.incarnation = crate::home::secret(16).ok();
         self.actions.clear();
@@ -84,6 +92,7 @@ impl Guards {
 }
 impl Thread {
     pub(crate) fn relay_actions(&self) -> Result<RelayActions> {
+        let led = self.native_child_turn();
         let state = self.state.lock().unwrap();
         let mut pending = Vec::new();
         if state.pending.len() > 128 {
@@ -110,9 +119,13 @@ impl Thread {
             ));
         }
         pending.sort_by_key(|(i, _)| *i);
+        let (incarnation, turn_id) = led.unwrap_or_else(|| {
+            let turn = state.active().then(|| state.relay.turn.clone());
+            (state.relay.incarnation.clone(), turn.flatten())
+        });
         Ok(RelayActions {
-            incarnation: state.relay.incarnation.clone(),
-            turn_id: state.active().then(|| state.relay.turn.clone()).flatten(),
+            incarnation,
+            turn_id,
             pending_actions: pending.into_iter().map(|(_, a)| a).collect(),
         })
     }

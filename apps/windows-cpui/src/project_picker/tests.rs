@@ -56,6 +56,7 @@ fn projects_split_into_recent_and_older_by_the_activity_window_and_search_every_
         home_dir: "C:/Users/a".into(),
         data_dir: "C:/Users/a/.arco".into(),
         remote_client: false,
+        full_access: true,
         content_connections: false,
         relay_actions_v1: false,
     };

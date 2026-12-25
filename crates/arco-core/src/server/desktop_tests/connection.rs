@@ -437,3 +437,25 @@ async fn preference_writes_keep_read_barriers_while_ping_and_stop_bypass_storage
         }
     }
 }
+
+#[tokio::test]
+async fn remote_access_comes_back_once_after_an_update_that_another_device_asked_for() {
+    let (_root, state, _stop) = fixture();
+    let on = json!({"enabled": true, "externalUrl": "https://arco.example.test"});
+    let on = serde_json::from_value(on).unwrap();
+    state.auth.change(&state, on).await.unwrap();
+    let origin = "arco.example.test".parse().unwrap();
+    let launched = async || {
+        let auth = auth::Auth::new();
+        auth.resume(&state).await;
+        auth.allows(&origin, false)
+    };
+
+    assert!(!launched().await, "it does not resume unless the user asks");
+    state.core.keep_remote_access().unwrap();
+    assert!(
+        launched().await,
+        "the device that updated Arco gets back in"
+    );
+    assert!(!launched().await, "that counted for one launch");
+}

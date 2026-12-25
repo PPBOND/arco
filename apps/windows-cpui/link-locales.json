@@ -18,6 +18,10 @@
     "links.sourceOnly": "无法附加图片，仅添加来源和批注",
     "links.passageHint": "写下针对这段文字的批注…",
     "links.imageHint": "写下针对这张图片的批注…",
+    "links.pageHint": "写下针对这个页面的批注…",
+    "links.wholePage": "整个页面",
+    "links.pick": "点选网页内容添加批注",
+    "links.pickStop": "取消点选（Esc）",
     "links.quoteCount": "附带原文 · {} 字",
     "links.stage": "暂存批注",
     "panel.show": "显示侧边面板",
@@ -32,7 +36,13 @@
     "panel.resume": "继续浏览已打开的标签页",
     "panel.files": "浏览项目目录和文件",
     "panel.git": "查看改动与提交历史",
-    "panel.ask": "沿用上下文，单独提问"
+    "panel.ask": "沿用上下文，单独提问",
+    "split.open": "在分屏中打开",
+    "split.new": "在分屏中新建会话",
+    "split.close": "关闭分屏",
+    "split.resize": "调整分屏大小",
+    "split.full": "最多同时显示 4 个会话",
+    "split.narrow": "窗口太小，放不下另一个会话"
   },
   "zh-Hant": {
     "links.title": "開啟連結？",
@@ -53,6 +63,10 @@
     "links.sourceOnly": "無法附加圖片，僅加入來源和批註",
     "links.passageHint": "寫下針對這段文字的批註…",
     "links.imageHint": "寫下針對這張圖片的批註…",
+    "links.pageHint": "寫下針對這個頁面的批註…",
+    "links.wholePage": "整個頁面",
+    "links.pick": "點選網頁內容加入批註",
+    "links.pickStop": "取消點選（Esc）",
     "links.quoteCount": "附帶原文 · {} 字",
     "links.stage": "暫存批註",
     "panel.show": "顯示側邊面板",
@@ -67,7 +81,13 @@
     "panel.resume": "繼續瀏覽已開啟的分頁",
     "panel.files": "瀏覽專案目錄與檔案",
     "panel.git": "查看變更與提交紀錄",
-    "panel.ask": "沿用上下文，單獨提問"
+    "panel.ask": "沿用上下文，單獨提問",
+    "split.open": "在分割畫面中開啟",
+    "split.new": "在分割畫面中新增對話",
+    "split.close": "關閉分割畫面",
+    "split.resize": "調整分割畫面大小",
+    "split.full": "最多同時顯示 4 個對話",
+    "split.narrow": "視窗太小，放不下另一個對話"
   },
   "en": {
     "links.title": "Open link?",
@@ -88,6 +108,10 @@
     "links.sourceOnly": "Image unavailable. Only the source and comment will be added.",
     "links.passageHint": "Comment on this passage…",
     "links.imageHint": "Comment on this image…",
+    "links.pageHint": "Comment on this page…",
+    "links.wholePage": "Whole page",
+    "links.pick": "Comment on part of this page",
+    "links.pickStop": "Stop choosing (Esc)",
     "links.quoteCount": "Quote · {} chars",
     "links.stage": "Add comment",
     "panel.show": "Show side panel",
@@ -102,7 +126,13 @@
     "panel.resume": "Return to your open tabs",
     "panel.files": "Browse project folders and files",
     "panel.git": "Inspect changes and commit history",
-    "panel.ask": "Ask separately using this chat’s context"
+    "panel.ask": "Ask separately using this chat’s context",
+    "split.open": "Open in split view",
+    "split.new": "New thread in split view",
+    "split.close": "Close split",
+    "split.resize": "Resize split view",
+    "split.full": "Up to 4 threads can be shown at once",
+    "split.narrow": "The window is too small for another thread"
   },
   "ja": {
     "links.title": "リンクを開きますか？",
@@ -123,6 +153,10 @@
     "links.sourceOnly": "画像を添付できないため、出典とコメントのみ追加します。",
     "links.passageHint": "この文章にコメント…",
     "links.imageHint": "この画像にコメント…",
+    "links.pageHint": "このページへのコメント…",
+    "links.wholePage": "ページ全体",
+    "links.pick": "ページの一部を選んでコメント",
+    "links.pickStop": "選択をやめる（Esc）",
     "links.quoteCount": "引用 · {} 文字",
     "links.stage": "コメントを追加",
     "panel.show": "サイドパネルを表示",
@@ -137,7 +171,13 @@
     "panel.resume": "開いているタブに戻る",
     "panel.files": "プロジェクトのファイルを閲覧",
     "panel.git": "変更とコミット履歴を確認",
-    "panel.ask": "この会話の文脈で別の質問をする"
+    "panel.ask": "この会話の文脈で別の質問をする",
+    "split.open": "分割表示で開く",
+    "split.new": "分割表示で新しいスレッド",
+    "split.close": "分割を閉じる",
+    "split.resize": "分割サイズを調整",
+    "split.full": "同時に表示できるスレッドは 4 件までです",
+    "split.narrow": "ウィンドウが小さいため、これ以上表示できません"
   },
   "ko": {
     "links.title": "링크를 열까요?",
@@ -158,6 +198,10 @@
     "links.sourceOnly": "이미지를 첨부할 수 없어 출처와 댓글만 추가합니다.",
     "links.passageHint": "이 문구에 대한 댓글…",
     "links.imageHint": "이 이미지에 대한 댓글…",
+    "links.pageHint": "이 페이지에 대한 댓글…",
+    "links.wholePage": "페이지 전체",
+    "links.pick": "페이지 일부를 골라 댓글 남기기",
+    "links.pickStop": "선택 취소(Esc)",
     "links.quoteCount": "인용 · {}자",
     "links.stage": "댓글 추가",
     "panel.show": "사이드 패널 표시",
@@ -172,7 +216,13 @@
     "panel.resume": "열려 있는 탭으로 돌아가기",
     "panel.files": "프로젝트 폴더와 파일 탐색",
     "panel.git": "변경 사항 및 커밋 기록 보기",
-    "panel.ask": "이 대화의 맥락으로 별도 질문하기"
+    "panel.ask": "이 대화의 맥락으로 별도 질문하기",
+    "split.open": "분할 화면으로 열기",
+    "split.new": "분할 화면에서 새 스레드",
+    "split.close": "분할 닫기",
+    "split.resize": "분할 크기 조정",
+    "split.full": "스레드는 한 번에 4개까지 표시할 수 있습니다",
+    "split.narrow": "창이 작아 스레드를 더 표시할 수 없습니다"
   },
   "es": {
     "links.title": "¿Abrir enlace?",
@@ -193,6 +243,10 @@
     "links.sourceOnly": "Imagen no disponible. Solo se añadirán el origen y el comentario.",
     "links.passageHint": "Comenta el texto…",
     "links.imageHint": "Comenta la imagen…",
+    "links.pageHint": "Comenta la página…",
+    "links.wholePage": "Página completa",
+    "links.pick": "Comentar una parte de la página",
+    "links.pickStop": "Dejar de elegir (Esc)",
     "links.quoteCount": "Cita · {} car.",
     "links.stage": "Añadir comentario",
     "panel.show": "Mostrar panel lateral",
@@ -207,7 +261,13 @@
     "panel.resume": "Volver a las pestañas abiertas",
     "panel.files": "Explorar archivos del proyecto",
     "panel.git": "Ver cambios y commits",
-    "panel.ask": "Preguntar aparte con este contexto"
+    "panel.ask": "Preguntar aparte con este contexto",
+    "split.open": "Abrir en vista dividida",
+    "split.new": "Nuevo hilo en vista dividida",
+    "split.close": "Cerrar división",
+    "split.resize": "Cambiar tamaño de la división",
+    "split.full": "Se pueden mostrar hasta 4 hilos a la vez",
+    "split.narrow": "La ventana es demasiado pequeña para otro hilo"
   },
   "de": {
     "links.title": "Link öffnen?",
@@ -228,6 +288,10 @@
     "links.sourceOnly": "Bild nicht verfügbar. Nur Quelle und Kommentar werden hinzugefügt.",
     "links.passageHint": "Text kommentieren…",
     "links.imageHint": "Bild kommentieren…",
+    "links.pageHint": "Diese Seite kommentieren…",
+    "links.wholePage": "Ganze Seite",
+    "links.pick": "Einen Teil der Seite kommentieren",
+    "links.pickStop": "Auswahl beenden (Esc)",
     "links.quoteCount": "Zitat · {} Zeichen",
     "links.stage": "Hinzufügen",
     "panel.show": "Seitenbereich öffnen",
@@ -242,7 +306,13 @@
     "panel.resume": "Zurück zu offenen Tabs",
     "panel.files": "Projektdateien durchsuchen",
     "panel.git": "Änderungen und Commits prüfen",
-    "panel.ask": "Mit Chatkontext separat fragen"
+    "panel.ask": "Mit Chatkontext separat fragen",
+    "split.open": "In geteilter Ansicht öffnen",
+    "split.new": "Neuer Thread in geteilter Ansicht",
+    "split.close": "Teilung schließen",
+    "split.resize": "Größe der Teilung ändern",
+    "split.full": "Bis zu 4 Threads können gleichzeitig angezeigt werden",
+    "split.narrow": "Das Fenster ist zu klein für einen weiteren Thread"
   },
   "fr": {
     "links.title": "Ouvrir le lien ?",
@@ -263,6 +333,10 @@
     "links.sourceOnly": "Image indisponible. Seuls la source et le commentaire seront ajoutés.",
     "links.passageHint": "Commenter ce passage…",
     "links.imageHint": "Commenter cette image…",
+    "links.pageHint": "Commenter cette page…",
+    "links.wholePage": "Page entière",
+    "links.pick": "Commenter une partie de la page",
+    "links.pickStop": "Arrêter la sélection (Échap)",
     "links.quoteCount": "Extrait · {} car.",
     "links.stage": "Ajouter",
     "panel.show": "Afficher le panneau latéral",
@@ -277,6 +351,12 @@
     "panel.resume": "Revenir aux onglets ouverts",
     "panel.files": "Parcourir les fichiers du projet",
     "panel.git": "Voir les modifications et les commits",
-    "panel.ask": "Poser une question à part"
+    "panel.ask": "Poser une question à part",
+    "split.open": "Ouvrir en vue scindée",
+    "split.new": "Nouveau fil en vue scindée",
+    "split.close": "Fermer la vue scindée",
+    "split.resize": "Redimensionner la vue scindée",
+    "split.full": "Jusqu’à 4 fils peuvent être affichés à la fois",
+    "split.narrow": "La fenêtre est trop petite pour un autre fil"
   }
 }

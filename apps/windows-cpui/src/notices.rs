@@ -52,6 +52,11 @@ pub(crate) struct Notices {
     blocked: Option<u64>,
     badge: Option<u32>,
     chimes: [Option<std::time::Instant>; 3],
+    /// The failures that the core was told the user has seen.
+    seen_failures: HashSet<String>,
+    /// The failures that the user was alerted to. One shows again when Arco takes back a message of
+    /// its own that the agent did not want yet.
+    alerted: HashSet<String>,
 }
 impl Notices {
     pub(crate) fn configure(&mut self, settings: &Value) {
@@ -61,16 +66,18 @@ impl Notices {
         self.inflight = None;
         self.blocked = None;
         self.badge = None;
+        self.seen_failures.clear();
     }
     pub(crate) fn observe(&mut self, thread: &ThreadSummary, prefs: &Value) {
-        let pending = thread.parent.is_none() && thread.status == ThreadStatus::AwaitingInput;
+        let pending =
+            crate::child::tells_user(thread) && thread.status == ThreadStatus::AwaitingInput;
         if pending {
             self.pending.insert(thread.id.clone());
         } else {
             self.pending.remove(&thread.id);
         }
         if !pending
-            && thread.parent.is_none()
+            && crate::child::keeps_unread(thread)
             && !thread.archived
             && prefs["unreadCompleted"][&thread.id] == true
         {
@@ -90,7 +97,7 @@ impl Notices {
         self.pending.remove(id);
         self.completed.remove(id);
     }
-    /// A top-level thread waits for an answer.
+    /// A thread that the user started waits for an answer.
     pub(crate) fn waiting(&self) -> bool {
         !self.pending.is_empty()
     }
@@ -218,7 +225,11 @@ impl crate::Conversation {
             && shown
             && self.product.notices.focused
             && self.product.settings_page.is_none()
-            && self.selected == id
+            && (self.on_screen(id) || self.in_panel(id))
+    }
+    /// Whether the panel beside a conversation shows this child.
+    fn in_panel(&self, id: &str) -> bool {
+        self.child.id == id || self.split.others().any(|pane| pane.child.id == id)
     }
     fn alert(&mut self, thread: &ThreadSummary, kind: Kind) {
         if !self
@@ -246,7 +257,10 @@ impl crate::Conversation {
         }
     }
     pub(crate) fn notice_transition(&mut self, thread: &ThreadSummary) {
-        if !self.product.catalogue.loaded || thread.parent.is_some() {
+        // An answer has to come from the user, whoever started the session.
+        let concerns =
+            crate::child::tells_user(thread) || thread.status == ThreadStatus::AwaitingInput;
+        if !self.product.catalogue.loaded || !concerns {
             return;
         }
         let Some(before) = self
@@ -258,18 +272,28 @@ impl crate::Conversation {
         else {
             return;
         };
-        if before.status == thread.status {
+        let same = before.status == thread.status;
+        let answered = before.after_answer.is_none() && thread.after_answer.is_some();
+        // The answer can be read now. An alert waits for the end of the turn, which a hook can
+        // still put off.
+        if answered && !thread.archived && !self.thread_read(&thread.id) {
+            self.set_unread(&thread.id, true);
+        }
+        if same {
             return;
         }
         if thread.status == ThreadStatus::AwaitingInput {
             self.alert(thread, Kind::Input);
-        } else if thread.status == ThreadStatus::Error && thread.unseen_failure_id.is_some() {
+        } else if thread.status == ThreadStatus::Error
+            && let Some(failure) = &thread.unseen_failure_id
+            && self.product.notices.alerted.insert(failure.clone())
+        {
             self.alert(thread, Kind::Error);
         }
     }
     pub(crate) fn notice_completion(&mut self, thread: ThreadSummary) {
         if !self.product.catalogue.loaded
-            || thread.parent.is_some()
+            || !crate::child::tells_user(&thread)
             || thread.archived
             || crate::sidebar::model::stub(&thread)
         {
@@ -338,15 +362,47 @@ impl crate::Conversation {
             self.set_unread(&id, next.get(&id) == Some(&Value::Bool(true)));
         }
     }
+    /// The user looks at the open conversation, so nothing has to remind of its failure any more.
+    /// The same goes for the child that the panel beside it shows.
+    fn see_failure(&mut self) {
+        let open = self.product.thread.as_ref();
+        let open = open.filter(|thread| thread.id == self.selected);
+        let beside = self.product.catalogue.ids.get(&self.child.id);
+        let beside = beside.and_then(|at| self.catalog.get(*at));
+        for failure in [open, beside].map(|thread| thread.and_then(unseen_failure)) {
+            let known = &self.product.notices.seen_failures;
+            if let Some(failure) = failure.filter(|(_, id)| !known.contains(id)) {
+                self.acknowledge_failure(failure);
+            }
+        }
+    }
+    /// The user writes on below the line about a child that failed, and has seen it by then.
+    pub(crate) fn see_failed_child(&mut self) {
+        if let Some(failure) = self.child_in_hand().and_then(unseen_failure) {
+            self.acknowledge_failure(failure);
+        }
+    }
+    fn acknowledge_failure(&mut self, (thread, failure): (String, String)) {
+        if self.product.connected {
+            let params = serde_json::json!({"threadId":thread,"failureId":failure});
+            self.product.notices.seen_failures.insert(failure);
+            self.fetch("threads.acknowledgeFailure", params, "ignore");
+        }
+    }
+    /// The user looks at what is on the screen, so nothing has to remind of it any more.
+    fn see_open(&mut self) {
+        self.each_pane(|view| {
+            if !view.selected.is_empty() && view.thread_read(&view.selected) {
+                view.clear_unread(&view.selected.clone());
+                view.clear_unread(&view.child.id.clone());
+                view.see_failure();
+            }
+        });
+    }
     pub(crate) fn sync_notices(&mut self) {
         #[cfg(windows)]
         self.product.notices.focus(crate::shell::focused());
-        if !self.selected.is_empty()
-            && self.thread_read(&self.selected)
-            && self.product.prefs["unreadCompleted"][&self.selected] == true
-        {
-            self.clear_unread(&self.selected.clone());
-        }
+        self.see_open();
         let count = self.product.notices.count();
         #[cfg(windows)]
         let count = count + self.computers_badge();
@@ -364,6 +420,12 @@ impl crate::Conversation {
             self.fetch("app.setBadge", serde_json::json!({"count":count}), "ignore");
         }
     }
+}
+
+/// A session that failed while nobody looked, and which failure that is.
+fn unseen_failure(thread: &ThreadSummary) -> Option<(String, String)> {
+    let failure = thread.unseen_failure_id.clone()?;
+    Some((thread.id.clone(), failure))
 }
 
 #[cfg(test)]
@@ -521,6 +583,138 @@ mod tests {
     }
 
     #[test]
+    fn a_child_alerts_only_when_it_needs_an_answer() {
+        let mut app = crate::Conversation::default();
+        app.product.catalogue.loaded = true;
+        let child = |status: &str| {
+            let mut child = thread("child", status);
+            child.parent = Some(arco_proto::ThreadParent {
+                delegated: false,
+                thread_id: "root".into(),
+                call_id: None,
+                confidence: arco_proto::LinkConfidence::Exact,
+            });
+            child
+        };
+        app.upsert(vec![child("running")]);
+        app.notice_transition(&child("error"));
+        app.notice_transition(&child("idle"));
+        assert!(app.product.pending.is_empty());
+        app.notice_transition(&child("awaiting_input"));
+        assert_eq!(app.product.pending.len(), 1);
+    }
+
+    /// A child session. The one of an agent has the call that asked for it.
+    fn child(id: &str, status: &str, call: Option<&str>) -> ThreadSummary {
+        let mut child = thread(id, status);
+        child.parent = Some(arco_proto::ThreadParent {
+            call_id: call.map(str::to_owned),
+            ..arco_proto::ThreadParent::delegated("root".into())
+        });
+        child
+    }
+
+    #[test]
+    fn a_child_that_the_user_started_is_announced_like_any_conversation() {
+        // The user can also go on with a child that an agent started.
+        for (call, began, told) in [
+            (None, false, true),
+            (Some("call"), false, false),
+            (Some("call"), true, true),
+        ] {
+            let child = |id: &str, status: &str, call: Option<&str>| {
+                let mut child = child(id, status, call);
+                child.last_turn = (status != "running").then(|| ended(began));
+                child
+            };
+            let mut app = crate::Conversation::default();
+            app.product.catalogue.loaded = true;
+            app.upsert(vec![child("ends", "running", call)]);
+            app.notice_completion(child("ends", "idle", call));
+            app.upsert(vec![child("ends", "idle", call)]);
+            let unread = app.product.prefs["unreadCompleted"]["ends"] == true;
+            assert_eq!(
+                (unread, app.product.pending.len()),
+                (told, usize::from(told))
+            );
+            assert_eq!(app.product.notices.count(), u32::from(told));
+
+            app.upsert(vec![child("fails", "running", call)]);
+            let mut failed = child("fails", "error", call);
+            failed.unseen_failure_id = Some("failure".into());
+            app.notice_transition(&failed);
+            assert_eq!(app.product.pending.len(), 2 * usize::from(told));
+        }
+    }
+
+    fn ended(for_user: bool) -> arco_proto::LastTurn {
+        arco_proto::LastTurn {
+            stop_reason: arco_proto::StopReason::EndTurn,
+            ended_at: 1,
+            error: None,
+            for_user,
+        }
+    }
+
+    #[test]
+    fn a_reply_to_the_user_stays_unread_when_the_parent_goes_on_with_the_child() {
+        let mut app = crate::Conversation::default();
+        app.product.catalogue.loaded = true;
+        let asked = |status: &str, for_user: Option<bool>| {
+            let mut child = child("asked", status, Some("call"));
+            child.last_turn = for_user.map(ended);
+            child
+        };
+        app.upsert(vec![asked("running", None)]);
+        app.notice_completion(asked("idle", Some(true)));
+        for thread in [
+            asked("idle", Some(true)),
+            asked("running", None),
+            asked("idle", Some(false)),
+        ] {
+            app.upsert(vec![thread]);
+            assert_eq!(app.product.prefs["unreadCompleted"]["asked"], true);
+            assert_eq!(app.product.notices.count(), 1);
+        }
+        assert_eq!(app.product.pending.len(), 1, "one alert");
+    }
+
+    /// Arco begins a turn to pass on some news, the agent does not want it yet, and everything is
+    /// as it was.
+    #[test]
+    fn a_failure_that_shows_again_alerts_once() {
+        let mut app = crate::Conversation::default();
+        app.product.catalogue.loaded = true;
+        let mut failed = thread("a", "error");
+        failed.unseen_failure_id = Some("one".into());
+        let mut later = failed.clone();
+        later.unseen_failure_id = Some("two".into());
+        for (failed, alerts) in [(&failed, 1), (&failed, 1), (&later, 2)] {
+            app.upsert(vec![thread("a", "running")]);
+            app.notice_transition(failed);
+            assert_eq!(app.product.pending.len(), alerts);
+        }
+    }
+
+    #[test]
+    fn a_child_is_read_in_the_panel_beside_its_parent() {
+        let mut app = crate::Conversation::default();
+        app.product.catalogue.loaded = true;
+        app.product.host.visible = true;
+        app.product.notices.focus(true);
+        app.selected = "root".into();
+        app.child.id = "beside".into();
+        app.upsert(vec![child("beside", "running", None)]);
+        app.notice_completion(child("beside", "idle", None));
+        assert_ne!(app.product.prefs["unreadCompleted"]["beside"], true);
+        assert!(app.product.pending.is_empty(), "the user is watching");
+
+        app.set_unread("beside", true);
+        app.see_open();
+        assert_ne!(app.product.prefs["unreadCompleted"]["beside"], true);
+    }
+
+    #[test]
     fn metadata_pages_do_not_alert_but_live_transitions_do() {
         let mut app = crate::Conversation::default();
         app.product.catalogue.loaded = true;
@@ -536,6 +730,55 @@ mod tests {
                 threads: vec![thread("a", "awaiting_input")],
             },
         ));
+        assert_eq!(app.product.pending.len(), 1);
+    }
+
+    #[test]
+    fn a_failure_is_seen_in_the_conversation_and_in_the_panel_beside_it() {
+        let mut app = crate::Conversation::default();
+        let (backend, mut commands) = crate::backend::Backend::recording();
+        app.backend = Some(backend);
+        app.product.connected = true;
+        app.selected = "open".into();
+        app.child.id = "beside".into();
+        let failed = ["open", "beside", "elsewhere"].map(|id| {
+            let mut failed = thread(id, "error");
+            failed.unseen_failure_id = Some([id, " failed"].concat());
+            failed
+        });
+        app.upsert(failed.to_vec());
+        let mut seen = || {
+            app.see_failure();
+            let mut seen = Vec::new();
+            while let Ok(command) = commands.try_recv() {
+                if let crate::Command::Rpc(_, "threads.acknowledgeFailure", params) = command {
+                    seen.push(params["failureId"].clone());
+                }
+            }
+            seen
+        };
+        assert_eq!(seen(), ["open failed", "beside failed"]);
+        assert!(seen().is_empty(), "the core is told once");
+    }
+
+    #[test]
+    fn an_answer_is_unread_before_a_hook_lets_the_turn_end() {
+        let mut app = crate::Conversation::default();
+        app.product.catalogue.loaded = true;
+        app.merge_summaries(vec![thread("a", "running")]);
+        let mut answered = thread("a", "running");
+        answered.after_answer = Some("Stop hook".into());
+        let tell = |app: &mut crate::Conversation, thread: ThreadSummary| {
+            app.update_model(crate::backend::Update::event(
+                arco_proto::rpc::ServerEvent::ThreadsUpserted {
+                    threads: vec![thread],
+                },
+            ));
+        };
+        tell(&mut app, answered);
+        assert_eq!(app.product.prefs["unreadCompleted"]["a"], true);
+        assert!(app.product.pending.is_empty(), "the alert waits");
+        app.notice_completion(thread("a", "idle"));
         assert_eq!(app.product.pending.len(), 1);
     }
 

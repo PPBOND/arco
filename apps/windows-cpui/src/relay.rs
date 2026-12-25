@@ -279,10 +279,8 @@ fn notification_targets_keep_the_computer_with_its_thread() {
 }
 
 impl Conversation {
-    pub(crate) fn poll_computers(&mut self, ui: &mut Ui<'_>) {
-        if self.guest.is_some() {
-            return;
-        }
+    /// An address and a key that were typed, and codes for new devices, go with their page.
+    fn leave_remote_page(&mut self) {
         if self.product.settings_page.as_deref() != Some("remote") {
             if self.relay_setup_pending() {
                 self.cancel_relay_setup()
@@ -290,6 +288,13 @@ impl Conversation {
             self.relay.clear_setup();
             self.leave_add_device();
         }
+    }
+
+    pub(crate) fn poll_computers(&mut self, ui: &mut Ui<'_>) {
+        if self.guest.is_some() {
+            return;
+        }
+        self.leave_remote_page();
         let home = match self
             .product
             .host
@@ -420,8 +425,7 @@ impl Conversation {
         true
     }
 
-    /// When the window stops showing a view, its native page and microphone stop with it, and
-    /// the local view later returns where it was.
+    /// When the window stops showing a view, its native page and microphone stop with it.
     fn conceal_left_view(&mut self, ui: &mut Ui<'_>, shown: Option<&str>) {
         let Some(c) = self.relay.computers.as_mut() else {
             return;
@@ -435,12 +439,9 @@ impl Conversation {
                 if let Some(guest) = c.guests.get_mut(&left) {
                     guest.conceal_computer(ui);
                 }
-                if shown.is_none() {
-                    self.restore_view_position();
-                }
             }
             None => {
-                self.cancel_voice();
+                self.each_pane(Self::cancel_voice);
             }
         }
     }
@@ -502,13 +503,6 @@ impl Conversation {
         c.last_shown = None;
         for (_, mut guest) in c.guests.drain() {
             guest.flush_shutdown_drafts();
-        }
-    }
-
-    /// The local view returns where it was when a computer was shown over it.
-    fn restore_view_position(&mut self) {
-        if self.restore.is_none() {
-            self.restore = self.bookmarks.get(&self.selected).copied();
         }
     }
 

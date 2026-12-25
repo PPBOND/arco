@@ -50,18 +50,23 @@ impl Conversation {
         ui.open_dialog(DIALOG);
     }
 
+    pub(crate) fn account_folder_chosen(&mut self, folder: String) {
+        if let Some(draft) = &mut self.product.accounts.adding {
+            draft.folder = Some(folder.clone());
+            draft.picked = Some(folder);
+        }
+    }
+
     pub(in crate::settings) fn add_agent_dialog(&mut self, ui: &mut Ui<'_>) {
         let picked = ui.file_dialog_result(PICK);
-        let picked = picked.and_then(|paths| Some(paths.first()?.to_string_lossy().into_owned()));
+        if let Some([folder]) = picked {
+            self.account_folder_chosen(folder.to_string_lossy().into_owned());
+        }
         let Some(mut draft) = self.product.accounts.adding.take() else {
             return;
         };
         if !ui.is_dialog_open(DIALOG) {
             return;
-        }
-        if let Some(folder) = picked {
-            draft.folder = Some(folder.clone());
-            draft.picked = Some(folder);
         }
         let addable = self.addable();
         let folders: Vec<_> = self
@@ -105,6 +110,14 @@ impl Conversation {
                     add = button.disabled(!named).clicked();
                 });
             });
+        #[cfg(windows)]
+        let pick = pick && {
+            let elsewhere = self.remote_files();
+            if elsewhere {
+                self.choose_on_host(ui, crate::remote_project::Purpose::Account);
+            }
+            !elsewhere
+        };
         if pick {
             ui.show_file_dialog(PICK, cpui::FileDialog::open_folder());
         }

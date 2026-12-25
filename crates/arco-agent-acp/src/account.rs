@@ -1,7 +1,7 @@
 //! Signing in over ACP: the agent's own `authenticate`, or its program in a terminal window
 //! (`terminal` methods), with `logout` and `auth/status` where the agent has them.
 use super::*;
-use arco_agent_api::{SignIn, SignInPrompt, terminal};
+use arco_agent_api::{SignIn, SignInPrompt, process::decides_code, terminal};
 
 /// What a `terminal` method adds to the command that Arco starts the agent with.
 #[derive(Clone, Debug, Default)]
@@ -14,19 +14,6 @@ pub(crate) struct TerminalLogin {
 
 pub(crate) type TerminalLogins = HashMap<String, TerminalLogin>;
 
-/// Variables that decide which code runs or whom it trusts. A sign-in has no need to set them.
-fn risky(variable: &str) -> bool {
-    let name = variable.to_ascii_uppercase();
-    ["LD_", "DYLD_", "SSL_CERT_", "PYTHON", "NODE_"]
-        .iter()
-        .any(|start| name.starts_with(start))
-        || name.ends_with("_PROXY")
-        || matches!(
-            name.as_str(),
-            "PATH" | "PATHEXT" | "COMSPEC" | "BASH_ENV" | "ENV" | "SHELL" | "PERL5OPT" | "RUBYOPT"
-        )
-}
-
 impl TerminalLogin {
     fn read(method: &Value) -> Option<Self> {
         let args = array(&method["args"]).map(|arg| Some(arg.as_str()?.to_owned()));
@@ -37,7 +24,7 @@ impl TerminalLogin {
             env: env.collect::<Option<_>>()?,
             alone: false,
         };
-        (!login.env.keys().any(|key| risky(key))).then_some(login)
+        (!login.env.keys().any(|key| decides_code(key))).then_some(login)
     }
 }
 

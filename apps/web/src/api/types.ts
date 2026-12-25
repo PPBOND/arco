@@ -60,6 +60,7 @@ export type { ThreadSendMode } from "./bindings/ThreadSendMode";
 export type { ThreadSource } from "./bindings/ThreadSource";
 export type { ThreadStatus } from "./bindings/ThreadStatus";
 export type { ThreadSummary } from "./bindings/ThreadSummary";
+export type { ChildTurn } from "./bindings/ChildTurn";
 export type { ThreadUsage } from "./bindings/ThreadUsage";
 export type { RateLimit } from "./bindings/RateLimit";
 export type { TokenUsage } from "./bindings/TokenUsage";

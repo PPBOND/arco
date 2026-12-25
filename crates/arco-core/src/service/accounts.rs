@@ -1,5 +1,5 @@
 //! Accounts of agents: signing in and out through each agent's own program, and agents that the
-//! user adds with a folder of their own. Only clients on this computer may use any of it.
+//! user adds with a folder of their own.
 use super::*;
 use crate::registry::accounts::{self, Harness};
 use arco_agent_api::SignIn as Running;
@@ -27,6 +27,15 @@ impl SignIns {
     fn shown(&self) -> Vec<SignIn> {
         let state = self.0.lock().unwrap();
         state.0.values().map(|entry| entry.shown.clone()).collect()
+    }
+
+    /// The pages that users sign in on now.
+    pub(super) fn pages(&self) -> Vec<String> {
+        let state = self.0.lock().unwrap();
+        let running = state.0.values().filter(|entry| entry.stop.is_some());
+        running
+            .filter_map(|entry| entry.shown.url.clone())
+            .collect()
     }
 
     fn insert(&self, id: &str, mut entry: Entry) -> u64 {
@@ -74,9 +83,12 @@ impl Core {
         });
     }
 
+    /// `elsewhere` says that the client is another device, which has to open even a page that the
+    /// agent's program opened here.
     pub async fn authenticate(
         self: &Arc<Self>,
         params: AuthenticateParams,
+        elsewhere: bool,
     ) -> Result<AuthenticateResult> {
         let AuthenticateParams {
             agent_id,
@@ -90,11 +102,15 @@ impl Core {
         let lease = registry.enter(&agent_id, true).await?;
         let started = agent.authenticate(&method_id).await;
         let running = self.auth_result(&agent_id, started).await?;
-        let answer = running.answer();
-        let elsewhere = running.prompt.terminal;
+        let mut answer = running.answer();
+        if elsewhere {
+            answer.url.clone_from(&running.prompt.url);
+        }
+        // Then another process than the one that serves the conversations has the new account.
+        let apart = running.prompt.terminal;
         if running.is_finished() {
             drop(lease);
-            self.leave_account(agent.as_ref(), elsewhere).await;
+            self.leave_account(agent.as_ref(), apart).await;
             self.account_changed(&agent_id).await;
             return Ok(answer);
         }
@@ -124,7 +140,7 @@ impl Core {
             let signed_in = ended.is_ok();
             let error = ended.err().map(|error| error.message);
             if signed_in {
-                core.leave_account(agent.as_ref(), elsewhere).await;
+                core.leave_account(agent.as_ref(), apart).await;
                 // The account is read first, so it is there when the sign-in goes.
                 core.account_changed(&agent_id).await;
             }
@@ -202,11 +218,11 @@ impl Core {
         })
     }
 
-    /// Ends what still runs with the agent's previous account. `elsewhere` says that the new
-    /// sign-in happened outside the process that serves the conversations.
-    pub(super) async fn leave_account(&self, agent: &dyn arco_agent_api::Agent, elsewhere: bool) {
+    /// Ends what still runs with the agent's previous account. `apart` says that the new sign-in
+    /// happened outside the process that serves the conversations.
+    pub(super) async fn leave_account(&self, agent: &dyn arco_agent_api::Agent, apart: bool) {
         let id = agent.id();
-        if agent.forget_account().await || elsewhere {
+        if agent.forget_account().await || apart {
             self.sessions.release_idle(id).await;
             let live = || self.sessions.has_live(id);
             self.registry().release_requested(id, live).await;

@@ -3,8 +3,10 @@ use super::*;
 #[cfg(windows)]
 #[derive(Default)]
 struct ShellActions {
-    install_update: Option<crate::native_updater::Installer>,
-    launch_update: Option<crate::native_updater::Installer>,
+    update: Option<(
+        crate::native_updater::Installer,
+        crate::native_updater::Step,
+    )>,
     show: bool,
     quit: bool,
     end_session: bool,
@@ -15,7 +17,7 @@ struct ShellActions {
 impl Conversation {
     fn update_shutdown_window(&mut self, app: &mut cpui::AppControl<'_>) {
         self.pump_backend();
-        self.poll_history(app.waker());
+        self.poll_pages(app.waker());
         self.poll_drafts(app.waker());
         if self.poll_shutdown() {
             app.quit();
@@ -107,11 +109,11 @@ impl Conversation {
             self.core.upgrade(),
             &self.product.host.app_info,
         ) {
-            shell.register_updater(&core, &info.version);
+            shell.attach(&core, &info.version);
         }
         self.startup_updates(app.waker());
         let actions = self.take_shell_actions();
-        self.process_update_requests(app, actions.install_update, actions.launch_update);
+        self.process_update(app, actions.update);
         if actions.show {
             shell::Shell::show(app);
             self.fetch(
@@ -165,11 +167,8 @@ impl Conversation {
                     shell::Event::Show => actions.show = true,
                     shell::Event::Quit => actions.quit = true,
                     shell::Event::EndSession => actions.end_session = true,
-                    shell::Event::InstallUpdate(installer) => {
-                        actions.install_update = Some(installer)
-                    }
-                    shell::Event::LaunchUpdate(installer) => {
-                        actions.launch_update = Some(installer)
+                    shell::Event::Update(installer, step) => {
+                        actions.update = Some((installer, step))
                     }
                 }
             }
@@ -179,17 +178,30 @@ impl Conversation {
         actions
     }
 
-    fn process_update_requests(
+    fn process_update(
         &mut self,
         app: &mut cpui::AppControl<'_>,
-        install_update: Option<crate::native_updater::Installer>,
-        launch_update: Option<crate::native_updater::Installer>,
+        update: Option<(
+            crate::native_updater::Installer,
+            crate::native_updater::Step,
+        )>,
     ) {
-        if let Some(installer) = install_update {
-            if let Some(previous) = self.product.updates.installer.replace(installer) {
-                previous.cancel();
+        use crate::native_updater::Step;
+        match update {
+            Some((installer, Step::Ask)) => {
+                if let Some(previous) = self.product.updates.installer.replace(installer) {
+                    previous.cancel();
+                }
+                shell::Shell::show(app);
             }
-            shell::Shell::show(app);
+            Some((installer, Step::Prepare)) => {
+                return self.begin_shutdown(ExitAction::PrepareUpdate(installer));
+            }
+            Some((installer, Step::Launch)) => {
+                shell::Shell::show(app);
+                return self.begin_shutdown(ExitAction::Update(installer));
+            }
+            None => {}
         }
         if self.product.updates.installer.is_some() && self.product.dialogs.confirm.is_none() {
             let active = self.native_has_work();
@@ -203,10 +215,6 @@ impl Conversation {
                 serde_json::json!({"active": active}),
                 assets::text(&self.product.prefs, title),
             ));
-        }
-        if let Some(installer) = launch_update {
-            shell::Shell::show(app);
-            self.begin_shutdown(ExitAction::Update(installer));
         }
     }
 }
@@ -227,11 +235,12 @@ impl App for Conversation {
         #[cfg(windows)]
         self.serve_previews();
         self.expire_sessions();
-        self.poll_history(app.waker());
+        self.poll_pages(app.waker());
         self.poll_drafts(app.waker());
         if self.awaiting_last_thread() {
             self.restore_last_thread();
         }
+        self.return_split();
         #[cfg(windows)]
         self.poll_ssh();
         #[cfg(windows)]
@@ -295,7 +304,7 @@ impl App for Conversation {
         shell::track_main(ui);
         if self.shutting_down() {
             self.pump_backend();
-            if let Some(delay) = self.poll_history(ui.waker()) {
+            if let Some(delay) = self.poll_pages(ui.waker()) {
                 ui.request_repaint_after(delay);
             }
             self.poll_drafts(ui.waker());
@@ -311,12 +320,13 @@ impl App for Conversation {
             return;
         }
         self.poll_codex_manager(ui);
+        self.poll_callback(ui);
         self.window_focus(ui);
         if self.backend.is_none() {
             self.backend = Some(Backend::start(ui.waker(), true));
         }
         self.pump_backend();
-        if let Some(delay) = self.poll_history(ui.waker()) {
+        if let Some(delay) = self.poll_pages(ui.waker()) {
             ui.request_repaint_after(delay);
         }
         self.poll_drafts(ui.waker());
@@ -339,6 +349,7 @@ impl App for Conversation {
             return;
         }
         self.restore_last_thread();
+        self.return_split();
         // A paired computer shown in the window renders in place of the local view.
         #[cfg(windows)]
         if self.show_computer(ui) {

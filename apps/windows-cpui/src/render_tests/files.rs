@@ -20,6 +20,7 @@ fn build_output_links_reveal_without_launching_and_have_a_file_menu() {
             home_dir: "C:/fixture".into(),
             data_dir: "C:/fixture/.arco".into(),
             remote_client: false,
+            full_access: true,
             content_connections: false,
             relay_actions_v1: false,
         });
@@ -179,6 +180,7 @@ fn narrow_markdown_sheet_keeps_the_download_menu_and_cancel_button_interactive()
         home_dir: "/home/demo".into(),
         data_dir: "/home/demo/.arco".into(),
         remote_client: true,
+        full_access: true,
         content_connections: false,
         relay_actions_v1: false,
     });
@@ -303,11 +305,9 @@ fn windows_readme_gallery() {
                 ordinal: 1,
                 ts: None,
                 turn_id: Some("a".into()),
-                kind: ItemKind::UserMessage {
-                    content: vec![ContentBlock::Text {
-                        text: question.into(),
-                    }],
-                },
+                kind: ItemKind::user(vec![ContentBlock::Text {
+                    text: question.into(),
+                }]),
             });
             if gallery_messages(&mut c, answer, example) {
                 return;
@@ -424,8 +424,8 @@ fn gallery_messages(c: &mut Conversation, answer: &str, example: &str) -> bool {
                     if kind!="removed"{new+=1;}
                     row
                 }).collect();
-        c.workspace.review =
-            json!({"rows":rows,"path":"src/search.rs","additions":5,"deletions":1});
+        c.workspace
+            .set_review(json!({"rows":rows,"path":"src/search.rs","additions":5,"deletions":1}));
     }
     false
 }
@@ -481,11 +481,9 @@ fn readme_turn_review() {
     };
     c.timeline.set(message(
         1,
-        ItemKind::UserMessage {
-            content: vec![ContentBlock::Text {
-                text: "把目录扫描移出输入事件，再检查一下异步结果会不会乱序。".into(),
-            }],
-        },
+        ItemKind::user(vec![ContentBlock::Text {
+            text: "把目录扫描移出输入事件，再检查一下异步结果会不会乱序。".into(),
+        }]),
     ));
     for (i,(path,patch)) in [
         ("src/search.rs","@@ -37,10 +37,14 @@\n impl SearchView {\n     fn on_input(&mut self, query: String) {\n         self.query = query;\n-        self.scan_directory();\n+        self.latest_query += 1;\n+        self.index.find(&self.query, self.latest_query);\n     }\n \n     fn on_result(&mut self, response: Response) {\n+        if response.id != self.latest_query {\n+            return;\n+        }\n         self.results = response.items;\n     }\n }\n"),

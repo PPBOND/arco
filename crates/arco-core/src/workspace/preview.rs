@@ -1,45 +1,22 @@
 use super::*;
 use image::ImageDecoder as _;
 
-/// The refusal a paired device gets for what stays on the host. Clients match its start.
-pub(crate) const PRIVATE_FILE: &str = "This file stays private to the host";
+/// What a previewed page is told about a file that it may not have.
+pub(super) const PRIVATE_FILE: &str = "This file stays private to the host";
 
-pub(crate) fn read_file(
-    cwd: Option<&Path>,
-    raw: &str,
-    remote: bool,
-) -> Result<WorkspaceFileResult> {
-    if remote && cwd.is_none() {
-        return Err(bad_request("File preview requires a workspace directory"));
-    }
-    preview(cwd, raw, remote, None, None)
+/// A file as `raw` names it: by its place, or inside `cwd`.
+pub(crate) fn read_file(cwd: Option<&Path>, raw: &str) -> Result<WorkspaceFileResult> {
+    preview(cwd, raw, None)
 }
 
-/// An image at no more than `edge` pixels on its longest side, for the desktop or, with `private`,
-/// for a paired device. Other files read as they do without a size.
-pub(crate) fn read_scaled(
-    cwd: Option<&Path>,
-    raw: &str,
-    private: Option<&Private>,
-    edge: u32,
-) -> Result<WorkspaceFileResult> {
-    let relative = private.is_some() && cwd.is_some();
-    preview(cwd, raw, relative, private, Some(edge))
+/// An image at no more than `edge` pixels on its longest side. Other files read as they do without
+/// a size.
+pub(crate) fn read_scaled(cwd: Option<&Path>, raw: &str, edge: u32) -> Result<WorkspaceFileResult> {
+    preview(cwd, raw, Some(edge))
 }
 
-/// A preview for a paired device, which reads like the desktop: a path relative to `cwd`, or
-/// any absolute path when there is none. `private` is checked against the file actually
-/// opened, before reading it, so no link or other spelling of its path reaches it.
-pub(crate) fn read_shared(
-    cwd: Option<&Path>,
-    raw: &str,
-    private: &Private,
-) -> Result<WorkspaceFileResult> {
-    preview(cwd, raw, cwd.is_some(), Some(private), None)
-}
-
-/// What a paired device never reads, although it may preview anything else on the host:
-/// Arco's own state, which holds the desktop's token, and the sign-ins of agents and SSH.
+/// What the scripts of a previewed page never read, although its user may: Arco's own state, which
+/// holds the desktop's token, and the sign-ins of agents and SSH.
 pub(crate) struct Private {
     dirs: Vec<PathBuf>,
     files: Vec<PathBuf>,
@@ -58,14 +35,6 @@ impl Private {
             dirs: resolve(dirs),
             files: resolve(sign_ins),
         }
-    }
-
-    /// Whether a folder lies in a private place or holds one.
-    pub(crate) fn touches(&self, folder: &Path) -> bool {
-        self.dirs
-            .iter()
-            .any(|dir| folder.starts_with(dir) || dir.starts_with(folder))
-            || self.files.iter().any(|file| file.starts_with(folder))
     }
 
     pub(crate) fn check(&self, resolved: &Path) -> Result<()> {
@@ -96,22 +65,8 @@ pub(crate) fn inside(cwd: &Path, raw: &str) -> Option<String> {
     (!relative.as_os_str().is_empty()).then(|| preview_relative(relative))
 }
 
-fn preview(
-    cwd: Option<&Path>,
-    raw: &str,
-    relative: bool,
-    private: Option<&Private>,
-    edge: Option<u32>,
-) -> Result<WorkspaceFileResult> {
-    let relative = if relative {
-        Some(relative_path(raw)?)
-    } else {
-        None
-    };
-    let path = match &relative {
-        Some(path) => path.clone(),
-        None => expand_tilde(raw)?,
-    };
+fn preview(cwd: Option<&Path>, raw: &str, edge: Option<u32>) -> Result<WorkspaceFileResult> {
+    let path = expand_tilde(raw)?;
     if !valid_preview_path(&path) {
         return Err(bad_request("Invalid file preview path"));
     }
@@ -121,17 +76,11 @@ fn preview(
         None => return Err(bad_request("File preview requires a workspace directory")),
     };
     let (file, metadata, resolved) = open_preview_file(&target, cwd)?;
-    if let Some(private) = private {
-        private.check(&resolved)?;
-    }
 
     let extension = file_extension(&target);
     let image = image_format(&extension);
-    let local = private.is_none() && relative.is_none();
-    let limit = if image.is_some() && (local || edge.is_some()) {
+    let limit = if image.is_some() {
         LOCAL_IMAGE_LIMIT
-    } else if image.is_some() {
-        IMAGE_LIMIT
     } else {
         TEXT_LIMIT
     };
@@ -143,27 +92,17 @@ fn preview(
     }
     let size_bytes = metadata.len().max(data.len() as u64);
     let content = if let Some(format) = image {
-        if let Some(edge) = edge {
-            scaled_image(&data, size_bytes, format, edge)
-        } else if local {
-            local_image_content(&data, size_bytes, format)
-        } else {
-            image_content(&data, size_bytes, format)
+        match edge {
+            Some(edge) => scaled_image(&data, size_bytes, format, edge),
+            None => local_image_content(&data, size_bytes, format),
         }
     } else {
         text_preview(&data, &extension)
     };
-    let (path, resolved_path) = match (cwd, relative) {
-        (Some(cwd), Some(relative)) => (
-            preview_relative(&relative),
-            preview_relative(resolved.strip_prefix(cwd).map_err(internal)?),
-        ),
-        _ => (raw.into(), resolved.to_string_lossy().into_owned()),
-    };
     let review = review::file_snapshot(&content);
     Ok(WorkspaceFileResult {
-        path,
-        resolved_path,
+        path: raw.into(),
+        resolved_path: resolved.to_string_lossy().into_owned(),
         size_bytes,
         content,
         review,
@@ -212,8 +151,8 @@ pub(super) fn image_content(
     }
 }
 
-// Large local screenshots are decoded on the blocking reader and reduced
-// before crossing the RPC boundary. Paired clients retain the original limit.
+// Large screenshots are decoded on the blocking reader and reduced before
+// crossing the RPC boundary.
 const LOCAL_IMAGE_LIMIT: usize = 64 * 1024 * 1024;
 const PREVIEW_EDGES: [u32; 3] = [2048, 1280, 640];
 
@@ -433,10 +372,72 @@ pub fn local_picture(cwd: &Path, raw: &str, named_by_tool: bool) -> Option<Local
     Some(LocalPicture::Still(decoded.into_rgba8()))
 }
 
+/// How many pictures one request measures.
+pub(crate) const MEASURED: usize = 64;
+/// The header of a picture ends well before this. A photo can carry a small copy of itself and a
+/// color profile in front of its size.
+const HEAD: usize = 256 * 1024;
+
+/// The width and height of a picture, from its first bytes. With `turned`, as a photo is meant to be
+/// looked at rather than as it is stored.
+fn header_size(data: &[u8], mime: &str, turned: bool) -> Option<(u32, u32)> {
+    use image::metadata::Orientation as O;
+    let kind = image::ImageFormat::from_mime_type(mime)?;
+    let reader = image::ImageReader::with_format(io::Cursor::new(data), kind);
+    let mut decoder = reader.into_decoder().ok()?;
+    let (width, height) = decoder.dimensions();
+    let sideways = turned
+        && matches!(
+            decoder.orientation(),
+            Ok(O::Rotate90 | O::Rotate270 | O::Rotate90FlipH | O::Rotate270FlipH)
+        );
+    Some(if sideways {
+        (height, width)
+    } else {
+        (width, height)
+    })
+}
+
+/// The width and height of a picture that a message embeds. `data` can be just its start.
+pub fn embedded_size(mime: &str, data: &[u8]) -> Option<(u32, u32)> {
+    header_size(data, mime, false)
+}
+
+/// The width and height that `inline_image`, or `read_scaled` for a client that shows `copies`,
+/// shows a picture in. Reads no more of the file than it takes.
+pub(crate) fn image_size(cwd: &Path, raw: &str, copies: bool) -> Option<(u32, u32)> {
+    let (mut file, (mime, _), size) = if copies {
+        let path = expand_tilde(raw).ok().filter(|_| !names_network(raw))?;
+        let target = valid_preview_path(&path).then(|| cwd.join(&path))?;
+        let format = image_format(&file_extension(&target))?;
+        let (file, metadata, _) = open_preview_file(&target, None).ok()?;
+        (file, format, metadata.len())
+    } else {
+        inline_file(cwd, raw).ok()?
+    };
+    if size > LOCAL_IMAGE_LIMIT as u64 {
+        return None;
+    }
+    // A copy is turned the right way up. Bytes that are sent as they are show what they hold.
+    let turned = copies || size > IMAGE_LIMIT as u64;
+    let mut data = Vec::with_capacity(HEAD.min(size as usize));
+    (&mut file).take(HEAD as u64).read_to_end(&mut data).ok()?;
+    header_size(&data, mime, turned).or_else(|| {
+        let rest = (size as usize).checked_sub(HEAD)?;
+        file.take(rest as u64).read_to_end(&mut data).ok()?;
+        header_size(&data, mime, turned)
+    })
+}
+
+/// Whether a path leads to another computer, which Arco never asks by itself.
+fn names_network(raw: &str) -> bool {
+    raw.starts_with('\\') || raw.starts_with("//") || raw.contains("://")
+}
+
 fn inline_file(cwd: &Path, raw: &str) -> Result<(fs::File, ImageFormat, u64)> {
-    // This RPC is desktop-only. Resolve local agent output outside the project
-    // without granting general file reads or following a link to another volume.
-    if raw.is_empty() || raw.starts_with('\\') || raw.starts_with("//") || raw.contains("://") {
+    // Replies load their images without a click. Resolve local agent output outside the
+    // project without following a link to another volume.
+    if raw.is_empty() || names_network(raw) {
         return Err(bad_request("Expected a local image path"));
     }
     let path = expand_tilde(raw)?;

@@ -1,8 +1,13 @@
-use super::{
-    Conversation, Files, Ui, View, assets,
-    git::{self, Action, Edits, Repo},
+use super::{Conversation, Files, Ui, View, assets};
+use crate::application::Asked;
+use arco_proto::{
+    ToolContent,
+    rpc::{RepositoryState, TurnChangesAction as Action, TurnChangesParams, TurnChangesResult},
 };
-use std::sync::mpsc::{self, Receiver, TryRecvError};
+use serde_json::json;
+use std::collections::BTreeMap;
+
+type Edits = BTreeMap<String, Vec<ToolContent>>;
 
 pub(crate) struct Dialog {
     thread: String,
@@ -15,38 +20,13 @@ pub(crate) struct Dialog {
     shown: bool,
 }
 
+/// The host has the repository, so it looks at it and changes it.
 enum Phase {
-    Checking(Receiver<anyhow::Result<Repo>>),
-    Ready(Repo),
-    Busy(Receiver<anyhow::Result<String>>),
+    /// Asked about with the first frame.
+    Checking(Option<Asked<RepositoryState>>),
+    Ready(RepositoryState),
+    Busy(Asked<TurnChangesResult>),
     Done(String),
-}
-
-fn worker<T: Send + 'static>(
-    ui: &Ui<'_>,
-    f: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
-) -> Receiver<anyhow::Result<T>> {
-    let (tx, rx) = mpsc::channel();
-    let wake = ui.waker();
-    if std::thread::Builder::new()
-        .name("arco-turn-git".into())
-        .spawn(move || {
-            let _ = tx.send(f());
-            wake.wake();
-        })
-        .is_err()
-    {
-        ui.waker().wake();
-    }
-    rx
-}
-
-fn poll<T>(rx: &Receiver<anyhow::Result<T>>) -> Option<anyhow::Result<T>> {
-    match rx.try_recv() {
-        Ok(v) => Some(v),
-        Err(TryRecvError::Empty) => None,
-        Err(TryRecvError::Disconnected) => Some(Err(anyhow::anyhow!("Git worker stopped"))),
-    }
 }
 
 const ID: &str = "turn-changes-confirm";
@@ -58,7 +38,7 @@ fn turn_confirmation_requires_a_title_and_can_be_cancelled() {
     struct Page(Dialog);
     impl cpui::App for Page {
         fn ui(&mut self, ui: &mut Ui<'_>) {
-            assets::set_current(&serde_json::json!({"language":"zh"}), ui.theme().is_dark());
+            assets::set_current(&json!({"language":"zh"}), ui.theme().is_dark());
             self.0.show(ui);
         }
     }
@@ -82,7 +62,7 @@ fn turn_confirmation_requires_a_title_and_can_be_cancelled() {
             lines: (38, 7),
             title: String::new(),
             shown: false,
-            phase: Phase::Ready(Repo {
+            phase: Phase::Ready(RepositoryState {
                 cwd: cwd.clone(),
                 branch: "main".into(),
                 github: Some("example/arco".into()),
@@ -132,7 +112,7 @@ fn turn_confirmation_requires_a_title_and_can_be_cancelled() {
 
 fn commit_form(
     ui: &mut Ui<'_>,
-    repo: &Repo,
+    repo: &RepositoryState,
     title: &mut String,
     edits: &Edits,
     lines: (u64, u64),
@@ -145,13 +125,13 @@ fn commit_form(
         .background
         .mix(theme.foreground, if theme.is_dark() { 0.075 } else { 0.04 });
     ui.row().w_fill().gap(7).items_center().children(|ui| {
-        assets::project_folder(ui, 16.);
         let name = repo
             .cwd
             .trim_end_matches(['/', '\\'])
             .rsplit(['/', '\\'])
             .next()
             .unwrap_or(&repo.cwd);
+        assets::project_folder(ui, 16.);
         ui.row().max_w(200).children(|ui| {
             ui.text(name).font_medium().truncate().tooltip(&repo.cwd);
         });
@@ -278,8 +258,7 @@ fn commit_form(
 }
 
 impl Dialog {
-    pub(super) fn new(ui: &Ui<'_>, view: &View<'_>, files: &Files, action: Action) -> Self {
-        let cwd = view.cwd.to_owned();
+    pub(super) fn new(view: &View<'_>, files: &Files, action: Action) -> Self {
         let mut lines = (0, 0);
         let edits = files
             .iter()
@@ -296,33 +275,26 @@ impl Dialog {
             .collect();
         Self {
             thread: view.group.to_owned(),
-            cwd: cwd.clone(),
+            cwd: view.cwd.to_owned(),
             edits,
             lines,
             action,
             title: String::new(),
             shown: false,
-            phase: Phase::Checking(worker(ui, move || git::inspect(cwd))),
+            phase: Phase::Checking(None),
         }
     }
 
-    fn show(&mut self, ui: &mut Ui<'_>) -> bool {
+    /// Whether it stays open, and what the user confirmed.
+    fn show(&mut self, ui: &mut Ui<'_>) -> (bool, Option<Action>) {
         let zh = assets::current_language().starts_with("zh");
         let t = |cn: &'static str, en: &'static str| if zh { cn } else { en };
-        if let Phase::Checking(rx) = &self.phase
-            && let Some(result) = poll(rx)
-        {
-            self.phase = match result {
-                Ok(repo) => Phase::Ready(repo),
-                Err(e) => Phase::Done(format!("{e:#}")),
-            };
-        }
         let busy = matches!(self.phase, Phase::Busy(_));
         if !self.shown {
             ui.open_dialog(ID);
             self.shown = true;
         } else if !ui.is_dialog_open(ID) && !busy {
-            return false;
+            return (false, None);
         }
         let undo = self.action == Action::Undo;
         let mut close = false;
@@ -389,17 +361,22 @@ impl Dialog {
                     }
                 });
             });
-        if let Some(action) = submit
-            && !close
-            && let Phase::Ready(repo) =
-                std::mem::replace(&mut self.phase, Phase::Done(String::new()))
-        {
-            let title = self.title.trim().to_owned();
-            let edits = std::mem::take(&mut self.edits);
-            self.action = action;
-            self.phase = Phase::Busy(worker(ui, move || repo.execute(&edits, action, &title)));
-        }
-        !close
+        (!close, submit.filter(|_| !close))
+    }
+
+    /// What the host has to do about the repository that the user saw.
+    fn request(&mut self, action: Action) -> Option<TurnChangesParams> {
+        let done = Phase::Done(String::new());
+        let Phase::Ready(repository) = std::mem::replace(&mut self.phase, done) else {
+            return None;
+        };
+        self.action = action;
+        Some(TurnChangesParams {
+            repository,
+            action,
+            title: self.title.trim().to_owned(),
+            edits: std::mem::take(&mut self.edits),
+        })
     }
 }
 
@@ -408,13 +385,23 @@ impl Conversation {
         let Some(mut dialog) = self.product.dialogs.changes.take() else {
             return;
         };
-        if let Phase::Busy(rx) = &dialog.phase
-            && let Some(result) = poll(rx)
+        if let Phase::Checking(asked) = &mut dialog.phase {
+            let asked = asked.get_or_insert_with(|| {
+                self.ask("workspace.repository", json!({"cwd": dialog.cwd}))
+            });
+            match asked.poll() {
+                Some(Ok(repository)) => dialog.phase = Phase::Ready(repository),
+                Some(Err(refusal)) => dialog.phase = Phase::Done(refusal.message),
+                None => {}
+            }
+        }
+        if let Phase::Busy(asked) = &mut dialog.phase
+            && let Some(result) = asked.poll()
         {
             self.refresh_workspace_after_history(&dialog.cwd);
             let zh = assets::current_language().starts_with("zh");
             let msg = match result {
-                Ok(value) => match dialog.action {
+                Ok(TurnChangesResult { outcome }) => match dialog.action {
                     Action::Undo => if zh {
                         "已撤销本轮更改"
                     } else {
@@ -422,29 +409,36 @@ impl Conversation {
                     }
                     .to_owned(),
                     Action::Commit => {
-                        format!("{} {value}", if zh { "已提交" } else { "Committed" })
+                        format!("{} {outcome}", if zh { "已提交" } else { "Committed" })
                     }
-                    Action::Publish => format!("PR · {value}"),
+                    Action::Publish => format!("PR · {outcome}"),
                 },
-                Err(error) => format!(
-                    "{} · {error:#}",
+                Err(refusal) => format!(
+                    "{} · {}",
                     if zh {
                         "操作未完成"
                     } else {
                         "Operation incomplete"
-                    }
+                    },
+                    refusal.message
                 ),
             };
             self.report(msg.clone());
             dialog.phase = Phase::Done(msg);
         }
-        if (matches!(dialog.phase, Phase::Busy(_))
-            || (self.local_changes_allowed()
-                && self.selected == dialog.thread
-                && self.product.thread.as_ref().and_then(|t| t.cwd.as_deref())
-                    == Some(dialog.cwd.as_str())))
-            && dialog.show(ui)
-        {
+        let there = self.changes_allowed()
+            && self.selected == dialog.thread
+            && self.product.thread.as_ref().and_then(|t| t.cwd.as_deref())
+                == Some(dialog.cwd.as_str());
+        let (open, submit) = if there || matches!(dialog.phase, Phase::Busy(_)) {
+            dialog.show(ui)
+        } else {
+            (false, None)
+        };
+        if let Some(request) = submit.and_then(|action| dialog.request(action)) {
+            dialog.phase = Phase::Busy(self.ask("workspace.applyTurnChanges", json!(request)));
+        }
+        if open {
             self.product.dialogs.changes = Some(dialog);
         } else {
             ui.close_dialog(ID);

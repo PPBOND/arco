@@ -160,7 +160,7 @@ pub(super) fn automatic_allowance(sample: &ThreadOpenResult, more: u8) -> u64 {
     for item in &sample.items {
         match &item.kind {
             ItemKind::ToolCall(_) | ItemKind::Plan { .. } | ItemKind::Notice { .. } => actions += 1,
-            ItemKind::UserMessage { content } => {
+            ItemKind::UserMessage { content, .. } => {
                 turns += 1;
                 bytes += content
                     .iter()

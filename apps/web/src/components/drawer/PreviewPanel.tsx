@@ -5,7 +5,7 @@ import type { WorkspaceFileResult } from "~/api/types";
 import { useT } from "~/i18n";
 import { basename, formatBytes } from "~/lib/format";
 import { cn, copyText } from "~/lib/utils";
-import { actions, useIsLocalDesktop, useStore } from "~/state/store";
+import { actions, useFullAccess, useStore } from "~/state/store";
 import { usePrefs } from "~/state/prefs";
 import { errorMessage, toast } from "~/state/toast";
 import { splitHighlighted, useHighlighter } from "../chat/highlight";
@@ -262,7 +262,7 @@ function WorkspaceText({ result, cwd, path, line, language, mode, toSource, blam
 export function PreviewPanel({ cwd, path, line, onBack }: { cwd: string; path: string; line?: number; onBack?: () => void }) {
   const t = useT();
   // Opened from the file list, the list sits at the window edge and keeps clear of the caption buttons instead.
-  const local = useIsLocalDesktop();
+  const local = useFullAccess();
   const [state, setState] = useState<LoadState>({ loading: true });
   const [attempt, setAttempt] = useState(0);
   const [mode, setMode] = useState<"preview" | "source">("preview");

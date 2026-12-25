@@ -39,7 +39,7 @@ fn fixture(view: &str, wrap: bool) -> Conversation {
         let rows = (1..=150)
             .map(|n| json!({"kind":"context","oldLine":n,"newLine":n,"text":line(n)}))
             .collect::<Vec<_>>();
-        app.workspace.review = json!({ "rows": rows });
+        app.workspace.set_review(json!({ "rows": rows }));
     } else {
         let (path, language) = match view {
             "markdown" => ("notes.md", Some("markdown".to_owned())),

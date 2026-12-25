@@ -17,6 +17,7 @@ const CONTROL_ENTRIES: usize = 32;
 const CONTROL_BYTES: usize = 512 * 1024;
 const MAX_RUN: usize = 64;
 
+#[derive(Clone)]
 pub struct Deltas {
     pub thread: String,
     pub item: String,
@@ -89,6 +90,7 @@ fn weight(update: &Update) -> usize {
         Update::DesktopReady(info, prefs) => payload_size(&(info, prefs)),
         Update::Notify(info) => payload_size(info),
         Update::Reply(_, value) => payload_size(value),
+        Update::History(_, value) => payload_size(value),
         #[cfg(windows)]
         Update::Asset(_, asset) => asset
             .data
@@ -307,6 +309,73 @@ impl Drop for Receiver {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(windows)]
+    #[test]
+    #[ignore]
+    fn perf_native_secondary_page() {
+        use crate::backend::HistoryReply;
+        use arco_proto::{Item, ItemKind, rpc::ThreadItemsResult};
+        let page=ThreadItemsResult{has_more:true,items:(0..200).map(|ordinal|Item{
+            ordinal,id:ordinal.to_string(),ts:None,turn_id:Some("turn".into()),
+            kind:ItemKind::ToolCall(serde_json::from_value(serde_json::json!({"callId":"tool","kind":"execute","title":"exec","status":"completed","content":[{"type":"terminal","output":"a".repeat(512)}],"locations":[],"childThreadIds":[]})).unwrap())
+        }).collect()};
+        let expected = weight(&Update::Reply(0, serde_json::to_value(&page).unwrap()));
+        crate::conversation_perf_tests::compare("secondary_page", |fast| {
+            let input = page.clone();
+            let start = std::time::Instant::now();
+            let update = if fast {
+                Update::History(7, HistoryReply::Items(input))
+            } else {
+                Update::Reply(
+                    7,
+                    serde_json::from_value(serde_json::to_value(input).unwrap()).unwrap(),
+                )
+            };
+            let bytes = weight(&update);
+            let result: ThreadItemsResult = match update {
+                Update::Reply(_, value) => serde_json::from_value(value).unwrap(),
+                Update::History(_, page) => page.items().unwrap(),
+                _ => unreachable!(),
+            };
+            let elapsed = start.elapsed();
+            assert_eq!(bytes, expected);
+            assert_eq!(result.items, page.items);
+            assert_eq!(result.has_more, page.has_more);
+            elapsed
+        });
+    }
+    #[test]
+    fn secondary_pages_keep_the_json_charge_including_escaped_images_and_the_cap() {
+        use crate::backend::HistoryReply;
+        use arco_proto::{ContentBlock, Item, ItemKind, rpc::ThreadItemsResult};
+        let mut seed = 7u32;
+        let mut page = ThreadItemsResult {
+            items: vec![],
+            has_more: true,
+        };
+        for ordinal in 0..24 {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            let data = if ordinal == 23 {
+                "x".repeat(MAX_BYTES)
+            } else {
+                "中\n\t\"".repeat(seed as usize % 100)
+            };
+            page.items.push(Item {
+                id: ordinal.to_string(),
+                ordinal,
+                turn_id: None,
+                ts: None,
+                kind: ItemKind::user(vec![ContentBlock::Image {
+                    mime_type: "image/png".into(),
+                    data: Some(data),
+                    uri: None,
+                }]),
+            });
+            let json = serde_json::to_value(&page).unwrap();
+            let typed = Update::History(1, HistoryReply::Items(page.clone()));
+            assert_eq!(weight(&typed), weight(&Update::Reply(1, json)));
+        }
+    }
     #[test]
     fn empty_poll_does_not_wait_for_the_queue_lock() {
         let (tx, rx) = channel();

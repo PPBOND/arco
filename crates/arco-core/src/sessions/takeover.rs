@@ -69,6 +69,15 @@ impl Thread {
         self.state.lock().unwrap().queue_held
     }
 
+    /// What the user has to do about a blocked queue before another agent can take over.
+    pub(crate) fn how_to_unblock(&self) -> &'static str {
+        if self.state.lock().unwrap().queue_rests {
+            "Send or cancel your queued messages before you switch"
+        } else {
+            "Discard your held messages or continue on the desktop"
+        }
+    }
+
     pub(crate) async fn resume_takeover(&self) -> Result<()> {
         let _operation = self.operations.lock().await;
         if self.reservation.load(Ordering::Acquire) != 2 {
@@ -116,6 +125,7 @@ impl Thread {
         {
             let mut state = self.state.lock().unwrap();
             state.queue_stopped = false;
+            state.queue_rests = false;
             state.queue_held = false;
         }
         self.drain_queue(&self.core()).await;

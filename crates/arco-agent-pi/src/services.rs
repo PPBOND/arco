@@ -84,6 +84,22 @@ pub fn addresses(base: &str) -> (String, String) {
     }
 }
 
+/// Writes a file unless it is there already. Another Pi may be reading it.
+pub(super) fn place(folder: &Path, name: &str, content: &[u8]) -> Result<PathBuf> {
+    let path = folder.join(name);
+    if fs::read(&path).is_ok_and(|there| there == content) {
+        return Ok(path);
+    }
+    let write = || -> io::Result<()> {
+        fs::create_dir_all(folder)?;
+        let fresh = folder.join(format!("{name}.{}", std::process::id()));
+        fs::write(&fresh, content)?;
+        fs::rename(&fresh, &path)
+    };
+    write().map_err(internal)?;
+    Ok(path)
+}
+
 impl Services {
     pub fn new(connected: Vec<ModelService>, folder: PathBuf, key: KeyOf) -> Self {
         Self {
@@ -114,8 +130,9 @@ impl Services {
             .iter()
             .filter_map(|service| Some((&service.id, (self.key)(&service.id)?)))
             .collect();
-        let script = self.place("model-services.ts", SCRIPT.as_bytes())?;
-        let list = self.place("model-services.json", json!(list).to_string().as_bytes())?;
+        let script = place(&self.folder, "model-services.ts", SCRIPT.as_bytes())?;
+        let list = json!(list).to_string();
+        let list = place(&self.folder, "model-services.json", list.as_bytes())?;
         spec.args.extend(["--extension".into(), script.into()]);
         let passed = json!({"list": list, "keys": keys}).to_string();
         spec.env.insert(VARIABLE.into(), passed.into());
@@ -127,20 +144,9 @@ impl Services {
         Ok(())
     }
 
-    /// Writes a file unless it is there already. Another Pi may be reading it.
-    fn place(&self, name: &str, content: &[u8]) -> Result<PathBuf> {
-        let path = self.folder.join(name);
-        if fs::read(&path).is_ok_and(|there| there == content) {
-            return Ok(path);
-        }
-        let write = || -> io::Result<()> {
-            fs::create_dir_all(&self.folder)?;
-            let fresh = self.folder.join(format!("{name}.{}", std::process::id()));
-            fs::write(&fresh, content)?;
-            fs::rename(&fresh, &path)
-        };
-        write().map_err(internal)?;
-        Ok(path)
+    /// Where Arco puts what Pi loads.
+    pub(super) fn folder(&self) -> &Path {
+        &self.folder
     }
 
     /// What the user calls the connected ones, by ID.

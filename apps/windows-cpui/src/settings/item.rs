@@ -1,6 +1,21 @@
 //! Lists whose rows open a page of their own, and what such a page begins with.
 use super::*;
 
+/// What a row or a page is known by.
+pub(super) enum Mark<'a> {
+    /// The mark of an agent or harness on a quiet square.
+    Agent(&'a str),
+    /// A square of its own.
+    Tile(&'a mcp::Tile),
+}
+
+fn mark(ui: &mut Ui<'_>, mark: &Mark<'_>, size: f32, fill: cpui::Color) {
+    match mark {
+        Mark::Agent(agent) => tile(ui, agent, size, fill),
+        Mark::Tile(tile) => tile.draw(ui, size),
+    }
+}
+
 /// An agent's mark on a quiet square.
 fn tile(ui: &mut Ui<'_>, agent: &str, size: f32, fill: cpui::Color) {
     let mark = (size * 0.6).round();
@@ -17,11 +32,12 @@ fn tile(ui: &mut Ui<'_>, agent: &str, size: f32, fill: cpui::Color) {
 }
 
 pub(super) struct Row<'a> {
-    /// The agent or harness whose mark is shown.
-    pub icon: &'a str,
+    pub mark: Mark<'a>,
     pub name: &'a str,
     pub pill: Option<&'a str>,
     pub line: &'a str,
+    /// What `end` shows as words, for those who hear the row.
+    pub note: &'a str,
     pub failed: bool,
     /// Switched off, so it steps back.
     pub quiet: bool,
@@ -31,11 +47,13 @@ pub(super) struct Row<'a> {
 
 /// A row that opens a page as a whole. `end` is painted and takes no clicks of its own.
 pub(super) fn row(ui: &mut Ui<'_>, row: &Row<'_>, end: impl FnOnce(&mut Ui<'_>)) -> bool {
-    let label = [row.name, row.line].join(" · ");
+    let mut label = vec![row.name, row.line, row.note];
+    label.retain(|part| !part.is_empty());
+    let label = label.join(" · ");
     let theme = ui.theme();
     let mut opened = false;
     ui.row().w_fill().p(4).children(|ui| {
-        let response = ui.action_row(label.trim_end_matches(" · "), None, |ui, response| {
+        let response = ui.action_row(&label, None, |ui, response| {
             let fill = if response.pressed() {
                 0.08
             } else if response.hovered() {
@@ -55,7 +73,7 @@ pub(super) fn row(ui: &mut Ui<'_>, row: &Row<'_>, end: impl FnOnce(&mut Ui<'_>))
                 .children(|ui| {
                     let fill = if theme.is_dark() { 0.09 } else { 0.05 };
                     let fill = theme.surface.mix(theme.foreground, fill);
-                    tile(ui, row.icon, 34., fill);
+                    mark(ui, &row.mark, 34., fill);
                     ui.column()
                         .w_fill()
                         .gap(1)
@@ -113,7 +131,7 @@ pub(super) fn separator(ui: &mut Ui<'_>) {
 pub(super) fn header(
     ui: &mut Ui<'_>,
     back: &str,
-    icon: &str,
+    known_by: Mark<'_>,
     name: &str,
     line: &str,
     end: impl FnOnce(&mut Ui<'_>),
@@ -148,7 +166,7 @@ pub(super) fn header(
         .gap(14)
         .items_center()
         .children(|ui| {
-            tile(ui, icon, 46., theme.surface);
+            mark(ui, &known_by, 46., theme.surface);
             ui.column().w_fill().gap(1).children(|ui| {
                 ui.text(name)
                     .text_size(20.)
@@ -199,8 +217,16 @@ pub(super) fn failure(ui: &mut Ui<'_>, title: &str, text: &str) {
     });
 }
 
-/// A path that can be copied and, on this computer, opened. Without a label it speaks for itself.
-pub(super) fn path_row(ui: &mut Ui<'_>, label: &str, hint: &str, path: &str, here: bool) {
+/// A path of the host that can be copied and, if the host takes that, opened there. Returns whether
+/// to open it. Without a label it speaks for itself.
+pub(super) fn path_row(
+    ui: &mut Ui<'_>,
+    label: &str,
+    hint: &str,
+    path: &str,
+    openable: bool,
+) -> bool {
+    let mut open = false;
     row_layout(
         ui,
         true,
@@ -220,29 +246,12 @@ pub(super) fn path_row(ui: &mut Ui<'_>, label: &str, hint: &str, path: &str, her
         Some(hint),
         |ui| {
             ui.row().gap(2).children(|ui| {
-                if here && assets::button(ui, "folder-open", assets::t("open.folder")) {
-                    show_in_folder(path);
-                }
+                open = openable && assets::button(ui, "folder-open", assets::t("open.folder"));
                 if assets::button(ui, "copy", assets::t("open.copyFilePath")) {
                     ui.copy_text(path);
                 }
             });
         },
     );
-}
-
-/// Opens a folder, or the folder that holds a file.
-fn show_in_folder(path: &str) {
-    let path = std::path::Path::new(path);
-    let folder = if path.is_dir() {
-        Some(path)
-    } else {
-        path.parent()
-    };
-    if let Some(folder) = folder {
-        #[cfg(windows)]
-        let _ = crate::shell::open_url(&folder.to_string_lossy());
-        #[cfg(not(windows))]
-        let _ = open::that_detached(folder);
-    }
+    open
 }

@@ -93,18 +93,13 @@ impl Diff {
         let mut open = false;
         let scale = ui.theme().text_scale;
         let theme = ui.theme();
-        let fill = if theme.is_dark() {
-            cpui::Color::hex(0xffffff).alpha(0.02)
-        } else {
-            theme.muted.alpha(0.6)
-        };
         let (_, panel) = ui
             .column()
             .w_fill()
             .gap(0)
-            .rounded(8)
+            .rounded(crate::CARD)
             .border(1, theme.border)
-            .bg(fill)
+            .bg(crate::code_surface())
             .clip_children()
             .children_with_response(|ui| {
                 ui.row()
@@ -114,6 +109,9 @@ impl Diff {
                     .gap(8)
                     .items_center()
                     .children(|ui| {
+                        if let Some(icon) = assets::file_icon(ui, &self.path, 14., 0.) {
+                            ui.image(&icon).size(14, 14);
+                        }
                         ui.text(relative_path(&self.path, options.cwd))
                             .mono()
                             .text_size(12.)

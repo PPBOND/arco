@@ -551,6 +551,8 @@ mod catalogue;
 pub(crate) use catalogue::launch_of;
 #[path = "registry/configuration.rs"]
 mod configuration;
+#[cfg(all(feature = "codex", feature = "claude"))]
+pub(crate) use configuration::own_command;
 pub(crate) use configuration::validate_change;
 use configuration::*;
 #[cfg(all(test, feature = "acp"))]

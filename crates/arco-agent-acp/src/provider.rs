@@ -227,7 +227,11 @@ impl Agent for AcpAgent {
         let _lifecycle = runtime.connection.lifecycle.lock().await;
         let previous = runtime.prepared.lock().unwrap().take();
         let session = match previous {
-            Some((created, session)) if session.cwd == cwd && created.elapsed() < PREPARED_TTL => {
+            Some((created, session))
+                if session.cwd == cwd
+                    && created.elapsed() < PREPARED_TTL
+                    && ToolServer::fits(session.tools.as_deref()) =>
+            {
                 session
             }
             previous => {
@@ -239,10 +243,13 @@ impl Agent for AcpAgent {
                     .await?
             }
         };
-        let mut selected = selected.clone();
+        let (allowed, mut selected) = children::take(selected)?;
         selected.remove(KIRO_PERMISSIONS);
         let applied = apply_options(&session, &selected, true).await;
-        let options = session.options();
+        let mut options = session.options();
+        if runtime.capabilities.tool_servers {
+            children::show(&mut options.options, allowed);
+        }
         *runtime.prepared.lock().unwrap() = Some((Instant::now(), session));
         applied?;
         Ok(options)
@@ -302,7 +309,7 @@ impl Agent for AcpAgent {
         let cwd = self.cwd(Some(&req.cwd))?;
         let runtime = self.runtime(Some(&cwd)).await?;
         mapping::prompt(&req.content, &cwd, runtime.capabilities.image)?;
-        let mut choices = req.options;
+        let (_, mut choices) = children::take(&req.options)?;
         let permissions = runtime
             .permission_preset(&cwd, choices.remove(KIRO_PERMISSIONS).as_deref())
             .await?;
@@ -316,7 +323,8 @@ impl Agent for AcpAgent {
                 Some((created, session))
                     if session.cwd == cwd
                         && created.elapsed() < PREPARED_TTL
-                        && uses_default_permissions =>
+                        && uses_default_permissions
+                        && ToolServer::fits(session.tools.as_deref()) =>
                 {
                     session.activate(&Value::Null, sink);
                     (session, true)
@@ -400,7 +408,10 @@ impl Agent for AcpAgent {
             .connection
             .call_ordered(
                 method,
-                with_permissions(session_params(native_id, &cwd), permissions.as_ref()),
+                with_permissions(
+                    session_params(native_id, &cwd, &runtime.capabilities),
+                    permissions.as_ref(),
+                ),
                 move |reply| {
                     if let (Ok(value), Some(session)) = (reply, live.upgrade()) {
                         session.activate(value, sink);
@@ -444,7 +455,10 @@ impl Agent for AcpAgent {
         let _lifecycle = runtime.connection.lifecycle.lock().await;
         let _capture = runtime.connection.capture_new();
         let result = runtime
-            .call("session/fork", session_params(native_id, &cwd))
+            .call(
+                "session/fork",
+                session_params(native_id, &cwd, &runtime.capabilities),
+            )
             .await?;
         let id = string(&result, "sessionId").ok_or_else(|| {
             AgentError::new(ErrorCode::Internal, "ACP session/fork omitted sessionId")
@@ -630,8 +644,19 @@ impl AcpAgent {
     }
 }
 
-pub(super) fn session_params(id: &str, cwd: &Path) -> Value {
-    json!({ "sessionId": id, "cwd": cwd, "mcpServers": [] })
+/// Arco's child tools, for a session whose user allowed child sessions.
+pub(super) fn tool_servers(capabilities: &Capabilities) -> Value {
+    match ToolServer::offered().filter(|_| capabilities.tool_servers) {
+        Some(server) => json!([{
+            "type": "http", "name": ToolServer::NAME, "url": server.url,
+            "headers": [{"name": "Authorization", "value": server.authorization()}],
+        }]),
+        None => json!([]),
+    }
+}
+
+pub(super) fn session_params(id: &str, cwd: &Path, capabilities: &Capabilities) -> Value {
+    json!({ "sessionId": id, "cwd": cwd, "mcpServers": tool_servers(capabilities) })
 }
 
 pub(super) fn with_permissions(mut params: Value, permissions: Option<&ConfigOption>) -> Value {

@@ -24,7 +24,7 @@ use std::{
 
 type Result<T> = std::result::Result<T, AgentError>;
 type Publish = Arc<dyn Fn(ServerEvent) + Send + Sync>;
-type Ready = Arc<dyn Fn(Installer, bool) -> std::result::Result<(), String> + Send + Sync>;
+type Ready = Arc<dyn Fn(Installer, Step) -> std::result::Result<(), String> + Send + Sync>;
 const MAX_MANIFEST: usize = 1024 * 1024;
 const MAX_INSTALLER: u64 = 512 * 1024 * 1024;
 const PUBKEY: Option<&str> = match option_env!("ARCO_UPDATER_PUBKEY") {
@@ -54,6 +54,16 @@ struct Candidate {
     platform: Platform,
     notes: Option<String>,
     date: Option<String>,
+}
+
+/// What the window does next with an installer.
+pub(crate) enum Step {
+    /// It is downloaded and verified. Whoever sits here decides when Arco restarts.
+    Ask,
+    /// The user of another device agreed to the restart before the download.
+    Prepare,
+    /// Arco's processes have stopped, so it can start.
+    Launch,
 }
 
 pub(crate) struct NativeUpdater {
@@ -92,6 +102,7 @@ pub(crate) struct Installer {
     ready: Ready,
     runtime: tokio::runtime::Handle,
     prepared: bool,
+    agreed: bool,
 }
 impl Installer {
     pub(crate) fn prepare(self) {
@@ -116,10 +127,13 @@ impl Installer {
                     .map_err(|_| {
                         failure("Managed processes did not stop before the update timeout")
                     })?;
+                if self.agreed {
+                    core.keep_remote_access()?;
+                }
                 let ready = self.ready.clone();
                 let mut installer = self;
                 installer.prepared = true;
-                ready(installer, true).map_err(failure)
+                ready(installer, Step::Launch).map_err(failure)
             }
             .await;
             if let Err(error) = result {
@@ -274,7 +288,7 @@ impl UpdateDriver for NativeUpdater {
             }
         })
     }
-    fn install(&self, publish: Publish) -> UpdateFuture<'_, UpdateInstallResult> {
+    fn install(&self, publish: Publish, agreed: bool) -> UpdateFuture<'_, UpdateInstallResult> {
         Box::pin(async move {
             if self
                 .installing
@@ -293,13 +307,17 @@ impl UpdateDriver for NativeUpdater {
                 None => self.candidate().await.ok().flatten(),
             };
             let Some(candidate) = candidate else {
-                return GithubReleasesUpdater.install(publish).await;
+                return GithubReleasesUpdater.install(publish, agreed).await;
             };
-            let core = self.core.clone();
-            let ready = self.ready.clone();
+            let launch = Launch {
+                core: self.core.clone(),
+                ready: self.ready.clone(),
+                runtime: tokio::runtime::Handle::current(),
+                agreed,
+            };
             progress(&publish, "downloading", 0, None, false, None);
             tokio::spawn(async move {
-                let result = prepare_download(core, ready, candidate, guard, publish.clone()).await;
+                let result = prepare_download(launch, candidate, guard, publish.clone()).await;
                 if let Err(error) = result {
                     progress(&publish, "error", 0, None, true, Some(error.to_string()));
                 }
@@ -312,13 +330,13 @@ impl UpdateDriver for NativeUpdater {
     }
 }
 async fn prepare_download(
-    core: Weak<Core>,
-    ready: Ready,
+    launch: Launch,
     candidate: Candidate,
     guard: Installing,
     publish: Publish,
 ) -> Result<()> {
-    let core = core
+    let core = launch
+        .core
         .upgrade()
         .ok_or_else(|| failure("The desktop core is no longer running"))?;
     let root = update_directory(core.home.root())?;
@@ -335,10 +353,11 @@ async fn prepare_download(
     let mut output = std::io::BufWriter::with_capacity(128 * 1024, created);
     let bytes = stream_download(&candidate, &mut output, &publish).await?;
     let verify_publish = publish.clone();
-    let launch = Launch {
-        core: Arc::downgrade(&core),
-        ready: ready.clone(),
-        runtime: tokio::runtime::Handle::current(),
+    let ready = launch.ready.clone();
+    let step = if launch.agreed {
+        Step::Prepare
+    } else {
+        Step::Ask
     };
     let installer = tokio::task::spawn_blocking(move || {
         output.flush().map_err(failure)?;
@@ -348,7 +367,7 @@ async fn prepare_download(
     })
     .await
     .map_err(failure)??;
-    ready(installer, false).map_err(failure)
+    ready(installer, step).map_err(failure)
 }
 async fn stream_download(
     candidate: &Candidate,
@@ -390,6 +409,7 @@ struct Launch {
     core: Weak<Core>,
     ready: Ready,
     runtime: tokio::runtime::Handle,
+    agreed: bool,
 }
 
 fn progress(

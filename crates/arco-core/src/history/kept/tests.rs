@@ -82,9 +82,7 @@ impl Agent for ReplayAgent {
 
 fn message(id: &str, text: &str) -> ItemDraft {
     let kind = if id.starts_with('u') {
-        ItemKind::UserMessage {
-            content: vec![ContentBlock::Text { text: text.into() }],
-        }
+        ItemKind::user(vec![ContentBlock::Text { text: text.into() }])
     } else {
         ItemKind::AgentMessage {
             text: text.into(),

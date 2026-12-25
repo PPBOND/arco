@@ -59,6 +59,7 @@ fn block(budget: &mut Budget, mut block: &Block) -> Option<()> {
             budget.string(language)?;
             budget.string(text)?;
         }
+        Block::From(source) => budget.add(source.bytes())?,
         Block::User(text)
         | Block::Thought(text)
         | Block::Formula(text)
@@ -217,7 +218,7 @@ pub(crate) fn item(budget: &mut Budget, item: &Item) -> Option<()> {
     budget.string(&item.id)?;
     optional(budget, &item.turn_id)?;
     match &item.kind {
-        ItemKind::UserMessage { content } => {
+        ItemKind::UserMessage { content, .. } => {
             slots::<ContentBlock>(budget, content.capacity())?;
             for block in content {
                 match block {
@@ -335,11 +336,9 @@ mod tests {
         let mut timeline = Timeline::default();
         timeline.set(message(
             1,
-            ItemKind::UserMessage {
-                content: vec![ContentBlock::Text {
-                    text: "user body".repeat(1000),
-                }],
-            },
+            ItemKind::user(vec![ContentBlock::Text {
+                text: "user body".repeat(1000),
+            }]),
         ));
         timeline.set(message(
             2,

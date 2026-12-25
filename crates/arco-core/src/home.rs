@@ -59,6 +59,9 @@ pub(crate) struct State {
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub codex_cli: BTreeMap<String, serde_json::Value>,
     pub options: BTreeMap<String, AgentOptionsResult>,
+    /// Which defaults of an agent those options were read with.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub option_defaults: BTreeMap<String, String>,
     pub prefs: BTreeMap<String, serde_json::Value>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub agents: BTreeMap<String, AgentState>,
@@ -71,6 +74,10 @@ pub(crate) struct State {
     /// The address local network access was turned on at, so it resumes only on that network.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lan_address: Option<String>,
+    /// Set for the restart of an update that a paired device asked for. The next launch turns
+    /// remote access on again whatever the settings say, and forgets this.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub remote_returns: bool,
 }
 
 #[derive(Clone, Default, Deserialize, Serialize)]
@@ -104,6 +111,16 @@ pub(crate) struct ThreadOverlay {
     pub child_calls: Option<(String, std::collections::BTreeSet<String>)>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub child_results: BTreeMap<String, (String, String)>,
+    /// Turns of child sessions that ended and that this conversation was not told of yet.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub child_news: Vec<crate::sessions::ChildNews>,
+    /// What this conversation was told about children that its agent runs itself, by the digest of
+    /// the message. Its text does not say which session it means.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub child_notes: Vec<(String, Vec<arco_proto::ChildTurn>)>,
+    /// Kept for a child session that the agent of another conversation started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child: Option<ChildRecord>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fork_origin: Option<String>,
     pub title: Option<String>,
@@ -126,6 +143,36 @@ pub(crate) struct ThreadOverlay {
     /// run instead of among root threads. Kept here because index links are recomputed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workflow: Option<WorkflowLink>,
+}
+
+/// What Arco knows of a child session for the conversation that started it, also after a restart.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default, rename_all = "camelCase")]
+pub(crate) struct ChildRecord {
+    /// The parent asked for something that no turn has answered yet.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub asked: bool,
+    /// The turns that answer the parent and that it has not read yet.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unread: Vec<UnreadTurn>,
+    /// Digests of what the parent's agent wrote to it. The child's own store keeps these messages
+    /// like those of the user.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub from_parent: Vec<String>,
+    /// How many of its turns are over.
+    pub turns: u32,
+    /// The user went on with it after a turn of it had ended, so its parent does not archive it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub taken_up: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub(crate) struct UnreadTurn {
+    /// Counted from 1.
+    pub turn: u32,
+    /// The digest of its reply. An agent can store a turn that a message joined as two, and then the
+    /// numbers are others when its history is read again.
+    pub reply: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -527,72 +574,6 @@ impl Home {
         self.settings.store(Arc::new(next.clone()));
         Ok(())
     }
-
-    pub(crate) fn read_raw(&self, thread_id: &str) -> Result<Vec<RawEntry>> {
-        let path = self.raw_path(thread_id);
-        let file = match File::open(path) {
-            Ok(file) => file,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(error) => return Err(internal(error)),
-        };
-        BufReader::new(file)
-            .lines()
-            .map(|line| serde_json::from_str(&line.map_err(internal)?).map_err(internal))
-            .collect()
-    }
-
-    pub fn write_raw(&self, thread_id: &str, entries: &[RawEntry]) -> Result<()> {
-        if entries.is_empty() {
-            return Ok(());
-        }
-        atomic(&self.raw_path(thread_id), |file| {
-            let mut writer = BufWriter::new(file);
-            for entry in entries {
-                serde_json::to_writer(&mut writer, entry)?;
-                writer.write_all(b"\n")?;
-            }
-            writer.flush()
-        })
-    }
-
-    pub(crate) fn remove_raw(&self, thread_id: &str) -> Result<()> {
-        match fs::remove_file(self.raw_path(thread_id)) {
-            Ok(()) => Ok(()),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(internal(error)),
-        }
-    }
-
-    fn raw_path(&self, thread_id: &str) -> PathBuf {
-        self.root
-            .join("raw")
-            .join(format!("{}.jsonl", crate::sha256_hex(thread_id.as_bytes())))
-    }
-
-    pub(crate) fn log(&self, message: &str) {
-        let _guard = self.log_lock.lock().unwrap();
-        let path = self.root.join("logs/core.log");
-        let mut previous = Vec::new();
-        if let Ok(file) = File::open(&path) {
-            let _ = file.take(256 * 1024).read_to_end(&mut previous);
-        }
-        let line = format!("{} {message}\n", now());
-        let start = previous
-            .len()
-            .saturating_sub((256 * 1024usize).saturating_sub(line.len()));
-        let start = if start > 0 {
-            previous[start..]
-                .iter()
-                .position(|byte| *byte == b'\n')
-                .map_or(previous.len(), |offset| start + offset + 1)
-        } else {
-            0
-        };
-        let _ = atomic(&path, |file| {
-            file.write_all(&previous[start..])?;
-            file.write_all(line.as_bytes())
-        });
-    }
 }
 
 struct DirectoryLock {
@@ -668,6 +649,9 @@ pub(crate) use filesystem::device_token_hash;
 pub(crate) use filesystem::equal;
 pub(crate) use filesystem::secret;
 use filesystem::*;
+#[path = "home/logs.rs"]
+mod logs;
+pub(crate) use logs::RawSave;
 #[path = "home/migration.rs"]
 mod migration;
 #[cfg(test)]

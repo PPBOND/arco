@@ -116,7 +116,7 @@ pub struct View {
     pub seq: u64,
     pub items: Vec<Entry>,
     pub older: bool,
-    pub queue: Vec<String>,
+    pub queue: Vec<Entry>,
     pub turn: String,
     pub steer: bool,
     pub approvals: Vec<Approval>,
@@ -139,6 +139,12 @@ pub fn message(blocks: Vec<ContentBlock>) -> String {
         .join("\n")
 }
 
+/// What the user queued, with the ID that takes it back.
+pub fn queued(messages: Vec<QueuedMessage>) -> Vec<Entry> {
+    let entry = |m: QueuedMessage| Entry::new(m.id, "", message(m.content));
+    messages.into_iter().map(entry).collect()
+}
+
 fn suggested(r: &InteractionRequest) -> bool {
     r.request_id.starts_with("arco:suggested-reply:")
         && matches!(r.body, RequestBody::Questions { .. })
@@ -146,7 +152,7 @@ fn suggested(r: &InteractionRequest) -> bool {
 
 pub fn row(item: Item) -> Option<Entry> {
     let (title, text) = match item.kind {
-        ItemKind::UserMessage { content } => ("You", message(content)),
+        ItemKind::UserMessage { content, .. } => ("You", message(content)),
         ItemKind::AgentMessage { text, .. } => ("Agent", text),
         ItemKind::Reasoning { text, .. } => ("Reasoning", text),
         ItemKind::Notice { text, .. } => ("Notice", text),

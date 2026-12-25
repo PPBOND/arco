@@ -29,24 +29,27 @@ import {
   WrenchIcon,
   XIcon,
 } from "~/components/icons";
-import { memo, use, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { memo, use, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { client } from "~/api/client";
 import type { ItemOf, Question, ToolKind } from "~/api/types";
 import { htmlLangTag, type Translate, useLang, useT } from "~/i18n";
 import { CHILD_TOOL_TITLES } from "~/lib/childSessions";
 import { clockTime, formatDuration, formatTokens } from "~/lib/format";
+import { stoppable } from "~/lib/turnRunning";
 import { cn, copyText } from "~/lib/utils";
 import { streamText } from "~/state/liveText";
 import { actions, useStore } from "~/state/store";
 import { AgentIcon } from "../AgentIcon";
 import { Button } from "../ui/button";
 import { Tip } from "../ui/overlay";
-import { Kbd, Spinner } from "../ui/primitives";
+import { Kbd, Spinner, StopMark } from "../ui/primitives";
 import { ImageStep, isImageStep } from "./ImageStep";
 import { ZoomableImage } from "../ui/ZoomableImage";
+import { carriedKey } from "./inlineImages";
 import { ChildResultIcon } from "./ChildOutcome";
-import { childActivity, childDuration, childResult, childTaskDescription, childTaskTitle, exitCodeOf, isStart } from "./childActivity";
+import { childActivity, childDuration, childReport, childResult, childTaskDescription, childTaskTitle, exitCodeOf, isChildWait, isStart } from "./childActivity";
 import { Markdown, StreamingMarkdown } from "./Markdown";
+import { ParentName } from "./MessageSource";
 import { useUnobservedBefore } from "./threadContext";
 import { useFindReveal } from "./threadFind";
 import { DiffBlock, JsonBlock, TerminalBlock, TextBlock, diffStats } from "./ToolDetails";
@@ -166,13 +169,15 @@ export const UserMessage = memo(function UserMessage({
   const answers = useMemo(() => item.content.length === 1 ? questionReply(text) : null, [text, item.content.length]);
   const images = item.content.filter((block) => block.type === "image");
   const files = item.content.filter((block) => block.type === "file");
+  const parentId = item.from?.type === "parent" ? item.from.threadId : null;
   return (
     <div className="group flex flex-col items-end gap-1">
+      {parentId ? <ParentName threadId={parentId} /> : null}
       {images.length > 0 ? (
         <div className="flex max-w-[80%] flex-wrap justify-end gap-1.5">
           {images.map((image, index) => {
             const src = image.data ? `data:${image.mimeType};base64,${image.data}` : image.uri;
-            return src ? <ZoomableImage key={index} src={src} alt={t("item.image")} className="max-h-40 max-w-56 rounded-xl border object-contain" /> : null;
+            return src ? <ZoomableImage key={index} src={src} alt={t("item.image")} slide={carriedKey(item.id, index)} className="max-h-40 max-w-56 rounded-xl border object-contain" /> : null;
           })}
         </div>
       ) : null}
@@ -190,7 +195,7 @@ export const UserMessage = memo(function UserMessage({
           </div>
         </div>
       ) : text ? (
-        <div className="min-w-0 max-w-[80%] rounded-2xl bg-message px-4 py-2.5 text-message-foreground">
+        <div className={cn("min-w-0 max-w-[80%] rounded-[18px] rounded-br-md px-4 py-2.5", parentId ? "border border-input" : "bg-message text-message-foreground")}>
           <CollapsibleUserText itemId={item.id} text={text} />
           {files.length > 0 ? (
             <div className="mt-2 flex flex-wrap gap-1.5">
@@ -340,6 +345,10 @@ export function unwrapShell(command: string) {
 export function toolTitle(item: ItemOf<"tool_call">, t: Translate) {
   const own = item.name && CHILD_TOOL_TITLES[item.name];
   if (own) return t(own);
+  if (isChildWait(item)) return t("now.children");
+  const report = childReport(item);
+  if (report === "started") return t("drawer.child");
+  if (report === "interacted") return t("item.messageChild");
   if (item.kind === "execute") {
     const lines = unwrapShell(item.title).split("\n").filter((line) => line.trim());
     return lines.length > 1 ? `${lines[0]} …` : (lines[0] ?? item.title);
@@ -363,8 +372,9 @@ function toolSummary(item: ItemOf<"tool_call">) {
   );
 }
 
-function ToolCallContent({ item, threadId, running }: {
-  item: ItemOf<"tool_call">; threadId: string; running: boolean;
+/** What an opened step holds. A page leaves out long results, which are read here. `after` gets the whole item. */
+function ToolCallContent({ item, threadId, running, after }: {
+  item: ItemOf<"tool_call">; threadId: string; running: boolean; after: (item: ItemOf<"tool_call">) => ReactNode;
 }) {
   const t = useT();
   const deferred = item.content.some((block) => block.type === "terminal" && block.outputDeferred);
@@ -410,6 +420,7 @@ function ToolCallContent({ item, threadId, running }: {
           {t("common.retry")}
         </button>
       ) : null}
+      {after(loaded?.full ?? item)}
     </>
   );
 }
@@ -462,19 +473,18 @@ export const ToolCallRow = memo(function ToolCallRow({ item, threadId }: { item:
       >
         {open ? (
           <WorkLogDetails>
-            <ToolCallContent item={item} threadId={threadId} running={running} />
-            {item.input !== null || item.output !== null ? (
-              showRaw ? (
+            <ToolCallContent item={item} threadId={threadId} running={running} after={(whole) =>
+              whole.input === null && whole.output === null ? null : showRaw ? (
                 <>
-                  {item.input !== null ? <JsonBlock label={`${t("item.input")}${item.name ? ` · ${item.name}` : ""}`} value={item.input} /> : null}
-                  {item.output !== null ? <JsonBlock label={t("item.output")} value={item.output} /> : null}
+                  {whole.input !== null ? <JsonBlock label={`${t("item.input")}${item.name ? ` · ${item.name}` : ""}`} value={whole.input} /> : null}
+                  {whole.output !== null ? <JsonBlock label={t("item.output")} value={whole.output} /> : null}
                 </>
               ) : (
                 <button type="button" onClick={() => setShowRaw(true)} className="self-start text-xs text-muted-foreground hover:text-foreground hover:underline">
                   {t("item.raw")} ({item.name ?? item.kind})
                 </button>
-              )
-            ) : null}
+              )}
+            />
           </WorkLogDetails>
         ) : null}
       </WorkLogRow>
@@ -490,13 +500,15 @@ function ChildSessionCapsule({ parentId, threadId, call, callRunning }: { parent
   const agent = useStore((s) => s.agents.find((a) => a.id === agentId));
   const active = useStore((s) => s.rightDrawer?.kind === "child" && s.rightDrawer.threadId === threadId);
   const activity = useStore((s) => childActivity(s.open[parentId]?.items, threadId, call, parentId));
-  const result = childResult(summary, call, callRunning, activity);
+  const settled = call.ordinal <= useUnobservedBefore();
+  const result = childResult(summary, call, callRunning, activity, settled);
   const name = agent?.name ?? agentId;
   const title = childTaskTitle(summary, call) || t("drawer.child");
   const description = childTaskDescription(call);
   const label = result === "completed" ? t("notify.finished") : result === "failed" ? t("item.failed")
-    : result === "cancelled" ? t("item.stop.cancelled") : result === "running" ? t("status.running")
-    : result === "waiting" ? t("status.awaiting_input") : null;
+    : result === "running" ? t("status.running") : result === "waiting" ? t("status.awaiting_input")
+    : result ? t(`item.stop.${result}`) : null;
+  const why = summary?.lastTurn?.error;
   const duration = childDuration(call);
   const elapsed = result !== "completed" ? null :
     duration > 0 ? formatDuration(duration) :
@@ -508,7 +520,7 @@ function ChildSessionCapsule({ parentId, threadId, call, callRunning }: { parent
         type="button"
         data-child-capsule={threadId}
         aria-label={`${title} · ${name}${label ? ` · ${label}` : ""}${elapsed ? ` · ${elapsed}` : ""} · ${t("drawer.openFull")}`}
-        title={[title, name, label].filter(Boolean).join(" · ")}
+        title={[title, name, label, why].filter(Boolean).join(" · ")}
         onClick={() => actions.navigate({ view: "thread", threadId })}
         className={cn(
           "group/capsule flex min-h-7 min-w-0 flex-1 cursor-pointer items-center gap-2 rounded-md text-left text-[13px] leading-5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/70",
@@ -517,12 +529,18 @@ function ChildSessionCapsule({ parentId, threadId, call, callRunning }: { parent
       >
         <AgentIcon agentId={agentId} className="size-4 shrink-0" />
         <span className="min-w-0 max-w-[60%] shrink-0 truncate font-medium text-info-foreground group-hover/capsule:underline">{title}</span>
-        <ChildResultIcon activity={result} call={call} still />
+        <ChildResultIcon activity={result} call={call} why={why} still />
         {label && result !== "completed" ? <span className="shrink-0 text-xs text-muted-foreground">{label}</span> : null}
         {elapsed && <span className="shrink-0 text-xs tabular-nums text-muted-foreground">{elapsed}</span>}
         {description && description !== title && <span className="min-w-0 truncate text-xs text-muted-foreground">{description}</span>}
         <ExternalLinkIcon className="size-3.5 shrink-0 text-muted-foreground opacity-0 transition-opacity group-hover/capsule:opacity-100 group-focus-visible/capsule:opacity-100" />
       </button>
+      {stoppable(summary) ? (
+        <button type="button" title={t("item.stopChild")} aria-label={`${t("item.stopChild")} · ${title}`}
+          onClick={() => void actions.interrupt(threadId)} className="cursor-pointer rounded-lg p-2 text-muted-foreground hover:bg-destructive/10 hover:text-error">
+          <StopMark />
+        </button>
+      ) : null}
       <button type="button" aria-pressed={active} title={t("item.inspect")} aria-label={`${t("item.inspect")} · ${title}`}
         onClick={() => actions.openChildDrawer(threadId, undefined, parentId)} className="cursor-pointer rounded-lg p-1.5 text-muted-foreground hover:bg-accent hover:text-foreground">
         <EyeIcon className="size-4" />
@@ -780,10 +798,13 @@ function CopyAnswerButton({ readAnswer }: { readAnswer: () => string }) {
   );
 }
 
-/** Copy for an answer whose native history recorded no turn end. */
-export const AnswerFooter = memo(function AnswerFooter({ readAnswer }: { readAnswer: () => string }) {
+/** Copy for an answer whose native history recorded no turn end, or whose turn is not over because
+ *  `runs` still does. */
+export const AnswerFooter = memo(function AnswerFooter({ readAnswer, runs }: { readAnswer: () => string; runs?: string }) {
+  const t = useT();
   return (
     <div className="group/turn-footer flex items-center gap-2 px-0.5 pt-0.5 text-[11px] text-muted-foreground/75">
+      {runs ? <span className="select-none text-xs">{t("notify.finished")} · {t("now.run", { name: runs })}</span> : null}
       <div className="flex items-center gap-0.5 opacity-60 transition-opacity hover:opacity-100 focus-within:opacity-100 group-hover/turn-footer:opacity-100 pointer-coarse:opacity-100">
         <CopyAnswerButton readAnswer={readAnswer} />
       </div>
@@ -816,18 +837,30 @@ export const TurnEnd = memo(function TurnEnd({
   if (!stopLabel && !duration && !tokens && !hasCopy && !onFork) return null;
 
   const meta = duration ?? tokens;
+  // How it went and how long it took, then what can be done with it.
   return (
-    <div className="group/turn-footer flex items-center gap-2 px-0.5 pt-0.5 text-[11px] tabular-nums text-muted-foreground/75">
+    <div className="group/turn-footer flex items-center gap-1.5 pt-1 text-muted-foreground text-xs tabular-nums">
       {stopLabel ? (
-        <span className={cn("font-medium", item.stopReason === "error" ? "text-error-foreground" : "text-warning-foreground")}>
+        <span className={item.stopReason === "error" ? "text-error-foreground" : "text-warning-foreground"}>
           {stopLabel}
         </span>
+      ) : null}
+      {stopLabel && meta ? <span className="opacity-70">·</span> : null}
+      {meta ? (
+        duration && tokens ? (
+          <Tip label={tokens}>
+            <span className="cursor-default select-none">{duration}</span>
+          </Tip>
+        ) : (
+          <span className="select-none">{meta}</span>
+        )
       ) : null}
       {hasCopy || onFork ? (
         <div
           className={cn(
             "flex items-center gap-0.5 transition-opacity hover:opacity-100 focus-within:opacity-100 group-hover/turn-footer:opacity-100 pointer-coarse:opacity-100",
             isLast ? "opacity-75" : "opacity-60",
+            !stopLabel && !meta && "-ms-1",
           )}
         >
           {readAnswer ? <CopyAnswerButton readAnswer={readAnswer} /> : null}
@@ -839,15 +872,6 @@ export const TurnEnd = memo(function TurnEnd({
             </Tip>
           ) : null}
         </div>
-      ) : null}
-      {meta ? (
-        duration && tokens ? (
-          <Tip label={tokens}>
-            <span className="cursor-default select-none">{duration}</span>
-          </Tip>
-        ) : (
-          <span className="select-none">{meta}</span>
-        )
       ) : null}
     </div>
   );

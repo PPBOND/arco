@@ -166,9 +166,9 @@ impl Context {
                     .any(|entry| matches!(entry, Indent::Quote { .. }))
                 {
                     layout.before = Some(0.);
-                    layout.inner_before = 10.4;
+                    layout.inner_before = crate::typography::GAP;
                 } else {
-                    layout.before = Some(10.4);
+                    layout.before = Some(crate::typography::GAP);
                 }
             }
             blocks.insert(
@@ -286,11 +286,11 @@ impl Context {
     }
 
     fn map_block(&mut self, block: &mut Block, mapping: &mut FrameMap) {
-        let structural_gap = match block.content() {
-            Block::Paragraph(runs, _) if runs.iter().any(|run| run.heading) => 20.,
-            Block::CodeHeader(..) | Block::Table(_, true) => 10.4,
-            _ => 0.,
-        };
+        let above = super::super::heading_room(block).map(|(above, _)| above);
+        let framed = matches!(
+            block.content(),
+            Block::CodeHeader(..) | Block::Table(_, true)
+        );
         if let Block::Markup { layout, .. } = block {
             let before = if layout.markers.is_empty() {
                 Vec::new()
@@ -318,11 +318,11 @@ impl Context {
                     .iter()
                     .any(|entry| matches!(entry, Indent::List { .. }))
             {
-                4.
-            } else if structural_gap != 0. {
-                structural_gap
-            } else if self.blank || layout.path.len() > self.path.len() {
-                10.4
+                crate::typography::ITEM_GAP
+            } else if let Some(room) = above.or(self.below) {
+                room
+            } else if framed || self.blank || layout.path.len() > self.path.len() {
+                crate::typography::GAP
             } else {
                 0.
             };
@@ -337,6 +337,9 @@ impl Context {
     fn advance_context(&mut self, raw: &str, blocks: &mut [Block], mut next: Context) {
         next.next_id = self.next_id;
         next.blank = super::super::container_blank(raw);
+        if blocks.is_empty() {
+            next.below = self.below;
+        }
         next.table = blocks.iter().rev().find_map(crate::document_table::layout);
         if let Some(table) = &self.table
             && blocks

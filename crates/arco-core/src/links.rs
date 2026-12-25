@@ -26,6 +26,8 @@ pub(crate) struct Projection {
     pub calls: Vec<Call>,
     /// The run ended at a refused permission, see [`crate::history::stopped_by_refusal`].
     pub refused: bool,
+    /// When the user last wrote.
+    pub prompted_at: Option<i64>,
 }
 
 pub(crate) struct IndexedMessage {
@@ -150,12 +152,13 @@ impl Projection {
         let mut prompt_index = None;
         let mut log = CallLog::default();
         for (position, entry) in items.enumerate() {
-            let (item_id, kind, ..) = entry;
+            let (item_id, kind, ts, ..) = entry;
             if arco_agent_api::blocking::cancelled() {
                 return Self::default();
             }
             match kind {
-                ItemKind::UserMessage { content } => {
+                ItemKind::UserMessage { content, .. } => {
+                    projection.prompted_at = projection.prompted_at.or(ts);
                     let text = user_text(content);
                     if !text.trim().is_empty() {
                         prompt_index = Some(projection.messages.len());
@@ -327,10 +330,12 @@ fn score(
     if parent == child.id
         || hint.is_some_and(|hint| hint != parent)
         || (!call.targets.is_empty() && !call.targets.contains(&child.agent_id))
-        || child
-            .created_at
-            .zip(call.start)
-            .is_some_and(|(child, call)| child < call)
+        // An agent reports a child of its own once it has created it.
+        || (!call.activity
+            && child
+                .created_at
+                .zip(call.start)
+                .is_some_and(|(child, call)| child < call))
     {
         return None;
     }
@@ -349,7 +354,7 @@ fn score(
     {
         return Some((if call.activity { 4 } else { 5 }, LinkConfidence::Exact));
     }
-    if call.ids.iter().any(|id| id.contains(':')) {
+    if call.activity || call.ids.iter().any(|id| id.contains(':')) {
         return None;
     }
     let cwd_matches = same_workspace(child, call);

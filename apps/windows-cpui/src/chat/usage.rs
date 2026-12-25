@@ -132,15 +132,14 @@ fn quota_heading(ui: &mut Ui<'_>, group: &str, zh: bool) {
         });
     }
 }
-fn quota_tint(limit: &arco_proto::RateLimit, dark: bool) -> cpui::Color {
+fn quota_tint(limit: &arco_proto::RateLimit, theme: &cpui::Theme) -> cpui::Color {
+    let dark = theme.is_dark();
     let fill = if limit.used_percent >= 100. {
         if dark { 0xfa7777 } else { 0xd84643 }
     } else if limit.used_percent >= 80. {
         if dark { 0xf3ba62 } else { 0xcc7a1a }
-    } else if dark {
-        0x72b6ff
     } else {
-        0x4987ed
+        return theme.accent;
     };
     cpui::Color::hex(fill)
 }
@@ -177,7 +176,7 @@ fn quota_window(
         now,
     } = *card;
     let theme = ui.theme();
-    let tint = quota_tint(limit, theme.is_dark());
+    let tint = quota_tint(limit, &theme);
     let value = if view {
         limit.used_percent
     } else {
@@ -185,17 +184,7 @@ fn quota_window(
     }
     .clamp(0., 100.)
     .round();
-    let window = if zh {
-        match span {
-            "7d" => "7 天",
-            "5h" => "5 小时",
-            "1d" => "1 天",
-            "24h" => "24 小时",
-            _ => span,
-        }
-    } else {
-        span
-    };
+    let window = window_name(span, zh);
     ui.column().w_fill().gap(4).children(|ui| {
         ui.row().w_fill().items_center().gap(6).children(|ui| {
             ui.text(window).text_size(11.).muted().w_fill().truncate();
@@ -383,8 +372,46 @@ pub(super) fn speed_meter(ui: &mut Ui<'_>, speed: arco_proto::OutputSpeed, rate:
     }
 }
 
-/// Match the bar to the displayed percentage. Return its anchor for the quota card.
-/// The context ring keeps its independent text tooltip.
+/// What the smallest limit of the plan leaves, in words: its window and its share.
+pub(super) fn quota_words(
+    limit: &arco_proto::RateLimit,
+    value: f64,
+    used: bool,
+    zh: bool,
+) -> String {
+    let (_, span) = quota_parts(&limit.label);
+    let window = window_name(span, zh);
+    let window = if window.chars().count() <= 6 {
+        window
+    } else {
+        ""
+    };
+    match (zh, used) {
+        (true, false) => format!("{window}剩 {value:.0}%"),
+        (true, true) => format!("{window}已用 {value:.0}%"),
+        (false, false) => format!("{window} {value:.0}% left").trim_start().to_owned(),
+        (false, true) => format!("{window} {value:.0}% used").trim_start().to_owned(),
+    }
+}
+
+fn window_name(span: &str, zh: bool) -> &str {
+    if !zh {
+        return span;
+    }
+    match span {
+        "7d" => "7 天",
+        "5h" => "5 小时",
+        "1d" => "1 天",
+        "24h" => "24 小时",
+        _ => span,
+    }
+}
+
+/// The width of the bar beside a share of the plan.
+const BAR: f32 = 28.;
+
+/// A share, drawn and in figures: of the plan as a bar, of the context as a ring. Returns the
+/// anchor of the bar's card. The ring keeps its independent text tooltip.
 pub(super) fn usage_meter(
     ui: &mut Ui<'_>,
     used: f32,
@@ -394,42 +421,38 @@ pub(super) fn usage_meter(
     label: &str,
     tip: &str,
 ) -> Option<cpui::Response> {
-    let palette = assets::current_palette();
-    let hover = assets::color(&palette["accent"]);
-    let track = assets::color(&palette["border"]);
-    let muted = ui.theme().muted_foreground;
-    let size = ui.theme().text_size(12.);
-    let font = cpui::Font::ui(size).weight(cpui::FontWeight::MEDIUM);
+    let theme = ui.theme();
+    let muted = theme.muted_foreground;
+    let track = theme
+        .foreground
+        .alpha(if theme.is_dark() { 0.14 } else { 0.1 });
+    let font = cpui::Font::ui(theme.text_size(12.));
     let value_width = ui.font_system().measure(font, value);
-    let icon = if bar { 19. } else { 12. };
-    // px-1.5 on both sides, the icon and a 4-pixel gap after it.
-    let width = (12. + icon + 4. + value_width).ceil() + 1.;
+    let icon = if bar { BAR } else { 13. };
+    let gap = 6.;
+    // The padding on both sides, the drawing and the gap after it.
+    let width = (14. + icon + gap + value_width).ceil() + 1.;
     let used = used.clamp(0., 1.);
     let mut meter = None;
     ui.row().w(width).children(|ui| {
         meter = Some(ui.action_row(label, None, |ui, response| {
-            let background = if response.hovered() {
-                hover
-            } else {
-                hover.alpha(0.)
-            };
+            let hot = response.hovered() || response.focused();
             ui.row()
                 .w_fill()
-                .h(24)
-                .px(6)
-                .gap(4)
+                .h(26)
+                .px(7)
+                .gap(gap)
                 .items_center()
-                .rounded(6)
-                .bg(background)
+                .rounded(13)
+                .bg(theme.foreground.alpha(if hot { 0.055 } else { 0. }))
                 .children(|ui| {
                     if bar {
-                        draw_bars(ui, used, color, muted, track);
+                        draw_bar(ui, used, color, track);
                     } else {
                         draw_ring(ui, used, color, track);
                     }
                     ui.text(value)
                         .text_size(12.)
-                        .font_medium()
                         .tabular_nums(true)
                         .text_color(muted);
                 });
@@ -444,42 +467,25 @@ pub(super) fn usage_meter(
     None
 }
 
-fn draw_bars(
-    ui: &mut Ui<'_>,
-    used: f32,
-    color: cpui::Color,
-    muted: cpui::Color,
-    track: cpui::Color,
-) {
-    ui.canvas(19, 12).paint(|p| {
-        let ink = if used > 0. && color == muted {
-            cpui::Color::hex(if p.theme().is_dark() {
-                0x55c6a3
-            } else {
-                0x119170
-            })
-        } else {
-            color
-        };
-        for i in 0..4 {
-            let x = i as f32 * 5.;
-            let fill = (4. * used - i as f32).clamp(0., 1.);
-            p.rounded(cpui::Rect::new(x, 2., 3.5, 8.), 1.5, track);
-            if fill > 0. {
-                p.rounded(cpui::Rect::new(x, 2., (3.5 * fill).max(1.), 8.), 1.5, ink);
-            }
+fn draw_bar(ui: &mut Ui<'_>, share: f32, color: cpui::Color, track: cpui::Color) {
+    ui.canvas(BAR, 6).paint(|p| {
+        let (w, h) = p.size();
+        p.rounded(cpui::Rect::new(0., 0., w, h), h / 2., track);
+        if share > 0. {
+            let fill = (w * share).max(h);
+            p.rounded(cpui::Rect::new(0., 0., fill, h), h / 2., color);
         }
     });
 }
 fn draw_ring(ui: &mut Ui<'_>, used: f32, color: cpui::Color, track: cpui::Color) {
-    ui.canvas(12, 12).paint(|p| {
-        p.circle((6., 6.), 4.5, 1.5, track);
+    ui.canvas(13, 13).paint(|p| {
+        p.circle((6.5, 6.5), 5., 2., track);
         let angle = |at: f32| at.min(used) * std::f32::consts::TAU - std::f32::consts::FRAC_PI_2;
-        let point = |a: f32| (6. + a.cos() * 4.5, 6. + a.sin() * 4.5);
+        let point = |a: f32| (6.5 + a.cos() * 5., 6.5 + a.sin() * 5.);
         let mut start = point(angle(0.));
         for step in 0..(used * 40.).ceil() as usize {
             let end = point(angle((step + 1) as f32 / 40.));
-            p.line(start, end, 1.5, color);
+            p.line(start, end, 2., color);
             start = end;
         }
     });

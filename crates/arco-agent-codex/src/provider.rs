@@ -152,12 +152,23 @@ impl Agent for CodexAgent {
         selected: &BTreeMap<String, String>,
     ) -> Result<AgentOptions> {
         let app = self.app().await?;
-        let mut options = catalog::Catalog::load(&app, cwd).await?.options(selected);
-        options.push(crate::session::child_option(selected));
+        let catalog = catalog::Catalog::load(&app, cwd).await?;
+        let mut options = catalog.options(&catalog.starting(selected));
+        options.push(arco_agent_api::children::option(
+            arco_agent_api::children::allowed(selected).unwrap_or_default(),
+        ));
         Ok(AgentOptions {
             options,
             commands: Vec::new(),
         })
+    }
+
+    fn defaults_revision(&self) -> Option<String> {
+        arco_agent_api::file_revision(&self.folder.as_ref()?.join("config.toml"))
+    }
+
+    fn keeps_settings(&self) -> bool {
+        true
     }
 
     async fn mentions(&self, cwd: &Path) -> Result<Vec<MentionTarget>> {
@@ -220,7 +231,7 @@ impl Agent for CodexAgent {
     ) -> Result<Arc<dyn Session>> {
         let app = self.app_for(native_id).await?;
         let catalog = catalog::Catalog::load(&app, cwd).await?;
-        let live = Live::register(Arc::clone(&app), native_id.to_owned(), sink, catalog)?;
+        let live = Live::register(Arc::clone(&app), native_id.to_owned(), sink, catalog, true)?;
         match app.resume(native_id, true).await {
             Ok(response) => {
                 let thread = &response["thread"];
@@ -237,7 +248,7 @@ impl Agent for CodexAgent {
                         "Native Codex workers do not accept direct input",
                     ));
                 }
-                live.hydrate(&response, 0, &BTreeMap::new());
+                live.hydrate(&response, 0, &BTreeMap::new())?;
                 Ok(live)
             }
             Err(error) => {
@@ -266,11 +277,12 @@ impl Agent for CodexAgent {
         if let Some(cwd) = cwd {
             params["cwd"] = json!(cwd.to_string_lossy());
         }
+        crate::runtime::offer_tools(&mut params);
         let response = app.call("thread/fork", params).await?;
         let id = mapping::string(&response["thread"], "id")
             .ok_or_else(|| unavailable("Codex returned a forked thread without an id"))?;
-        let live = Live::register(app, id, sink, catalog)?;
-        live.hydrate(&response, 0, &BTreeMap::new());
+        let live = Live::register(app, id, sink, catalog, false)?;
+        live.hydrate(&response, 0, &BTreeMap::new())?;
         Ok(live)
     }
 
@@ -385,13 +397,13 @@ impl App {
             if !policy["environments"].is_null() {
                 params["environments"] = policy["environments"].clone();
             }
-            params["runtimeWorkspaceRoots"] = policy["runtimeWorkspaceRoots"].clone();
+            params["runtimeWorkspaceRoots"] = crate::session::child_roots(policy, &req.cwd);
             params["modelProvider"] = policy["modelProvider"].clone();
         }
         let response = app.call("thread/start", params).await?;
         let id = mapping::string(&response["thread"], "id")
             .ok_or_else(|| unavailable("Codex returned a thread without an id"))?;
-        let live = Live::register(app, id, sink, catalog)?;
+        let live = Live::register(app, id, sink, catalog, false)?;
         if arco_agent_api::SINGLE_SUBMISSION.try_with(|_| ()).is_ok()
             && req.options.get("model").is_some_and(|model| {
                 [
@@ -411,7 +423,7 @@ impl App {
         }
         if let Some((parent, turn, expected)) = parent
             && (!parent.child_policy_matches(turn, &expected)
-                || crate::session::launch_policy(&response, "sandbox").as_ref() != Some(&expected)
+                || !crate::session::has_access_of(&expected, &response, &req.cwd)
                 || req
                     .options
                     .get("model")
@@ -422,7 +434,7 @@ impl App {
                 "Codex could not confirm the parent access and requested child model",
             ));
         }
-        live.hydrate(&response, 0, &req.options);
+        live.hydrate(&response, 0, &req.options)?;
         if let Err(error) = arco_agent_api::verify_reviewed_access(live.as_ref()) {
             live.detach().await;
             return Err(error);

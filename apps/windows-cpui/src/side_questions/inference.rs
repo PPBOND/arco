@@ -27,11 +27,8 @@ fn option_trigger(
     width: f32,
 ) -> cpui::Response {
     let theme = ui.theme();
-    let ink = if inherited {
-        theme.foreground.alpha(0.8)
-    } else {
-        theme.accent
-    };
+    // As in the main composer. A choice of its own has a pill, one of the conversation's has none.
+    let ink = theme.foreground.alpha(0.8);
     let glyph = assets::icon_color_at(ui, icon, false, ink, 14.);
     let arrow = assets::icon_color_at(ui, "chevron-down", false, theme.muted_foreground, 11.);
     let response = ui.row().w(width).children(|ui| {
@@ -41,7 +38,7 @@ fn option_trigger(
             } else if inherited {
                 theme.foreground.alpha(0.)
             } else {
-                ink.alpha(0.09)
+                theme.foreground.alpha(0.055)
             };
             ui.row()
                 .w_fill()
@@ -313,7 +310,8 @@ fn model_indicator(
         .items_center()
         .children(|ui| {
             if available >= 260. {
-                let icon = assets::icon_color_at(ui, "sparkles", false, theme.accent, 14.);
+                let quiet = theme.muted_foreground;
+                let icon = assets::icon_color_at(ui, "sparkles", false, quiet, 14.);
                 ui.image(&icon).size(14, 14);
             }
             ui.text(name)

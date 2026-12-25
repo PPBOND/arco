@@ -119,7 +119,8 @@ fn assert_refreshed_preview(message: &str) {
             "threadId":"chat", "clientMessageId":"old", "approval":"expired",
             "allowAccessChange":true, "allowTransfer":true, "handoff":"old text",
             "content":[{"type":"text","text":"  draft  "}]
-        });
+        })
+        .into();
     }
     app.product.pending.insert(7, request);
     app.product.pending_sends.insert("chat".into());
@@ -148,7 +149,7 @@ fn stale_recovered_and_rejected_sends_do_not_move_the_reader() {
         if case == "recovery"
             && let Pending::Sent { params, .. } = &mut request
         {
-            params["recoverOnly"] = json!(true);
+            std::sync::Arc::make_mut(params)["recoverOnly"] = json!(true);
         }
         app.product.pending.insert(7, request);
         if case == "rejected" {
@@ -341,6 +342,48 @@ fn changing_bypass_scope_reloads_the_draft_without_stale_danger_flags() {
 }
 
 #[test]
+fn a_new_conversation_shows_whether_children_are_allowed_now() {
+    let mut app = Conversation::default();
+    app.product.ready = true;
+    app.product.agent = "agent".into();
+    app.product.cwd = "C:/work".into();
+    app.product.agents = vec![agent("agent")];
+    let options = |value: &str| {
+        let choices = json!([{"value":"disabled","name":"Off","danger":false},
+            {"value":"enabled","name":"On","danger":false}]);
+        json!({"options":[{"id":"arcoChildSessions","name":"Children","category":"other",
+            "currentValue":value,"choices":choices}],"commands":[],"needsSession":false})
+    };
+    let shown = |app: &Conversation| app.product.options[0].current_value.clone();
+    app.fetch("settings.get", json!({}), "settings");
+    app.receive_reply(app.product.next, json!({"childSessions": true}));
+    app.receive_reply(app.product.next, options("enabled"));
+    assert_eq!(shown(&app), "enabled");
+
+    // Nothing is asked again until the core has taken the change.
+    app.setting("childSessions", json!(false));
+    let written = app.product.next;
+    app.restore_new_target();
+    assert_eq!(app.product.next, written);
+    app.receive_reply(written, json!({}));
+    let read =
+        app.product.pending.iter().find_map(|(id, pending)| {
+            matches!(pending, Pending::Data("settings", ..)).then_some(*id)
+        });
+    app.receive_reply(read.unwrap(), json!({"childSessions": false}));
+    assert!(app.product.options.is_empty() && app.product.new_options.loading());
+    app.receive_reply(app.product.next, options("disabled"));
+    assert_eq!(shown(&app), "disabled");
+
+    // What is loaded stays when another setting changes.
+    app.fetch("settings.get", json!({}), "settings");
+    let settings = json!({"childSessions": false, "closeToTray": true});
+    app.receive_reply(app.product.next, settings);
+    assert_eq!(shown(&app), "disabled");
+    assert!(!app.product.new_options.loading());
+}
+
+#[test]
 fn warm_model_switch_uses_no_rpc_and_rejects_late_results() {
     for agent_id in ["claude", "antigravity", "codex", "custom"] {
         let mut app = Conversation::default();
@@ -475,7 +518,7 @@ fn recovering_the_original_send_keeps_a_newer_draft_and_attachments() {
     assert!(app.recover_send("chat".into(), "threads.send", params));
     let id = app.product.next;
     assert!(
-        matches!(&app.product.pending[&id],Pending::Sent{text,attachments,params,..} if text=="A"&&attachments==&vec![image("A")]&&params["recoverOnly"]==true)
+        matches!(&app.product.pending[&id],Pending::Sent{text,attachments,params,..} if text=="A"&&*attachments==1&&params["content"][1]==json!(image("A"))&&params["recoverOnly"]==true)
     );
     app.receive_reply(id, json!({}));
     assert_eq!(app.drafts["chat"], "B");

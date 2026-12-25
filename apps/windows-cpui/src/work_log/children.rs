@@ -2,12 +2,14 @@ use super::*;
 
 pub(super) struct Links<'a> {
     pub parent: &'a str,
+    /// The step is of a turn that ended in a conversation that nobody runs here.
+    pub settled: bool,
     pub projection: &'a crate::work_projection::Projection,
     pub catalog: &'a [ThreadSummary],
     pub catalog_ids: &'a HashMap<String, usize>,
     pub agents: &'a [arco_proto::AgentInfo],
     pub active_child: Option<&'a str>,
-    pub navigate: &'a mut Option<crate::child::Navigation>,
+    pub chosen: &'a mut Option<crate::child::Action>,
 }
 impl Links<'_> {
     pub(super) fn show(&mut self, ui: &mut Ui<'_>, tool: &Tool, running: bool) {
@@ -26,8 +28,9 @@ impl Links<'_> {
                 .find(|a| a.id == agent_id)
                 .map(|a| a.name.as_str())
                 .unwrap_or(agent_id);
-            let outcome = crate::child::resolved_outcome(
-                summary.and_then(crate::child::reported_status),
+            let outcome = crate::child::child_outcome(
+                summary,
+                self.settled,
                 Some(&tool.call),
                 running,
                 self.projection.latest_child_outcome(child, self.parent),
@@ -77,6 +80,7 @@ impl Links<'_> {
                                 description,
                                 duration: duration.as_deref(),
                                 outcome,
+                                why: crate::child::failure(summary),
                                 lit: active || response.hovered() || response.focused(),
                             };
                             state = line.draw(ui, &tool.call);
@@ -85,11 +89,15 @@ impl Links<'_> {
                             ui.aria_description(&row, label);
                         }
                         if row.clicked() {
-                            *self.navigate = Some(crate::child::Navigation::Open(child.clone()));
+                            *self.chosen = Some(crate::child::Action::Open(child.clone()));
                         }
                     });
+                    if summary.is_some_and(crate::child::stoppable) && crate::child::stop_button(ui)
+                    {
+                        *self.chosen = Some(crate::child::Action::Stop(child.clone()));
+                    }
                     if assets::button(ui, "panel-right-open", assets::t("item.inspect")) {
-                        *self.navigate = Some(crate::child::Navigation::Preview(child.clone()));
+                        *self.chosen = Some(crate::child::Action::Preview(child.clone()));
                     }
                 })
             });
@@ -104,6 +112,8 @@ struct Line<'a> {
     description: Option<&'a str>,
     duration: Option<&'a str>,
     outcome: Option<crate::child::Outcome>,
+    /// What went wrong, if it failed.
+    why: Option<&'a str>,
     lit: bool,
 }
 
@@ -138,11 +148,14 @@ impl Line<'_> {
                         .tooltip(self.title);
                 });
                 if let Some(outcome) = self.outcome {
-                    state = crate::child::draw_outcome(ui, outcome, Some(call), true);
+                    state = crate::child::draw_outcome(ui, outcome, Some(call), self.why, true);
                     if outcome != crate::child::Outcome::Completed
                         && let Some(label) = state
                     {
-                        ui.text(label).text_size(12.).muted();
+                        let label = ui.text(label).text_size(12.).muted();
+                        if let Some(why) = self.why {
+                            label.tooltip(why);
+                        }
                     }
                 }
                 if let Some(time) = self.duration {

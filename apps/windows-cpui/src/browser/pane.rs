@@ -82,6 +82,7 @@ impl Conversation {
             self.close_child();
         }
         self.workspace.open = false;
+        self.close_beside_others();
         self.product.settings_page = None;
         let browser = self
             .browser
@@ -105,8 +106,16 @@ impl Conversation {
     }
 
     pub(crate) fn prepare_browser_pane(&mut self, ui: &mut Ui<'_>) {
+        // What an agent may do in the page ends with the conversation. In a split window that one
+        // is still open while another has the focus.
+        let given = self.browser.as_ref().map(|browser| browser.generation);
+        let open = given.is_some_and(|given| {
+            let mut others = self.split.others();
+            others.any(|pane| pane.generation == given)
+        });
         if let Some(browser) = &mut self.browser
             && browser.generation != self.generation
+            && !open
         {
             browser.generation = self.generation;
             if let Some(tab) = browser.tabs.get_mut(browser.active) {
@@ -146,6 +155,8 @@ impl Conversation {
     // panels and overlays so it never covers a dialog or a different tool.
     pub(crate) fn sync_browser(&mut self, ui: &mut Ui<'_>) {
         let open = self.browser_open();
+        let viewport = self.browser.as_ref().and_then(|browser| browser.viewport);
+        let round = viewport.map_or([0.; 2], |page| self.page_corners(ui, page));
         let card = self
             .web_comment
             .as_ref()
@@ -186,7 +197,7 @@ impl Conversation {
         let had_error = tab.error.is_some();
         if let Err(error) = tab
             .sync(ui, &mut b.context, &b.previews, area)
-            .and_then(|_| tab.clip_comment(card, ui.scale_factor()))
+            .and_then(|_| tab.clip(card, round, ui.scale_factor()))
         {
             tab.error = Some(format!("WebView2 · {error}"));
         }
@@ -294,6 +305,68 @@ mod tests {
             assert_visible(&d);
         });
     }
+    /// The page is a window of its own, so it has to be cut to the round corners of its card.
+    #[test]
+    #[ignore = "requires Windows WebView2"]
+    fn a_page_beside_two_conversations_keeps_to_its_card_and_stays_when_the_focus_moves() {
+        use windows::Win32::Graphics::Gdi::*;
+        crate::browser::test_view::with_view(|view, epoch| {
+            let app = crate::render_tests::conversation_fixture();
+            let mut app = crate::render_tests::unscaled(app);
+            app.product.connected = true;
+            let mut second = app.catalog[0].clone();
+            second.id = "codex:second".into();
+            app.upsert(vec![second]);
+            let mut browser = Browser::new(true);
+            browser.tabs.push(Tab {
+                view: Some(view),
+                ..Default::default()
+            });
+            app.browser = Some(Box::new(browser));
+            let mut d = Driver::with_size(Fixture(app), 1600., 820.);
+            d.app.0.open_beside("codex:second".into());
+            for _ in 0..5 {
+                d.frame();
+            }
+            // Which corners of the page show: above left and right, below left and right.
+            let corners = |d: &Driver<Fixture>| {
+                let tab = &d.app.0.browser.as_ref().unwrap().tabs[0];
+                assert!(tab.hidden.is_none());
+                let (_, _, w, h) = tab.bounds.unwrap();
+                let (w, h) = (w as i32, h as i32);
+                // SAFETY: the region belongs to this test, and the window lives as long as its tab.
+                unsafe {
+                    let region = CreateRectRgn(0, 0, 0, 0);
+                    let kind = GetWindowRgn(tab.view.as_ref().unwrap().hwnd(), region);
+                    let points = [(0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1)];
+                    let inside = points
+                        .map(|(x, y)| kind == RGN_ERROR || PtInRegion(region, x, y).as_bool());
+                    let middle = kind == RGN_ERROR || PtInRegion(region, 40, h - 1).as_bool();
+                    assert!(middle);
+                    let _ = DeleteObject(region.into());
+                    inside
+                }
+            };
+            assert_eq!(corners(&d), [true, true, false, false]);
+            let first = d.app.0.selected.clone();
+            let place = d.app.0.browser.as_ref().unwrap().tabs[0].bounds;
+            d.ctx.input.shortcuts.push(cpui::Shortcut::command('1'));
+            for _ in 0..4 {
+                d.frame();
+            }
+            assert_ne!(d.app.0.selected, first);
+            assert_eq!(d.app.0.browser.as_ref().unwrap().tabs[0].bounds, place);
+            assert_eq!(corners(&d), [true, true, false, false]);
+            assert_eq!(epoch.load(std::sync::atomic::Ordering::Acquire), 1);
+            // One conversation alone has a row below the page.
+            d.app.0.close_split_of("codex:second");
+            for _ in 0..4 {
+                d.frame();
+            }
+            assert_eq!(corners(&d), [true; 4]);
+        });
+    }
+
     #[test]
     fn browser_splits_the_chat_and_toggling_keeps_tabs() {
         for (width, height) in [(900., 600.), (1280., 800.)] {

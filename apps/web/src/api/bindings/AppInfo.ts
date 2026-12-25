@@ -12,7 +12,12 @@ dataDir: string,
 /**
  * This connection comes from another device.
  */
-remoteClient: boolean,
+remoteClient: boolean, 
+/**
+ * A paired device may do everything that the desktop may. Older hosts leave this out and keep
+ * some actions to their own desktop.
+ */
+fullAccess: boolean, 
 /**
  * The host takes a second connection with `contentOnly`.
  */

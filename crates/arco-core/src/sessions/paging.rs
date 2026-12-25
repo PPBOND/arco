@@ -3,7 +3,16 @@ use super::{
     ThreadItemsResult, ThreadOpenResult, ThreadUsage, Timeline, message_text,
 };
 
+use crate::transcript::page::{ToolOutput, summarize_tools};
+
 impl Thread {
+    pub(crate) fn is_tool(&self, id: &str) -> bool {
+        let state = self.state.lock().unwrap();
+        state
+            .by_id
+            .get(id)
+            .is_some_and(|&index| matches!(state.items[index].kind, ItemKind::ToolCall(_)))
+    }
     // Preserve the actual tail cursor independently of the filtered evidence.
     pub(crate) fn meter_snapshot(&self, limit: usize, proof: bool) -> (ThreadOpenResult, u64) {
         let state = self.state.lock().unwrap();
@@ -47,14 +56,14 @@ impl Thread {
     }
 
     pub(crate) fn snapshot(&self, limit: Option<u32>) -> ThreadOpenResult {
-        self.snapshot_with_page(limit, None, false, true)
+        self.snapshot_with_page(limit, None, ToolOutput::Full, true)
     }
 
     pub(super) fn snapshot_with_page(
         &self,
         limit: Option<u32>,
         stored: Option<ThreadItemsResult>,
-        defer: bool,
+        output: ToolOutput,
         include_idle_settings: bool,
     ) -> ThreadOpenResult {
         let mut state = self.state.lock().unwrap();
@@ -64,9 +73,12 @@ impl Thread {
                 for item in &mut page.items {
                     state.decorate(&mut item.kind);
                 }
+                if output == ToolOutput::Summary {
+                    summarize_tools(&mut page.items);
+                }
                 page
             }
-            None => state.page(state.items.len(), limit, defer),
+            None => state.page(state.items.len(), limit, output),
         };
         let thread = self.core().overlay(state.summary.clone());
         // Opens resolve dormant settings against the detected adapter version.
@@ -178,7 +190,7 @@ impl Thread {
         before: u64,
         limit: Option<u32>,
         snapshot_seq: Option<u64>,
-        defer: bool,
+        output: impl Into<ToolOutput>,
     ) -> Result<ThreadItemsResult> {
         let mut state = self.state.lock().unwrap();
         state.check_history_seq(snapshot_seq)?;
@@ -186,7 +198,7 @@ impl Thread {
         Ok(state.page(
             state.items.partition_point(|item| item.ordinal < before),
             limit,
-            defer,
+            output,
         ))
     }
 

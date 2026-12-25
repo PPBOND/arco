@@ -31,6 +31,7 @@ mod quota;
 mod session;
 mod wire;
 
+use arco_agent_api::children::{self, ToolServer};
 use dialect::Dialect;
 use mapping::{array, string};
 use session::AcpSession;
@@ -90,6 +91,8 @@ pub(crate) struct Capabilities {
     fork: bool,
     logout: bool,
     auth_status: bool,
+    /// Takes tool servers over HTTP, as Arco's child tools are.
+    tool_servers: bool,
     quota: Option<(Arc<quota::QuotaReader>, SpawnSpec)>,
 }
 

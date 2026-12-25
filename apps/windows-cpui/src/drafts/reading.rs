@@ -147,6 +147,30 @@ pub(super) fn save_last_thread(root: &Path, id: &str) -> Result<(), String> {
     write_atomic(root, &path, 0, |output| output.write_all(id.as_bytes()))
 }
 
+fn read_split(root: &Path) -> Option<crate::split::Layout> {
+    let path = root.join(SPLIT);
+    let meta = path.symlink_metadata().ok()?;
+    if !meta.is_file() || meta.len() > 16 * 1024 {
+        return None;
+    }
+    serde_json::from_slice(&fs::read(path).ok()?).ok()
+}
+
+pub(super) fn save_split(root: &Path, layout: Option<&crate::split::Layout>) -> Result<(), String> {
+    directory(root)?;
+    let path = root.join(SPLIT);
+    let Some(layout) = layout else {
+        return match fs::remove_file(path) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.to_string()),
+            _ => Ok(()),
+        };
+    };
+    fs::create_dir_all(root).map_err(|error| error.to_string())?;
+    directory(root)?;
+    let text = serde_json::to_vec(layout).map_err(|error| error.to_string())?;
+    write_atomic(root, &path, 0, |output| output.write_all(&text))
+}
+
 pub(super) fn load(root: &Path) -> Result<Load, String> {
     directory(root)?;
     let mut loaded = Load::default();
@@ -160,6 +184,10 @@ pub(super) fn load(root: &Path) -> Result<Load, String> {
         let name = entry.file_name().to_string_lossy().into_owned();
         if name == LAST_THREAD {
             loaded.last_thread = read_last_thread(root).unwrap_or_default();
+            continue;
+        }
+        if name == SPLIT {
+            loaded.split = read_split(root);
             continue;
         }
         if name.len() != 69

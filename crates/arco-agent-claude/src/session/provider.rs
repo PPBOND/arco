@@ -38,7 +38,10 @@ impl ClaudeSession {
             state.request_timing = None;
             state.usage.output_speed = None;
             let steering = state.steer_target().is_some();
-            if steering {
+            if steering && arco_agent_api::ARCO_MESSAGE.try_with(|_| ()).is_ok() {
+                // Claude takes it up in this turn as soon as the running tools are done.
+                state.waiting.insert(id.clone());
+            } else if steering {
                 message["priority"] = json!("now");
             }
             if expected.is_none() && arco_agent_api::SINGLE_SUBMISSION.try_with(|_| ()).is_ok() {
@@ -76,6 +79,7 @@ impl ClaudeSession {
             state.usage.output_speed = None;
             self.emit(SessionEvent::Usage(state.usage.clone()));
             state.managed_prompts.remove(&id);
+            state.waiting.remove(&id);
             state.prompts.retain(|prompt| *prompt != id);
             state.timeline.turn = state.prompts.front().cloned();
             self.emit(SessionEvent::Status(if expected.is_some() {
@@ -85,6 +89,23 @@ impl ClaudeSession {
             }));
         }
         sent
+    }
+
+    /// Takes back a message that Claude has not taken up yet.
+    async fn withdraw(&self, id: String) {
+        let request = json!({"subtype":"cancel_async_message","message_uuid":id});
+        let reply = self.control(request, Duration::from_secs(5)).await;
+        if !reply.is_ok_and(|reply| reply["cancelled"] == true) {
+            return;
+        }
+        let mut state = self.state.lock().unwrap();
+        state.waiting.remove(&id);
+        state.prompts.retain(|prompt| *prompt != id);
+        if state.timeline.turn.as_ref() == Some(&id) {
+            state.timeline.turn = state.prompts.front().cloned();
+        }
+        self.emit(SessionEvent::Unread { item_id: id });
+        self.emit(SessionEvent::Status(state.status()));
     }
 }
 
@@ -111,12 +132,21 @@ impl Session for ClaudeSession {
     }
 
     async fn interrupt(&self) -> Result<()> {
-        {
+        let waiting: Vec<_> = {
             let mut state = self.state.lock().unwrap();
             state.interrupted = !state.prompts.is_empty();
             state.request_timing = None;
             state.usage.output_speed = None;
             self.emit(SessionEvent::Usage(state.usage.clone()));
+            let behind = state.prompts.iter().skip(1);
+            behind
+                .filter(|id| state.waiting.contains(*id))
+                .cloned()
+                .collect()
+        };
+        // Claude would begin a turn with them as soon as this one has stopped.
+        for id in waiting {
+            self.withdraw(id).await;
         }
         if let Err(error) = self
             .control(json!({"subtype":"interrupt"}), Duration::from_secs(15))

@@ -342,6 +342,7 @@ pub enum Command {
     Open(u64, String),
     Earlier(u64, String, u64, u64),
     Rpc(u64, &'static str, Value),
+    Submission(u64, &'static str, Arc<Value>),
 }
 
 pub enum Update {
@@ -365,6 +366,7 @@ pub enum Update {
     Failed(String),
     Stopped(String),
     Reply(u64, Value),
+    History(u64, HistoryReply),
     #[cfg(windows)]
     Asset(u64, packet::Asset),
     Rejected(u64, String, String),
@@ -373,6 +375,42 @@ pub enum Update {
     /// Why a paired computer could not be reached or verified, for the computer's own view.
     #[cfg(windows)]
     Computer(arco_mobile::Failure),
+}
+
+// Secondary history reads have ordinary RPC ids and share the reliable reply budget.
+#[derive(serde::Serialize)]
+#[serde(untagged)]
+pub(crate) enum HistoryReply {
+    Opened(Box<ThreadOpenResult>),
+    Items(ThreadItemsResult),
+    Json(Value),
+}
+
+impl From<Value> for HistoryReply {
+    fn from(value: Value) -> Self {
+        Self::Json(value)
+    }
+}
+
+impl HistoryReply {
+    pub(crate) fn json(self) -> serde_json::Result<Value> {
+        match self {
+            Self::Json(value) => Ok(value),
+            other => serde_json::to_value(other),
+        }
+    }
+    pub(crate) fn opened(self) -> serde_json::Result<ThreadOpenResult> {
+        match self {
+            Self::Opened(open) => Ok(*open),
+            other => serde_json::from_value(other.json()?),
+        }
+    }
+    pub(crate) fn items(self) -> serde_json::Result<ThreadItemsResult> {
+        match self {
+            Self::Items(page) => Ok(page),
+            other => serde_json::from_value(other.json()?),
+        }
+    }
 }
 
 impl Update {

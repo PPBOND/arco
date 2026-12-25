@@ -1,5 +1,28 @@
 use super::*;
 
+/// Asks for a tool as Goose does, with only a title on the request, or as Claude's adapter does.
+pub(super) fn ask_for_tool(session: &Value, id: &str, server: &str) {
+    let name = format!("{server}__arco_start_child");
+    let title = format!("{server}: arco start child");
+    let goose = json!({"goose":{"toolCall":{"toolName":name,"extensionName":server}}});
+    let claude = json!({"claudeCode":{"toolName":format!("mcp__{name}")}});
+    let (shown, asked) = match id {
+        "claude" => (json!({}), claude),
+        _ => (goose, json!({})),
+    };
+    update(
+        session,
+        json!({"sessionUpdate":"tool_call","toolCallId":id,"title":title,"_meta":shown}),
+    );
+    output(
+        json!({"id":id,"method":"session/request_permission","params":{"sessionId":session,
+            "toolCall":{"toolCallId":id,"title":title,"kind":"other","status":"pending","_meta":asked},
+            "options":[{"optionId":"always","kind":"allow_always","name":"Always"},
+                {"optionId":"once","kind":"allow_once","name":"Once"},
+                {"optionId":"no","kind":"reject_once","name":"No"}]}}),
+    );
+}
+
 impl Runtime<'_> {
     pub(super) fn prompt(&mut self, params: &Value, id: &Value) {
         assert_eq!(params.as_object().unwrap().len(), 2);
@@ -37,8 +60,13 @@ impl Runtime<'_> {
             PROMPT => {
                 self.reply_with_tools(params, session);
             }
-            "hi" if self.scenario == "dynamic-options" => {
+            "hi" if matches!(self.scenario, "dynamic-options" | "child-tools") => {
                 chunk(session, "agent_message_chunk", "ok");
+            }
+            "delegate" if self.scenario == "child-tools" => {
+                self.prompt_id = id.clone();
+                ask_for_tool(session, "own", "arco");
+                return;
             }
             "turbo-auto" if self.scenario == "antigravity-turbo" => {
                 self.turbo_approval(session, id);

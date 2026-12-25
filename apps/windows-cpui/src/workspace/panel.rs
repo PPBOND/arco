@@ -11,17 +11,12 @@ impl Conversation {
         {
             return false;
         }
-        let sidebar = if self.product.prefs["sidebarCollapsed"] == true {
-            48.
-        } else {
-            self.product.prefs["sidebarWidth"].as_f64().unwrap_or(256.) as f32
-        };
         let file_drawer = (self.workspace.tab == "files" || self.workspace.turn.is_some())
             && ui.window_size().0 < 768.;
         #[cfg(windows)]
         let stacked_over_ssh = self.ssh.open
-            && ui.window_size().0 - sidebar < 768.
-            && (ui.window_size().1 - crate::ssh::FOOTER - self.ssh.shown_height) * 0.58
+            && !self.beside(ui)
+            && (crate::surface::height(ui) - crate::ssh::FOOTER - self.ssh.shown_height) * 0.58
                 < crate::ssh::CHAT_ROOM;
         #[cfg(not(windows))]
         let stacked_over_ssh = false;
@@ -83,12 +78,7 @@ impl Conversation {
         });
     }
     fn workspace_panel(&mut self, ui: &mut Ui<'_>) {
-        let sidebar = if self.product.prefs["sidebarCollapsed"] == true {
-            48.
-        } else {
-            self.product.prefs["sidebarWidth"].as_f64().unwrap_or(256.) as f32
-        };
-        let caption = if self.workspace.sheet_opened || ui.window_size().0 - sidebar >= 768. {
+        let caption = if self.workspace.sheet_opened || self.beside(ui) {
             crate::chrome::CAPTION_WIDTH
         } else {
             12.

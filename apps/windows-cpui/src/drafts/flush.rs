@@ -353,7 +353,6 @@ impl Conversation {
     fn pending_attempt(pending: &Pending, images: &[Arc<Blob>]) -> Option<Attempt> {
         let Pending::Sent {
             text,
-            attachments,
             reviews,
             replies,
             method,
@@ -373,7 +372,7 @@ impl Conversation {
             replies.clone(),
         );
         if !params["content"].is_array() {
-            attempt.params["content"] = serde_json::to_value(attachments).unwrap_or_default();
+            attempt.params["content"] = Value::Array(Vec::new());
         }
         Some(attempt)
     }

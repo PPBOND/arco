@@ -67,7 +67,7 @@ struct Reader {
 }
 
 struct Page {
-    id: String,
+    spans: Vec<Span>,
     before: u64,
     limit: usize,
     result: ThreadItemsResult,
@@ -131,14 +131,28 @@ impl ProjectionCache {
         }
     }
 
+    /// Reads a page of a conversation from the items that Codex has prepared of its files. A
+    /// `plain` one is no child of another.
     pub(in crate::history) fn page(
         &self,
         root: &Path,
-        id: &str,
-        before: u64,
-        limit: usize,
+        (id, plain): (&str, bool),
+        files: &[PathBuf],
+        store: &StoreCache,
+        place: (u64, usize),
         defer: bool,
     ) -> Result<Option<ThreadItemsResult>> {
+        let spans = |conn: &Connection| {
+            match plain {
+                true => store.lineage.whole(conn, id, files),
+                false => None,
+            }
+            .map_or_else(|| store.lineage.spans(root, id, files), Ok)
+        };
+        let read = |conn: &Connection, spans: &[Span]| {
+            read_page(conn, Some(root), &store.lineage, spans, place, defer)
+        };
+        let (before, limit) = place;
         if !defer
             && self
                 .0
@@ -151,35 +165,49 @@ impl ProjectionCache {
                 return Ok(None);
             };
             let conn = open_readonly(&path).map_err(internal)?;
-            return read_projection_page(&conn, id, before, limit, false).map(Some);
+            let spans = spans(&conn)?;
+            let (mut page, _) = read(&conn, &spans)?;
+            add_mail(store, &spans, before, &mut page)?;
+            return Ok(Some(page));
         }
         let Some(mut reader) = self.lease(root)? else {
             return Ok(None);
         };
-        if defer
-            && let Some(at) = reader
+        let (spans, hit, page) = reader.read(|conn| {
+            let spans = spans(conn)?;
+            let hit = reader
                 .pages
                 .iter()
-                .position(|p| p.id == id && p.limit == limit && p.before == before)
-        {
+                .position(|p| defer && p.spans == spans && p.limit == limit && p.before == before);
+            let page = if hit.is_none() {
+                Some(read(conn, &spans)?)
+            } else {
+                None
+            };
+            Ok((spans, hit, page))
+        })?;
+        let mut page = if let Some(at) = hit {
             let hit = reader.pages.remove(at).unwrap();
-            let result = hit.result.clone();
+            let page = hit.result.clone();
             reader.pages.push_front(hit);
-            self.give_back(reader);
-            return Ok(Some(result));
-        }
-        let page = reader.read(|conn| read_projection_page(conn, id, before, limit, defer))?;
-        if defer && reader.version.is_some() && !page.items.is_empty() {
-            Self::cache_page(&page, &mut reader, id, before, limit);
-        }
+            page
+        } else {
+            let (page, prepared) = page.unwrap();
+            // Items from a file change without the store that the kept pages depend on.
+            if defer && reader.version.is_some() && !page.items.is_empty() && prepared {
+                Self::cache_page(&page, &mut reader, spans.clone(), before, limit);
+            }
+            page
+        };
         self.give_back(reader);
+        add_mail(store, &spans, before, &mut page)?;
         Ok(Some(page))
     }
 
     fn cache_page(
         page: &arco_proto::rpc::ThreadItemsResult,
         reader: &mut crate::history::native::codex::cache::Reader,
-        id: &str,
+        spans: Vec<Span>,
         before: u64,
         limit: usize,
     ) {
@@ -195,7 +223,7 @@ impl ProjectionCache {
                 total -= reader.pages.pop_back().unwrap().bytes;
             }
             reader.pages.push_front(Page {
-                id: id.to_owned(),
+                spans,
                 before,
                 limit,
                 result: page.clone(),
@@ -217,7 +245,7 @@ impl Reader {
 // Store raw records on the first scan. Only repeated searches justify
 // normalizing the whole thread. The worker owns no database or session lock.
 struct SearchCache {
-    thread: String,
+    spans: Vec<Span>,
     data: Arc<arc_swap::ArcSwap<SearchText>>,
     scheduled: bool,
 }
@@ -337,23 +365,40 @@ impl ProjectionCache {
         &self,
         root: &Path,
         id: &str,
+        files: &[PathBuf],
+        store: &StoreCache,
         query: &str,
     ) -> Result<Option<ThreadFindResult>> {
+        let spans = store.lineage.spans(root, id, files)?;
         let Some(mut reader) = self.lease(root)? else {
             return Ok(None);
         };
         let mut matches = Vec::new();
         if let Some(mut search) = MessageSearch::new(query) {
-            if let Some(cache) = reader.search.as_mut().filter(|t| t.thread == id) {
+            if let Some(cache) = reader.search.as_mut().filter(|t| t.spans == spans) {
                 matches = cache.data.load().find(&mut search)?;
                 cache.prepare();
             } else {
                 let mut building = reader.version.as_ref().map(|_| SearchText::default());
-                reader.read(|conn| scan(conn, id, &mut search, &mut matches, &mut building))?;
+                reader.read(|conn| {
+                    let _moment = conn.unchecked_transaction().map_err(internal)?;
+                    for span in &spans {
+                        scan(conn, span, &mut search, &mut matches, &mut building)?;
+                        for (line, item) in &store.lineage.rest(conn, span)?.items {
+                            building = None;
+                            let line = u64::try_from(*line).map_err(internal)? + 1;
+                            let text = message_text(&item.kind);
+                            let text = text.filter(|text| !text.is_empty());
+                            matches
+                                .extend(text.and_then(|text| search.find(&item.id, line, &text)));
+                        }
+                    }
+                    Ok(())
+                })?;
                 reader.search = building.map(|mut data| {
                     data.compact();
                     SearchCache {
-                        thread: id.into(),
+                        spans,
                         scheduled: false,
                         data: Arc::new(arc_swap::ArcSwap::from_pointee(data)),
                     }
@@ -367,7 +412,7 @@ impl ProjectionCache {
 
 fn scan(
     conn: &Connection,
-    id: &str,
+    span: &Span,
     search: &mut MessageSearch,
     matches: &mut Vec<ThreadFindMatch>,
     building: &mut Option<SearchText>,
@@ -376,16 +421,17 @@ fn scan(
     let mut stmt = conn
         .prepare(if typed {
             "SELECT item_json, rollout_ordinal,item_type FROM thread_items
-             WHERE thread_id=?1 AND rollout_ordinal >= 0
+             WHERE thread_id=?1 AND rollout_ordinal >= ?2 AND rollout_ordinal < ?3
                    AND item_type IN ('agentMessage', 'userMessage', '')
              ORDER BY rollout_ordinal"
         } else {
             "SELECT item_json, rollout_ordinal FROM thread_items
-             WHERE thread_id=?1 AND rollout_ordinal >= 0
+             WHERE thread_id=?1 AND rollout_ordinal >= ?2 AND rollout_ordinal < ?3
              ORDER BY rollout_ordinal"
         })
         .map_err(internal)?;
-    let mut rows = stmt.query([id]).map_err(internal)?;
+    let range = rusqlite::params![span.file, span.first, span.end];
+    let mut rows = stmt.query(range).map_err(internal)?;
     while let Some(row) = rows.next().map_err(internal)? {
         arco_agent_api::blocking::check()?;
         let raw = row
@@ -416,6 +462,31 @@ fn scan(
         }
     }
     Ok(())
+}
+
+/// Conversations of one file, of which only the store is there.
+#[cfg(test)]
+impl ProjectionCache {
+    pub(super) fn whole_page(
+        &self,
+        root: &Path,
+        id: &str,
+        before: u64,
+        limit: usize,
+        defer: bool,
+    ) -> Result<Option<ThreadItemsResult>> {
+        let store = StoreCache::default();
+        self.page(root, (id, false), &[], &store, (before, limit), defer)
+    }
+
+    pub(super) fn find_whole(
+        &self,
+        root: &Path,
+        id: &str,
+        query: &str,
+    ) -> Result<Option<ThreadFindResult>> {
+        self.find(root, id, &[], &StoreCache::default(), query)
+    }
 }
 
 #[cfg(test)]
@@ -487,7 +558,10 @@ mod tests {
             let _other = db(other.path(), wal, "other");
             let cache = ProjectionCache::default();
             let check = |path: &Path, text: &str| {
-                let page = cache.page(path, "t", u64::MAX, 2, true).unwrap().unwrap();
+                let page = cache
+                    .whole_page(path, "t", u64::MAX, 2, true)
+                    .unwrap()
+                    .unwrap();
                 assert!(
                     matches!(&page.items[0].kind,ItemKind::AgentMessage{text:body,..} if body==text)
                 );
@@ -497,14 +571,14 @@ mod tests {
                 assert!(
                     matches!(&call.content[0],ToolContent::Terminal{output,output_deferred:Some(true),..} if output.is_empty())
                 );
-                let found = cache.find(path, "t", text).unwrap().unwrap();
+                let found = cache.find_whole(path, "t", text).unwrap().unwrap();
                 assert_eq!(found.matches.len(), 1);
                 assert_eq!(found.matches[0].item_id, "a");
             };
             check(root.path(), "first");
             check(root.path(), "first");
             let full = cache
-                .page(root.path(), "t", u64::MAX, 2, false)
+                .whole_page(root.path(), "t", u64::MAX, 2, false)
                 .unwrap()
                 .unwrap();
             assert!(
@@ -518,7 +592,7 @@ mod tests {
             check(root.path(), "again");
             assert!(
                 cache
-                    .find(root.path(), "t", "first")
+                    .find_whole(root.path(), "t", "first")
                     .unwrap()
                     .unwrap()
                     .matches
@@ -526,7 +600,10 @@ mod tests {
             );
             check(other.path(), "other");
             check(root.path(), "again");
-            let older = cache.page(root.path(), "t", 2, 1, true).unwrap().unwrap();
+            let older = cache
+                .whole_page(root.path(), "t", 2, 1, true)
+                .unwrap()
+                .unwrap();
             assert_eq!(older.items[0].ordinal, 1);
             assert!(!older.has_more);
             if let Some(reader) = cache.0.lock().unwrap().as_mut() {
@@ -554,7 +631,7 @@ mod tests {
         for _ in 0..2 {
             assert_eq!(
                 cache
-                    .find(root.path(), "t", "finish")
+                    .find_whole(root.path(), "t", "finish")
                     .unwrap()
                     .unwrap()
                     .matches[0]

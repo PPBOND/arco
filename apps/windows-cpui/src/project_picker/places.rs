@@ -74,6 +74,16 @@ pub(super) fn check(ui: &mut Ui<'_>, look: &Look) {
     ui.image(&icon).size(14, 14);
 }
 
+/// The icons of the menu take one column, so that all its words start on the same line.
+pub(super) fn mark(ui: &mut Ui<'_>, look: &Look, name: &str) {
+    const SLOT: f32 = 18.;
+    let icon = assets::icon_color_at(ui, name, false, look.muted, 16.);
+    ui.row()
+        .w(SLOT)
+        .justify_center()
+        .children(|ui| drop(ui.image(&icon).size(16, 16)));
+}
+
 pub(super) fn quick_entry(
     ui: &mut Ui<'_>,
     look: &Look,
@@ -91,8 +101,7 @@ pub(super) fn quick_entry(
             .rounded(4)
             .bg(row_background(look, active))
             .children(|ui| {
-                let icon = assets::icon_color_at(ui, "message-square", false, look.muted, 16.);
-                ui.image(&icon).size(16, 16);
+                mark(ui, look, "message-square");
                 ui.text(label).text_size(look.size).truncate().w_fill();
                 if selected {
                     check(ui, look);
@@ -143,11 +152,11 @@ pub(super) fn project_entry(
                 }
             });
     });
-    // The row's 8-pixel insets, the 20-pixel mark and its 10-pixel gap, and the pin and check
+    // The row's 8-pixel insets, the 18-pixel mark and its 10-pixel gap, and the pin and check
     // with their gaps.
     let room = response.rect().w
         - 16.
-        - 30.
+        - 28.
         - if candidate.pinned { 22. } else { 0. }
         - if selected { 24. } else { 0. };
     assets::tooltip_if_clipped(

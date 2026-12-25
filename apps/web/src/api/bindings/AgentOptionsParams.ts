@@ -10,4 +10,9 @@ selected?: { [key in string]: string },
  * The user explicitly asked to load options from the agent. Only then may an agent that reports its
  * options per session create one; that session is used for the thread the user starts next.
  */
-prepare?: boolean, };
+prepare?: boolean, 
+/**
+ * An existing thread that the options are for. Its own values are then current, not the ones for
+ * new threads. One is empty when only the agent knows it. Older hosts ignore this.
+ */
+threadId?: string, };

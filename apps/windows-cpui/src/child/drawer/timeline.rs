@@ -10,6 +10,14 @@ impl Conversation {
         let epoch = self.child.epoch;
         ui.scoped_key(("child-timeline", epoch, group.as_str()), |ui| {
             let list = self.render_child_rows(ui, &group, action);
+            let rows = self.child.timeline.projection.len() + usize::from(self.child.has_more);
+            crate::inline_images::hold_view(ui, &list, rows, &action.grown);
+            if let Some(opening) = action.picture.take() {
+                let summary = summary_for(&self.product, &self.catalog, &group);
+                let cwd = summary.and_then(|t| t.cwd.as_deref()).unwrap_or_default();
+                let slides = crate::image_viewer::slides(&self.child.timeline, &group, cwd);
+                self.viewer.open_among(ui, opening, slides);
+            }
             action.older |= self.child.scroll_history(ui, &list, self.product.connected);
         });
         self.child
@@ -26,7 +34,7 @@ impl Conversation {
         let summary = summary_for(&self.product, &self.catalog, group);
         let cwd = summary.and_then(|t| t.cwd.as_deref()).unwrap_or_default();
         let child = &mut self.child;
-        let running = work_projection::running(summary);
+        let running = work_projection::at_work(summary);
         if child.timeline.reveal(std::time::Instant::now()) {
             ui.request_repaint_after(crate::timeline::reveal::STEP);
         }
@@ -55,7 +63,7 @@ impl Conversation {
                 open_file: &mut action.editor,
                 catalog: &self.catalog,
                 catalog_ids: &self.product.catalogue.ids,
-                navigate: &mut action.navigate,
+                chosen: &mut action.child,
                 active_child: None,
                 agents: &self.product.agents,
                 unobserved_before: work_log::cutoff(summary, child.timeline.last_end),
@@ -66,10 +74,12 @@ impl Conversation {
             group,
         };
         let mut rows = ChildRows {
-            viewer: &mut self.viewer,
+            picture: &mut action.picture,
             actions: &child.timeline.actions,
             link: &mut action.link,
             toggle: &mut action.toggle,
+            grown: &mut action.grown,
+            after_answer: summary.and_then(|t| t.after_answer.clone()),
         };
         rows.show(
             ui,
@@ -81,10 +91,12 @@ impl Conversation {
     }
 }
 struct ChildRows<'a> {
-    viewer: &'a mut crate::image_viewer::Viewer,
+    picture: &'a mut Option<crate::inline_images::Opening>,
     actions: &'a crate::history_actions::Index,
     link: &'a mut Option<String>,
     toggle: &'a mut Option<u64>,
+    grown: &'a mut crate::inline_images::Grown,
+    after_answer: Option<String>,
 }
 impl ChildRows<'_> {
     fn show(
@@ -100,6 +112,7 @@ impl ChildRows<'_> {
         let caps = crate::history_actions::Caps {
             has_more,
             running,
+            after_answer: self.after_answer.take(),
             ..Default::default()
         };
         ui.list(projection.len() + more)
@@ -119,6 +132,10 @@ impl ChildRows<'_> {
                     return;
                 }
                 self.render_row(ui, view, at, more, &caps);
+                let by = view.images.grown();
+                if by != 0. {
+                    self.grown.push((at, by));
+                }
             })
     }
     fn render_row(
@@ -138,7 +155,7 @@ impl ChildRows<'_> {
             if let Some(action) = paint {
                 match action {
                     PaintAction::Picture(picture) => {
-                        self.viewer.open(ui, picture);
+                        *self.picture = Some(picture);
                     }
                     PaintAction::Link(target) => *self.link = Some(target),
                 }

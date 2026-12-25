@@ -39,11 +39,12 @@ pub fn write_catalog(
     page: &arco_proto::rpc::ThreadsListResult,
     id: u64,
 ) -> Result<()> {
-    if page
-        .threads
-        .iter()
-        .any(|t| t.can_accept_direct_input.is_some())
-    {
+    if page.threads.iter().any(|t| {
+        t.can_accept_direct_input.is_some()
+            || t.parent_led
+            || t.after_answer.is_some()
+            || t.last_turn.is_some()
+    }) {
         // Older v3 peers know the fixed-width catalogue. Their generic reply reader also
         // accepts named maps and carries the additional field without a protocol upgrade.
         write(&mut *out, page)?;
@@ -147,18 +148,10 @@ fn inflate(bytes: Vec<u8>) -> Result<Vec<u8>> {
     if tag != DEFLATED {
         return Ok(bytes);
     }
-    #[cfg(target_arch = "wasm32")]
-    {
-        let _ = body;
-        bail!("unsupported RPC response");
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        let packet = miniz_oxide::inflate::decompress_to_vec_with_limit(body, LIMIT)
-            .map_err(|_| anyhow::anyhow!("invalid compressed RPC"))?;
-        ensure!(packet.last() != Some(&DEFLATED), "nested compressed RPC");
-        Ok(packet)
-    }
+    let packet = miniz_oxide::inflate::decompress_to_vec_with_limit(body, LIMIT)
+        .map_err(|_| anyhow::anyhow!("invalid compressed RPC"))?;
+    ensure!(packet.last() != Some(&DEFLATED), "nested compressed RPC");
+    Ok(packet)
 }
 
 pub fn split(bytes: Vec<u8>) -> Result<(Kind, u64, Vec<u8>)> {
@@ -350,13 +343,28 @@ mod tests {
         let (kind, id, body) = split(encoded)?;
         assert_eq!(kind, Kind::Catalog);
         assert_eq!(value(kind, id, body)?, json!({"id":42,"result":page}));
-        let mut page = page;
-        page.threads[0].can_accept_direct_input = Some(false);
-        let mut bytes = Vec::new();
-        write_catalog(&mut bytes, &page, 43)?;
-        let (kind, id, body) = split(bytes)?;
-        assert_eq!(kind, Kind::Reply);
-        assert_eq!(value(kind, id, body)?, json!({"id":43,"result":page}));
+        // The compact layout has no names, so a page with a later field takes the other one.
+        let later: [fn(&mut arco_proto::ThreadSummary); 3] = [
+            |thread| thread.can_accept_direct_input = Some(false),
+            |thread| thread.after_answer = Some("Stop hook".into()),
+            |thread| {
+                thread.last_turn = Some(arco_proto::LastTurn {
+                    stop_reason: arco_proto::StopReason::Cancelled,
+                    ended_at: 17,
+                    error: None,
+                    for_user: false,
+                });
+            },
+        ];
+        for later in later {
+            let mut page = page.clone();
+            later(&mut page.threads[0]);
+            let mut bytes = Vec::new();
+            write_catalog(&mut bytes, &page, 43)?;
+            let (kind, id, body) = split(bytes)?;
+            assert_eq!(kind, Kind::Reply);
+            assert_eq!(value(kind, id, body)?, json!({"id":43,"result":page}));
+        }
         Ok(())
     }
 
@@ -432,6 +440,12 @@ mod tests {
         .collect();
         finish(&mut noise, Kind::Reply, 7)?;
         assert!(deflate(&noise).is_none());
+        for i in 0..32 {
+            let mut packet = noise[..i * 103].to_vec();
+            packet.resize(packet.len() + 3000, i as u8);
+            finish(&mut packet, Kind::Reply, i as u64)?;
+            assert_eq!(split(deflate(&packet).unwrap())?, split(packet)?);
+        }
 
         let mut nested = miniz_oxide::deflate::compress_to_vec(&small, 3);
         wrap(&mut nested);

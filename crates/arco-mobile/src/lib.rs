@@ -97,6 +97,10 @@ pub enum Operation {
     Interrupt {
         turn: String,
     },
+    /// Takes back a message that waits in the queue.
+    CancelQueued {
+        id: String,
+    },
     Preview {
         path: String,
         diff: bool,
@@ -169,7 +173,7 @@ impl Controller {
         self.worker.abort()
     }
     pub fn revision(&self) -> u32 {
-        3
+        4
     }
 }
 

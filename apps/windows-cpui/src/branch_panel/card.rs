@@ -20,13 +20,12 @@ pub(crate) fn show(
             ..Default::default()
         };
     }
-    let runtime = app.core_runtime.as_ref();
     if trigger.clicked() {
-        toggle(&mut p, ui, runtime);
+        toggle(&mut p, app);
     }
     if !p.open {
         p.close();
-        *slot = Some(p);
+        app.product.worktrees.project_picker.branch_panel = Some(p);
         return;
     }
     p.drawn = true;
@@ -35,16 +34,16 @@ pub(crate) fn show(
     let refresh_branch =
         waiting && p.local.is_none() && p.data.as_ref().is_some_and(|d| d.branch != branch);
     if p.local.is_none() && std::mem::take(&mut p.refresh_remote) {
-        p.query(ui, runtime);
+        p.query(app);
     }
     let (mut open, action) = popover(ui, trigger, &p, branch, &app.product.prefs);
-    if !handle_action(ui, &mut p, runtime, cwd, &action) {
+    if !handle_action(&mut p, app, &action) {
         open = false;
     }
     if !open {
         p.close();
     }
-    *slot = Some(p);
+    app.product.worktrees.project_picker.branch_panel = Some(p);
     if refresh_branch {
         app.request_worktrees(cwd);
     }
@@ -60,7 +59,7 @@ pub(crate) fn show(
     }
 }
 
-fn toggle(p: &mut Panel, ui: &mut Ui<'_>, runtime: Option<&Handle>) {
+fn toggle(p: &mut Panel, app: &mut Conversation) {
     p.open = !p.open;
     if p.checked
         .is_some_and(|at| at.elapsed() >= Duration::from_secs(60))
@@ -72,7 +71,7 @@ fn toggle(p: &mut Panel, ui: &mut Ui<'_>, runtime: Option<&Handle>) {
         && p.updated
             .is_none_or(|at| at.elapsed() >= Duration::from_secs(4))
     {
-        p.refresh(ui, runtime);
+        p.refresh(app);
     }
 }
 
@@ -192,7 +191,7 @@ fn branches(ui: &mut Ui<'_>, p: &Panel, w: &Words, height: f32, action: &mut Act
             && p.data
                 .as_ref()
                 .and_then(|d| d.counts)
-                .is_some_and(|(a, _)| a > names.len())
+                .is_some_and(|(a, _)| a as usize > names.len())
             && ui.menu_item(assets::t("git.history")).clicked()
         {
             *action = Action::History;
@@ -202,13 +201,11 @@ fn branches(ui: &mut Ui<'_>, p: &Panel, w: &Words, height: f32, action: &mut Act
     }
 }
 fn fetched_label(ui: &mut Ui<'_>, p: &Panel, w: &Words, prefs: &serde_json::Value) {
-    let fetched = p.data.as_ref().and_then(|d| d.fetched).map(|time| {
-        let millis =
-            |t: SystemTime| t.duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as i64;
+    let fetched = p.data.as_ref().and_then(|d| d.fetched_at).map(|time| {
         format!(
             "{} · {}",
             w.fetch,
-            crate::child::relative_time(millis(time), crate::wall_time::now_ms(), prefs)
+            crate::child::relative_time(time, crate::wall_time::now_ms(), prefs)
         )
     });
     ui.text(
@@ -236,63 +233,35 @@ fn footer(ui: &mut Ui<'_>, action: &mut Action) {
         }
     });
 }
-fn handle_action(
-    ui: &mut Ui<'_>,
-    p: &mut Panel,
-    runtime: Option<&Handle>,
-    cwd: &str,
-    action: &Action,
-) -> bool {
+fn handle_action(p: &mut Panel, app: &mut Conversation, action: &Action) -> bool {
     match action {
         Action::Refresh => {
-            p.refresh(ui, runtime);
+            p.refresh(app);
             p.refresh_remote = p.request.is_some() && p.remote.is_none();
         }
-        Action::Branches => toggle_branches(ui, p, runtime, cwd),
+        Action::Branches => toggle_branches(p, app),
         Action::Outgoing(range) => {
-            let range = *range;
             p.list = true;
             p.outgoing = true;
             p.names = None;
-            if let Some(runtime) = runtime {
-                let path = cwd.to_owned();
-                p.listing = Some(Job::start(runtime, ui, async move {
-                    range.commits(Path::new(&path)).await.ok()
-                }));
-            }
+            let params = json!({"cwd": p.cwd, "range": range});
+            p.listing = Some(Listing::Commits(app.ask("workspace.branchCommits", params)));
         }
-        Action::Lookup => p.query(ui, runtime),
+        Action::Lookup => p.query(app),
         Action::None => {}
         _ => return false,
     }
     true
 }
-fn toggle_branches(ui: &mut Ui<'_>, p: &mut Panel, runtime: Option<&Handle>, cwd: &str) {
+fn toggle_branches(p: &mut Panel, app: &mut Conversation) {
     p.list = !p.list;
     if !p.list {
         p.listing = None;
         p.names = None;
         p.outgoing = false;
     }
-    if p.list
-        && p.names.is_none()
-        && p.listing.is_none()
-        && let Some(runtime) = runtime
-    {
-        let path = cwd.to_owned();
-        p.listing = Some(Job::start(runtime, ui, async move {
-            branch_card::branches(Path::new(&path))
-                .await
-                .ok()
-                .map(|names| {
-                    names
-                        .into_iter()
-                        .map(|name| {
-                            let target = format!("refs/heads/{name}");
-                            (name, target)
-                        })
-                        .collect()
-                })
-        }));
+    if p.list && p.names.is_none() && p.listing.is_none() {
+        let params = json!({"cwd": p.cwd});
+        p.listing = Some(Listing::Branches(app.ask("workspace.gitBranches", params)));
     }
 }

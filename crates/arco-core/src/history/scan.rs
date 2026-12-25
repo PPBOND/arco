@@ -2,8 +2,9 @@
 use super::CodexRollouts;
 use super::{
     Agent, Arc, Changes, Core, Duration, Entry, ErrorCode, FIRST_MARK_BATCH, HashMap, HashSet,
-    Instant, JoinSet, Listed, MARK_BATCH, NativeMark, PastReads, Registry, Result, Synced,
-    blocking, combined_mark, insert, internal, is_codex, job, list, native, record_mark, time,
+    Instant, JoinSet, Listed, MARK_BATCH, NativeMark, PastReads, Registry, Result, SETTLED, Synced,
+    blocking, combined_mark, file_first_mark, insert, internal, is_codex, job, list, native,
+    record_mark, same_transcript, time, transcript_mark, unworded,
 };
 
 use arco_agent_api::SessionRecord;
@@ -324,7 +325,11 @@ impl Scan<'_> {
             entry.thread.internal |= file.record.as_ref().is_some_and(|record| {
                 record.internal && record.origin.as_deref() != Some("history projection")
             });
-            entry.mark = combined_mark(&entry.mark, &file.mark);
+            entry.mark = if arco_proto::harness_of(id) == "antigravity" {
+                file_first_mark(&entry.mark, &entry.thread, &file.mark)
+            } else {
+                combined_mark(&entry.mark, &unworded(&file.mark))
+            };
             #[cfg(feature = "codex")]
             if is_codex(id)
                 && entry.hint.is_some()
@@ -352,25 +357,40 @@ impl Scan<'_> {
                     entry.thread.title = task;
                 }
             }
-        } else if let Some(record) = file.record {
-            insert(&mut self.entries, id, record, file.archived, file.mark);
-        } else if self.known.get(&thread_id).is_some_and(|(mark, _)| {
-            mark.as_deref().is_some_and(|mark| {
-                mark == file.mark || mark.strip_suffix("|arco") == Some(file.mark.as_str())
-            })
-        }) {
+        } else if self.is_known(&thread_id, &file) {
             let (mark, indexed) = self.known.remove(&thread_id).unwrap_or_default();
             let mark = mark.unwrap_or(file.mark);
-            if indexed.as_ref() == Some(&mark) || self.past.failed.get(&thread_id) == Some(&mark) {
+            if indexed.as_ref() == Some(&mark) || self.past.spent(&thread_id, &mark, &self.synced) {
                 self.synced.scanned += 1;
             } else {
                 self.unindexed.push((thread_id, mark));
             }
+        } else if let Some(record) = file.record {
+            insert(&mut self.entries, id, record, file.archived, file.mark);
         } else if !file.paths.is_empty() {
             self.read_metadata(native_id, thread_id, file, fallback)
                 .await?;
         }
         Ok(())
+    }
+
+    /// Whether the index has a file as it is now. Most of them it has, and making an entry to find
+    /// that out looks for the folder of every session on the disk.
+    fn is_known(&self, thread_id: &str, file: &native::NativeFile) -> bool {
+        let Some((Some(mark), indexed)) = self.known.get(thread_id) else {
+            return false;
+        };
+        let (plain, here) = match mark.strip_suffix("|arco") {
+            Some(plain) => (plain, true),
+            None => (mark.as_str(), false),
+        };
+        if plain != file.mark || file.record.is_none() {
+            return plain == file.mark;
+        }
+        // A transcript is still read with the entry that comes with it, and a session that was
+        // started here gets another one once Arco knows that.
+        let read = indexed.as_ref() == Some(mark) || self.past.spent(thread_id, mark, &self.synced);
+        read && here == self.core.created_here(thread_id)
     }
 
     fn skip_deepseek(&self, thread_id: &str, mark: &str) -> bool {
@@ -495,7 +515,8 @@ impl Scan<'_> {
             .core
             .mark_listed(id, can_purge, &listed, &mut self.changes)
             .await?;
-        let recent = crate::now() - crate::links::LAUNCH_WINDOW;
+        let now = crate::now();
+        let recent = now - crate::links::LAUNCH_WINDOW;
         if listed.iter().any(|Listed { entry, changed, .. }| {
             *changed
                 && entry.thread.created_at.is_some_and(|at| at >= recent)
@@ -505,10 +526,17 @@ impl Scan<'_> {
             self.core.index_requested.notify_one();
         }
         for Listed { entry, indexed, .. } in listed {
+            // An agent can list the end of a command later than its file shows the command, so
+            // while a conversation is in progress its entry counts as well.
+            let settled = entry.thread.updated_at < now.saturating_sub(SETTLED);
+            let read = indexed.is_some_and(|indexed| {
+                same_transcript(&indexed, &entry.mark)
+                    || settled && transcript_mark(&indexed) == transcript_mark(&entry.mark)
+            });
             if purged.contains(&entry.thread.id)
                 || entry.mark.starts_with("unreadable:")
-                || indexed.as_ref() == Some(&entry.mark)
-                || self.past.failed.get(&entry.thread.id) == Some(&entry.mark)
+                || read
+                || self.past.spent(&entry.thread.id, &entry.mark, &self.synced)
             {
                 self.synced.scanned += 1;
             } else {
@@ -568,6 +596,24 @@ impl Scan<'_> {
 }
 
 impl Core {
+    /// Lists one session that its agent has just started. It has no mark of a store yet, so the
+    /// next scan takes it for a changed one and reads it.
+    pub(crate) async fn list_child(&self, id: &str, record: SessionRecord) -> Result<()> {
+        let mut entries = HashMap::new();
+        insert(&mut entries, id, record, false, "new".into());
+        let listed: Vec<_> = entries
+            .into_values()
+            .map(|entry| Listed {
+                entry,
+                indexed: None,
+                changed: true,
+            })
+            .collect();
+        self.mark_listed(id, true, &listed, &mut Changes::default())
+            .await?;
+        Ok(())
+    }
+
     /// Writes changed listings in batches and publishes each batch. Returns the purged threads
     /// that were skipped.
     async fn mark_listed(
@@ -579,11 +625,7 @@ impl Core {
     ) -> Result<HashSet<String>> {
         let mut purged = HashSet::new();
         // Collected first: an iterator adapter held across an await makes the future not `Send`.
-        let changed: Vec<&Entry> = listed
-            .iter()
-            .filter(|listed| listed.changed)
-            .map(|listed| &listed.entry)
-            .collect();
+        let changed: Vec<&Listed> = listed.iter().filter(|listed| listed.changed).collect();
         let mut size = FIRST_MARK_BATCH;
         let mut start = 0;
         while start < changed.len() {
@@ -594,7 +636,7 @@ impl Core {
             };
             let end = changed.len().min(start + size);
             let mut marks = Vec::with_capacity(end - start);
-            for entry in &changed[start..end] {
+            for Listed { entry, indexed, .. } in &changed[start..end] {
                 if can_purge && self.thread_purged(&entry.thread.id) {
                     purged.insert(entry.thread.id.clone());
                     continue;
@@ -619,7 +661,9 @@ impl Core {
                     });
                     thread.preview = None;
                 }
+                let indexed = indexed.as_deref();
                 marks.push(NativeMark {
+                    indexed: indexed.is_some_and(|at| same_transcript(at, &entry.mark)),
                     thread,
                     hint: entry.hint.clone(),
                     mark: entry.mark.clone(),

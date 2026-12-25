@@ -1,7 +1,7 @@
 use super::*;
 
 impl Conversation {
-    pub(crate) fn dispatch_draft_rpc(&mut self, id: u64, method: &'static str, params: Value) {
+    pub(crate) fn dispatch_draft_rpc(&mut self, id: u64, command: crate::backend::Command) {
         if matches!(
             self.shutdown,
             crate::Shutdown::Backend(_)
@@ -21,7 +21,6 @@ impl Conversation {
             }
             _ => None,
         };
-        let command = crate::backend::Command::Rpc(id, method, params);
         if owner
             .as_ref()
             .is_some_and(|key| self.drafts_send_blocked(key))
@@ -71,10 +70,10 @@ impl Conversation {
             .copied()
             .collect();
         for id in waiting {
-            self.reject_reply(
+            self.settle_request(
                 id,
-                "not_sent".into(),
-                "The connection closed before this message was sent.".into(),
+                "not_sent",
+                "The connection closed before this message was sent.",
             );
         }
     }
@@ -90,20 +89,18 @@ impl Conversation {
             .map(|(id, _)| (*id, self.product.composer.drafts.deferred.contains_key(id)))
             .collect();
         for (id, deferred) in pending {
-            self.reject_reply(
+            self.settle_request(
                 id,
                 if deferred {
                     "not_sent"
                 } else {
                     "delivery_unknown"
-                }
-                .into(),
+                },
                 if deferred {
                     "The connection closed before this message was sent."
                 } else {
                     "The connection closed before its delivery receipt arrived; recovery was saved."
-                }
-                .into(),
+                },
             );
         }
     }
@@ -151,6 +148,7 @@ impl Conversation {
         }
         self.receive_drafts();
         self.remember_thread(false);
+        self.remember_split();
         self.flush_drafts(false);
     }
 
@@ -225,6 +223,18 @@ impl Conversation {
         }
     }
 
+    /// Keeps which conversations stand side by side, once the last ones are back.
+    fn remember_split(&mut self) {
+        if !self.product.composer.drafts.loaded || self.product.composer.drafts.worker.is_none() {
+            return;
+        }
+        if let Some(layout) = self.changed_layout()
+            && let Some(worker) = &self.product.composer.drafts.worker
+        {
+            let _ = worker.tx.send(Command::RememberSplit(layout));
+        }
+    }
+
     // A tray launch waits for visibility. A foreground launch can read history
     // while the first frame is prepared without marking the thread as read.
     fn can_restore_thread(&self) -> bool {
@@ -242,16 +252,21 @@ impl Conversation {
             && self.product.settings_page.is_none()
     }
 
+    /// The conversation to read first after a start.
+    fn first_thread(&self) -> &String {
+        let last = &self.product.composer.drafts.last_thread;
+        self.split.instead_of(last).unwrap_or(last)
+    }
+
     /// A navigation advances generation, so late replies cannot take focus.
     pub(crate) fn restore_last_thread(&mut self) {
         if !self.can_restore_thread() {
             return;
         }
-        let id = &self.product.composer.drafts.last_thread;
+        let id = self.first_thread().clone();
         if id.is_empty() || self.restoring_thread {
             return;
         }
-        let id = id.clone();
         if self
             .core
             .upgrade()
@@ -282,7 +297,7 @@ impl Conversation {
             && self.selected.is_empty()
             && !self.product.new_thread_open
             && self.product.connected
-            && !self.product.composer.drafts.last_thread.is_empty()
+            && !self.first_thread().is_empty()
     }
 
     pub(super) fn draft_reply(&mut self, reply: Reply) {
@@ -351,10 +366,10 @@ impl Conversation {
             if self.product.connected {
                 self.request(deferred.command);
             } else {
-                self.reject_reply(
+                self.settle_request(
                     id,
-                    "not_sent".into(),
-                    "The connection closed before this message was sent.".into(),
+                    "not_sent",
+                    "The connection closed before this message was sent.",
                 );
             }
         }
@@ -364,13 +379,17 @@ impl Conversation {
         let state = &mut self.product.composer.drafts;
         state.read_started = true;
         state.load_error.clear();
-        if !state.loaded {
+        let first = !state.loaded;
+        if first {
             state.last_thread = snapshot.last_thread;
         }
         state.protected = snapshot.blocked;
         state
             .known
             .retain(|key| !state.protected.contains_key(&filename(key)));
+        if first {
+            self.return_later(snapshot.split);
+        }
         self.import_drafts(
             snapshot
                 .drafts

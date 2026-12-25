@@ -22,6 +22,13 @@ impl Conversation {
             self.show_failure(message);
             return;
         };
+        let pending = match pending {
+            Pending::Asked(reply) => {
+                let _ = reply.send(Err(super::asked::Refusal { code, message }));
+                return;
+            }
+            pending => pending,
+        };
         if let Pending::Action {
             method: "threads.respond",
             params,
@@ -70,24 +77,24 @@ impl Conversation {
             return;
         }
         // A transient status can disappear while the draft is being restored.
-        let switch = match &pending {
-            Pending::RoutePreview(thread, params, _)
-            | Pending::Sent {
+        let target = match &pending {
+            Pending::RoutePreview(thread, params, _) => Some((thread, params)),
+            Pending::Sent {
                 thread,
                 params,
                 method: "conversations.submit",
                 ..
-            } if self
-                .product
+            } => Some((thread, params.as_ref())),
+            _ => None,
+        };
+        let switch = target.and_then(|(thread, params)| {
+            self.product
                 .continuity
                 .routes
                 .get(thread)
-                .is_some_and(|s| json!(s.target) == params["target"]) =>
-            {
-                Some(thread.clone())
-            }
-            _ => None,
-        };
+                .is_some_and(|s| json!(s.target) == params["target"])
+                .then(|| thread.clone())
+        });
         let ordinary_send = matches!(&pending,
             Pending::Sent { method: "threads.send" | "threads.start", generation, .. }
                 if affected && *generation == self.generation);
@@ -128,9 +135,9 @@ impl Conversation {
         }
         match pending {
             Pending::Data(key, generation, revision) => {
-                if key == "mcp-save" {
+                if key.starts_with("mcp-") {
                     if self.product.revisions.get(key) == Some(&revision) {
-                        self.mcp_failed(&code, message);
+                        self.mcp_failed(key, &code, message);
                     }
                     return;
                 }
@@ -337,6 +344,10 @@ impl Conversation {
             self.status = std::mem::take(message);
             return true;
         }
+        // An older computer cannot tell. Its pictures get their room when they arrive.
+        if let Pending::ImageSizes(_) = pending {
+            return true;
+        }
         if let Pending::InlineImage(key) = pending {
             self.inline_images.read_error(
                 key.clone(),
@@ -515,7 +526,7 @@ impl Conversation {
                         self.workspace.find_pending = false;
                         self.workspace.find_error = message;
                     }
-                    // A paired host keeps its own state and sign-ins to itself.
+                    // An older host keeps its own state and sign-ins to itself.
                     _ if message.starts_with("This file stays private to the host")
                         && assets::language(&self.product.prefs).starts_with("zh") =>
                     {
@@ -537,6 +548,10 @@ impl Conversation {
             }
             return;
         }
+        if key == "autostart" {
+            // Shown again once the page asks the next time.
+            self.product.host.autostart = Some(None);
+        }
         if key == "raw" {
             self.product.tools.raw.loading = false;
             self.product.tools.raw.dirty = false;
@@ -556,7 +571,7 @@ impl Conversation {
         &mut self,
         thread: String,
         method: &'static str,
-        params: serde_json::Value,
+        params: std::sync::Arc<serde_json::Value>,
         code: &str,
         message: String,
     ) {
@@ -583,7 +598,9 @@ impl Conversation {
             || (query && matches!(code, "not_sent" | "busy"))
             || (query && method == "conversations.submit" && code != "rejected")
         {
-            self.product.recovery.insert(thread, (method, params));
+            self.product
+                .recovery
+                .insert(thread, (method, std::sync::Arc::unwrap_or_clone(params)));
             self.product.dialogs.recovery_shown = false;
         } else if let Some(receipt) = params["clientMessageId"].as_str() {
             self.product.composer.review_receipts.remove(receipt);
@@ -615,15 +632,15 @@ impl Conversation {
     }
 
     fn show_failure(&mut self, message: String) {
-        // A paired computer keeps host actions, such as opening an editor or changing its
-        // settings, to its own desktop. Say where to do them instead of naming the check.
+        // A computer with an older Arco keeps some actions to its own desktop. Say what to do
+        // about that instead of naming the check.
         #[cfg(windows)]
         let message =
             if self.guest.is_some() && message.starts_with("Local authentication required") {
                 if assets::language(&self.product.prefs).starts_with("zh") {
-                    "这项操作只能在那台电脑上进行。".into()
+                    "那台电脑上的 Arco 版本较旧，更新后就能在这里操作。".into()
                 } else {
-                    "Do this on that computer.".into()
+                    "Arco on that computer is older. Update it to do this from here.".into()
                 }
             } else {
                 message

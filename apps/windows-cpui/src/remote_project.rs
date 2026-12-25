@@ -4,6 +4,7 @@ mod computer;
 pub(crate) mod link;
 mod sftp;
 mod view;
+pub(crate) use computer::Purpose;
 
 use crate::Conversation;
 use cpui::Ui;
@@ -168,7 +169,7 @@ impl Page {
 impl Conversation {
     pub(crate) fn choose_project(&mut self, ui: &mut Ui<'_>, local: &'static str) {
         if self.guest.is_some() {
-            self.choose_computer_folder(ui);
+            self.choose_on_host(ui, Purpose::Project);
             return;
         }
         if link::target().is_some() {
@@ -195,7 +196,7 @@ impl Conversation {
     }
 
     pub(crate) fn project_location(&mut self, ui: &mut Ui<'_>) {
-        if self.guest.is_some() {
+        if self.guest.is_some() || self.choosing_on_host() {
             self.computer_project_dialog(ui);
             return;
         }

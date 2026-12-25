@@ -101,7 +101,15 @@ impl Agent for Fake {
                 code: Some("TEST-CODE".into()),
                 ..SignInPrompt::default()
             };
-            return Ok(SignIn::waiting(prompt, std::future::pending()));
+            // The browser says when the user is done there.
+            let authenticated = self.authenticated.clone();
+            let end = async move {
+                while !authenticated.load(Ordering::Relaxed) {
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+                Ok(())
+            };
+            return Ok(SignIn::waiting(prompt, end));
         }
         assert_eq!(method_id, "fake-login");
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;

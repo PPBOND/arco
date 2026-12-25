@@ -5,7 +5,7 @@ use std::{
 };
 
 use arco_agent_api::{AgentError, Result};
-use arco_proto::{PROTOCOL_VERSION, rpc::*};
+use arco_proto::{PROTOCOL_VERSION, ThreadEvent, rpc::*};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, value::RawValue};
 use tokio::sync::watch;
@@ -16,9 +16,9 @@ use super::{
 };
 use crate::{
     bad_request, files, internal,
-    service::{check_project_path, in_project},
     sessions::Thread,
     sessions::side_chat::{Question, Slot},
+    transcript::page::{ToolOutput, tool_summary},
 };
 
 #[derive(Default)]
@@ -27,8 +27,12 @@ pub(super) struct Connection {
     pub(super) device: auth::DeviceInfo,
     /// The client behind this relay circuit reads packets in raw deflate.
     pub(super) deflate: bool,
+    pub(super) tool_summaries: bool,
     /// A client's second connection, which reads content and takes no events.
     pub(super) content_only: bool,
+    /// A client behind a relay that did not say it passes over events it does not know. An older one
+    /// gives up the connection on them.
+    pub(super) old_events: bool,
     /// The client opened a thread without its images, so its events leave them out as well.
     defer_images: bool,
     pub(super) search_cancel: Option<arco_agent_api::blocking::Cancellation>,
@@ -41,6 +45,7 @@ pub(super) struct Connection {
 struct Subscription {
     thread: Arc<Thread>,
     seq: u64,
+    last_delta: Option<(String, bool)>,
 }
 impl Drop for Subscription {
     fn drop(&mut self) {
@@ -111,22 +116,16 @@ fn client_message_key(
 }
 
 impl Connection {
-    /// A paired device may ask side questions like the desktop, as it may send a turn. It gets
-    /// the same remote visibility check as other thread requests before a handle is reserved.
-    pub(super) fn prepare_side_chat(
-        &mut self,
-        core: &crate::Core,
-        client: &Client,
-        params: Value,
-    ) -> Result<Question> {
-        if client.remote() && restricted(core, &params) {
-            return Err(crate::not_found("Unknown thread"));
-        }
+    pub(super) fn prepare_side_chat(&mut self, params: Value) -> Result<Question> {
         self.side_chat.prepare(parse(params)?)
     }
 
     pub(super) fn accepts(&mut self, event: &ServerEvent) -> bool {
-        if !self.hello {
+        let newer = matches!(
+            event,
+            ServerEvent::SignInChanged { .. } | ServerEvent::HarnessesUpdated { .. }
+        );
+        if !self.hello || newer && self.old_events {
             return false;
         }
         if let ServerEvent::Thread { thread_id, seq, .. } = event {
@@ -147,7 +146,23 @@ impl Connection {
     }
 
     /// An accepted event as this client reads it.
-    pub(super) fn event(&self, event: Arc<ServerEvent>) -> Arc<ServerEvent> {
+    pub(super) fn event(&mut self, event: Arc<ServerEvent>) -> Arc<ServerEvent> {
+        if self.tool_summaries
+            && let ServerEvent::Thread {
+                thread_id,
+                seq,
+                event: change,
+            } = &*event
+            && let Some(sub) = self.subscriptions.get_mut(thread_id)
+            && let Some(summary) =
+                summary_event(change, &mut sub.last_delta, |id| sub.thread.is_tool(id))
+        {
+            return Arc::new(ServerEvent::Thread {
+                thread_id: thread_id.clone(),
+                seq: *seq,
+                event: summary,
+            });
+        }
         if self.defer_images {
             crate::transcript::live::without_images(event)
         } else {
@@ -157,7 +172,22 @@ impl Connection {
 
     fn subscribe(&mut self, id: String, thread: Arc<Thread>, seq: u64) {
         thread.add_subscriber();
-        self.subscriptions.insert(id, Subscription { thread, seq });
+        self.subscriptions.insert(
+            id,
+            Subscription {
+                thread,
+                seq,
+                last_delta: None,
+            },
+        );
+    }
+
+    fn tool_output(&self, defer: Option<bool>) -> ToolOutput {
+        if self.tool_summaries {
+            ToolOutput::Summary
+        } else {
+            (defer == Some(true)).into()
+        }
     }
 
     pub(super) fn merge(&mut self, completed: Self) -> Option<Vec<Arc<ServerEvent>>> {
@@ -175,6 +205,36 @@ impl Connection {
             self.subscriptions.insert(id, subscription);
         }
         replay
+    }
+}
+
+// Live and replayed events use the same projection. The wire delta has no kind.
+fn summary_event(
+    change: &ThreadEvent,
+    last: &mut Option<(String, bool)>,
+    is_tool: impl FnOnce(&str) -> bool,
+) -> Option<ThreadEvent> {
+    match change {
+        ThreadEvent::ItemAdded { item } | ThreadEvent::ItemUpdated { item } => {
+            let summary = tool_summary(item);
+            *last = Some((item.id.clone(), summary.is_some()));
+            let item = summary?;
+            Some(if matches!(change, ThreadEvent::ItemAdded { .. }) {
+                ThreadEvent::ItemAdded { item }
+            } else {
+                ThreadEvent::ItemUpdated { item }
+            })
+        }
+        ThreadEvent::TextDelta { item_id, .. } => {
+            if last.as_ref().is_none_or(|(id, _)| id != item_id) {
+                *last = Some((item_id.clone(), is_tool(item_id)));
+            }
+            matches!(last, Some((_, true))).then(|| ThreadEvent::TextDelta {
+                item_id: item_id.clone(),
+                delta: String::new(),
+            })
+        }
+        _ => None,
     }
 }
 
@@ -212,35 +272,8 @@ impl Response {
     }
 }
 
-pub(super) fn restricted(core: &crate::Core, p: &Value) -> bool {
-    ["threadId", "parentId"]
-        .into_iter()
-        .filter_map(|field| p[field].as_str())
-        .any(|id| core.private_candidate(id))
-}
-
-pub(super) fn paired_event(core: &crate::Core, event: &ServerEvent) -> bool {
-    match event {
-        ServerEvent::Thread { thread_id, .. } | ServerEvent::AppNavigate { thread_id } => {
-            !core.private_candidate(thread_id)
-        }
-        ServerEvent::ThreadCompleted { thread } => !core.private_summary(thread),
-        ServerEvent::ThreadsUpserted { threads } => {
-            !threads.iter().any(|thread| core.private_summary(thread))
-        }
-        ServerEvent::ThreadsRemoved { thread_ids } => {
-            !thread_ids.iter().any(|id| core.private_candidate(id))
-        }
-        // The same folder check as workflows.list and workflows.get.
-        ServerEvent::WorkflowUpdated { run } => core.workflow_event_allowed(Path::new(&run.cwd)),
-        // Whoever has the page or code of a sign-in could finish it with another account.
-        ServerEvent::SignInChanged { .. } => false,
-        _ => true,
-    }
-}
-
 pub(super) async fn dispatch(
-    state: &HttpState,
+    state: &Arc<HttpState>,
     client: &Client,
     connection: &mut Connection,
     request: RpcRequest,
@@ -302,7 +335,7 @@ pub(super) async fn open_thread(
         .open_with_output(
             &params.thread_id,
             params.limit,
-            params.defer_terminal_output == Some(true),
+            connection.tool_output(params.defer_terminal_output),
         )
         .await?;
     if params.defer_images == Some(true) {
@@ -310,17 +343,20 @@ pub(super) async fn open_thread(
         connection.defer_images = true;
     }
     connection.subscribe(params.thread_id, thread, snapshot.seq);
+    core.follow_if_open(&snapshot.thread.id);
     Ok(snapshot)
 }
 
 /// `threads.items` without the JSON step.
 pub(super) async fn thread_items(
     core: &Arc<crate::Core>,
+    connection: &Connection,
     params: Value,
 ) -> Result<ThreadItemsResult> {
     let params: ThreadItemsParams = parse(params)?;
     let defer_images = params.defer_images == Some(true);
-    let mut page = core.thread_page(params).await?;
+    let output = connection.tool_output(params.defer_terminal_output);
+    let mut page = core.thread_page_with_output(params, output).await?;
     if defer_images {
         crate::transcript::page::leave_out_images(&mut page.items);
     }
@@ -340,43 +376,12 @@ async fn off_runtime<T: Send + 'static>(
         .map_err(internal)?
 }
 
-async fn checked_cwd(state: &HttpState, cwd: &str) -> Result<String> {
-    Ok(remote_path(state, Path::new(cwd))
-        .await?
-        .to_string_lossy()
-        .into_owned())
-}
-
-async fn workspace_cwd(state: &HttpState, client: &Client, cwd: &str) -> Result<PathBuf> {
-    let path = Path::new(cwd);
-    if client.remote() {
-        remote_path(state, path).await
-    } else {
-        Ok(path.to_owned())
-    }
-}
-
-fn authorized_directory(
-    core: &crate::Core,
-    path: &Path,
-) -> Result<(PathBuf, Vec<arco_proto::Project>)> {
-    let path = files::directory(path).map_err(|_| {
-        AgentError::new(
-            ErrorCode::Unauthorized,
-            "Path is outside known project roots",
-        )
-    })?;
-    let roots = core.projects()?;
-    check_project_path(&path, &roots)?;
-    Ok((path, roots))
-}
-
-async fn remote_path(state: &HttpState, path: &Path) -> Result<PathBuf> {
-    let path = path.to_owned();
-    off_runtime(&state.core, move |core| {
-        authorized_directory(core, &path).map(|(path, _)| path)
-    })
-    .await
+/// Finishes a change that takes more than one step even if the client that asked for it leaves, as
+/// one on another device can at any time.
+async fn finish<T: Send + 'static>(
+    work: impl Future<Output = Result<T>> + Send + 'static,
+) -> Result<T> {
+    tokio::spawn(work).await.map_err(internal)?
 }
 
 fn parse<T: DeserializeOwned>(params: Value) -> Result<T> {
@@ -406,6 +411,27 @@ fn voice_model_params_allow_legacy_and_targeted_requests() {
     assert_eq!(params.model_id.as_deref(), Some("qwen3-asr"));
 }
 
+#[cfg(test)]
+#[test]
+fn an_older_client_behind_a_relay_gets_no_event_that_it_gives_up_on() {
+    let sign_in = ServerEvent::SignInChanged {
+        agent_id: "claude".into(),
+        sign_in: None,
+    };
+    let harnesses = Vec::new();
+    let harnesses = ServerEvent::HarnessesUpdated { harnesses };
+    for old_events in [true, false] {
+        let mut connection = Connection {
+            hello: true,
+            old_events,
+            ..Connection::default()
+        };
+        assert!(connection.accepts(&ServerEvent::AppResync {}));
+        assert_eq!(connection.accepts(&sign_in), !old_events);
+        assert_eq!(connection.accepts(&harnesses), !old_events);
+    }
+}
+
 fn output(value: impl Serialize) -> Result<Output> {
     if super::relay::encoding::LIMITED.try_with(|_| ()).is_ok() {
         return super::relay::encoding::result(&value);
@@ -417,6 +443,75 @@ fn output(value: impl Serialize) -> Result<Output> {
 
 fn empty() -> Result<Output> {
     output(Empty::default())
+}
+
+#[cfg(test)]
+mod tool_cards {
+    use super::*;
+    use arco_proto::{Item, ItemKind};
+    use serde_json::json;
+
+    fn card() -> Item {
+        serde_json::from_value(json!({
+            "id":"tool","ordinal":1,"turnId":"turn","type":"tool_call","callId":"cmd",
+            "kind":"execute","title":"run","status":"in_progress","name":"run",
+            "input":{"arg":"arg"},"output":{"text":"raw"},"content":[{"type":"text","text":"body"}],
+            "locations":[],"childThreadIds":["child"]
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn mixed_summaries_match_the_visible_parts_after_every_event() {
+        let mut last = None;
+        let mut seed = 17_u64;
+        let mut original = card();
+        let mut expected = original.clone();
+        let ItemKind::ToolCall(tool) = &mut expected.kind else {
+            unreachable!()
+        };
+        tool.input = None;
+        tool.output = None;
+        tool.content.clear();
+        for seq in 0..256 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let index = (seed >> 32) % 5;
+            let delta = "word".repeat(index as usize + 1);
+            let mut event = match index {
+                0 => ThreadEvent::ItemAdded {
+                    item: original.clone(),
+                },
+                1 => ThreadEvent::ItemUpdated {
+                    item: original.clone(),
+                },
+                2 => ThreadEvent::TextDelta {
+                    item_id: "tool".into(),
+                    delta,
+                },
+                _ => ThreadEvent::TextDelta {
+                    item_id: format!("message-{index}"),
+                    delta,
+                },
+            };
+            let actual = summary_event(&event, &mut last, |id| id == "tool")
+                .unwrap_or_else(|| event.clone());
+            match &mut event {
+                ThreadEvent::TextDelta { item_id, delta } if item_id == "tool" => {
+                    let ItemKind::ToolCall(tool) = &mut original.kind else {
+                        unreachable!()
+                    };
+                    tool.append_output(delta);
+                    delta.clear();
+                }
+                ThreadEvent::ItemAdded { item } | ThreadEvent::ItemUpdated { item } => {
+                    *item = expected.clone();
+                }
+                _ => {}
+            }
+            assert_eq!(actual, event, "seq={seq}");
+            assert_eq!(tool_summary(&original).as_ref(), Some(&expected));
+        }
+    }
 }
 
 #[path = "rpc/dispatch.rs"]

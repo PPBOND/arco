@@ -31,6 +31,14 @@ pub(crate) fn synthetic_user(row: &Value) -> bool {
     .any(|key| row[*key] == true)
 }
 
+/// Whether a queued prompt is what somebody wrote, and not something that Claude queued itself.
+pub(crate) fn typed(queued: &Value) -> bool {
+    let origin = &queued["origin"];
+    queued["commandMode"] == "prompt"
+        && queued["isMeta"] != true
+        && (origin.is_null() || origin["kind"] == "human")
+}
+
 pub(crate) fn injected_user(content: &Value, blocks: &[ContentBlock]) -> Option<InjectedUser> {
     if blocks.is_empty()
         || content

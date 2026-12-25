@@ -52,14 +52,6 @@ pub(crate) struct Workflows {
     book: Mutex<Book>,
     stopped: std::sync::Condvar,
     templates: Mutex<()>,
-    // Allocated only when a paired device first receives a workflow event.
-    roots: std::sync::OnceLock<Mutex<ProjectScope>>,
-}
-
-#[derive(Default)]
-struct ProjectScope {
-    generation: u64,
-    projects: Option<Arc<Vec<arco_proto::Project>>>,
 }
 
 #[derive(Default)]
@@ -79,40 +71,6 @@ fn active(s: WorkflowStepStatus) -> bool {
 }
 
 impl Core {
-    pub(crate) fn workflow_projects_changed(&self, projects: Option<&[arco_proto::Project]>) {
-        if let Some(cache) = self.workflows.roots.get() {
-            let mut scope = cache.lock().unwrap();
-            scope.generation = scope.generation.wrapping_add(1);
-            scope.projects = projects.map(|p| Arc::new(p.to_vec()));
-        }
-    }
-
-    pub(crate) fn workflow_event_allowed(&self, path: &Path) -> bool {
-        let cache = self.workflows.roots.get_or_init(Default::default);
-        let (generation, roots) = {
-            let scope = cache.lock().unwrap();
-            (scope.generation, scope.projects.clone())
-        };
-        let projects = match roots {
-            Some(p) => p,
-            None => {
-                let Ok(projects) = self.projects() else {
-                    return false;
-                };
-                let mut guard = cache.lock().unwrap();
-                if guard.generation != generation {
-                    return false;
-                }
-                guard
-                    .projects
-                    .get_or_insert_with(|| Arc::new(projects))
-                    .clone()
-            }
-        };
-        crate::service::in_project(path, &projects)
-            && cache.lock().unwrap().generation == generation
-    }
-
     pub(crate) fn workflow_templates(&self) -> Result<WorkflowTemplatesResult> {
         let mut templates: Vec<WorkflowTemplate> = store::load_all(&self.home, store::TEMPLATES)?;
         templates.sort_by_key(|t| std::cmp::Reverse(t.updated_at));
@@ -146,7 +104,6 @@ impl Core {
     pub(crate) fn workflow_runs(
         self: &Arc<Self>,
         params: WorkflowRunsParams,
-        roots: Option<&[arco_proto::Project]>,
     ) -> Result<WorkflowRunsResult> {
         let project = params.project_path.map(|p| files::normalize(Path::new(&p)));
         let limit = params
@@ -154,7 +111,6 @@ impl Core {
             .map_or(usize::MAX, |n| n.clamp(1, 100) as usize);
         let mut runs = Vec::new();
         let mut next_before = None;
-        let mut allowed = HashMap::new();
         for id in store::run_ids(&self.home)? {
             if params
                 .before_id
@@ -173,13 +129,6 @@ impl Core {
             };
             if (run.archived && !params.include_archived.unwrap_or(false))
                 || project.as_ref().is_some_and(|p| p != Path::new(&run.cwd))
-            {
-                continue;
-            }
-            if let Some(projects) = roots
-                && !*allowed
-                    .entry(run.cwd.clone())
-                    .or_insert_with(|| crate::service::in_project(Path::new(&run.cwd), projects))
             {
                 continue;
             }

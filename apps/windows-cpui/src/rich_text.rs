@@ -18,6 +18,22 @@ thread_local! {
     static ICONS: RefCell<Vec<Option<FileSpan>>> = const { RefCell::new(Vec::new()) };
 }
 
+thread_local! {
+    static TEXTS: RefCell<Option<Vec<cpui::Response>>> = const { RefCell::new(None) };
+}
+
+/// Draws and returns the texts in it that can be selected. CPUI answers a right click on such a
+/// text with a menu of its own, unless the text itself is given another one.
+pub(super) fn with_texts<R>(draw: impl FnOnce() -> R) -> (R, Vec<cpui::Response>) {
+    let outer = TEXTS.replace(Some(Vec::new()));
+    let result = draw();
+    (result, TEXTS.replace(outer).unwrap_or_default())
+}
+
+pub(super) fn note_text(text: cpui::Response) {
+    TEXTS.with_borrow_mut(|texts| texts.iter_mut().for_each(|texts| texts.push(text)));
+}
+
 /// Short body paragraphs often alternate ordinary and bold text. CPUI measures
 /// every potential break in a wrapping rich label on every frame. Use its single
 /// line layout only when the same fonts and weights fit in the current column.
@@ -42,18 +58,14 @@ pub(super) fn message_paragraph(
         };
         return paint_runs(ui, runs, layout, math);
     }
-    ui.rich_text::<()>(|rich| {
+    let text = ui.rich_text::<()>(|rich| {
         for run in runs.iter() {
             rich.text(&run.text)
                 .font_weight(typography::weight(run, false));
         }
-    })
-    .w_fill()
-    .font(font)
-    .text_size(size)
-    .line_height(line)
-    .truncate()
-    .selectable();
+    });
+    let text = text.w_fill().font(font).text_size(size).line_height(line);
+    note_text(text.truncate().selectable().response());
     None
 }
 
@@ -166,7 +178,8 @@ fn paint_runs(
     if let [run] = runs
         && plain_run(run)
     {
-        ui.text(&run.text)
+        let text = ui
+            .text(&run.text)
             .w_fill()
             .font(layout.font)
             .text_size(layout.size)
@@ -174,6 +187,7 @@ fn paint_runs(
             .text_align(layout.align)
             .line_height(layout.line)
             .selectable();
+        note_text(text.response());
         return None;
     }
     paint_rich(ui, runs, layout, math)
@@ -214,6 +228,7 @@ fn paint_rich(
     let math_room = layout.math.then(|| ui.available_width());
     let secondary = ui.input().secondary || ui.input().middle_released;
     let mut preview = None;
+    let mut over_link = false;
     let label = ui
         .rich_text::<&str>(|rich| {
             for (at, run) in runs.iter().enumerate() {
@@ -227,6 +242,7 @@ fn paint_rich(
                         .as_ref()
                         .filter(|_| at == 0 || !adjacent_link(run, runs.get(at - 1)));
                     style.draw(rich, run, label, leading);
+                    over_link |= run.link.is_some() && rich.last_link_hover().is_some();
                     if web
                         && let Some(url) = run.link.as_deref()
                         && let Some(hit) = rich.last_link_hover()
@@ -245,10 +261,13 @@ fn paint_rich(
         .selectable();
     // Skip wrapping only when every token fits in the current column.
     let label = if single_line { label.truncate() } else { label };
-    let clicked = if secondary {
+    let clicked = if secondary && over_link {
+        // A link has a menu of its own.
         crate::web_links::target(label.pointer_key())
     } else {
-        label.clicked_key().map(str::to_owned)
+        let (link, text) = label.key_with_response();
+        note_text(text);
+        link.map(str::to_owned)
     };
     if let Some((hit, url)) = preview {
         address_hint(ui, &hit, url);
@@ -386,7 +405,6 @@ struct InlineStyle {
     color: cpui::Color,
     scale: f32,
     dark: bool,
-    code_ink: cpui::Color,
     chip: cpui::Color,
     link_color: cpui::Color,
     muted: cpui::Color,
@@ -397,18 +415,8 @@ impl InlineStyle {
         let color = ui.theme().foreground;
         let scale = ui.scale_factor() * ui.zoom();
         let dark = ui.theme().is_dark();
-        // Inline code reads in a warm ink on a faint wash of the same hue, apart from the prose.
-        let (code_ink, chip) = if dark {
-            (
-                cpui::Color::hex(0xf2a27c),
-                cpui::Color::hex(0xff6a2b).alpha(0.141),
-            )
-        } else {
-            (
-                cpui::Color::hex(0xa8431c),
-                cpui::Color::hex(0xf2581b).alpha(0.102),
-            )
-        };
+        // Inline code keeps the ink of its sentence and stands on a faint wash of it.
+        let chip = color.alpha(if dark { 0.14 } else { 0.07 });
         let link_color = if links {
             work_header::token("infoForeground")
         } else {
@@ -424,7 +432,6 @@ impl InlineStyle {
             color,
             scale,
             dark,
-            code_ink,
             chip,
             link_color,
             muted,
@@ -492,7 +499,6 @@ impl InlineStyle {
         let Self {
             size,
             chip,
-            code_ink,
             heading,
             dark,
             ..
@@ -500,7 +506,6 @@ impl InlineStyle {
         let mut run = if r.code && r.link.is_none() {
             rich.code(&r.text)
                 .bg(chip)
-                .text_color(code_ink)
                 .text_size(size * typography::INLINE_SCALE)
         } else if let Some(link) = r.link.as_deref() {
             if is_web(link) {

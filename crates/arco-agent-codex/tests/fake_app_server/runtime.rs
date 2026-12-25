@@ -1,9 +1,28 @@
 use super::*;
 
+/// The title of a thread that was opened with Arco's tool server, and nothing without it.
+fn with_tools(params: &Value, title: &str) -> Value {
+    let Some(config) = params.get("config") else {
+        return Value::Null;
+    };
+    let server = tool_server();
+    let entry = json!({
+        "url": server.url,
+        "http_headers": {"Authorization": server.authorization()},
+        "default_tools_approval_mode": "approve",
+    });
+    assert_eq!(config, &json!({"mcp_servers.arco": entry}));
+    title.into()
+}
+
 pub(super) fn app_server() {
     let scenario = env::args().nth(2);
     if scenario.as_deref() == Some("side-chat-lifecycle") {
         super::side_chat::fake();
+        return;
+    }
+    if scenario.as_deref() == Some("settings") {
+        super::settings::fake();
         return;
     }
     let mut output = io::stdout().lock();
@@ -66,6 +85,10 @@ impl<F: FnMut(Value)> Server<F> {
             self.command_reply(message);
             return true;
         }
+        if message["id"] == "child-asks" {
+            assert_eq!(message["result"], json!({"decision":"accept"}));
+            return true;
+        }
         if matches!(
             message["id"].as_str(),
             Some("empty-decisions" | "unknown-decisions")
@@ -114,7 +137,31 @@ impl<F: FnMut(Value)> Server<F> {
                 assert_eq!(params["input"][0]["text"], "direct follow-up");
                 json!({"turnId":"native-turn"})
             }
+            "turn/steer" if params["input"][0]["text"] == "too late" => {
+                (self.send)(json!({"id": message["id"], "error":
+                    {"code": -32600, "message": "no active turn to steer"}}));
+                return true;
+            }
             "turn/steer" => Self::steer(params),
+            "thread/inject_items" => {
+                let path = led_child(params).unwrap();
+                let (above, _) = path.rsplit_once('/').unwrap();
+                let [item] = params["items"].as_array().unwrap().as_slice() else {
+                    panic!("one message at a time")
+                };
+                assert_eq!(item["type"], "agent_message");
+                assert_eq!(item["author"], above);
+                assert_eq!(item["recipient"], path);
+                assert_eq!(
+                    item["content"],
+                    json!([{"type":"input_text","text":"Also check\n\nthe README."}])
+                );
+                json!({})
+            }
+            "turn/interrupt" if led_child(params).is_some() => {
+                assert_eq!(params["turnId"], "");
+                json!({})
+            }
             "turn/interrupt" => self.interrupt(params),
             "thread/list" => Self::threads(params),
             "thread/turns/list" | "thread/items/list" => Self::history(method, params),
@@ -133,7 +180,20 @@ impl<F: FnMut(Value)> Server<F> {
             }
             "thread/read" if self.scenario.as_deref() == Some("child-activity") => {
                 assert_eq!(params["includeTurns"], false);
-                if params["threadId"] == "allowed" {
+                if let Some(work) = child_work(params) {
+                    work.into_iter().for_each(&mut self.send);
+                    json!({"thread":{"id":params["threadId"]}})
+                } else if matches!(params["threadId"].as_str(), Some("busy" | "fresh")) {
+                    // Codex answered this before the first turn of the child began.
+                    json!({"thread":{"id":params["threadId"],"parentThreadId":"parent",
+                        "canAcceptDirectInput":false,"status":{"type":"idle"}}})
+                } else if let Some(path) = led_child(params) {
+                    let above = if path == "/root/led" { "parent" } else { "led" };
+                    json!({"thread":{"id":params["threadId"],"parentThreadId":above,"sessionId":"parent",
+                        "canAcceptDirectInput":false,"status":{"type":"active","activeFlags":[]},
+                        "source":{"subAgent":{"thread_spawn":{"parent_thread_id":above,"depth":1,
+                            "agent_path":path,"agent_nickname":"Ada","agent_role":null}}}}})
+                } else if params["threadId"] == "allowed" {
                     json!({"thread":{"id":"allowed","parentThreadId":"parent","canAcceptDirectInput":true,"status":{"type":"active","activeFlags":[]}}})
                 } else if params["threadId"] == "other" {
                     json!({"thread":{"id":"other","parentThreadId":"another-parent"}})
@@ -145,10 +205,23 @@ impl<F: FnMut(Value)> Server<F> {
                         "item":{"id":"spawn","type":"subAgentActivity","kind":"started",
                                 "agentThreadId":"worker","model":"chosen","reasoningEffort":"high"}}),
                     ));
-                    (self.send)(event(
-                        "thread/status/changed",
-                        json!({"threadId":"worker","status":{"type":"idle"}}),
-                    ));
+                    for (method, detail) in [
+                        ("thread/status/changed", json!({"status":{"type":"active"}})),
+                        (
+                            "turn/started",
+                            json!({"turn":{"id":"task","status":"inProgress"}}),
+                        ),
+                        ("thread/status/changed", json!({"status":{"type":"idle"}})),
+                        (
+                            "turn/completed",
+                            json!({"turn":{"id":"task","status":"completed"}}),
+                        ),
+                    ] {
+                        let mut params = json!({"threadId":"worker"});
+                        let detail = detail.as_object().unwrap().clone();
+                        params.as_object_mut().unwrap().extend(detail);
+                        (self.send)(event(method, params));
+                    }
                     (self.send)(event(
                         "thread/settings/updated",
                         json!({"threadId":"worker","threadSettings":{"model":"next","effort":null}}),
@@ -354,7 +427,8 @@ impl<F: FnMut(Value)> Server<F> {
                 assert_eq!(params["lastTurnId"], "history-turn");
                 assert_eq!(params["excludeTurns"], true);
                 json!({
-                    "thread": {"id": "saved-fork", "name": "Forked", "status": {"type": "idle"}},
+                    "thread": {"id": "saved-fork", "name": with_tools(params, "Forked"),
+                        "status": {"type": "idle"}},
                     "model": "fixture",
                     "activePermissionProfile": {"id": ":read-only"},
                     "approvalPolicy": "never"
@@ -558,7 +632,10 @@ impl<F: FnMut(Value)> Server<F> {
             }}));
             return None;
         }
-        Some(json!({"thread": {"id": "saved", "name": "Renamed", "status": {"type": "idle"}}}))
+        Some(
+            json!({"thread": {"id": "saved", "name": with_tools(params, "Renamed"),
+            "status": {"type": "idle"}}}),
+        )
     }
     fn settings(&mut self, params: &Value) -> Value {
         match () {
@@ -635,5 +712,137 @@ impl<F: FnMut(Value)> Server<F> {
                 json!({})
             }
         }
+    }
+}
+
+/// What Codex reports about the work of its children, one part for each time that it is asked.
+fn child_work(params: &Value) -> Option<Vec<Value>> {
+    let turn = |thread: &str, method: &str, turn: Value| {
+        event(method, json!({"threadId": thread, "turn": turn}))
+    };
+    let item = |thread: &str, method: &str, item: Value| {
+        event(
+            method,
+            json!({"threadId": thread, "turnId": "work", "item": item}),
+        )
+    };
+    let piece = |thread: &str, kind: &str, id: &str, delta: &str| {
+        event(
+            &["item/", kind, "elta"].concat(),
+            json!({"threadId": thread, "turnId": "work", "itemId": id, "delta": delta}),
+        )
+    };
+    let command = |id: &str, status: &str, output: Value| {
+        json!({"type": "commandExecution", "id": id, "command": "make", "cwd": "scratch",
+            "status": status, "commandActions": [], "aggregatedOutput": output})
+    };
+    let message = |id: &str, text: &str| json!({"type": "agentMessage", "id": id, "text": text});
+    let activity = |kind: &str, child: &str, path: &str| {
+        let id = [kind, child].concat();
+        json!({"type": "subAgentActivity", "id": id, "kind": kind,
+            "agentThreadId": child, "agentPath": path})
+    };
+    let started = json!({"id": "work", "status": "inProgress"});
+    let status = |thread: &str, kind: &str| {
+        let status = json!({"type": kind, "activeFlags": []});
+        event(
+            "thread/status/changed",
+            json!({"threadId": thread, "status": status}),
+        )
+    };
+    Some(match params["threadId"].as_str()? {
+        // It is at work before its parent's thread names it.
+        "work-begins" => vec![
+            turn("busy", "turn/started", started),
+            item("busy", "item/started", message("before", "")),
+            item("busy", "item/completed", message("before", "Over")),
+            item(
+                "busy",
+                "item/started",
+                command("build", "inProgress", Value::Null),
+            ),
+            piece("busy", "commandExecution/outputD", "build", "step one\n"),
+            item("busy", "item/started", message("answer", "")),
+            piece("busy", "agentMessage/d", "answer", "Hel"),
+            item(
+                "parent",
+                "item/completed",
+                activity("started", "busy", "/root/busy"),
+            ),
+        ],
+        "work-goes-on" => vec![
+            piece("busy", "agentMessage/d", "answer", "lo"),
+            item("busy", "item/completed", message("answer", "Hello")),
+            piece("busy", "commandExecution/outputD", "build", "two\n"),
+            item(
+                "busy",
+                "item/completed",
+                command("build", "completed", "step one\ntwo\n".into()),
+            ),
+            turn("inner", "turn/started", started),
+            item("inner", "item/started", message("inner-answer", "Deep")),
+            item(
+                "busy",
+                "item/completed",
+                activity("started", "inner", "/root/busy/inner"),
+            ),
+        ],
+        "work-is-given" => vec![
+            item(
+                "parent",
+                "item/started",
+                activity("started", "fresh", "/root/fresh"),
+            ),
+            status("fresh", "idle"),
+        ],
+        "work-is-done" => vec![
+            status("fresh", "active"),
+            turn("fresh", "turn/started", started),
+            item(
+                "parent",
+                "item/completed",
+                activity("started", "fresh", "/root/fresh"),
+            ),
+            status("fresh", "idle"),
+            turn(
+                "fresh",
+                "turn/completed",
+                json!({"id": "work", "status": "completed"}),
+            ),
+        ],
+        "work-asks" => vec![json!({
+            "id": "child-asks",
+            "method": "item/commandExecution/requestApproval",
+            "params": {"threadId": "inner", "turnId": "work", "itemId": "inner-command",
+                "command": "make install", "availableDecisions": ["accept", "decline"]},
+        })],
+        "work-ends" => vec![
+            item(
+                "parent",
+                "item/completed",
+                activity("completed", "busy", "/root/busy"),
+            ),
+            status("busy", "idle"),
+            turn(
+                "busy",
+                "turn/completed",
+                json!({"id": "work", "status": "failed", "error": {"message": "No more quota"}}),
+            ),
+            turn(
+                "busy",
+                "turn/started",
+                json!({"id": "more", "status": "inProgress"}),
+            ),
+        ],
+        _ => return None,
+    })
+}
+
+/// Where the children that only their parent sets to work stand among the agents.
+fn led_child(params: &Value) -> Option<&'static str> {
+    match params["threadId"].as_str()? {
+        "led" => Some("/root/led"),
+        "nested" => Some("/root/led/nested"),
+        _ => None,
     }
 }

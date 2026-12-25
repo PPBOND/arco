@@ -7,7 +7,7 @@ import type { AgentInfo } from "~/api/types";
 import { type Translate, useT } from "~/i18n";
 import { harnessName, harnessOf, takesServices } from "~/lib/agents";
 import { cn, copyText } from "~/lib/utils";
-import { useStore } from "~/state/store";
+import { useReadOnlyHost, useStore } from "~/state/store";
 import { errorMessage, toast } from "~/state/toast";
 import { GetModels } from "./ModelServices";
 import { Button } from "./ui/button";
@@ -19,6 +19,14 @@ function methodName(agentId: string, method: AuthMethod, t: Translate) {
   const known = { codex: ["chatgpt", "chatgptDeviceCode"], claude: ["claudeai", "console"] }[harnessOf(agentId)];
   if (!known?.includes(method.id)) return method.name;
   return t(`signin.${method.id}` as "signin.chatgpt" | "signin.chatgptDeviceCode" | "signin.claudeai" | "signin.console");
+}
+
+/** The ways to sign in that work from this browser. Codex's own page sends the browser back to a port of
+ *  the computer that Codex runs on, so from another one only its code gets through. */
+function useWays({ id, auth: { methods } }: AgentInfo) {
+  const remote = useStore((s) => !!s.app?.remoteClient);
+  const byCode = (method: AuthMethod) => method.id === "chatgptDeviceCode";
+  return remote && harnessOf(id) === "codex" && methods.some(byCode) ? methods.filter(byCode) : methods;
 }
 
 /** Who is signed in and on which plan, as far as the agent says. */
@@ -75,10 +83,15 @@ function CopyButton({ text, label, children }: { text: string; label: string; ch
   );
 }
 
-function UnderWay({ signIn, onCancel, onCode }: { signIn: SignIn | null; onCancel: () => void; onCode: (code: string) => void }) {
+function UnderWay({ agentId, signIn, onCancel, onCode }: { agentId: string; signIn: SignIn | null; onCancel: () => void; onCode: (code: string) => void }) {
   const t = useT();
   const [code, setCode] = useState("");
-  const text = !signIn ? "composer.signingIn" : signIn.terminal ? "signin.inTerminal" : signIn.code ? "signin.enterCode" : "signin.inBrowser";
+  const remote = useStore((s) => !!s.app?.remoteClient);
+  // Other agents open their page themselves and say nothing about it.
+  const silent = !["codex", "claude", "pi"].includes(harnessOf(agentId));
+  const text = !signIn ? (remote && silent ? "signin.openedThere" : "composer.signingIn")
+    : signIn.terminal ? (remote ? "signin.inTerminalThere" : "signin.inTerminal")
+      : signIn.code ? "signin.enterCode" : "signin.inBrowser";
   return (
     <div className="flex flex-col gap-2.5">
       <div className="flex min-h-7 items-center gap-2.5">
@@ -132,13 +145,13 @@ function Failure({ reason }: { reason: string }) {
   );
 }
 
-/** Another computer's agents are signed in there. This looks whether that has happened. */
+/** The agents of a computer with an older Arco are signed in there. This looks whether that has happened. */
 function SignInElsewhere({ onDone, agentId }: { agentId: string; onDone?: () => void }) {
   const t = useT();
   const [checking, setChecking] = useState(false);
   return (
     <div className="flex min-w-0 flex-col items-start gap-2">
-      <p className="text-xs text-muted-foreground">{t(takesServices(agentId) ? "settings.remoteReadOnly" : "remote.signInLocal")}</p>
+      <p className="text-xs text-muted-foreground">{t("settings.remoteReadOnly")}</p>
       <Button
         size="sm"
         variant="outline"
@@ -165,20 +178,21 @@ function SignInElsewhere({ onDone, agentId }: { agentId: string; onDone?: () => 
 /** The sign-in beside the composer, for an agent that needs one. */
 export function AgentSignIn({ agent, onDone }: { agent: AgentInfo; onDone?: () => void }) {
   const t = useT();
-  const remoteClient = useStore((s) => s.app?.remoteClient ?? false);
+  const readOnly = useReadOnlyHost();
+  const ways = useWays(agent);
   const { signIn, starting, start, cancel, send } = useSignIn(agent);
   const signedIn = agent.auth.state === "ok";
   useEffect(() => {
     if (signedIn) onDone?.();
   }, [signedIn, onDone]);
-  if (remoteClient) return <SignInElsewhere agentId={agent.id} onDone={onDone} />;
-  if (starting || (signIn && !signIn.error)) return <UnderWay signIn={signIn} onCancel={cancel} onCode={send} />;
+  if (readOnly) return <SignInElsewhere agentId={agent.id} onDone={onDone} />;
+  if (starting || (signIn && !signIn.error)) return <UnderWay agentId={agent.id} signIn={signIn} onCancel={cancel} onCode={send} />;
   if (takesServices(agent.id)) return <GetModels agent={agent} />;
   return (
     <div className="flex flex-col gap-2.5">
       {signIn?.error ? <Failure reason={signIn.error} /> : null}
       <div className="flex flex-wrap gap-2">
-        {agent.auth.methods.slice(0, 4).map((method, index) => (
+        {ways.slice(0, 4).map((method, index) => (
           <Button key={method.id} size="sm" variant={index === 0 ? "default" : "outline"} title={method.description ?? undefined} onClick={() => start(method.id)}>
             {methodName(agent.id, method, t)}
           </Button>
@@ -198,7 +212,8 @@ export function AccountPanel({ agent, readOnly, ownFolder }: { agent: AgentInfo;
   const { signIn, starting, start, cancel, send } = useSignIn(agent);
   const [leaving, setLeaving] = useState<{ methodId: string | null } | null>(null);
   const [busy, setBusy] = useState(false);
-  const { methods, state, provider, endpoint } = agent.auth;
+  const { state, provider, endpoint } = agent.auth;
+  const methods = useWays(agent);
   const words = accountWords(agent);
   const several = methods.some((method) => method.signedIn !== undefined);
 
@@ -215,7 +230,7 @@ export function AccountPanel({ agent, readOnly, ownFolder }: { agent: AgentInfo;
   };
 
   if (!readOnly && (starting || (signIn && !signIn.error))) {
-    return <div className="px-4 py-3.5"><UnderWay signIn={signIn} onCancel={cancel} onCode={send} /></div>;
+    return <div className="px-4 py-3.5"><UnderWay agentId={agent.id} signIn={signIn} onCancel={cancel} onCode={send} /></div>;
   }
   const title = words[0] ?? (state === "ok" ? t("settings.authOk") : state === "required" ? t(takesServices(agent.id) ? "agents.noModels" : "settings.authRequired") : t("agents.accountUnknown", { agent: agent.name }));
   const lines = [words[1], provider ? [t("settings.routing", { provider }), endpoint].filter(Boolean).join(" · ") : null].filter(Boolean);

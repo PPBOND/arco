@@ -49,18 +49,16 @@ fn fixture() -> Fixture {
         ordinal: 0,
         ts: None,
         turn_id: None,
-        kind: ItemKind::UserMessage {
-            content: vec![
-                ContentBlock::Text {
-                    text: "Inspect the attachment.".into(),
-                },
-                ContentBlock::Image {
-                    mime_type: "image/png".into(),
-                    data: Some(STANDARD.encode(include_bytes!("../../desktop/icons/128x128.png"))),
-                    uri: None,
-                },
-            ],
-        },
+        kind: ItemKind::user(vec![
+            ContentBlock::Text {
+                text: "Inspect the attachment.".into(),
+            },
+            ContentBlock::Image {
+                mime_type: "image/png".into(),
+                data: Some(STANDARD.encode(include_bytes!("../../desktop/icons/128x128.png"))),
+                uri: None,
+            },
+        ]),
     });
     app.timeline.set(Item{id:"answer".into(),ordinal:3,ts:None,turn_id:None,kind:ItemKind::AgentMessage{streaming:false,text:"## Fixture review\n\nMixed text · 中文 · العربية\n\n| File | Result |\n| --- | --- |\n| sample.txt | OK |\n\n$$\\frac{1}{2}$$\n\n```rust\nlet n = 2;\n```".into()}});
     Fixture(app)
@@ -115,12 +113,16 @@ mod at_work;
 mod children;
 #[path = "render_tests/composer.rs"]
 mod composer;
+#[path = "render_tests/family.rs"]
+mod family;
 #[path = "render_tests/files.rs"]
 mod files;
 #[path = "render_tests/navigation.rs"]
 mod navigation;
 #[path = "render_tests/preferences.rs"]
 mod preferences;
+#[path = "render_tests/side_by_side.rs"]
+mod side_by_side;
 #[path = "render_tests/usage.rs"]
 mod usage;
 #[path = "render_tests/workflows.rs"]
@@ -203,11 +205,9 @@ fn conversation_columns_render_neutral_navigation_and_aligned_content() {
             ordinal: 1,
             ts: None,
             turn_id: None,
-            kind: ItemKind::UserMessage {
-                content: vec![ContentBlock::Text {
-                    text: "这两种宽度怎么选？".into(),
-                }],
-            },
+            kind: ItemKind::user(vec![ContentBlock::Text {
+                text: "这两种宽度怎么选？".into(),
+            }]),
         });
         app.timeline.set(Item{id:"answer".into(),ordinal:2,ts:None,turn_id:None,kind:ItemKind::AgentMessage{streaming:false,text:"## 会话显示\n\n标准宽度适合连续阅读，宽版可以给代码和表格留出更多空间。正文和输入框使用同一列宽。窗口变窄时，内容会自动收进可用区域，重新放大后恢复原来的宽度。\n\n| 设置 | 适合的内容 | 默认字号下的宽度 |\n|---|---|---|\n| 标准 | 长段落、讨论记录 | 728 px |\n| 宽版 | 表格、代码和日志 | 1088 px |\n\n### 操作方式\n\n- 在会话两侧拖动，可以精确调整阅读区域。\n- 双击把手，恢复当前档位。\n\n```rust\nlet width = column.min(available);\n```".into()}});
         let mut target =
@@ -221,7 +221,11 @@ fn conversation_columns_render_neutral_navigation_and_aligned_content() {
         assert!((view.0.column_target() * ctx.zoom() - expected).abs() < 0.5);
         let snap = target.snapshot();
         let pixel = snap.pixels[4 * snap.width as usize + 5];
-        assert_eq!(pixel & 255, (pixel >> 16) & 255);
+        let chrome = crate::surface::chrome();
+        for (shift, want) in [(16, chrome.r), (8, chrome.g), (0, chrome.b)] {
+            let got = (pixel >> shift & 255) as f32;
+            assert!((got - want * 255.).abs() <= 3., "{pixel:x} {chrome:?}");
+        }
         save(
             &target,
             &format!("layout-{preset}-{}", if dark { "dark" } else { "light" }),

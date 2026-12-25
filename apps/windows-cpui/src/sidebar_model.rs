@@ -1,14 +1,12 @@
 use super::{PageInfo, Row, path_key};
-use crate::{
-    Conversation, assets,
-    catalogue::{Scope, needs_attention},
-};
+use crate::{Conversation, assets, catalogue::Scope};
 use arco_proto::{ThreadSource, ThreadStatus, ThreadSummary};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 
 const QUICK: &str = "\0quick";
 const ARCHIVED: &str = "\0archived";
+const FINISHED: &str = "\0finished";
 const PAGE: usize = 5;
 const DAY: i64 = 86_400_000;
 
@@ -97,23 +95,24 @@ pub(crate) fn worktree_candidates(
         .collect()
 }
 fn recent(a: &&ThreadSummary, b: &&ThreadSummary) -> std::cmp::Ordering {
-    b.pinned
-        .cmp(&a.pinned)
-        .then_with(|| b.updated_at.cmp(&a.updated_at))
-        .then_with(|| a.id.cmp(&b.id))
+    b.pinned.cmp(&a.pinned).then_with(|| latest(a, b))
 }
-// A collapsed page only consumes its first five rows. Include a selected
-// root (or the parent of a selected child) even when it is much older.
-fn order_page(list: &mut [&ThreadSummary], expanded: bool, selected: &str, parent: Option<&str>) {
+fn latest(a: &&ThreadSummary, b: &&ThreadSummary) -> std::cmp::Ordering {
+    let time = b.updated_at.cmp(&a.updated_at);
+    time.then_with(|| a.id.cmp(&b.id))
+}
+// A collapsed page only consumes its first five rows, and those that `always` have a place.
+fn order_page(
+    list: &mut [&ThreadSummary],
+    expanded: bool,
+    always: impl Fn(&ThreadSummary) -> bool,
+) {
     if list.is_sorted_by(|a, b| recent(a, b).is_le()) {
         return;
     }
     if !expanded && list.len() > PAGE {
         list.select_nth_unstable_by(PAGE, recent);
-        if !list[PAGE..]
-            .iter()
-            .any(|t| t.id == selected || Some(t.id.as_str()) == parent)
-        {
+        if !list[PAGE..].iter().any(|thread| always(thread)) {
             list[..PAGE].sort_unstable_by(recent);
             return;
         }
@@ -128,6 +127,7 @@ pub(crate) fn same_placement(a: &ThreadSummary, b: &ThreadSummary) -> bool {
         && a.pinned == b.pinned
         && a.archived == b.archived
         && a.internal == b.internal
+        && a.after_answer.is_some() == b.after_answer.is_some()
         && a.live == b.live
         && a.child_count == b.child_count
         && a.source == b.source
@@ -137,14 +137,19 @@ pub(crate) fn same_placement(a: &ThreadSummary, b: &ThreadSummary) -> bool {
         && stub(a) == stub(b)
         && a.unseen_failure_id.is_some() == b.unseen_failure_id.is_some()
 }
-fn attention_order(thread: &ThreadSummary) -> u8 {
-    match thread.status {
-        ThreadStatus::AwaitingInput => 0,
-        ThreadStatus::Error => 1,
-        ThreadStatus::Running => 2,
-        _ => 9,
-    }
+/// The parts of the sidebar. A conversation has its row in one of them. Those that need the user
+/// stand above the projects, and all others in their project, also while they work.
+pub(crate) mod part {
+    /// It waits for an answer, or failed while nobody looked.
+    pub const WAITING: u8 = 0;
+    pub const PINNED: u8 = 1;
+    pub const PROJECT: u8 = 2;
+    pub const QUICK: u8 = 3;
+    pub const ARCHIVED: u8 = 4;
+    /// It finished while nobody looked.
+    pub const FINISHED: u8 = 5;
 }
+
 /// The state a sidebar row marks, most urgent first; a collapsed project shows its most urgent.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Mark {
@@ -157,7 +162,7 @@ pub(crate) fn mark(thread: &ThreadSummary, prefs: &Value) -> Option<Mark> {
     match thread.status {
         ThreadStatus::AwaitingInput => Some(Mark::Input),
         ThreadStatus::Error if thread.unseen_failure_id.is_some() => Some(Mark::Error),
-        ThreadStatus::Running => Some(Mark::Running),
+        ThreadStatus::Running if thread.after_answer.is_none() => Some(Mark::Running),
         _ => (prefs["unreadCompleted"][&thread.id] == true).then_some(Mark::Unread),
     }
 }
@@ -172,7 +177,7 @@ pub(crate) fn stub(thread: &ThreadSummary) -> bool {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Running {
     pub any: bool,
-    /// Those that no row below the project stands for: it is folded, or lists only its newest.
+    /// Those that no row stands for, because the project is folded.
     pub unlisted: Vec<String>,
 }
 
@@ -183,6 +188,8 @@ pub(crate) struct Built {
     pub peers: HashSet<usize>,
     /// Running child sessions by each session above them, which stands for them while folded.
     pub busy_children: HashMap<String, Vec<String>>,
+    /// The part of each conversation that needs the user, by its first session.
+    pub lifted: HashMap<String, u8>,
 }
 
 struct Group<'a> {
@@ -193,115 +200,16 @@ struct Group<'a> {
     selected: bool,
     latest: i64,
     page: Option<PageInfo>,
-    state: Option<Mark>,
+    /// Something in it works or needs the user.
+    busy: bool,
     running: Vec<&'a str>,
+    /// All its conversations, also those with a row above the projects.
+    count: usize,
     list: Vec<&'a ThreadSummary>,
+    /// What a folded project shows of the list.
+    state: Option<Mark>,
 }
 
-fn push_thread(
-    out: &mut Vec<Row>,
-    thread: &ThreadSummary,
-    slot: u8,
-    children: &HashMap<&str, Vec<&ThreadSummary>>,
-    parents: &HashMap<String, (String, String)>,
-    project_nested: bool,
-    app: &Conversation,
-) {
-    enum Visit<'a> {
-        Thread(&'a ThreadSummary, usize),
-        More(&'a str, PageInfo),
-    }
-    let mut stack = vec![Visit::Thread(thread, 0)];
-    let mut seen = HashSet::new();
-    while let Some(visit) = stack.pop() {
-        match visit {
-            Visit::Thread(thread, depth) => {
-                if !seen.insert(thread.id.as_str()) {
-                    continue;
-                }
-                push_thread_row(out, thread, depth, slot, parents, project_nested);
-                if !app.product.sidebar.children_open.contains(&thread.id) {
-                    continue;
-                }
-                let list = children
-                    .get(thread.id.as_str())
-                    .map_or(&[][..], Vec::as_slice);
-                let scope = Scope::Children(thread.id.clone());
-                let page = app.product.catalogue.pages.get(&scope);
-                let remaining = (thread.child_count as usize).saturating_sub(list.len());
-                let pending = page.is_some_and(|p| p.pending());
-                let failed = page.is_some_and(|p| p.failed());
-                let show_more = failed
-                    || pending && !list.is_empty()
-                    || page.is_some_and(|p| p.cursor.is_some())
-                    || page.is_none() && remaining > 0;
-                if show_more {
-                    stack.push(Visit::More(
-                        &thread.id,
-                        PageInfo {
-                            count: remaining,
-                            pending,
-                            failed,
-                        },
-                    ));
-                }
-                if list.is_empty() && !show_more {
-                    push_empty_children(out, thread, slot, app, pending);
-                }
-                for child in list.iter().rev() {
-                    stack.push(Visit::Thread(child, depth + 1));
-                }
-            }
-            Visit::More(parent, count) => out.push(Row::Remote(
-                Scope::Children(parent.into()),
-                count,
-                slot,
-                project_nested,
-            )),
-        }
-    }
-}
-
-fn push_thread_row(
-    out: &mut Vec<Row>,
-    thread: &ThreadSummary,
-    depth: usize,
-    slot: u8,
-    parents: &HashMap<String, (String, String)>,
-    project_nested: bool,
-) {
-    let context = parents
-        .get(&path_key(thread.cwd.as_deref().unwrap_or("")))
-        .map(|(_, label)| label.clone());
-    out.push(Row::Thread(
-        Box::new(thread.clone()),
-        depth,
-        slot,
-        context,
-        project_nested,
-    ));
-}
-
-fn push_empty_children(
-    out: &mut Vec<Row>,
-    thread: &ThreadSummary,
-    slot: u8,
-    app: &Conversation,
-    loading: bool,
-) {
-    out.push(Row::Empty(
-        format!("children:{}:{slot}", thread.id),
-        assets::text(
-            &app.product.prefs,
-            if loading {
-                "common.loading"
-            } else {
-                "drawer.noChildren"
-            },
-        ),
-        true,
-    ));
-}
 /// The sidebar's activity window in days; `0` keeps every project recent.
 pub(crate) fn activity_days(prefs: &Value) -> i64 {
     prefs["sidebarActivityDays"]

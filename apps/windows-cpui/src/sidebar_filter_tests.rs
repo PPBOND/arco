@@ -595,13 +595,15 @@ fn project_running_ring_survives_expansion_and_other_alerts_until_the_last_job_f
     use arco_proto::ThreadStatus;
     for dark in [false, true] {
         let mut app = sidebar_fixture("zh", dark);
-        let mut first = app.catalog[0].clone();
-        let mut second = app.catalog[1].clone();
-        let mut third = app.catalog[2].clone();
+        // The open conversation asks in its project. Any other would stand above the projects.
+        let mut open = app.catalog[0].clone();
+        assert_eq!(open.id, app.selected);
+        let mut first = app.catalog[1].clone();
+        let mut second = app.catalog[2].clone();
         first.status = ThreadStatus::Running;
         second.status = ThreadStatus::Running;
-        third.status = ThreadStatus::AwaitingInput;
-        app.upsert(vec![first.clone(), second.clone(), third.clone()]);
+        open.status = ThreadStatus::AwaitingInput;
+        app.upsert(vec![first.clone(), second.clone(), open]);
         let mut d = Driver {
             r: Offscreen::with_fonts(268., 540., 1.25, &assets::fonts(&app.product.prefs)).unwrap(),
             ctx: Context::new(assets::theme(&app.product.prefs, dark)),

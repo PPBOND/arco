@@ -1,65 +1,185 @@
 use super::*;
 
-/// Opt-in, using the same no-write VFS as the desktop. Print timings only.
+/// What opening a conversation reads, and the page before that. It prints sizes and times.
 #[test]
 #[ignore = "requires an explicit local history directory"]
 fn local_page_timings() {
-    use std::time::Instant;
     let root = PathBuf::from(std::env::var_os("ARCO_BENCH_CODEX_HOME").expect("history root"));
-    let paths = databases(&root).unwrap();
-    let state = open_readonly(&paths.state.unwrap()).unwrap();
-    let conn = open_readonly(&paths.history.unwrap()).unwrap();
-    let ids = state
-        .prepare("SELECT id FROM threads WHERE archived=0 ORDER BY updated_at_ms DESC LIMIT 80")
-        .unwrap()
-        .query_map([], |r| r.get::<_, String>(0))
-        .unwrap()
-        .collect::<rusqlite::Result<Vec<_>>>()
-        .unwrap();
     let cache = ProjectionCache::default();
-    let mut n = 0;
-    for id in ids {
-        let start = Instant::now();
-        let Some(page) = cache.page(&root, &id, u64::MAX, 50, true).unwrap() else {
-            continue;
+    let store = StoreCache::default();
+    let mut rows = [Vec::new(), Vec::new()];
+    let count = std::env::var("ARCO_BENCH_COUNT").map_or(80, |count| count.parse().unwrap());
+    for (id, files) in super::resume::recent(&root, count) {
+        let page = |before, limit| {
+            let start = std::time::Instant::now();
+            let page = cache.page(&root, (&id, true), &files, &store, (before, limit), true);
+            let page = page.unwrap().unwrap();
+            (start.elapsed().as_secs_f64() * 1000., page)
         };
-        let first = start.elapsed().as_micros();
-        if page.items.is_empty() {
+        let (first, latest) = page(u64::MAX, 50);
+        if latest.items.is_empty() {
             continue;
         }
-        let start = Instant::now();
-        let hit = cache.page(&root, &id, u64::MAX, 50, true).unwrap().unwrap();
-        let hot = start.elapsed().as_micros();
-        let start = Instant::now();
-        let check = read_projection_page(&conn, &id, u64::MAX, 50, true).unwrap();
-        let decode = start.elapsed().as_micros();
-        let start = Instant::now();
-        std::hint::black_box(page.clone());
-        let copy = start.elapsed().as_micros();
-        let bytes = serde_json::to_vec(&page).unwrap();
-        if bytes != serde_json::to_vec(&check).unwrap()
-            || bytes != serde_json::to_vec(&hit).unwrap()
-        {
-            continue;
-        } // Live writer changed this page.
-        let older = if page.has_more {
-            let before = page.items[0].ordinal;
-            let start = Instant::now();
-            let _ = read_projection_page(&conn, &id, before, 200, true).unwrap();
-            start.elapsed().as_micros()
+        let (hot, _) = page(u64::MAX, 50);
+        let (older, earlier) = if latest.has_more {
+            page(latest.items[0].ordinal, 200)
         } else {
-            0
+            (0., latest.clone())
         };
-        println!(
-            "PAGE {} {first} {hot} {decode} {copy} {older}",
-            page.items.len()
-        );
-        n += 1;
-        if n == 40 {
-            break;
+        let bytes = |page: &ThreadItemsResult| serde_json::to_vec(page).unwrap().len() as f64 / 1e3;
+        let spans = store.lineage.spans(&root, &id, &files).unwrap();
+        let of_child = spans.iter().any(|span| span.of_child);
+        let row = [first, hot, older, bytes(&latest), bytes(&earlier)];
+        rows[usize::from(of_child)].push(row);
+    }
+    let names = [
+        "first ms",
+        "again ms",
+        "earlier ms",
+        "first KB",
+        "earlier KB",
+    ];
+    for (rows, whose) in rows.iter().zip(["conversations", "children"]) {
+        for (at, name) in names.into_iter().enumerate() {
+            let mut values: Vec<_> = rows.iter().map(|row| row[at]).collect();
+            values.sort_by(f64::total_cmp);
+            let at = |part: usize| values.get((values.len() - 1) * part / 100).unwrap();
+            if !values.is_empty() {
+                println!(
+                    "{} {whose}, {name}: median {:.2}, p90 {:.2}, max {:.2}",
+                    values.len(),
+                    at(50),
+                    at(90),
+                    at(100)
+                );
+            }
         }
     }
-    assert!(n > 0);
+}
+
+/// The first page of a conversation in two ways, one after the other and in turns: as it is, and
+/// as it was when it left out the calls of MCP tools and knew only one file. Prints where the time
+/// goes, in milliseconds.
+#[test]
+#[ignore = "requires an explicit local history directory"]
+fn page_against_before() {
+    let root = PathBuf::from(std::env::var_os("ARCO_BENCH_CODEX_HOME").expect("history root"));
+    let path = databases(&root).unwrap().history.unwrap();
+    let conversations = super::resume::recent(&root, 80);
+    let time = std::time::Instant::now;
+    let ms = |at: std::time::Instant| at.elapsed().as_secs_f64() * 1000.;
+    let before = |conn: &Connection, id: &str| {
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT item_json, turn_id, coalesce(started_at_ms,created_at_ms), completed_at_ms,
+                    rollout_ordinal, item_type FROM thread_items
+                 WHERE thread_id=?1 AND rollout_ordinal>=0 AND rollout_ordinal<?2
+                   AND coalesce(item_type,'') NOT IN ('mcpToolCall','webSearch','plan','sleep',
+                    'hookPrompt','contextCompaction','functionCallOutput')
+                   AND typeof(item_json)='text' ORDER BY rollout_ordinal DESC",
+            )
+            .unwrap();
+        let mut rows = stmt.query(rusqlite::params![id, i64::MAX]).unwrap();
+        let mut count = 0;
+        while count < 51
+            && let Some(row) = rows.next().unwrap()
+        {
+            count += usize::from(projection_item(row, true).unwrap().is_some());
+        }
+    };
+    let names = [
+        "before",
+        "now",
+        "head",
+        "files",
+        "transaction",
+        "rest",
+        "select",
+        "rows",
+        "starts",
+        "decode",
+        "ends",
+    ];
+    let mut all: Vec<Vec<f64>> = vec![Vec::new(); names.len()];
+    for round in 0..3 {
+        let conns = [open_readonly(&path).unwrap(), open_readonly(&path).unwrap()];
+        for (n, (id, files)) in conversations.iter().enumerate() {
+            // Each conversation is new to both, as when the user opens it.
+            let store = StoreCache::default();
+            let mut sample = vec![0.; names.len()];
+            for way in [(n + round) % 2, (n + round + 1) % 2] {
+                let at = time();
+                if way == 0 {
+                    before(&conns[0], id);
+                } else {
+                    let spans = store.lineage.whole(&conns[1], id, files);
+                    let spans =
+                        spans.unwrap_or_else(|| store.lineage.spans(&root, id, files).unwrap());
+                    let place = (u64::MAX, 50);
+                    let read =
+                        read_page(&conns[1], Some(&root), &store.lineage, &spans, place, true);
+                    std::hint::black_box(read.unwrap());
+                }
+                sample[way] = ms(at);
+            }
+            if round == 0 {
+                continue;
+            }
+            // The same once more, step by step. The pages of the database are there by now.
+            let conn = &conns[1];
+            let at = time();
+            let spans = StoreCache::default()
+                .lineage
+                .spans(&root, id, files)
+                .unwrap();
+            sample[2] = ms(at);
+            let at = time();
+            store.lineage.spans(&root, id, files).unwrap();
+            sample[3] = ms(at);
+            let span = spans.last().unwrap();
+            let at = time();
+            drop(conn.unchecked_transaction().unwrap());
+            sample[4] = ms(at);
+            let at = time();
+            store.lineage.rest(conn, span).unwrap();
+            sample[5] = ms(at);
+            let at = time();
+            let mut stmt = select_items(conn, Payload::Starts).unwrap();
+            sample[6] = ms(at);
+            let mut rows = stmt.query(rusqlite::params![span.file, span.first, span.end]);
+            let rows = rows.as_mut().unwrap();
+            let mut starts = Starts::new(conn, Some(&root), span);
+            let (mut count, mut first) = (0, span.first);
+            while count < 51 {
+                let at = time();
+                let Some(row) = rows.next().unwrap() else {
+                    break;
+                };
+                let left_out = row.get_ref(0).unwrap() == rusqlite::types::ValueRef::Null;
+                sample[7] += ms(at);
+                let at = time();
+                count += usize::from(starts.item(row, true).unwrap().is_some());
+                sample[if left_out { 8 } else { 9 }] += ms(at);
+                first = row.get(4).unwrap();
+            }
+            let at = time();
+            turn_ends(conn, span, (first, span.end), &[]).unwrap();
+            sample[10] = ms(at);
+            for (all, one) in all.iter_mut().zip(sample) {
+                all.push(one);
+            }
+        }
+    }
+    for (name, values) in names.iter().zip(&mut all) {
+        values.sort_by(f64::total_cmp);
+        let at = |part: usize| values[(values.len() - 1) * part / 100];
+        println!(
+            "{name:12} median {:.3}, p90 {:.3}, max {:.3}",
+            at(50),
+            at(90),
+            at(100)
+        );
+    }
 }
 
 #[test]
@@ -108,6 +228,103 @@ fn typed_rows_match_the_compatibility_decoder_and_preserve_deferred_output() {
     }
 }
 
+/// Of a long step only the start is read. That must show what reading all of it shows.
+#[test]
+fn a_long_step_shows_from_its_start_what_it_shows_in_full() {
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch(
+        "CREATE TABLE thread_items(thread_id TEXT, rollout_ordinal INTEGER, item_type TEXT,
+          item_json TEXT, turn_id TEXT, started_at_ms INTEGER, created_at_ms INTEGER,
+          completed_at_ms INTEGER, PRIMARY KEY(thread_id,rollout_ordinal))",
+    )
+    .unwrap();
+    let call = |id: &str, status: &str, arguments: &str, result: &str| {
+        let result = json!({"content":[{"type":"text","text":result}]});
+        format!(
+            r#"{{"type":"mcpToolCall","id":"{id}","server":"files","tool":"read","status":"{status}","arguments":{arguments},"appContext":null,"result":{result},"error":null}}"#
+        )
+    };
+    let run = |id: &str, status: &str, command: &str, output: &str, code: i32| {
+        let (command, output) = (json!(command), json!(output));
+        format!(
+            r#"{{"type":"commandExecution","id":"{id}","command":{command},"cwd":"C:\\a","status":"{status}","commandActions":[],"aggregatedOutput":{output},"exitCode":{code}}}"#
+        )
+    };
+    let long = "长 text \" with a line\n".repeat(2000);
+    let script = "echo a; ".repeat(1500);
+    let rows = [
+        call("short", "completed", r#"{"path":"a.txt"}"#, "a few words"),
+        call("long", "completed", r#"{"path":"a.txt"}"#, &long),
+        call("failed", "failed", "null", &long),
+        call(
+            "much-to-do",
+            "completed",
+            &json!({"text":script}).to_string(),
+            &long,
+        ),
+        run("short-run", "completed", "ls", "a.txt", 0),
+        run("long-run", "completed", "ls -R", &long, 0),
+        // The exit code stands behind the output.
+        run("failed-run", "failed", "ls -R", &long, 2),
+        run("script", "completed", &script, &long, 0),
+        run("long-script", "completed", &script.repeat(4), &long, 0),
+        // An older order of the fields, and no field that is known.
+        json!({"aggregatedOutput":long,"command":"ls","id":"sorted","status":"completed",
+            "exitCode":0,"type":"commandExecution"})
+        .to_string(),
+        format!(
+            r#"{{"type":"commandExecution","aggregatedOutput":{}}}"#,
+            json!(long)
+        ),
+    ];
+    let count = rows.len();
+    for (n, raw) in rows.iter().enumerate() {
+        let kind = if raw.contains("mcpToolCall") {
+            "mcpToolCall"
+        } else {
+            "commandExecution"
+        };
+        conn.execute(
+            "INSERT INTO thread_items VALUES('t',?1,?2,?3,'turn',NULL,3,5)",
+            (n, kind, raw),
+        )
+        .unwrap();
+    }
+    let read = |defer| {
+        let page = read_projection_page(&conn, "t", u64::MAX, 50, defer);
+        page.unwrap().items
+    };
+    let (full, short) = (read(false), read(true));
+    assert_eq!(
+        (full.len(), short.len()),
+        (count - 1, count - 1),
+        "the last has no id"
+    );
+    let mut left_out = Vec::new();
+    for (full, short) in full.iter().zip(&short) {
+        assert_eq!(
+            *short,
+            crate::transcript::page::page_item(full),
+            "{}",
+            full.id
+        );
+        let ItemKind::ToolCall(tool) = &short.kind else {
+            panic!()
+        };
+        if matches!(
+            &tool.content[..],
+            [ToolContent::Terminal {
+                output_deferred: Some(true),
+                ..
+            }]
+        ) {
+            left_out.push(short.id.as_str());
+        }
+    }
+    let short = ["short", "short-run"];
+    assert_eq!(left_out.len(), count - 1 - short.len(), "{left_out:?}");
+}
+
 #[test]
 fn typed_page_preserves_sparse_untyped_rows_and_lookahead() {
     let conn = Connection::open_in_memory().unwrap();
@@ -145,35 +362,22 @@ fn typed_page_preserves_sparse_untyped_rows_and_lookahead() {
 }
 
 #[test]
-#[ignore = "paired Windows page read timings on a synthetic 69 MiB database"]
+#[ignore = "Windows page read timings on a synthetic 69 MiB database"]
 fn projection_first_page_cost() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("thread_history_1.sqlite");
     seed_large_projection(&path);
     let bytes = std::fs::metadata(&path).unwrap().len();
-    let mut baseline = None;
-    for filtered in [false, true, true, false] {
+    for _ in 0..4 {
         let conn = open_readonly(&path).unwrap();
         let start = std::time::Instant::now();
-        let page = if filtered {
-            read_projection_page(&conn, "a", u64::MAX, 50, true).unwrap()
-        } else {
-            let mut stmt = conn
-                .prepare_cached(
-                    "SELECT item_json, turn_id, coalesce(started_at_ms,created_at_ms),
-                 completed_at_ms, rollout_ordinal FROM thread_items
-                 WHERE thread_id=?1 AND rollout_ordinal>=0 AND rollout_ordinal<?2
-                 ORDER BY rollout_ordinal DESC",
-                )
-                .unwrap();
-            decode_page(&mut stmt, "a", u64::MAX, 50, true).unwrap()
-        };
+        let page = read_projection_page(&conn, "a", u64::MAX, 50, true).unwrap();
         let us = start.elapsed().as_micros();
         assert_eq!(page.items.len(), 50);
         assert!(page.has_more);
-        let body = serde_json::to_vec(&page).unwrap();
-        assert_eq!(baseline.get_or_insert_with(|| body.clone()), &body);
-        println!("projection bytes={bytes} filtered={filtered} us={us}");
+        // One of them is a call whose result has a megabyte.
+        assert!(serde_json::to_vec(&page).unwrap().len() < 64 * 1024);
+        println!("projection bytes={bytes} us={us}");
     }
 }
 
@@ -185,7 +389,10 @@ fn seed_large_projection(path: &std::path::Path) {
           completed_at_ms INTEGER, PRIMARY KEY(thread_id, rollout_ordinal)); BEGIN",
     )
     .unwrap();
-    let big = json!({"id":"tool","type":"mcpToolCall","result":"x".repeat(1024*1024)}).to_string();
+    let text = "x".repeat(1024 * 1024);
+    let big = json!({"id":"tool","type":"mcpToolCall","status":"completed",
+        "result":{"content":[{"type":"text","text":text}]}});
+    let big = big.to_string();
     let mut insert = conn
         .prepare("INSERT INTO thread_items VALUES ('a',?1,?2,?3,NULL,NULL,NULL,NULL)")
         .unwrap();

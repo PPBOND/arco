@@ -1,3 +1,4 @@
+use super::child_reports::Look;
 use super::hosted_children::STARTING_CHILDREN;
 use super::{
     Arc, AuthState, Core, Instant, ItemDraft, ItemKind, NoticeLevel, ServerEvent, Session,
@@ -20,6 +21,9 @@ enum Delivery {
 
 type UsageJob = tokio::task::JoinHandle<()>;
 
+/// How agents call the mode in which they only plan.
+const PLAN: &str = "plan";
+
 impl Thread {
     pub(super) fn listen(
         self: &Arc<Self>,
@@ -29,7 +33,7 @@ impl Thread {
     ) {
         let thread = Arc::downgrade(self);
         tokio::spawn(async move {
-            let mut events = incoming::Events::new(events, consumer);
+            let mut events = Events::new(events, consumer);
             let mut breakdown = None;
             let starting = Arc::new(tokio::sync::Semaphore::new(STARTING_CHILDREN));
             while let Some(event) = events.recv().await {
@@ -57,15 +61,34 @@ impl Thread {
                             }
                             state.observe_child(native_id, update)
                         };
-                        if let Some((id, settings_changed)) = changed
+                        if let Some(changed) = changed
                             && let Some(core) = thread.core.upgrade()
                         {
+                            let child = changed.id.clone();
                             // Preserve lifecycle order and bound outstanding database reads.
-                            let _ = tokio::task::spawn_blocking(move || {
-                                core.publish_child_activity(&id, settings_changed)
+                            let listed = tokio::task::spawn_blocking(move || {
+                                core.publish_child_activity(&changed.id, changed.settings_changed)
                             })
                             .await;
+                            if changed.works
+                                && let Some(core) = thread.core.upgrade()
+                            {
+                                if let Ok(false) = listed {
+                                    core.list_new_child(&thread, child.clone());
+                                }
+                                core.follow_if_open(&child);
+                            }
+                            if let Some(status) = changed.ended {
+                                thread.native_child_ended(child, status);
+                            }
                         }
+                    }
+                    SessionEvent::Unread { item_id } => {
+                        let live = thread.live_id(generation, |state| &state.summary.id);
+                        if live.is_none() {
+                            return;
+                        }
+                        thread.take_back(&item_id);
                     }
                     SessionEvent::TurnBreakdown {
                         turn,
@@ -117,7 +140,7 @@ impl Thread {
     async fn close_session(self: Arc<Self>, generation: u64, closed: SessionEvent) {
         let _ = tokio::task::spawn_blocking(move || {
             self.handle(generation, closed);
-            self.report_turn_end(true);
+            self.settle_asks(Look::Settled);
         })
         .await;
     }
@@ -142,12 +165,21 @@ impl Thread {
             _ => None,
         };
         let streaming = matches!(&event, SessionEvent::TextDelta { .. });
+        let look = match &event {
+            SessionEvent::Item(draft) if matches!(draft.kind, ItemKind::TurnEnd { .. }) => {
+                Look::TurnEnd
+            }
+            _ => Look::Event,
+        };
         let delivery = self.apply_event(generation, event);
         if delivery == Delivery::Closed {
             return false;
         }
         if !streaming {
-            self.report_turn_end(false);
+            self.settle_asks(look);
+            self.tell_of_native_children();
+            self.check_inbox();
+            self.follow_changed_options();
         }
         if let Some(end) = proof {
             self.reconcile_confirmation(end, breakdown);
@@ -157,6 +189,69 @@ impl Thread {
             tokio::spawn(async move { thread.send_queued().await });
         }
         true
+    }
+
+    /// An agent changes a setting itself, as when it ends its plan mode because the user approved
+    /// the plan. The conversation goes on with that after its session was closed, too. A model or
+    /// speed can change for a while only, as when an agent falls back at a limit. So it counts just
+    /// for the agents that keep it with the conversation.
+    fn follow_changed_options(self: &Arc<Self>) {
+        let changed = std::mem::take(&mut self.state.lock().unwrap().changed_options);
+        if changed.is_empty() {
+            return;
+        }
+        let thread = Arc::clone(self);
+        tokio::spawn(async move {
+            // A choice of the user is saved, or taken back, before this goes on.
+            let _operation = thread.operations.lock().await;
+            let (Some(core), Some(mut options)) = (thread.core.upgrade(), thread.live_options())
+            else {
+                return;
+            };
+            let (id, agent, before_plan) = {
+                let state = thread.state.lock().unwrap();
+                let before_plan = state.before_plan.clone();
+                (
+                    state.summary.id.clone(),
+                    state.summary.agent_id.clone(),
+                    before_plan,
+                )
+            };
+            if core.managed_thread(&id) {
+                return;
+            }
+            let keeps = (core.registry().get(&agent)).is_ok_and(|agent| agent.keeps_settings());
+            arco_agent_api::normalize_option_danger(&mut options);
+            let saved = core.home.saved_thread_options(&id);
+            options.retain(|option| {
+                let current = &option.current_value;
+                let Some(saved) = saved.get(&option.id).filter(|saved| *saved != current) else {
+                    return false;
+                };
+                // Planning ends with the access from before it. Otherwise an agent never raises
+                // its own access for the next session.
+                let chosen = saved == PLAN && before_plan.as_ref() == Some(current);
+                let mut offered = option.choices.iter().filter(|c| chosen || !c.danger);
+                option.id != arco_proto::CHILD_SESSIONS_OPTION
+                    && (keeps || arco_agent_api::is_access_option(option))
+                    && changed.contains(&option.id)
+                    && offered.any(|choice| choice.value == *current)
+            });
+            if options.is_empty() {
+                return;
+            }
+            let _ = tokio::task::spawn_blocking(move || {
+                let followed = core.home.change_state(|state| {
+                    let saved = &mut state.threads.entry(id.clone()).or_default().options;
+                    saved.extend(options.into_iter().map(|o| (o.id, o.current_value)));
+                });
+                if let Err(error) = followed {
+                    core.home
+                        .log(&format!("Could not save what {id} runs with: {error}"));
+                }
+            })
+            .await;
+        });
     }
 
     fn reconcile_confirmation(self: &Arc<Self>, end: String, breakdown: &mut Option<UsageJob>) {
@@ -257,7 +352,8 @@ impl Thread {
                 &id,
                 &session,
                 generation,
-                &mut self.raw_generation.lock().unwrap(),
+                &mut self.raw_save.lock().unwrap(),
+                true,
             );
         }
         delivery
@@ -265,6 +361,7 @@ impl Thread {
 }
 
 mod incoming;
+pub(super) use incoming::Events;
 
 impl Timeline {
     fn delivery(&self) -> Delivery {
@@ -334,6 +431,7 @@ impl Timeline {
                 | SessionEvent::UserMessageAlias { .. }
                 | SessionEvent::AuthRequired
                 | SessionEvent::TurnBreakdown { .. }
+                | SessionEvent::AfterAnswer(_)
                 | SessionEvent::Status(ThreadStatus::Idle)
         );
         match event {
@@ -368,6 +466,10 @@ impl Timeline {
                 self.status = status;
                 None
             }
+            SessionEvent::AfterAnswer(runs) => {
+                self.set_after_answer(runs);
+                None
+            }
             SessionEvent::ToolOutcome {
                 call_id,
                 status,
@@ -383,9 +485,25 @@ impl Timeline {
                 None
             }
             SessionEvent::Options(options) => {
-                let changed = self.options != options;
+                // The report may have waited behind newer ones. What counts is what holds now.
+                let session = self.session.as_ref();
+                let options = session.and_then(|s| s.current_options()).unwrap_or(options);
+                let before = std::mem::take(&mut self.options);
                 self.set_options(&options);
-                changed.then_some(ThreadEvent::Options { options })
+                for option in &self.options {
+                    let was = before.iter().find(|before| before.id == option.id);
+                    let Some(was) = was.filter(|was| was.current_value != option.current_value)
+                    else {
+                        continue;
+                    };
+                    self.changed_options.push(option.id.clone());
+                    if option.current_value == PLAN {
+                        self.before_plan = Some(was.current_value.clone());
+                    }
+                }
+                (before != self.options).then(|| ThreadEvent::Options {
+                    options: self.options.clone(),
+                })
             }
             SessionEvent::Commands(commands) => {
                 self.commands.clone_from(&commands);
@@ -405,6 +523,7 @@ impl Timeline {
             SessionEvent::Closed { error } => self.disconnect(core, error, effects),
             SessionEvent::ChildTool { .. }
             | SessionEvent::ChildState { .. }
+            | SessionEvent::Unread { .. }
             | SessionEvent::TextDelta { .. }
             | SessionEvent::TurnConfirmed { .. }
             | SessionEvent::AutonomousEnd { .. } => {
@@ -453,7 +572,14 @@ impl Timeline {
                 item.turn_id.is_none() || item.turn_id == draft.turn_id
             });
         }
-        self.item(draft)
+        let event = self.item(draft);
+        // The agent goes on, or has a new message to take up.
+        if matches!(&event, ThreadEvent::ItemAdded { item }
+            if !matches!(item.kind, ItemKind::Notice { .. }))
+        {
+            self.summary.after_answer = None;
+        }
+        event
     }
 
     fn disconnect(
@@ -464,9 +590,14 @@ impl Timeline {
     ) -> Option<ThreadEvent> {
         let generation = self.generation;
         self.index_pending.request_body();
-        let was_active = self.active() || self.has_native_requests() || !self.queue.is_empty();
+        // What waits after a stop goes out after the user's next message, and nothing of it is under
+        // way.
+        let queued = !self.queue.is_empty() && !self.queue_rests;
+        let was_active = self.active() || self.has_native_requests() || queued;
+        let cut_off = self.turn_runs();
         let shutting_down = core.is_shutting_down();
         effects.closed_session = self.session.take();
+        self.child_tools = Default::default();
         self.summary.live = false;
         self.generation += 1;
         self.relay = Default::default();
@@ -495,6 +626,9 @@ impl Timeline {
             }
             if self.status != ThreadStatus::Error {
                 self.status = ThreadStatus::Idle;
+            }
+            if cut_off {
+                self.note_end(StopReason::Cancelled);
             }
             effects.keep_timestamp = true;
             None

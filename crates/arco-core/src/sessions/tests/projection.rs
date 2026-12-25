@@ -166,6 +166,13 @@ fn deferred_pages_keep_the_source_and_all_other_blocks() {
             *output_deferred = Some(true);
         }
         assert_eq!(state.page(1, None, true).items, [expected]);
+        let mut summary = original.clone();
+        let ItemKind::ToolCall(tool) = &mut summary.kind else {
+            unreachable!()
+        };
+        tool.content.clear();
+        let mode = crate::transcript::page::ToolOutput::Summary;
+        assert_eq!(state.page(1, None, mode).items, [summary]);
         assert_eq!(state.page(1, None, false).items, [original]);
     }
 }

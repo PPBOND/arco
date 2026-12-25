@@ -45,9 +45,7 @@ fn deepseek_history_merge_keeps_live_tool_details_and_image_data() {
         id: id.into(),
         ts: None,
         turn_id: Some(turn.into()),
-        kind: ItemKind::UserMessage {
-            content: vec![image(data)],
-        },
+        kind: ItemKind::user(vec![image(data)]),
     };
     state.item(request("local-image", "live", Some("live-image".into())));
     let call = arco_proto::ToolCall {
@@ -309,9 +307,7 @@ fn detach_rescan_preserves_live_turn_end_metadata_when_history_omits_it() {
         id: "u1".into(),
         ts: Some(1000),
         turn_id: Some("t1".into()),
-        kind: ItemKind::UserMessage {
-            content: vec![ContentBlock::Text { text: "hi".into() }],
-        },
+        kind: ItemKind::user(vec![ContentBlock::Text { text: "hi".into() }]),
     });
     state.item(ItemDraft::turn_end(
         "t1",

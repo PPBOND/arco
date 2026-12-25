@@ -10,6 +10,34 @@ use super::{
 };
 
 impl Conversation {
+    pub(crate) fn receive_history_reply(&mut self, id: u64, page: crate::backend::HistoryReply) {
+        match self.product.pending.get(&id) {
+            None => return,
+            Some(Pending::Child { .. } | Pending::Tool { .. } | Pending::EditedMessage { .. }) => {}
+            // A generic caller (including Asked) still expects the JSON contract.
+            Some(_) => {
+                return match page.json() {
+                    Ok(value) => self.receive_reply(id, value),
+                    Err(error) => {
+                        self.reject_reply(id, "delivery_unknown".into(), error.to_string())
+                    }
+                };
+            }
+        }
+        self.discard_draft_rpc(id);
+        match self.product.pending.remove(&id).unwrap() {
+            Pending::Child { epoch, read } => self.child_reply(epoch, read, page),
+            Pending::Tool {
+                generation,
+                id,
+                ordinal,
+                revision,
+            } => self.reply_tool_output(generation, id, ordinal, revision, page),
+            Pending::EditedMessage { epoch } => self.edited_message(epoch, Some(page)),
+            _ => unreachable!(),
+        }
+    }
+
     pub(crate) fn receive_reply(&mut self, id: u64, value: Value) {
         if self.product.updates.auto_request == Some(id) {
             self.product.updates.auto_request = None;
@@ -62,7 +90,7 @@ impl Conversation {
             }
             Pending::SideQuestion { chat, entry } => self.side_reply(chat, entry, Ok(value)),
             Pending::History { epoch, dry_run } => self.history_receipt(epoch, dry_run, Ok(value)),
-            Pending::EditedMessage { epoch } => self.edited_message(epoch, Some(value)),
+            Pending::EditedMessage { epoch } => self.edited_message(epoch, Some(value.into())),
             Pending::Child { epoch, read } => self.child_reply(epoch, read, value),
             Pending::Option(change) => self.reply_confirm_option(change, id, value),
             Pending::Action {
@@ -75,7 +103,7 @@ impl Conversation {
                 id,
                 ordinal,
                 revision,
-            } => self.reply_tool_output(generation, id, ordinal, revision, value),
+            } => self.reply_tool_output(generation, id, ordinal, revision, value.into()),
             Pending::Sent { .. } => self.finish_delivery(id, pending, value),
             Pending::Attachment {
                 thread,
@@ -85,6 +113,12 @@ impl Conversation {
             Pending::EditQueue {
                 thread, content, ..
             } => self.restore_draft(&thread, content),
+            Pending::ImageSizes(keys) => {
+                let result = serde_json::from_value(value);
+                if let Ok(arco_proto::rpc::WorkspaceImageSizesResult { sizes }) = result {
+                    self.inline_images.measured(keys, sizes);
+                }
+            }
             Pending::InlineImage(key) => {
                 let mut payload = value;
                 if let Some(content) = payload.get_mut("content") {
@@ -98,6 +132,8 @@ impl Conversation {
             }
             #[cfg(windows)]
             Pending::Asset(job) => self.asset_json_reply(job, value),
+            // It can be gone by now.
+            Pending::Asked(reply) => drop(reply.send(Ok(value))),
         }
     }
 

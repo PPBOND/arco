@@ -1,5 +1,41 @@
 use super::*;
 use unicode_segmentation::UnicodeSegmentation;
+
+#[cfg(windows)]
+#[test]
+#[ignore]
+fn perf_native_raw_page() {
+    let entries: Vec<_> = (0..2000)
+        .map(|ts| arco_proto::RawEntry {
+            ts,
+            direction: arco_proto::RawDirection::Received,
+            text: "a".repeat(512),
+        })
+        .collect();
+    crate::conversation_perf_tests::compare("raw_page", |fast| {
+        let mut raw = Raw::default();
+        let page = arco_proto::rpc::ThreadRawResult {
+            entries: entries.clone(),
+            append: Some(false),
+            cursor: None,
+            retained: None,
+            prefix_len: None,
+        };
+        let start = std::time::Instant::now();
+        raw.receive(page);
+        for entry in raw.entries.iter().take(if fast { 16 } else { 2000 }) {
+            std::hint::black_box(entry.lines());
+        }
+        let elapsed = start.elapsed();
+        for entry in &raw.entries {
+            assert_eq!(
+                entry.lines().rows.as_slice(),
+                std::slice::from_ref(&(0..512))
+            );
+        }
+        elapsed
+    });
+}
 #[cfg(windows)]
 #[test]
 fn multipart_view_does_not_prepare_the_whole_tool_after_repeated_frames() {
@@ -247,6 +283,55 @@ fn partial_copy_crosses_real_and_soft_rows_without_changing_newlines() {
     };
     assert_eq!(lines.copy(&text, range), "中中");
 }
+#[test]
+fn lazy_raw_lines_match_eager_ranges_after_filtering_and_eviction() {
+    use arco_proto::{RawDirection, rpc::ThreadRawResult};
+    let mut raw = Raw::default();
+    let mut seed = 47u32;
+    let mut next = || {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        seed as usize
+    };
+    let parts = ["", "👨‍👩‍👧", "中", "e\u{301}", "🇨🇦", "\r\n", "\n", "text"];
+    for step in 0..64 {
+        let entries = (0..=next() % 6)
+            .map(|i| arco_proto::RawEntry {
+                ts: step,
+                direction: if i % 2 == 0 {
+                    RawDirection::Sent
+                } else {
+                    RawDirection::Received
+                },
+                text: if step % 9 == 0 && i == 0 {
+                    "x".repeat(4097)
+                } else {
+                    (0..next() % 12)
+                        .map(|_| parts[next() % parts.len()])
+                        .collect()
+                },
+            })
+            .collect();
+        raw.receive(ThreadRawResult {
+            entries,
+            cursor: Some(step.to_string()),
+            append: Some(step % 11 != 0),
+            prefix_len: Some(1),
+            retained: Some(12),
+        });
+        raw.filter = [Some(RawDirection::Sent), Some(RawDirection::Received), None][next() % 3];
+        raw.filter_rows();
+        assert!(raw.entries.last().unwrap().lines.get().is_none());
+        for &i in &raw.shown {
+            let entry = &raw.entries[i];
+            let eager = Lines::new(&entry.entry.text);
+            let lazy = entry.lines();
+            assert_eq!(lazy.rows, eager.rows);
+            assert_eq!(lazy.epoch, eager.epoch);
+            assert!(std::ptr::eq(lazy, entry.lines()));
+        }
+    }
+}
+
 #[test]
 fn raw_cursor_windows_keep_launch_metadata_and_stable_retained_keys() {
     use arco_proto::{RawDirection, rpc::ThreadRawResult};

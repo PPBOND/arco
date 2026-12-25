@@ -1,10 +1,11 @@
 use super::{
     Changes, HashSet, Index, IndexedHistory, Mark, NativeMark, OptionalExtension, Projection,
     Relinks, Result, ThreadParent, ThreadSource, ThreadStatus, ThreadSummary, Transaction,
-    call_rows, cancellable_transaction, classified, collect, decode, delete_thread_messages,
-    dependents, get, internal, json, params, parent, patch_calls, patch_messages, relink, save,
-    set_title, stored_call_rows, stored_history_usage, update_messages,
+    cancellable_transaction, classified, collect, decode, delete_thread_messages, dependents, get,
+    internal, json, params, parent, patch_calls, patch_messages, reconcile_calls, relink, save,
+    set_title, stored_history_usage, update_messages,
 };
+use crate::sessions::last_turn::forget_outdated;
 
 impl Index {
     pub fn marks(&self, agent: &str) -> Result<Vec<Mark>> {
@@ -42,6 +43,11 @@ impl Index {
                     .or(mark.hint.as_deref());
                 let native = Some((hint, mark.mark.as_str()));
                 self.write(tx, &mark.thread, native, None, &mark.title, &mut relinks)?;
+                if mark.indexed {
+                    let id = [&mark.thread.id];
+                    tx.execute("UPDATE threads SET indexed=mark WHERE id=?1", id)
+                        .map_err(internal)?;
+                }
             }
             relinks.finish(tx, self.1)
         })
@@ -57,6 +63,13 @@ impl Index {
                 let projection = Some((Some(history.mark.as_str()), &history.projection, usage));
                 let title = &history.title;
                 self.write(tx, &history.thread, None, projection, title, &mut relinks)?;
+                self.went_on(
+                    tx,
+                    &history.thread.id,
+                    &history.projection,
+                    title,
+                    &mut relinks,
+                )?;
             }
             relinks.finish(tx, self.1)
         })
@@ -71,6 +84,73 @@ impl Index {
         title: &str,
     ) -> Result<Changes> {
         self.change(thread, None, Some((mark, projection, None)), title)
+    }
+
+    /// Indexes a session from what was added to it. `changes` names the calls among that and the
+    /// mark of the state it was added to, and nothing is written if the index has another one.
+    /// Without `changes` the history is the whole one.
+    #[cfg(feature = "pi")]
+    pub(crate) fn index_grown(
+        &self,
+        history: IndexedHistory,
+        changes: Option<(HashSet<String>, String)>,
+    ) -> Result<Option<Changes>> {
+        let id = &history.thread.id;
+        let mark = &history.mark;
+        let usage = (history.usage != arco_proto::ThreadUsage::default()).then_some(&history.usage);
+        let title = &history.title;
+        let (calls, before) = changes.unzip();
+        self.batch(|tx| {
+            let current = tx
+                .query_row(
+                    "SELECT 1 FROM threads WHERE id=?1 AND mark=?2 AND (?3 IS NULL OR indexed=?3)
+                     AND NOT EXISTS(SELECT 1 FROM attached WHERE id=?1)",
+                    params![id, mark, before],
+                    |_| Ok(()),
+                )
+                .optional()
+                .map_err(internal)?;
+            let Some(stored) = current.map(|()| get(tx, id)).transpose()?.flatten() else {
+                return Ok(None);
+            };
+            let mut relinks = Relinks::default();
+            let Some(calls) = calls else {
+                let whole = Some((Some(mark.as_str()), &history.projection, usage));
+                self.write(tx, &history.thread, None, whole, title, &mut relinks)?;
+                self.went_on(tx, id, &history.projection, title, &mut relinks)?;
+                return relinks.finish(tx, self.1).map(Some);
+            };
+            // Like the whole history, new records say nothing about the entry in the list.
+            self.write(tx, &stored, None, None, title, &mut relinks)?;
+            self.went_on(tx, id, &history.projection, title, &mut relinks)?;
+            let delta = crate::live_index::Delta {
+                partial: true,
+                messages: history.projection.messages,
+                prompt: history.projection.prompt.map(Some),
+                calls: history.projection.calls,
+                call_ids: calls,
+                ..Default::default()
+            };
+            if !delta.messages.is_empty() {
+                patch_messages(tx, id, &delta)?;
+            }
+            if !delta.call_ids.is_empty() {
+                patch_calls(tx, id, &delta, &mut relinks)?;
+            }
+            if let Some(usage) = usage {
+                tx.execute(
+                    "INSERT OR REPLACE INTO thread_usage VALUES (?1,?2)",
+                    params![id, json(usage)?],
+                )
+                .map_err(internal)?;
+            }
+            tx.execute(
+                "UPDATE threads SET indexed=?2 WHERE id=?1",
+                params![id, mark],
+            )
+            .map_err(internal)?;
+            relinks.finish(tx, self.1).map(Some)
+        })
     }
 
     pub(crate) fn index_live(
@@ -227,16 +307,21 @@ impl Index {
         } else {
             chosen
         };
-        let new_calls = projection
-            .filter(|(mark, _, _)| mark.is_none() || !chosen.live)
-            .map(|(_, projection, _)| Self::changed_calls(&projection.calls, tx, thread))
-            .transpose()?
-            .flatten();
-        let calls_changed = new_calls.is_some();
-        if calls_changed
-            || old
-                .as_ref()
-                .is_none_or(|old| old.created_at != chosen.created_at)
+        // Nor how a turn ended that Arco ran.
+        let mut told;
+        let chosen = if let Some(old) = old.as_ref().filter(|old| old.last_turn.is_some())
+            && native.is_some()
+        {
+            told = chosen.clone();
+            told.last_turn.clone_from(&old.last_turn);
+            told.unseen_failure_id.clone_from(&old.unseen_failure_id);
+            &told
+        } else {
+            chosen
+        };
+        if old
+            .as_ref()
+            .is_none_or(|old| old.created_at != chosen.created_at)
         {
             relinks.pending.extend(dependents(tx, &thread.id)?);
         }
@@ -247,9 +332,9 @@ impl Index {
         let refused = !chosen.live
             && match projection {
                 Some((Some(_), projection, _)) => projection.refused,
-                _ => old
-                    .as_ref()
-                    .is_some_and(|old| !old.live && old.status == ThreadStatus::Error),
+                _ => old.as_ref().is_some_and(|old| {
+                    !old.live && old.status == ThreadStatus::Error && !old.failed()
+                }),
             };
         save(tx, chosen, internal_flag, refused)?;
         if native.is_none() && projection.is_none() {
@@ -260,43 +345,47 @@ impl Index {
             && (mark.is_none() || !chosen.live)
         {
             self.save_projection(tx, thread, projection, mark, usage)?;
-            if let Some(rows) = new_calls.as_ref() {
-                Self::save_calls(tx, thread, rows)?;
-                relinks.pending.extend(dependents(tx, &thread.id)?);
-            }
-        }
-        if calls_changed {
-            relinks.written.get_mut(&thread.id).unwrap().2 = true;
+            reconcile_calls(tx, &thread.id, &projection.calls, relinks)?;
         }
         set_title(tx, &thread.id, title)
     }
 
-    fn save_calls(
+    /// Forgets how the last turn ended if the transcript shows that the user has gone on with the
+    /// conversation outside of Arco since.
+    fn went_on(
+        &self,
         tx: &Transaction<'_>,
-        thread: &ThreadSummary,
-        rows: &crate::storage::relationships::CallRows,
+        id: &str,
+        transcript: &Projection,
+        title: &str,
+        relinks: &mut Relinks,
     ) -> Result<()> {
-        tx.execute("DELETE FROM calls WHERE parent=?1", [&thread.id])
-            .map_err(internal)?;
-        tx.execute("DELETE FROM call_sessions WHERE parent=?1", [&thread.id])
-            .map_err(internal)?;
-        for (key, target, evidence) in &rows.calls {
-            arco_agent_api::blocking::check()?;
-            tx.execute(
-                "INSERT INTO calls VALUES (?1,?2,?3,?4)",
-                params![thread.id, key, target, evidence],
-            )
-            .map_err(internal)?;
-        }
-        for (child, key) in &rows.sessions {
-            arco_agent_api::blocking::check()?;
-            tx.execute(
-                "INSERT OR IGNORE INTO call_sessions VALUES (?1,?2,?3)",
-                params![child, thread.id, key],
-            )
-            .map_err(internal)?;
+        if transcript.prompted_at.is_some()
+            && let Some(mut thread) = get(tx, id)?.filter(|thread| !thread.live)
+            && forget_outdated(&mut thread, transcript.prompted_at)
+        {
+            self.write(tx, &thread, None, None, title, relinks)?;
         }
         Ok(())
+    }
+
+    /// The failures that the user has not seen yet.
+    pub fn unseen_failures(&self) -> Result<Vec<String>> {
+        let conn = self.foreground();
+        let mut stmt = conn
+            .prepare_cached("SELECT id FROM threads WHERE summary->>'unseenFailureId' IS NOT NULL")
+            .map_err(internal)?;
+        collect(&mut stmt, [], |row| row.get(0))
+    }
+
+    /// The user has seen this failure. Returns whether it was still news.
+    pub fn acknowledge_failure(&self, id: &str, failure: &str) -> Result<bool> {
+        let changed = self.0.lock().unwrap().execute(
+            "UPDATE threads SET summary=json_set(summary,'$.unseenFailureId',json('null'))
+             WHERE id=?1 AND summary->>'unseenFailureId'=?2",
+            [id, failure],
+        );
+        Ok(changed.map_err(internal)? > 0)
     }
 
     fn update_attachment(thread: &ThreadSummary, tx: &Transaction<'_>) -> Result<()> {
@@ -380,20 +469,6 @@ impl Index {
             .map_err(internal)?;
         }
         Ok(())
-    }
-
-    fn changed_calls(
-        calls: &[crate::links::Call],
-        tx: &Transaction<'_>,
-        thread: &ThreadSummary,
-    ) -> Result<Option<crate::storage::relationships::CallRows>> {
-        // Re-projecting an unchanged transcript leaves every link as it was; skipping the relink
-        // keeps bulk reindexing from rescanning all possible children of each parent. A workspace
-        // file a call fed to a child is read again when that child relinks itself; rereading it
-        // for every parent reindex made the rebuild as slow as before.
-        let old = stored_call_rows(tx, &thread.id)?;
-        let new = call_rows(calls, &old.calls)?;
-        Ok((old != new).then_some(new))
     }
 
     pub fn remove(&self, ids: Vec<String>) -> Result<Changes> {
@@ -508,8 +583,10 @@ impl Index {
                     Some(&batch.usage),
                 ));
                 self.write(tx, thread, native, projection, title, &mut links)?;
+                self.went_on(tx, id, &batch.projection, title, &mut links)?;
             } else {
                 self.write(tx, thread, native, None, title, &mut links)?;
+                self.went_on(tx, id, &batch.projection, title, &mut links)?;
                 let delta = crate::live_index::Delta {
                     partial: true,
                     messages: batch.projection.messages,

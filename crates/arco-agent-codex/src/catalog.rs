@@ -17,6 +17,8 @@ pub(crate) struct Catalog {
     permissions: Vec<Value>,
     approvals: Option<Vec<Value>>,
     sandboxes: Option<Vec<Value>>,
+    /// The model and the reasoning effort in Codex's configuration.
+    configured: BTreeMap<String, String>,
     default_permissions: Option<String>,
     default_approval: Option<String>,
     default_sandbox: Option<String>,
@@ -57,6 +59,13 @@ impl Catalog {
         }
         if let Some(response) = config {
             let config = &response["config"];
+            for (id, key) in [("model", "model"), ("effort", "model_reasoning_effort")] {
+                let value = string(config, key).filter(|value| !value.is_empty());
+                catalog
+                    .configured
+                    .extend(value.map(|value| (id.into(), value)));
+            }
+            catalog.add_configured();
             catalog.default_approval = choice_id(&config["approval_policy"]);
             catalog.default_sandbox = string(config, "sandbox_mode");
             catalog.default_service_tier = string(config, "service_tier");
@@ -73,6 +82,16 @@ impl Catalog {
     pub(crate) fn replace_models(&mut self, models: Vec<Value>, manual: &[String]) {
         self.models = models;
         self.add_manual(manual);
+        self.add_configured();
+    }
+
+    /// Codex runs the model of its configuration even when its catalogue does not list it.
+    fn add_configured(&mut self) {
+        if let Some(id) = self.configured.get("model")
+            && !self.models.iter().any(|m| model_id(m) == Some(id.as_str()))
+        {
+            self.models.push(json!({"id":id,"model":id}));
+        }
     }
 
     fn add_manual(&mut self, ids: &[String]) {
@@ -97,6 +116,22 @@ impl Catalog {
                 .find(|entry| model_id(entry) == Some(model)),
             None => self.models.iter().find(|entry| entry["isDefault"] == true),
         }
+    }
+
+    /// What a new conversation starts with. Where the user chose nothing, Codex takes its
+    /// configuration before the default of the model. A loaded thread reports its own settings.
+    pub(crate) fn starting(&self, selected: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+        let mut starting = selected.clone();
+        // The model decides which efforts there are.
+        for id in ["model", "effort"] {
+            if let Some(value) = self.configured.get(id)
+                && !starting.contains_key(id)
+                && self.validate(id, value, &starting).is_ok()
+            {
+                starting.insert(id.into(), value.clone());
+            }
+        }
+        starting
     }
 
     pub(crate) fn options(&self, selected: &BTreeMap<String, String>) -> Vec<ConfigOption> {
@@ -357,18 +392,17 @@ impl Catalog {
                 "Codex permissions and sandbox cannot be selected together",
             ));
         }
+        let starting = self.starting(selected);
         let mut thread = json!({ "cwd": cwd });
         let mut turn = json!({});
         for (id, value) in selected {
             if id == arco_proto::CHILD_SESSIONS_OPTION {
-                match value.as_str() {
-                    "enabled" => thread["dynamicTools"] = crate::session::child_tools(),
-                    "disabled" => {}
-                    _ => return Err(bad_request("Invalid Arco child session option")),
+                if arco_agent_api::children::allowed(selected)? {
+                    thread["dynamicTools"] = crate::session::child_tools();
                 }
                 continue;
             }
-            self.validate(id, value, selected)?;
+            self.validate(id, value, &starting)?;
             match id.as_str() {
                 "mode" => {}
                 "effort" => turn["effort"] = json!(value),

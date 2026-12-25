@@ -13,7 +13,8 @@ struct Page {
 impl App for Page {
     fn ui(&mut self, ui: &mut Ui<'_>) {
         if let Some(picture) = self.open.take() {
-            self.app.viewer.open(ui, picture);
+            let all = slides(&self.app.timeline, "codex:fixture", "C:/fixture/workspace");
+            self.app.viewer.open_among(ui, picture.into(), all);
         }
         self.app.render(ui);
     }
@@ -169,7 +170,7 @@ fn open(picture: Rc<RefCell<Picture>>, (width, height): (f32, f32), dark: bool) 
 }
 
 #[test]
-fn a_large_image_fits_the_window_in_a_frame_as_tight_as_the_image() {
+fn a_large_image_fits_the_window() {
     for (window, dark) in [
         ((1152., 720.), false),
         ((1152., 720.), true),
@@ -196,7 +197,11 @@ fn a_large_image_fits_the_window_in_a_frame_as_tight_as_the_image() {
             h >= largest_view((width, height)).1 - 1.,
             "{window:?}: {image:?}"
         );
-        assert!(dialog.size().0 - w <= 2. * PAD + 1., "{dialog:?} {image:?}");
+        // The controls below a narrow picture can be wider than it.
+        assert!(
+            dialog.size().0 <= w.max(MIN_VIEW.0) + 2. * PAD + 1.,
+            "{dialog:?} {image:?}"
+        );
         assert_eq!(run.zoom(), None);
         assert!(
             run.find(Role::Button, "100%").is_some(),
@@ -216,7 +221,8 @@ fn fitted_picture_reuses_the_sample_and_copies_the_source() {
         false,
     );
     let deadline = Instant::now() + Duration::from_secs(15);
-    while run.page.app.viewer.scaled.pending() {
+    // A full queue turns the first request away, and the viewer asks again a little later.
+    while run.page.app.viewer.scaled.pending() || run.page.app.viewer.scaled.bytes() == 0 {
         assert!(Instant::now() < deadline);
         std::thread::sleep(Duration::from_millis(10));
         run.frame();
@@ -436,4 +442,112 @@ fn actual_size_matches_source_pixels_across_display_and_app_scales() {
         assert!(fit.image.0 <= largest_view(window).0 + 0.001);
         assert!(fit.image.1 <= largest_view(window).1 + 0.001);
     }
+}
+
+/// A picture of one color, as a message carries it.
+fn message(ordinal: u64, (width, height): (u32, u32), [r, g, b]: [u8; 3]) -> arco_proto::Item {
+    let pixels = [r, g, b, 255].repeat(width as usize * height as usize);
+    let bitmap = Bitmap::from_rgba(width, height, pixels).unwrap();
+    let png = cpui::ClipboardImage::from_bitmap(&bitmap).unwrap();
+    arco_proto::Item {
+        id: format!("picture-{ordinal}"),
+        ordinal,
+        ts: None,
+        turn_id: None,
+        kind: arco_proto::ItemKind::user(vec![arco_proto::ContentBlock::Image {
+            mime_type: "image/png".into(),
+            data: Some(STANDARD.encode(png.png())),
+            uri: None,
+        }]),
+    }
+}
+
+#[test]
+fn the_arrows_lead_through_the_pictures_of_the_conversation() {
+    let mut app = crate::render_tests::conversation_fixture();
+    app.timeline = Default::default();
+    let sizes = [(900, 600), (500, 800), (640, 360)];
+    let colors = [[104, 134, 246], [146, 112, 238], [240, 150, 90]];
+    for (at, (size, color)) in sizes.into_iter().zip(colors).enumerate() {
+        app.timeline.set(message(10 + at as u64, size, color));
+    }
+    let fonts = assets::fonts(&app.product.prefs);
+    let mut run = Run {
+        context: Context::new(Theme::light()),
+        target: Offscreen::with_fonts(1180., 760., 1.5, &fonts).unwrap(),
+        page: Page { app, open: None },
+    };
+    let found = slides(
+        &run.page.app.timeline,
+        "codex:fixture",
+        "C:/fixture/workspace",
+    );
+    assert_eq!(found.len(), 3);
+    let Slide::Shown(first) = &found[1] else {
+        panic!("a message carries its picture");
+    };
+    run.page.open = Some(first.clone());
+    let settle = |run: &mut Run, size: &str| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            run.frames(2);
+            let shown = run.nodes().iter().any(|node| node.value() == Some(size));
+            if shown || Instant::now() >= deadline {
+                assert!(shown, "{size}");
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    let count = |run: &Run, text: &str| {
+        assert!(
+            run.nodes().iter().any(|node| node.value() == Some(text)),
+            "{text}"
+        );
+    };
+    settle(&mut run, "500 × 800");
+    count(&run, "2/3");
+    crate::render_tests::save(&run.target, "viewer-steps");
+    run.click(assets::t("native.nextImage"));
+    settle(&mut run, "640 × 360");
+    count(&run, "3/3");
+    let next = run
+        .find(Role::Button, assets::t("native.nextImage"))
+        .unwrap();
+    assert!(
+        next.is_disabled(),
+        "there is nothing after the last picture"
+    );
+    // The keys do the same. Zoomed in they scroll instead.
+    run.context.input.keys.push(Key::Home);
+    settle(&mut run, "900 × 600");
+    count(&run, "1/3");
+    run.shortcut(Shortcut::new('='));
+    run.shortcut(Shortcut::new('='));
+    assert!(run.zoom().is_some());
+    run.context.input.keys.push(Key::Right);
+    run.frames(2);
+    count(&run, "1/3");
+    run.shortcut(Shortcut::new('0'));
+    run.context.input.keys.push(Key::Right);
+    settle(&mut run, "500 × 800");
+    assert_eq!(run.zoom(), None, "each picture opens fitted");
+    run.context.input.keys.push(Key::Escape);
+    run.frames(2);
+    assert!(run.dialog().is_none());
+    assert!(run.page.app.viewer.slides.is_empty());
+}
+
+#[test]
+fn a_click_beside_the_picture_closes_the_viewer() {
+    let mut run = open(still(40, 40), (1152., 720.), false);
+    let (image, dialog) = (run.image(), run.dialog().unwrap());
+    let beside = dialog.x0 + 30.;
+    assert!(beside < image.x0, "the frame is wider than the picture");
+    // Between the buttons of the toolbar nothing happens.
+    let size = (run.nodes().into_iter()).find(|node| node.value() == Some("40 × 40"));
+    run.click_at(bounds(&size.unwrap()).center());
+    assert!(run.dialog().is_some());
+    run.click_at((beside, image.center().1));
+    assert!(run.dialog().is_none());
 }

@@ -461,10 +461,29 @@ async fn typed_desktop_history_reaches_updates_as_the_same_values() {
         )
         .await
         .unwrap();
-    let Ok(Update::Reply(9, value)) = received.try_recv() else {
-        panic!("a generic threads.open call still receives a JSON value");
+    let Ok(Update::History(9, HistoryReply::Opened(value))) = received.try_recv() else {
+        panic!("a child snapshot should arrive as typed data");
     };
-    assert_eq!(value, serde_json::to_value(&snapshot).unwrap());
+    assert_eq!(
+        serde_json::to_value(value).unwrap(),
+        serde_json::to_value(&snapshot).unwrap()
+    );
+    let page = ThreadItemsResult {
+        items: snapshot.items,
+        has_more: false,
+    };
+    client
+        .reply(
+            Command::Rpc(10, "threads.items", json!({})),
+            Reply::Desktop(DesktopReply::Items(4, page.clone())),
+        )
+        .await
+        .unwrap();
+    let Ok(Update::History(10, HistoryReply::Items(value))) = received.try_recv() else {
+        panic!("an omitted item should arrive as typed data");
+    };
+    assert_eq!(value.items, page.items);
+    assert_eq!(value.has_more, page.has_more);
     drop(incoming_tx);
 }
 

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { scrollAnchorDelta } from "../src/components/chat/timelineScroll.ts";
 import { lowerBound } from "../src/lib/lowerBound.ts";
-import { turnRunning } from "../src/lib/turnRunning.ts";
+import { atWork, turnRunning } from "../src/lib/turnRunning.ts";
 import { prependHistory, readOlderBatch, THREAD_PAGE_SIZE } from "../src/state/threadHistory.ts";
 import { emitLiveText, resetThreadEvents, subscribeThreadText, threadEvents } from "../src/state/liveText.ts";
 
@@ -12,6 +12,14 @@ test("an optional reply awaiting acknowledgement keeps the working indicator and
   assert.equal(turnRunning("idle", pending), false);
   assert.equal(turnRunning("awaiting_input", pending), false);
   assert.equal(turnRunning("running", [...pending, {type:"request",requestId:"permission"}]), false);
+});
+
+test("an agent that has answered is not at work while a hook of the user holds back the turn's end", () => {
+  assert.equal(atWork({ status: "running" }), true);
+  assert.equal(atWork({ status: "running", afterAnswer: "Stop hook" }), false);
+  assert.equal(turnRunning("running", []), true);
+  assert.equal(atWork({ status: "idle" }), false);
+  assert.equal(atWork(undefined), false);
 });
 
 test("loading 30,000 messages copies a linear number of items and keeps their order", async () => {
@@ -128,7 +136,7 @@ test("streaming keeps the latest text synchronously and notifies once per frame"
 
 import { foldedPreambleIds } from "../src/components/chat/foldedPreambles.ts";
 import { ProjectPages, readThreadPages } from "../src/state/projectPages.ts";
-import { backgroundReceipt, childActivity, childDuration, childResult, childTaskTitle } from "../src/components/chat/childActivity.ts";
+import { backgroundReceipt, childActivity, childDuration, childResult, childTaskTitle, isChildEnd, isChildWait, isStart } from "../src/components/chat/childActivity.ts";
 
 test("child outcomes use confirmed exits, execution time and qualified agent ids", () => {
   const call = { type:"tool_call", ts:1000, kind:"execute", status:"completed", childThreadIds:["codex:a"], content:[],
@@ -165,6 +173,52 @@ test("script child labels describe one task and background receipts are not comp
   finished.content.push({ type: "terminal", exitCode: 0 });
   assert.equal(childResult(undefined, finished, false), "completed");
   assert.equal(childResult({status: "running"}, finished, false), "running");
+});
+
+test("a child that Codex runs itself is one line, and its end needs none", () => {
+  const step = (title, extra) => ({ type: "tool_call", kind: "agent", name: null, title, status: "completed", input: null, output: { agentThreadId: "a" }, content: [], childThreadIds: [], ...extra });
+  const started = step("started", { childThreadIds: ["codex:a"] });
+  assert.equal(isStart(started), true);
+  assert.equal(isStart(step("interacted", { childThreadIds: ["codex:a"] })), false);
+  assert.equal(childTaskTitle({ title: "Client io" }, started), "Client io");
+  assert.deepEqual(["started", "interacted", "completed", "interrupted"].map((title) => isChildEnd(step(title))), [false, false, true, true]);
+  assert.equal(isChildEnd(step("completed", { output: {} })), false, "a step of its own");
+  assert.deepEqual([step("wait", { name: "wait" }), step("wait", { name: "wait", kind: "mcp" })].map(isChildWait), [true, false]);
+  // Nobody saw how it ended after its parent's session was gone, so it does not run for ever.
+  const stored = { status: "idle", live: false };
+  assert.equal(childResult(stored, started, false, "running"), "running");
+  assert.equal(childResult(stored, started, false, "running", true), undefined);
+  assert.equal(childResult(stored, started, false, "completed", true), "completed");
+  assert.equal(childResult({ status: "running" }, started, false, "running", true), "running");
+});
+
+test("a child that Arco runs is done only if it ended well", () => {
+  const step = (status) => ({ type: "tool_call", kind: "other", name: "arco_start_child", title: "Tool", status, input: null, output: null, content: [], childThreadIds: ["codex:a"] });
+  const child = (status, stopReason, preview = null) => ({ status, live: true, preview, parent: { threadId: "p", delegated: true, callId: "c" },
+    ...(stopReason ? { lastTurn: { stopReason, endedAt: 1 } } : {}) });
+  const started = step("completed");
+  for (const [status, stopReason, expected] of [
+    ["idle", "end_turn", "completed"], ["idle", "cancelled", "cancelled"], ["error", "error", "failed"],
+    ["idle", "max_tokens", "max_tokens"], ["idle", "refusal", "refusal"], ["error", undefined, "failed"],
+    ["running", undefined, "running"], ["awaiting_input", undefined, "waiting"], ["idle", undefined, undefined],
+  ]) {
+    // An earlier turn can have left a reply, and one that the user started has no step.
+    const thread = child(status, stopReason, stopReason ? "### Done" : null);
+    assert.equal(childResult(thread, started, false), expected, `${status} ${stopReason}`);
+    assert.equal(childResult(thread, undefined, false), expected, `${status} ${stopReason}`);
+  }
+  assert.equal(childResult(undefined, started, false), undefined, "nobody knows yet");
+  assert.equal(childResult(undefined, step("in_progress"), true), "running");
+  const unreachable = child("error", "end_turn", "### Done");
+  unreachable.lastTurn.error = "The agent is gone";
+  assert.equal(childResult(unreachable, started, false), "failed", "the agent did not get the next message");
+  assert.equal(childResult(child("idle", undefined, "### Done"), started, false), "completed", "from before Arco kept how a turn ended");
+  // Whoever stopped the parent or its step did not stop the child.
+  for (const status of ["cancelled", "failed"]) {
+    assert.equal(childResult(child("idle", "end_turn"), step(status), false), "completed");
+    assert.equal(childResult(child("running"), step(status), false), "running");
+    assert.equal(childResult(child("idle"), step(status), false), status);
+  }
 });
 
 test("child launch completion spins until the child reports its own outcome", () => {

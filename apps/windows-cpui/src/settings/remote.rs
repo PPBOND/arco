@@ -25,12 +25,7 @@ impl Conversation {
 impl Conversation {
     pub(super) fn remote_settings(&mut self, ui: &mut Ui<'_>) {
         let active = remote_url(&self.product.host.remote).is_some();
-        let read_only = self
-            .product
-            .host
-            .app_info
-            .as_ref()
-            .is_some_and(|info| info.remote_client);
+        let read_only = self.settings_read_only();
         #[cfg(windows)]
         if read_only {
             self.leave_add_device();
@@ -97,13 +92,24 @@ impl Conversation {
             });
             self.resume_setting(ui);
             if let Some(params) = request {
-                self.fetch("remote.set", params, "remote");
+                self.set_remote(params);
             }
             if active {
                 self.pair_device(ui);
             }
         }
         self.device_list(ui);
+    }
+
+    /// Another computer that stops its remote access also ends the connection to here.
+    pub(crate) fn set_remote(&mut self, params: Value) {
+        if params["enabled"] == false && self.remote_files() {
+            let question =
+                assets::t("settings.remoteStopConfirm").replace("{computer}", self.host_name());
+            self.product.dialogs.confirm = Some(("remote.set", params, question));
+        } else {
+            self.fetch("remote.set", params, "remote");
+        }
     }
 
     fn active_endpoint(ui: &mut Ui<'_>, address: &str, lan: bool) -> Option<Value> {
@@ -264,9 +270,10 @@ impl Conversation {
                             ui.text(left).mono().muted().text_size(13.);
                         }
                     } else {
-                        ui.text(assets::t("settings.pairDevice"))
-                            .font_medium()
-                            .line_height(20)
+                        ui.text(assets::t("settings.pairIntro"))
+                            .text_size(12.5)
+                            .line_height(18)
+                            .muted()
                             .w_fill();
                     }
                 },
@@ -310,14 +317,9 @@ impl Conversation {
     }
     fn device_list(&mut self, ui: &mut Ui<'_>) {
         if !self.product.host.remote["relayProfileId"].is_string() {
+            // The list of computers belongs to this PC.
             #[cfg(windows)]
-            if self
-                .product
-                .host
-                .app_info
-                .as_ref()
-                .is_some_and(|app| !app.remote_client)
-            {
+            if self.product.host.app_info.is_some() && !self.remote_files() {
                 ui.row()
                     .w_fill()
                     .items_center()

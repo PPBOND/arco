@@ -54,7 +54,7 @@ export function ComposerSendButton({ running, defaultMode, alternateMode, disabl
               }
               onSend(defaultMode);
             }}
-            className="relative flex size-9 shrink-0 items-center justify-center rounded-full bg-message-action text-message-action-foreground shadow-xs shadow-message-action/24 transition-all duration-150 enabled:cursor-pointer enabled:inset-shadow-[0_1px_rgb(255_255_255/16%)] enabled:hover:scale-105 enabled:hover:bg-message-action-hover disabled:bg-foreground/12 disabled:text-muted-foreground disabled:shadow-none sm:size-8"
+            className="relative flex size-9 shrink-0 items-center justify-center rounded-full transition-transform duration-150 enabled:cursor-pointer enabled:bg-primary enabled:text-primary-foreground enabled:shadow-[0_3px_9px_color-mix(in_srgb,var(--primary)_30%,transparent)] enabled:hover:scale-105 disabled:bg-foreground/8 disabled:text-muted-foreground sm:size-8"
           >
             {sending ? <Spinner className="size-3.5" /> : <ArrowUpIcon className="size-4" />}
           </button>

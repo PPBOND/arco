@@ -1,6 +1,5 @@
 use crate::{Conversation, assets};
 use cpui::Ui;
-use std::path::Path;
 
 pub(crate) struct FileMenu {
     cwd: String,
@@ -53,6 +52,16 @@ impl Conversation {
             .app_info
             .as_ref()
             .is_some_and(|info| info.remote_client)
+    }
+
+    /// What messages call the computer that the conversation runs on.
+    pub(crate) fn host_name(&self) -> &str {
+        #[cfg(windows)]
+        if let Some(name) = self.computer_name() {
+            return name;
+        }
+        let info = self.product.host.app_info.as_ref();
+        info.map_or("", |info| info.hostname.as_str())
     }
 
     pub(crate) fn file_link_action(
@@ -123,14 +132,19 @@ impl Conversation {
             );
             return;
         }
-        let path = Path::new(path);
-        let cwd = if path.is_absolute() { "" } else { cwd };
-        self.action(
-            "workspace.openExternal",
-            serde_json::json!({
-                "cwd":cwd, "target":"folder", "path":path
-            }),
-        );
+        // The host can be another system, so this PC's own rule for such paths does not do.
+        if path.starts_with(['/', '\\']) || path.as_bytes().get(1) == Some(&b':') {
+            self.show_on_host(path);
+        } else {
+            let place = serde_json::json!({"cwd": cwd, "target": "folder", "path": path});
+            self.action("workspace.openExternal", place);
+        }
+    }
+
+    /// Shows a file or a folder in the file manager of the host.
+    pub(crate) fn show_on_host(&mut self, path: &str) {
+        let place = serde_json::json!({"cwd": "", "target": "folder", "path": path});
+        self.action("workspace.openExternal", place);
     }
 
     pub(crate) fn file_link_menu(&mut self, ui: &mut Ui<'_>) {
@@ -162,6 +176,18 @@ impl Conversation {
                     false,
                 ) {
                     self.download_file(ui, &menu.cwd, &menu.path);
+                }
+                if !local
+                    && self.full_access()
+                    && assets::context_action(
+                        ui,
+                        "folder-open",
+                        assets::t("open.revealThere"),
+                        self.product.connected,
+                        false,
+                    )
+                {
+                    self.reveal_link(&menu.cwd, &menu.path);
                 }
                 ui.menu_separator();
                 if assets::context_action(ui, "copy", assets::t("open.copyFilePath"), true, false) {

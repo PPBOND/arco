@@ -1,10 +1,9 @@
 //! File changes recorded by completed tools, independent of the current worktree.
 use crate::{Conversation, assets, timeline_view::View};
-use arco_proto::{ToolContent, ToolStatus};
+use arco_proto::{ToolContent, ToolStatus, rpc::TurnChangesAction as Action};
 use cpui::Ui;
 use std::collections::BTreeMap;
 mod dialog;
-mod git;
 pub(crate) use dialog::Dialog;
 
 #[derive(Default)]
@@ -83,7 +82,7 @@ pub(crate) fn card(
     view: &mut View<'_>,
     end: u64,
     dialog: &mut Option<Dialog>,
-    local: bool,
+    changeable: bool,
     review: &mut Option<crate::workspace::turn::Review>,
 ) {
     let files = files(
@@ -112,19 +111,18 @@ pub(crate) fn card(
     let mut requested = None;
     let room = ui.available_width();
     let narrow = room < 540. * theme.text_scale;
+    // The turn's footer stays close to its last words. A card keeps the room of a block.
+    ui.column().w_fill().h(8).children(|_| {});
     ui.column()
         .w_fill()
-        .rounded(12)
-        .bg(theme.background.mix(
-            theme.foreground,
-            if theme.is_dark() { 0.075 } else { 0.045 },
-        ))
-        .px(10)
-        .py(7)
-        .gap(3)
+        .rounded(crate::CARD)
+        .border(1, theme.border)
+        .bg(crate::code_surface())
+        .p(5)
+        .gap(1)
         .children(|ui| {
             let mut controls = |ui: &mut Ui<'_>| {
-                if local
+                if changeable
                     && ui
                         .button(if zh { "撤销更改" } else { "Undo" })
                         .ghost()
@@ -132,7 +130,7 @@ pub(crate) fn card(
                         .disabled(dialog.is_some())
                         .clicked()
                 {
-                    action = Some(git::Action::Undo);
+                    action = Some(Action::Undo);
                 }
                 if ui
                     .button(if zh { "查看" } else { "Review" })
@@ -142,7 +140,7 @@ pub(crate) fn card(
                 {
                     requested = files.keys().next().cloned();
                 }
-                if local
+                if changeable
                     && ui.with_theme(
                         cpui::Theme {
                             foreground: theme.accent,
@@ -161,20 +159,21 @@ pub(crate) fn card(
                         },
                     )
                 {
-                    action = Some(git::Action::Publish);
+                    action = Some(Action::Publish);
                 }
             };
-            ui.row().w_fill().gap(5).items_center().children(|ui| {
-                let icon = assets::icon(
-                    ui,
-                    if display.folded {
-                        "chevron-right"
-                    } else {
-                        "chevron-down"
-                    },
-                    false,
-                );
-                if ui.button(&title).icon(&icon).small().ghost().clicked() {
+            ui.row().w_fill().gap(6).items_center().children(|ui| {
+                let quiet = theme.muted_foreground;
+                let icon = assets::icon_color_at(ui, "file-diff", false, quiet, 15.);
+                let arrow = if display.folded {
+                    "chevron-right"
+                } else {
+                    "chevron-down"
+                };
+                let arrow = assets::icon_color_at(ui, arrow, false, quiet, 12.);
+                let title = ui.button(&title).icon(&icon).icon_size(15.);
+                let title = title.icon_end(&arrow).icon_end_size(12.);
+                if title.small().ghost().expanded(!display.folded).clicked() {
                     display.folded = !display.folded;
                 }
                 counts(
@@ -198,34 +197,10 @@ pub(crate) fn card(
                 return;
             }
             for (path, file) in files.iter().take(if display.all { n } else { 3 }) {
-                ui.key(path, |ui| {
-                    let response = ui.action_row(path, None, |ui, response| {
-                        let fill = if response.hovered() {
-                            theme.surface
-                        } else {
-                            theme.surface.alpha(0.)
-                        };
-                        ui.row()
-                            .rounded(6)
-                            .bg(fill)
-                            .items_center()
-                            .gap(6)
-                            .w_fill()
-                            .px(6)
-                            .py(6)
-                            .children(|ui| {
-                                let icon = assets::file_icon(ui, path, 15., 0.)
-                                    .unwrap_or_else(|| assets::icon(ui, "file", false));
-                                ui.image(&icon).size(15, 15);
-                                ui.text(path).w_fill().truncate().text_size(13.);
-                                counts(ui, file.added, file.deleted);
-                            });
-                    });
-                    ui.tooltip(&response, path);
-                    if response.clicked() {
-                        requested = Some(path.clone());
-                    }
-                });
+                let response = ui.key(path, |ui| file_row(ui, path, file));
+                if response.clicked() {
+                    requested = Some(path.clone());
+                }
             }
             if n > 3 {
                 let more = if display.all {
@@ -255,21 +230,49 @@ pub(crate) fn card(
             view.tools.rows,
         ));
     } else if let Some(action) = action {
-        *dialog = Some(Dialog::new(ui, view, &files, action));
+        *dialog = Some(Dialog::new(view, &files, action));
     }
 }
 
+/// A changed file: its name, then the folder it is in, and how many lines changed.
+fn file_row(ui: &mut Ui<'_>, path: &str, file: &File) -> cpui::Response {
+    let theme = ui.theme();
+    let response = ui.action_row(path, None, |ui, response| {
+        let hot = response.hovered() || response.focused();
+        let name = crate::document::image_name(path);
+        let folder = path[..path.len() - name.len()].trim_end_matches(['/', '\\']);
+        ui.row()
+            .w_fill()
+            .h(30)
+            .px(10)
+            .gap(6)
+            .items_center()
+            .rounded(6)
+            .bg(theme.foreground.alpha(if hot { 0.055 } else { 0. }))
+            .children(|ui| {
+                let icon = assets::file_icon(ui, path, 15., 0.)
+                    .unwrap_or_else(|| assets::icon(ui, "file", false));
+                ui.image(&icon).size(15, 15);
+                let room = (ui.available_width() - 23. - 84. * theme.text_scale).max(40.);
+                ui.row().w_fill().gap(7).items_center().children(|ui| {
+                    ui.row().max_w(room).children(|ui| {
+                        ui.text(name).text_size(13.).truncate();
+                    });
+                    if !folder.is_empty() {
+                        ui.text(folder).text_size(12.).muted().w_fill().truncate();
+                    }
+                });
+                counts(ui, file.added, file.deleted);
+            });
+    });
+    ui.tooltip(&response, path);
+    response
+}
+
 impl Conversation {
-    pub(crate) fn local_changes_allowed(&self) -> bool {
-        #[cfg(windows)]
-        if self.guest.is_some() || crate::remote_project::link::target().is_some() {
-            return false;
-        }
-        self.product
-            .host
-            .app_info
-            .as_ref()
-            .is_some_and(|info| !info.remote_client)
+    /// What a finished turn changed can be undone or committed. The host does it.
+    pub(crate) fn changes_allowed(&self) -> bool {
+        self.full_access()
             && self.product.thread.as_ref().is_some_and(|t| {
                 t.id == self.selected
                     && t.cwd.as_ref().is_some_and(|p| !p.is_empty())

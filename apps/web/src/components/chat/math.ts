@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 
-export { type FileRefToken, type MathToken, isClosedFence, isMathCodeLang, lexMarkdown, parseRefTag, stripRefTagsToMarkdown, tokensContainMath } from "./markdownLexer";
+export { type FileRefToken, type MathToken, isClosedFence, isMathCodeLang, lexMarkdown, parseRefTag, stripRefTagsToMarkdown, tokensContainMath, walkTokens } from "./markdownLexer";
 
 export type MathRenderFn = (tex: string, displayMode: boolean) => string | null;
 

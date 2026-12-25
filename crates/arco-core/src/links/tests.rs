@@ -42,9 +42,8 @@ fn the_quick_look_at_tool_output_hides_no_id() {
 
 #[test]
 fn prompt_uses_earliest_nonempty_user_text_without_reordering_messages() {
-    let inputs = ["  ", "first", "second", "", "last"].map(|s| ItemKind::UserMessage {
-        content: vec![arco_proto::ContentBlock::Text { text: s.into() }],
-    });
+    let inputs = ["  ", "first", "second", "", "last"]
+        .map(|s| ItemKind::user(vec![arco_proto::ContentBlock::Text { text: s.into() }]));
     let result = Projection::from_items(
         &child("codex"),
         inputs.iter().map(|kind| ("a", kind, None, None)),
@@ -72,11 +71,9 @@ fn history_projection_cost() {
                 id: i.to_string(),
                 ts: Some(i),
                 turn_id: None,
-                kind: ItemKind::UserMessage {
-                    content: vec![arco_proto::ContentBlock::Text {
-                        text: format!("{i} {}", "Review 界面 ".repeat(96)),
-                    }],
-                },
+                kind: ItemKind::user(vec![arco_proto::ContentBlock::Text {
+                    text: format!("{i} {}", "Review 界面 ".repeat(96)),
+                }]),
             })
             .collect();
         let run = || Projection::from_history(&summary, black_box(&items));
@@ -185,6 +182,9 @@ fn child(agent: &str) -> ThreadSummary {
         status: arco_proto::ThreadStatus::Idle,
         unseen_failure_id: None,
         can_accept_direct_input: None,
+        parent_led: false,
+        after_answer: None,
+        last_turn: None,
         live: false,
         resumable: true,
         parent: None,
@@ -248,6 +248,46 @@ fn strongest_unique_match_wins() {
     matcher.consider("claude:second".into(), &call);
     matcher.consider("claude:exact".into(), &exact);
     assert_eq!(matcher.finish().unwrap().confidence, LinkConfidence::Exact);
+}
+
+#[test]
+fn a_report_of_a_child_comes_after_its_creation() {
+    let mut child = child("codex");
+    child.source = ThreadSource::Arco;
+    child.created_at = Some(20);
+    let report = Call {
+        retained_only: false,
+        processes: vec![],
+        id: "started".into(),
+        targets: vec!["codex".into()],
+        ids: vec![child.id.clone()],
+        command: "started".into(),
+        cwd: child.cwd.clone(),
+        start: Some(24),
+        end: Some(24),
+        activity: true,
+        launch: false,
+    };
+    let linked = |call: &Call| {
+        let mut matcher = Matcher::new(&child, Some("codex:parent"), None);
+        matcher.consider("codex:parent".into(), call);
+        matcher.finish().unwrap().call_id
+    };
+    assert_eq!(linked(&report).as_deref(), Some("started"));
+    let other = Call {
+        ids: vec!["another-child".into()],
+        ..report.clone()
+    };
+    assert_eq!(linked(&other), None, "it names somebody else");
+    let command = Call {
+        activity: false,
+        ..report
+    };
+    assert_eq!(
+        linked(&command),
+        None,
+        "a command starts what comes after it"
+    );
 }
 
 #[test]

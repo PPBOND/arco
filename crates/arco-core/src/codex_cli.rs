@@ -1,11 +1,13 @@
-//! Local desktop control of Codex installations. No configuration or binary
-//! management endpoints are exposed to paired clients.
+//! The copies of the Codex CLI on this computer: which one runs, and how a client changes that.
 #[path = "codex_cli/candidate.rs"]
 mod candidate;
 use super::{Core, Registry};
 use crate::{bad_request, internal};
 use arco_agent_api::{AgentError, Result};
-use arco_proto::rpc::{AgentSettings, ErrorCode, Settings};
+use arco_proto::rpc::{AgentSettings, CodexChangeParams, ErrorCode, Settings};
+pub use arco_proto::rpc::{
+    CodexChange as Change, CodexInstallation as Installation, CodexVersions as Snapshot,
+};
 use serde_json::json;
 use std::{
     collections::BTreeMap,
@@ -18,36 +20,6 @@ use std::{
 mod install;
 
 const MODELS: &str = "ARCO_CODEX_MODELS";
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Installation {
-    pub path: PathBuf,
-    pub version: Option<String>,
-    pub managed: bool,
-}
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Snapshot {
-    pub current: Option<PathBuf>,
-    pub version: Option<String>,
-    pub installed: Vec<Installation>,
-    pub previous: Option<PathBuf>,
-    pub follow: bool,
-    pub manual: String,
-    pub catalog: Option<PathBuf>,
-    pub catalog_issue: Option<String>,
-    pub fingerprint: String,
-    pub configured: Option<String>,
-    pub automatic: Option<PathBuf>,
-}
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Change {
-    Pin(PathBuf),
-    Follow,
-    Rollback,
-    Refresh,
-    Models(String),
-    Install(String),
-}
-
 pub async fn latest_version() -> Result<String> {
     install::latest().await
 }
@@ -300,26 +272,25 @@ fn finish_detection(
     result
 }
 
-impl Snapshot {
-    pub fn auto_change(&self, old: &Self) -> Option<Change> {
-        if self.configured != old.configured {
-            return None;
-        }
-        if self.follow
-            && let Some(binary) = &self.automatic
-            && Some(binary) != self.current.as_ref()
-            && let Some(build) = self.installed.iter().find(|b| b.path == *binary)
-            && (!self
-                .installed
-                .iter()
-                .any(|c| Some(&c.path) == self.current.as_ref())
-                || build.version.as_deref().and_then(version)
-                    > self.version.as_deref().and_then(version))
-        {
-            return Some(Change::Follow);
-        }
-        (self.fingerprint != old.fingerprint && self.current.is_some()).then_some(Change::Refresh)
+/// What the desktop of this computer does by itself after it looked again.
+pub fn auto_change(now: &Snapshot, old: &Snapshot) -> Option<Change> {
+    if now.configured != old.configured {
+        return None;
     }
+    if now.follow
+        && let Some(binary) = &now.automatic
+        && Some(binary) != now.current.as_ref()
+        && let Some(build) = now.installed.iter().find(|b| b.path == *binary)
+        && (!now
+            .installed
+            .iter()
+            .any(|c| Some(&c.path) == now.current.as_ref())
+            || build.version.as_deref().and_then(version)
+                > now.version.as_deref().and_then(version))
+    {
+        return Some(Change::Follow);
+    }
+    (now.fingerprint != old.fingerprint && now.current.is_some()).then_some(Change::Refresh)
 }
 
 fn busy() -> AgentError {
@@ -379,6 +350,20 @@ impl Core {
     pub async fn install_codex_cli(&self, version: String) -> Result<PathBuf> {
         let _guard = self.cli_switch.try_lock().map_err(|_| busy())?;
         install::install(self.home.root().join("codex-cli"), version).await
+    }
+
+    /// A change as a client asks for it. One that needs another version downloads it first, and
+    /// finds it there when it is asked for again.
+    pub(crate) async fn change_codex_cli(
+        self: &Arc<Self>,
+        params: CodexChangeParams,
+    ) -> Result<Snapshot> {
+        let change = match params.change {
+            Change::Install(version) => Change::Pin(self.install_codex_cli(version).await?),
+            change => change,
+        };
+        self.switch_codex_cli("codex".into(), params.expected, change)
+            .await
     }
 
     /// Verify the candidate before detaching idle sessions. Any probe failure

@@ -1,6 +1,6 @@
 use super::*;
 use crate::Timeline;
-use arco_proto::{ConfigCategory, ConfigChoice, Item, ItemKind};
+use arco_proto::{ConfigCategory, ConfigChoice, Item, ItemKind, ThreadEvent};
 
 fn fixture() -> Conversation {
     let mut app = crate::render_tests::conversation_fixture();
@@ -19,11 +19,9 @@ fn fixture() -> Conversation {
         ordinal: 9,
         ts: None,
         turn_id: None,
-        kind: ItemKind::UserMessage {
-            content: vec![ContentBlock::Text {
-                text: "Retain this exact history and draft".into(),
-            }],
-        },
+        kind: ItemKind::user(vec![ContentBlock::Text {
+            text: "Retain this exact history and draft".into(),
+        }]),
     });
     app.drafts
         .insert(app.selected.clone(), "Unsent 中文 draft".into());
@@ -162,4 +160,93 @@ fn malformed_option_receipts_report_errors_only_to_the_current_thread_generation
         assert!(!app.opening && !app.loading);
         assert!(app.product.option_edits.is_empty());
     }
+}
+
+fn with_effort(effort: &str, tier: &str) -> Vec<ConfigOption> {
+    let choices = |values: &[&str]| {
+        let values = values.iter();
+        values
+            .map(|value| json!({"value":value,"name":value}))
+            .collect::<Vec<_>>()
+    };
+    serde_json::from_value(json!([
+        {"id":"effort","name":"Reasoning effort","category":"thought_level","currentValue":effort,
+            "choices":choices(&["medium", "high", "ultra"])},
+        {"id":"serviceTier","name":"Speed","category":"other","currentValue":tier,
+            "choices":choices(&["default", "priority"])}
+    ]))
+    .unwrap()
+}
+
+fn shown(app: &Conversation, id: &str) -> String {
+    let mut options = app.product.options.iter();
+    let option = options.find(|option| option.id == id).unwrap();
+    option.current_value.clone()
+}
+
+#[test]
+fn a_click_outlives_reports_that_are_older_and_yields_to_newer_ones() {
+    // What the conversation reports before it answers the click, whether it takes the choice, and
+    // what the message box shows in the end.
+    for (reports, taken, end) in [
+        (vec!["high"], true, "ultra"),
+        (vec!["high"], false, "high"),
+        (vec!["high", "ultra", "medium"], true, "medium"),
+    ] {
+        let mut app = fixture();
+        app.product
+            .replace_options(with_effort("medium", "default"));
+        app.change_option("effort", "ultra");
+        let request = app.product.next;
+        for report in &reports {
+            let options = with_effort(report, "priority");
+            app.event(app.seq + 1, ThreadEvent::Options { options });
+            // The other options follow the report at once.
+            assert_eq!(shown(&app, "serviceTier"), "priority");
+            let kept = if *report == "medium" {
+                "medium"
+            } else {
+                "ultra"
+            };
+            assert_eq!(shown(&app, "effort"), kept, "after the report of {report}");
+        }
+        if taken {
+            let options = with_effort("ultra", "priority");
+            app.receive_reply(request, json!({"options":options}));
+        } else {
+            app.reject_reply(request, "busy".into(), "Refused".into());
+            assert_eq!(app.status, "Refused");
+        }
+        assert_eq!(shown(&app, "effort"), end, "{reports:?}");
+        assert_eq!(shown(&app, "serviceTier"), "priority");
+        assert!(app.product.option_edits.is_empty());
+    }
+}
+
+#[test]
+fn a_catalogue_does_not_replace_what_the_conversation_reported() {
+    let mut app = fixture();
+    let (backend, mut commands) = crate::backend::Backend::recording();
+    app.backend = Some(backend);
+    app.product
+        .replace_options(with_effort("ultra", "priority"));
+    app.load_options(true);
+    let asked = std::iter::from_fn(|| commands.try_recv().ok())
+        .find_map(|command| match command {
+            crate::backend::Command::Rpc(_, "agents.options", params) => Some(params),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(asked["threadId"], "codex:option-owner");
+    // An older host names what a new conversation would start with.
+    let answer = |options| json!({"options":options,"commands":[],"needsSession":false});
+    app.receive_reply(app.product.next, answer(with_effort("medium", "default")));
+    assert_eq!(shown(&app, "effort"), "ultra");
+    assert_eq!(shown(&app, "serviceTier"), "priority");
+
+    // Without a report of its own, the answer for this conversation shows.
+    app.product.replace_options(Vec::new());
+    app.load_options(false);
+    app.receive_reply(app.product.next, answer(with_effort("high", "default")));
+    assert_eq!(shown(&app, "effort"), "high");
 }

@@ -30,7 +30,7 @@ impl<'a> CallLog<'a> {
         if tool
             .name
             .as_deref()
-            .is_some_and(|name| arco_proto::CHILD_TOOLS.contains(&name))
+            .is_some_and(|name| arco_agent_api::children::tool_named(name).is_some())
         {
             return;
         }

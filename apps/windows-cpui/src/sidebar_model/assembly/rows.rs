@@ -31,22 +31,115 @@ impl Catalog<'_> {
 }
 
 impl RowBuilder<'_, '_> {
-    fn priority(&self, out: &mut Vec<Row>) {
-        let app = self.catalog.app;
-        let prefs = &app.product.prefs;
-        let children = &self.groups.children;
-        let parents = &self.catalog.parents;
-        for (list, label, slot) in [
-            (&self.groups.attention, "sidebar.active", 0),
-            (&self.groups.pins, "thread.pinned", 1),
+    fn priority(&mut self, out: &mut Vec<Row>) {
+        let groups = self.groups;
+        let prefs = &self.catalog.app.product.prefs;
+        for (list, label, part) in [
+            (&groups.waiting, "sidebar.waiting", part::WAITING),
+            (&groups.finished, "sidebar.finished", part::FINISHED),
+            (&groups.pins, "thread.pinned", part::PINNED),
         ] {
-            if !list.is_empty() {
-                out.push(Row::Heading(assets::text(prefs, label)));
+            if list.is_empty() {
+                continue;
+            }
+            out.push(Row::Heading(assets::text(prefs, label)));
+            if part == part::FINISHED {
+                self.flat(out, list, FINISHED, part, false);
+            } else {
                 for thread in list {
-                    push_thread(out, thread, slot, children, parents, false, app);
+                    self.thread(out, thread, part, false);
                 }
             }
         }
+    }
+
+    /// The row of a conversation, and below it those of its sessions while it is unfolded.
+    fn thread(&self, out: &mut Vec<Row>, thread: &ThreadSummary, part: u8, nested: bool) {
+        enum Visit<'a> {
+            Thread(&'a ThreadSummary, usize),
+            More(&'a str, PageInfo),
+        }
+        let app = self.catalog.app;
+        let mut stack = vec![Visit::Thread(thread, 0)];
+        let mut seen = HashSet::new();
+        while let Some(visit) = stack.pop() {
+            match visit {
+                Visit::Thread(thread, depth) => {
+                    if !seen.insert(thread.id.as_str()) {
+                        continue;
+                    }
+                    let context = self.context(thread, depth, part);
+                    let summary = Box::new(thread.clone());
+                    out.push(Row::Thread(summary, depth, part, context, nested));
+                    if !app.product.sidebar.children_open.contains(&thread.id) {
+                        continue;
+                    }
+                    let children = self.groups.children.get(thread.id.as_str());
+                    let children = children.map_or(&[][..], Vec::as_slice);
+                    let scope = Scope::Children(thread.id.clone());
+                    let page = app.product.catalogue.pages.get(&scope);
+                    let remaining = (thread.child_count as usize).saturating_sub(children.len());
+                    let pending = page.is_some_and(|p| p.pending());
+                    let failed = page.is_some_and(|p| p.failed());
+                    let show_more = failed
+                        || pending && !children.is_empty()
+                        || page.is_some_and(|p| p.cursor.is_some())
+                        || page.is_none() && remaining > 0;
+                    if show_more {
+                        let info = PageInfo {
+                            count: remaining,
+                            pending,
+                            failed,
+                        };
+                        stack.push(Visit::More(&thread.id, info));
+                    }
+                    let above = &self.groups.above;
+                    let below = children.iter().filter(|c| !above.contains(c.id.as_str()));
+                    let (away, listed): (Vec<_>, Vec<_>) =
+                        below.partition(|child| self.catalog.put_away(child));
+                    let nothing = children.is_empty() || listed.is_empty() && !away.is_empty();
+                    if nothing && !show_more {
+                        out.push(self.no_children(thread, part, pending, away.len()));
+                    }
+                    let listed = listed.into_iter().rev();
+                    stack.extend(listed.map(|child| Visit::Thread(child, depth + 1)));
+                }
+                Visit::More(parent, info) => out.push(Row::Remote(
+                    Scope::Children(parent.into()),
+                    info,
+                    part,
+                    nested,
+                )),
+            }
+        }
+    }
+
+    /// What a row says beside its title: where the conversation belongs if it stands above the
+    /// projects, and else its worktree.
+    fn context(&self, thread: &ThreadSummary, depth: usize, part: u8) -> Option<String> {
+        if depth == 0 && matches!(part, part::WAITING | part::FINISHED | part::PINNED) {
+            return self.catalog.home(thread);
+        }
+        let key = path_key(thread.cwd.as_deref().unwrap_or(""));
+        self.catalog
+            .parents
+            .get(&key)
+            .map(|(_, label)| label.clone())
+    }
+
+    fn no_children(&self, thread: &ThreadSummary, part: u8, loading: bool, archived: usize) -> Row {
+        let label = if loading {
+            "common.loading"
+        } else if archived > 0 {
+            "sidebar.archived"
+        } else {
+            "drawer.noChildren"
+        };
+        let mut text = assets::text(&self.catalog.app.product.prefs, label);
+        if archived > 0 && !loading {
+            text = format!("{text} {archived}");
+        }
+        Row::Empty(format!("children:{}:{part}", thread.id), text, true)
     }
 
     fn flat(
@@ -54,75 +147,68 @@ impl RowBuilder<'_, '_> {
         out: &mut Vec<Row>,
         list: &[&ThreadSummary],
         key: &str,
-        slot: u8,
-        project_nested: bool,
+        part: u8,
+        nested: bool,
     ) {
-        let app = self.catalog.app;
-        let selected_parent = self.catalog.selected_parent;
-        let expanded = app.product.sidebar.expanded.contains(key);
-        let selected = list
-            .iter()
-            .position(|thread| {
-                thread.id == app.selected || Some(thread.id.as_str()) == selected_parent
-            })
-            .map_or(0, |index| index + 1);
-        let limit = if expanded { list.len() } else { PAGE };
-        self.track_peers(list, slot, selected, expanded, limit);
-        // Keep a distant selection visible without forcing its entire prefix to stay open.
-        let extra = (selected > limit).then(|| &list[selected - 1]);
-        for thread in list
-            .iter()
-            .take(limit - usize::from(extra.is_some()))
-            .chain(extra)
-        {
-            push_thread(
-                out,
-                thread,
-                slot,
-                &self.groups.children,
-                &self.catalog.parents,
-                project_nested,
-                app,
-            );
+        let expanded = self.catalog.app.product.sidebar.expanded.contains(key);
+        let shown = if expanded {
+            list.to_vec()
+        } else {
+            self.short(list)
+        };
+        self.track_peers(list, &shown, part);
+        for thread in &shown {
+            self.thread(out, thread, part, nested);
         }
-        if list.len() > PAGE {
-            out.push(Row::More(
-                key.into(),
-                list.len().saturating_sub(limit),
-                project_nested,
-                None,
-            ));
+        let hidden = list.len() - shown.len();
+        if hidden > 0 || expanded && list.len() > PAGE {
+            out.push(Row::More(key.into(), hidden, nested, None));
         }
     }
-    fn track_peers(
-        &mut self,
-        list: &[&ThreadSummary],
-        slot: u8,
-        selected: usize,
-        expanded: bool,
-        limit: usize,
-    ) {
+
+    /// The newest of a long list. Those that work and the open one take the place of others.
+    fn short<'t>(&self, list: &[&'t ThreadSummary]) -> Vec<&'t ThreadSummary> {
+        let busy = &self.groups.busy_children;
+        let always = |thread: &&&ThreadSummary| self.catalog.always_listed(thread, busy);
+        let (page, rest) = list.split_at(list.len().min(PAGE));
+        let late = rest.iter().filter(always);
+        let mut room = PAGE.saturating_sub(late.clone().chain(page.iter().filter(always)).count());
+        let mut shown: Vec<_> = page
+            .iter()
+            .filter(|thread| {
+                let fits = always(thread) || room > 0;
+                if fits && !always(thread) {
+                    room -= 1;
+                }
+                fits
+            })
+            .copied()
+            .collect();
+        shown.extend(late.copied());
+        shown
+    }
+
+    /// Moving among roots in the same folder cannot change project visibility or pagination while
+    /// the list shows its newest anyway. A conversation that needs the user goes above the projects
+    /// once another one is open.
+    fn track_peers(&mut self, list: &[&ThreadSummary], shown: &[&ThreadSummary], part: u8) {
         let app = self.catalog.app;
-        let selected_parent = self.catalog.selected_parent;
-        // Moving among roots in the same folder cannot change project
-        // visibility or pagination while both are inside the natural page.
-        // Never reuse a list extended just to reveal its selected thread.
-        if (slot == 2 || slot == 3)
-            && selected_parent.is_none()
-            && selected > 0
-            && (expanded || selected <= PAGE)
-            && let Some(current) = list.get(selected - 1)
+        let natural = list.iter().zip(shown).all(|(a, b)| a.id == b.id);
+        if matches!(part, part::PROJECT | part::QUICK)
+            && natural
+            && self.catalog.selected_parents.is_empty()
+            && let Some(current) = shown.iter().find(|thread| thread.id == app.selected)
             && !current.archived
             && !current.internal
+            && self.catalog.needs_user(current, false).is_none()
             && app
                 .product
                 .thread
                 .as_ref()
                 .is_none_or(|t| t.id == current.id && t.cwd == current.cwd)
         {
-            self.peers = list
+            self.peers = shown
                 .iter()
-                .take(limit)
                 .filter(|t| !t.archived && !t.internal && t.cwd == current.cwd)
                 .filter_map(|t| app.product.catalogue.ids.get(&t.id).copied())
                 .collect();
@@ -134,7 +220,7 @@ impl RowBuilder<'_, '_> {
         let prefs = &self.catalog.app.product.prefs;
         if !quick_rows.is_empty() {
             out.push(Row::Heading(assets::text(prefs, "sidebar.quickChats")));
-            self.flat(out, quick_rows, QUICK, 3, false);
+            self.flat(out, quick_rows, QUICK, part::QUICK, false);
         }
     }
 
@@ -150,7 +236,7 @@ impl RowBuilder<'_, '_> {
             group.path.clone(),
             group.name.clone(),
             open,
-            group.list.len(),
+            group.count,
             group.state,
             Running {
                 any: !group.running.is_empty(),
@@ -171,15 +257,11 @@ impl RowBuilder<'_, '_> {
             })
             .collect();
         let app = self.catalog.app;
+        let has_row = |id: &str| listed.contains(id) || self.groups.above.contains(id);
         let stood_for = |id: &str| {
-            listed.contains(id)
-                || app
-                    .product
-                    .catalogue
-                    .ids
-                    .get(id)
-                    .and_then(|&at| app.catalog.get(at))
-                    .is_some_and(|thread| ancestors(app, thread).any(|id| listed.contains(id)))
+            let at = app.product.catalogue.ids.get(id);
+            let thread = at.and_then(|&at| app.catalog.get(at));
+            has_row(id) || thread.is_some_and(|thread| ancestors(app, thread).any(has_row))
         };
         let hidden: Vec<String> = group
             .running
@@ -206,7 +288,7 @@ impl RowBuilder<'_, '_> {
         } else {
             (&[][..], group.list.as_slice())
         };
-        if group.list.is_empty() && group.page.is_none() {
+        if group.count == 0 && group.page.is_none() {
             out.push(Row::Empty(
                 group.path.clone(),
                 assets::text(
@@ -220,7 +302,7 @@ impl RowBuilder<'_, '_> {
                 false,
             ));
         }
-        self.flat(out, normal, &group.path, 2, true);
+        self.flat(out, normal, &group.path, part::PROJECT, true);
         if let Some(info) = group.page {
             let scope = Scope::Project(group.path.clone());
 
@@ -229,7 +311,7 @@ impl RowBuilder<'_, '_> {
             {
                 *next = Some((scope, info));
             } else {
-                out.push(Row::Remote(scope, info, 2, true));
+                out.push(Row::Remote(scope, info, part::PROJECT, true));
             }
         }
         self.automated(out, group, automated);
@@ -242,7 +324,7 @@ impl RowBuilder<'_, '_> {
             let open = section_open(
                 prefs,
                 &id,
-                automated.iter().any(|thread| thread.id == app.selected),
+                automated.iter().any(|thread| app.has_open(&thread.id)),
             );
             out.push(Row::Section(
                 id,
@@ -252,15 +334,7 @@ impl RowBuilder<'_, '_> {
             ));
             if open {
                 for thread in automated {
-                    push_thread(
-                        out,
-                        thread,
-                        2,
-                        &self.groups.children,
-                        &self.catalog.parents,
-                        true,
-                        app,
-                    );
+                    self.thread(out, thread, part::PROJECT, true);
                 }
             }
         }
@@ -318,7 +392,9 @@ impl RowBuilder<'_, '_> {
             if count == 0 {
                 continue;
             }
-            let open = section_open(prefs, key, false);
+            let works = |thread: &&ThreadSummary| thread.status == ThreadStatus::Running;
+            let works = key == "missing" && unknown.iter().any(works);
+            let open = section_open(prefs, key, works);
             out.push(Row::Section(
                 key.into(),
                 assets::text(prefs, label),
@@ -331,7 +407,7 @@ impl RowBuilder<'_, '_> {
                 }
                 if key == "missing" && !unknown.is_empty() {
                     out.push(Row::Heading(assets::text(prefs, "sidebar.other")));
-                    self.flat(out, unknown, "\0other", 2, false);
+                    self.flat(out, unknown, "\0other", part::PROJECT, false);
                 }
             }
         }
@@ -344,7 +420,7 @@ impl RowBuilder<'_, '_> {
             let open = section_open(
                 prefs,
                 "archived",
-                archived_rows.iter().any(|thread| thread.id == app.selected),
+                archived_rows.iter().any(|thread| app.has_open(&thread.id)),
             );
             out.push(Row::Section(
                 "archived".into(),
@@ -353,7 +429,7 @@ impl RowBuilder<'_, '_> {
                 open,
             ));
             if open {
-                self.flat(out, archived_rows, ARCHIVED, 4, false);
+                self.flat(out, archived_rows, ARCHIVED, part::ARCHIVED, false);
             }
         }
     }

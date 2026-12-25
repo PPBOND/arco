@@ -264,6 +264,7 @@ impl Core {
                 intent.target.model.clone(),
             )])),
             prepare: Some(false),
+            thread_id: None,
         };
         let catalog = self.cached_catalogue(&params);
         let start = permissions.len();

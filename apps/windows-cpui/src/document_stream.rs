@@ -33,6 +33,8 @@ pub(crate) struct Context {
     next_id: u64,
     blank: bool,
     indented: bool,
+    /// The room under the heading that came last, which the next block keeps.
+    below: Option<f32>,
 }
 
 #[derive(Default)]
@@ -202,6 +204,7 @@ impl Capture {
                     block,
                     Block::CodeHeader(..) | Block::Highlighted(..) | Block::CodeEnd
                 ),
+            below: super::heading_room(block).map(|(_, below)| below),
         };
     }
     pub(crate) fn finish(mut self, blocks: &[Block]) -> Context {

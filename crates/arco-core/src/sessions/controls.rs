@@ -30,8 +30,11 @@ impl Thread {
         Ok(lock.await)
     }
 
-    pub(crate) async fn interrupt(&self) -> Result<()> {
-        self.quiet_children();
+    pub(crate) async fn interrupt(self: &Arc<Self>) -> Result<()> {
+        if self.stop_native_child(None).await? {
+            return Ok(());
+        }
+        self.rest();
         // Local Stop can cancel an in-progress takeover before it releases operations.
         let held = self.stop_takeover();
         let _operation = self.lock_for_stop(None).await?;
@@ -44,10 +47,13 @@ impl Thread {
     }
 
     pub(crate) async fn interrupt_relay(
-        &self,
+        self: &Arc<Self>,
         params: arco_proto::rpc::RelayInterruptParams,
     ) -> Result<()> {
-        self.quiet_children();
+        if self.stop_native_child(Some(&params.turn_id)).await? {
+            return Ok(());
+        }
+        self.rest();
         let _operation = self.lock_for_stop(Some(&params)).await?;
         self.interrupt_locked(None, Some(params), None).await
     }
@@ -112,7 +118,7 @@ impl Thread {
                     return Ok(());
                 }
             } else {
-                state.clear_queue(&core);
+                state.rest_queue(&core);
             }
             state.session.clone()
         };
@@ -349,7 +355,7 @@ impl Thread {
         };
         let registry = core.registry();
         let agent = registry.get(&agent_id)?;
-        if !agent.resume_option_requires_detach(&params.option_id)
+        if !super::attachment::needs_restart(agent.as_ref(), &params.option_id)
             && (live || before.is_some() || !agent.resume_option_at_launch(&params.option_id))
         {
             let session = self
@@ -371,7 +377,7 @@ impl Thread {
             match result {
                 Ok(options) => {
                     let generation = self.state.lock().unwrap().generation;
-                    self.handle(generation, SessionEvent::Options(options.clone()));
+                    self.handle(generation, SessionEvent::Options(options));
                     if persist {
                         Self::save_option(
                             &core,
@@ -380,6 +386,7 @@ impl Thread {
                             &params.value,
                         )?;
                     }
+                    let options = self.state.lock().unwrap().options.clone();
                     return Ok(OptionsResult { options });
                 }
                 Err(error) if agent.retry_option_on_resume(&params.option_id, &error) => {}
@@ -504,14 +511,16 @@ impl Thread {
                         "Check native history before retrying",
                     ));
                 }
-                if answer.is_some() && (state.blocking_input() || state.queue_held) {
+                // An answer goes before what rests, like any other message of the user.
+                let held = state.queue_held && !state.queue_rests;
+                if answer.is_some() && (state.blocking_input() || held) {
                     return Err(crate::conversation::busy());
                 }
             }
-            let session = state
-                .session
-                .clone()
-                .ok_or_else(|| bad_request("Thread is not attached"))?;
+            let session = state.session.clone();
+            if session.is_none() && state.following.is_none() {
+                return Err(bad_request("Thread is not attached"));
+            }
             if let Some((incarnation, action)) = &guard {
                 state.relay.claim(incarnation, &params.request_id, action)?;
             }
@@ -522,6 +531,7 @@ impl Thread {
             if submission.is_some() {
                 // Hold the operation lock through resolution so two clients cannot send twice.
                 if let Some(text) = answer {
+                    let before = self.before_words();
                     let content = vec![arco_proto::ContentBlock::Text { text }];
                     let mode = if suggested {
                         super::submission::Input::Suggestion(&params)
@@ -546,9 +556,13 @@ impl Thread {
                     } else {
                         self.dispatch_input(content, mode, None).await?;
                     }
+                    self.user_wrote(&before);
                 }
                 return Ok(());
             }
+            let Some(session) = &session else {
+                return self.answer_native_child(&params).await;
+            };
             session
                 .respond(&params.request_id, params.resolution.clone())
                 .await
@@ -592,7 +606,7 @@ impl Thread {
             }
             return Err(error);
         }
-        if submitting_choice {
+        if submitting_choice || session.is_none() {
             return Ok(());
         }
         {

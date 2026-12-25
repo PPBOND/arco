@@ -35,7 +35,9 @@ pub(crate) fn chrome_theme(theme: cpui::Theme) -> cpui::Theme {
     chrome.surface = cpui::Color::hex(if dark { 0x262729 } else { 0xffffff });
     chrome.foreground = cpui::Color::hex(if dark { 0xf3f2ee } else { 0x282928 });
     chrome.muted_foreground = cpui::Color::hex(if dark { 0xb4b4b0 } else { 0x696b68 });
-    chrome.border = chrome.foreground.alpha(if dark { 0.16 } else { 0.12 });
+    // Opaque, because dividers and frames give the border an alpha of their own.
+    let line = if dark { 0.16 } else { 0.12 };
+    chrome.border = chrome.background.mix(chrome.foreground, line);
     chrome.radius = 9.;
     chrome.with_accent(chrome.foreground)
 }
@@ -82,12 +84,16 @@ struct Tab {
     id: u64,
     view: Option<WebView>,
     comment: comments::Inbox,
+    /// The next click in the page chooses what a comment is about.
+    picking: Option<comments::Picking>,
     address: String,
     pending: Option<String>,
     updates: Rc<RefCell<Option<String>>>,
     bounds: Option<(i32, i32, u32, u32)>,
     hidden: Option<background::Hidden>,
     cutout: Option<[i32; 6]>,
+    /// The size and the round corners that the page was last cut to.
+    shape: Option<[i32; 4]>,
     input_blocked: bool,
     editing: bool,
     checked_at: Option<std::time::Instant>,
@@ -475,6 +481,40 @@ impl Tab {
             });
     }
 
+    /// Lets the user click what a comment is about. A right click does the same, except in a page
+    /// that shows a menu of its own.
+    fn comment_button(&mut self, ui: &mut Ui<'_>) {
+        let stopped = ui.key_pressed(cpui::Key::Escape);
+        if (self.picking.as_ref()).is_some_and(|picking| stopped || picking.over()) {
+            self.picking = None;
+        }
+        let picking = self.picking.is_some();
+        let Some(view) = &self.view else {
+            return;
+        };
+        let (label, ink) = if picking {
+            let info = &assets::current_palette()["info"];
+            (assets::t("links.pickStop"), assets::color(info))
+        } else {
+            (assets::t("links.pick"), ui.theme().muted_foreground)
+        };
+        let icon = assets::icon_color_at(ui, "message-square-text", false, ink, 16.);
+        let button = ui.button(label).icon(&icon).icon_only().small().ghost();
+        let button = button.disabled(self.input_blocked && !picking);
+        if !button.tooltip(label).clicked() {
+            return;
+        }
+        if picking {
+            self.picking = None;
+        } else {
+            match comments::Picking::start(view, self.comment.clone(), ui.waker()) {
+                Ok(picking) => self.picking = Some(picking),
+                Err(error) => self.error = Some(format!("{} · {error}", assets::t("review.add"))),
+            }
+        }
+        ui.request_repaint();
+    }
+
     /// The page's controls. Returns the preview file to show as source, if asked.
     fn toolbar(
         &mut self,
@@ -533,6 +573,7 @@ impl Tab {
                     }
                 }
                 self.address_field(ui, zh, false);
+                self.comment_button(ui);
                 self.pair_button(ui, zh);
                 if let Some(page) = &self.page
                     && assets::button(ui, "code", tr("查看源码", "View source"))
@@ -707,6 +748,18 @@ mod tests {
             "arco://settings",
         ] {
             assert!(address(input).is_none(), "{input}");
+        }
+    }
+    #[test]
+    fn lines_beside_a_page_stay_light() {
+        for theme in [cpui::Theme::light(), cpui::Theme::dark()] {
+            let theme = chrome_theme(theme);
+            assert_eq!(theme.border.a, 1.);
+            // Dividers thin the border out. A translucent one would get darker instead.
+            let far = |line: cpui::Color| (line.r - theme.background.r).abs();
+            let divider = theme.background.mix(theme.border, 0.65);
+            assert!(far(divider) < far(theme.border));
+            assert!(far(theme.border) < 0.25 * far(theme.foreground));
         }
     }
     #[test]

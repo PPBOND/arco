@@ -25,8 +25,26 @@ export function childTaskDescription(call?: ItemOf<"tool_call">) {
   }
 }
 
+/** What Codex reports about a child that it runs itself, such as "started" or "completed". */
+export function childReport(call: ItemOf<"tool_call">) {
+  const output = call.kind === "agent" ? call.output : null;
+  return output && typeof output === "object" && !Array.isArray(output) && typeof output.agentThreadId === "string" ? call.title : null;
+}
+
+/** The line of a child says how it ended, so the report of that needs no row. */
+export function isChildEnd(item: Item) {
+  const report = item.type === "tool_call" ? childReport(item) : null;
+  return report === "completed" || report === "interrupted";
+}
+
+/** Codex waits for the children that it runs itself. */
+export function isChildWait(call: ItemOf<"tool_call">) {
+  return call.kind === "agent" && (call.name === "wait" || call.name === "waitAgent");
+}
+
 function isSpawn(call: ItemOf<"tool_call">) {
-  return call.kind === "agent" && [call.name, call.title].some((name) => name === "spawnAgent" || name === "spawn_agent");
+  return childReport(call) === "started"
+    || call.kind === "agent" && [call.name, call.title].some((name) => name === "spawnAgent" || name === "spawn_agent");
 }
 
 /** A call that only starts a session. One that failed keeps its own row, which holds the reason. */
@@ -64,7 +82,7 @@ export function backgroundReceipt(call?: ItemOf<"tool_call">) {
     && ["backgroundTaskId", "shellId", "shell_id"].some((key) => typeof output[key] === "string" && !!output[key]);
 }
 
-type Activity = "running" | "waiting" | "completed" | "failed" | "cancelled";
+type Activity = "running" | "waiting" | "completed" | "failed" | "cancelled" | "max_tokens" | "refusal";
 const byTimeline = new WeakMap<Item[], Map<string, { status: Activity; at: number }>>();
 
 function activity(kind: unknown): Activity | undefined {
@@ -116,11 +134,30 @@ export function childActivity(items: Item[] | undefined, id: string, call?: Item
       ? activity(call.title) ?? activity(call.name) : undefined);
 }
 
-export function childResult(child: ThreadSummary | undefined, call: ItemOf<"tool_call"> | undefined, running: boolean, latest?: Activity): Activity | undefined {
-  const confirmedIdle = child?.status === "idle" && (child.live || child.canAcceptDirectInput !== undefined);
+/** How a child fares that Arco runs, as the child itself says. */
+function ownResult(child: ThreadSummary): Activity | undefined {
+  if (child.status === "awaiting_input") return "waiting";
+  if (child.status === "running") return "running";
+  const { stopReason: reason, error } = child.lastTurn ?? {};
+  // The last turn can have gone well before the agent could not be reached.
+  if (error) return "failed";
+  if (reason) return reason === "end_turn" ? "completed" : reason === "error" ? "failed" : reason;
+  // Arco did not always keep that, but it only ever kept a reply that was complete.
+  return child.status === "error" ? "failed" : child.preview ? "completed" : undefined;
+}
+
+/** `settled` for a step of a turn that ended in a conversation that nobody runs here. */
+export function childResult(child: ThreadSummary | undefined, call: ItemOf<"tool_call"> | undefined, running: boolean, latest?: Activity, settled = false): Activity | undefined {
+  // The step that started a child of Arco only says that it did, and neither its end nor that of
+  // the parent is that of the child.
+  if (call?.name === START_CHILD_TOOL || child?.parent?.delegated) {
+    const result = child && ownResult(child);
+    if (result) return result;
+    if (call?.status === "failed" || call?.status === "cancelled") return call.status;
+    return running && !child ? "running" : undefined;
+  }
+  const confirmedIdle = child?.status === "idle" && (settled || child.live || child.canAcceptDirectInput !== undefined);
   const own = child?.status === "awaiting_input" ? "waiting" : child?.status === "running" ? "running" : undefined;
-  // Stopping the parent ends its wait. The child that Arco hosts goes on.
-  if (own && call?.name === START_CHILD_TOOL) return own;
   if (call?.status === "failed" || child?.status === "error") return "failed";
   if (call?.status === "cancelled") return "cancelled";
   if (own) return own;

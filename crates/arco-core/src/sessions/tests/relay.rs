@@ -524,23 +524,17 @@ async fn stop_and_send_prioritizes_only_the_confirmed_queue_entry() {
         let current = turn(&thread);
         assert!(
             thread
-                .stop_and_send_queued("q:2", "device", Some(&stale))
-                .await
-                .is_err()
-        );
-        assert!(
-            thread
-                .stop_and_send_queued("q:2", "other", Some(&current))
+                .stop_and_send_queued("q:2", Some(&stale))
                 .await
                 .is_err()
         );
         thread
-            .stop_and_send_queued("q:2", "device", Some(&current))
+            .stop_and_send_queued("q:2", Some(&current))
             .await
             .unwrap();
         assert!(
             thread
-                .stop_and_send_queued("q:1", "device", Some(&current))
+                .stop_and_send_queued("q:1", Some(&current))
                 .await
                 .is_err()
         );
@@ -560,7 +554,7 @@ async fn stop_and_send_prioritizes_only_the_confirmed_queue_entry() {
 }
 
 #[tokio::test]
-async fn relay_stop_holds_managed_queue_and_clears_unmanaged_only_for_current_turn() {
+async fn relay_stop_keeps_the_queue_and_is_only_for_the_current_turn() {
     for managed in [false, true] {
         let (_root, core, thread) = fixture();
         let stale = turn(&thread);
@@ -591,8 +585,13 @@ async fn relay_stop_holds_managed_queue_and_clears_unmanaged_only_for_current_tu
         thread.interrupt_relay(valid.clone()).await.unwrap();
         assert!(thread.interrupt_relay(valid).await.is_err());
         let state = thread.state.lock().unwrap();
-        assert_eq!(state.queue.len(), usize::from(managed));
-        assert_eq!(state.queue_held, managed);
+        assert_eq!(state.queue.len(), 1);
+        assert!(state.queue_held);
+        // A budget has to let a managed queue go on. Otherwise it follows the user's next message.
+        assert_eq!(
+            (state.queue_stopped, state.queue_rests),
+            (managed, !managed)
+        );
         assert_eq!(
             thread.reservation.load(Ordering::Acquire),
             if managed { 2 } else { 0 }

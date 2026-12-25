@@ -1,5 +1,5 @@
 //! Keep large terminal output and embedded images behind an explicit request.
-use arco_proto::{ContentBlock, Item, ItemKind, ToolCall, ToolContent, ToolStatus};
+use arco_proto::{ContentBlock, Item, ItemKind, ToolCall, ToolContent, ToolKind, ToolStatus};
 use serde_json::Value;
 pub(crate) const INLINE_OUTPUT_BYTES: usize = 8 * 1024;
 /// A smaller embedded image stays in the page. It costs less than another request.
@@ -11,7 +11,7 @@ pub(super) const INLINE_IMAGE_BYTES: usize = 8 * 1024;
 pub(crate) fn leave_out_images(items: &mut [Item]) {
     for item in items {
         match &mut item.kind {
-            ItemKind::UserMessage { content } => {
+            ItemKind::UserMessage { content, .. } => {
                 for block in content {
                     if let ContentBlock::Image { data, uri, .. } = block
                         && embedded(data.as_deref(), uri.as_deref())
@@ -48,7 +48,7 @@ fn embedded<'a>(data: Option<&'a str>, uri: Option<&'a str>) -> Option<&'a str> 
 /// The image at `index` of an item: its MIME type and base64 payload.
 pub(crate) fn embedded_image(item: &Item, index: usize) -> Option<(&str, &str)> {
     match &item.kind {
-        ItemKind::UserMessage { content } => match content.get(index)? {
+        ItemKind::UserMessage { content, .. } => match content.get(index)? {
             ContentBlock::Image {
                 mime_type,
                 data,
@@ -104,16 +104,149 @@ fn is_image(mime: &str) -> bool {
     mime.starts_with("image/")
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ToolOutput {
+    Full,
+    Deferred,
+    Summary,
+}
+
+impl From<bool> for ToolOutput {
+    fn from(defer: bool) -> Self {
+        if defer { Self::Deferred } else { Self::Full }
+    }
+}
+
+pub(crate) fn summarize_tools(items: &mut [Item]) {
+    for item in items {
+        if let Some(summary) = tool_summary(item) {
+            *item = summary;
+        }
+    }
+}
+
+/// Project borrowed events and live items before cloning any payload.
+pub(crate) fn tool_summary(item: &Item) -> Option<Item> {
+    let ItemKind::ToolCall(tool) = &item.kind else {
+        return None;
+    };
+    Some(Item {
+        id: item.id.clone(),
+        ordinal: item.ordinal,
+        turn_id: item.turn_id.clone(),
+        ts: item.ts,
+        kind: ItemKind::ToolCall(ToolCall {
+            call_id: tool.call_id.clone(),
+            kind: tool.kind,
+            name: tool.name.clone(),
+            title: tool.title.clone(),
+            status: tool.status,
+            input: None,
+            output: None,
+            content: Vec::new(),
+            locations: Vec::new(),
+            child_thread_ids: tool.child_thread_ids.clone(),
+        }),
+    })
+}
+
+fn finished(tool: &ToolCall) -> bool {
+    matches!(
+        tool.status,
+        ToolStatus::Completed | ToolStatus::Failed | ToolStatus::Cancelled
+    )
+}
+
+/// Whether an MCP tool returned as much text as a page leaves out of a command. Its raw output
+/// holds the same text once more.
+fn long_result(tool: &ToolCall) -> bool {
+    let mut bytes = 0;
+    let only_text = tool.content.iter().all(|block| match block {
+        ToolContent::Text { text } => {
+            bytes += text.len();
+            true
+        }
+        _ => false,
+    });
+    tool.kind == ToolKind::Mcp && only_text && bytes > INLINE_OUTPUT_BYTES
+}
+
+/// Takes the result out of a call. A client that finds this in a command asks for the whole item
+/// when the user opens the step, and does the same for any other tool.
+pub(crate) fn leave_out_result(tool: &mut ToolCall) {
+    let (command, cwd, exit_code) = match tool.content.first_mut() {
+        Some(ToolContent::Terminal {
+            command,
+            cwd,
+            exit_code,
+            ..
+        }) => (command.take(), cwd.take(), *exit_code),
+        _ => (None, None, None),
+    };
+    tool.output = None;
+    tool.content = vec![ToolContent::Terminal {
+        command,
+        cwd,
+        output: String::new(),
+        output_deferred: Some(true),
+        exit_code,
+    }];
+}
+
+/// Leaves out what `page_item` does, of a call that nobody else holds.
+pub(crate) fn defer_output(tool: &mut ToolCall) {
+    if !finished(tool) {
+        return;
+    }
+    if long_result(tool) {
+        return leave_out_result(tool);
+    }
+    for block in &mut tool.content {
+        if let ToolContent::Terminal {
+            output,
+            output_deferred,
+            ..
+        } = block
+            && output.len() > INLINE_OUTPUT_BYTES
+        {
+            *output = String::new();
+            *output_deferred = Some(true);
+        }
+    }
+}
+
 /// Keep the source intact for later expansion. In particular, never clone a large
 /// terminal string into a page only to discard it at the transport boundary.
 pub(crate) fn page_item(item: &Item) -> Item {
     let ItemKind::ToolCall(tool) = &item.kind else {
         return item.clone();
     };
-    if !matches!(
-        tool.status,
-        ToolStatus::Completed | ToolStatus::Failed | ToolStatus::Cancelled
-    ) || !tool
+    if !finished(tool) {
+        return item.clone();
+    }
+    if long_result(tool) {
+        let mut brief = ToolCall {
+            call_id: tool.call_id.clone(),
+            kind: tool.kind,
+            name: tool.name.clone(),
+            title: tool.title.clone(),
+            status: tool.status,
+            input: tool.input.clone(),
+            output: None,
+            content: Vec::new(),
+            locations: tool.locations.clone(),
+            child_thread_ids: tool.child_thread_ids.clone(),
+        };
+        leave_out_result(&mut brief);
+        return Item {
+            id: item.id.clone(),
+            ordinal: item.ordinal,
+            turn_id: item.turn_id.clone(),
+            ts: item.ts,
+            kind: ItemKind::ToolCall(brief),
+        };
+    }
+    if !tool
         .content
         .iter()
         .any(|b| matches!(b,ToolContent::Terminal{output,..} if output.len()>INLINE_OUTPUT_BYTES))
@@ -202,7 +335,7 @@ mod tests {
         let whole = items.clone();
         leave_out_images(&mut items);
 
-        let ItemKind::UserMessage { content } = &items[0].kind else {
+        let ItemKind::UserMessage { content, .. } = &items[0].kind else {
             panic!("expected a message")
         };
         let data: Vec<_> = content

@@ -40,6 +40,11 @@ impl Accounts {
         };
     }
 
+    pub fn signing_in(&self) -> bool {
+        let mut known = self.sign_ins.values();
+        known.any(|sign_in| sign_in.error.is_none())
+    }
+
     pub fn replace_sign_ins(&mut self, sign_ins: Vec<SignIn>) {
         self.sign_ins = sign_ins
             .into_iter()
@@ -71,10 +76,9 @@ fn identity(agent: &AgentInfo) -> Vec<&str> {
 }
 
 impl Conversation {
-    /// Another computer's settings can be read here and changed there.
-    pub(super) fn settings_read_only(&self) -> bool {
-        let info = self.product.host.app_info.as_ref();
-        info.is_some_and(|info| info.remote_client)
+    /// A computer with an older Arco lets nobody else change its settings.
+    pub(crate) fn settings_read_only(&self) -> bool {
+        self.product.host.app_info.is_some() && !self.full_access()
     }
 
     /// Whether Arco created this agent's folder, so that no other program signs in with it.
@@ -167,10 +171,11 @@ impl Conversation {
             line.extend(agent.version.clone());
         }
         let row = item::Row {
-            icon: &agent.id,
+            mark: item::Mark::Agent(&agent.id),
             name: &agent.name,
             pill: off.then(|| assets::t("settings.disabled")),
             line: &line.join(" · "),
+            note: "",
             failed,
             quiet: off,
             button: false,

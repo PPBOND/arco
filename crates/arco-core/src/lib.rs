@@ -18,7 +18,7 @@ mod redaction;
 pub mod registry;
 pub mod server;
 pub mod service;
-#[cfg(feature = "pi")]
+#[cfg(any(feature = "claude", feature = "codex", feature = "pi"))]
 mod service_keys;
 mod sessions;
 #[cfg(windows)]
@@ -32,7 +32,7 @@ pub mod workspace;
 
 #[cfg(feature = "codex")]
 pub use arco_agent_codex::supports_side_chat as codex_supports_side_chat;
-pub use service::{Core, WindowTheme};
+pub use service::{Core, LoginItem, WindowTheme, callback_port};
 pub use sessions::ExitWork;
 pub use sessions::side_chat::SIDE_CHAT_LIMIT;
 

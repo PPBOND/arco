@@ -1,6 +1,7 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { type RefObject, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { client } from "~/api/client";
 import { RpcFailure } from "~/api/protocol";
+import { isAbsolutePath, normalizePathKey } from "~/lib/format";
 import { useStore } from "~/state/store";
 
 /** How large a picture shows. The host sends about that many pixels instead of the whole file. */
@@ -20,6 +21,72 @@ export interface LoadedImage {
   fullSize?: [number, number];
 }
 
+type PictureSize = [number, number];
+const sizes = new Map<string, PictureSize | null>();
+const sizeWatchers = new Set<() => void>();
+/** What the host measures at once. */
+const MEASURED = 64;
+
+function setSizes(found: Iterable<[string, PictureSize | null]>) {
+  if (sizes.size > 4096) sizes.clear();
+  for (const [key, size] of found) if (size || !sizes.get(key)) sizes.set(key, size);
+  for (const tell of sizeWatchers) tell();
+}
+
+/** Asks how large the pictures of a reply are, so that they have their room before they are read. */
+export function expectSizes(sources: ImageSource[]) {
+  const folders = new Map<string, Map<string, string>>();
+  for (const source of sources) {
+    const key = pictureKey(source);
+    if (sizes.has(key)) continue;
+    // Asked for. One that cannot be read stays without a size.
+    sizes.set(key, null);
+    const paths = folders.get(source.cwd) ?? new Map<string, string>();
+    folders.set(source.cwd, paths.set(source.path, key));
+  }
+  for (const [cwd, paths] of folders) {
+    const all = [...paths];
+    for (let at = 0; at < all.length; at += MEASURED) {
+      const part = all.slice(at, at + MEASURED);
+      client().request("workspace.imageSizes", { cwd, paths: part.map(([path]) => path) })
+        .then((result) => setSizes(part.map(([, key], n) => [key, result.sizes[n] ?? null])))
+        .catch(() => { for (const [, key] of part) if (!sizes.get(key)) sizes.delete(key); });
+    }
+  }
+}
+
+/** The width and height of a picture, as far as they are known. */
+export function useImageSize(source: ImageSource) {
+  const key = pictureKey(source);
+  return useSyncExternalStore((tell) => {
+    sizeWatchers.add(tell);
+    return () => sizeWatchers.delete(tell);
+  }, () => sizes.get(key) ?? undefined);
+}
+
+/** A picture that grows out of the top of the timeline takes its room there. The reader was on the
+ * way to its end, and would otherwise find themselves at its start. */
+export function useSteadyBelow(ref: RefObject<HTMLElement | null>) {
+  const height = useRef<number>(undefined);
+  useLayoutEffect(() => {
+    const node = ref.current;
+    const before = height.current;
+    height.current = node?.offsetHeight;
+    const scroller = node?.closest<HTMLElement>("[data-timeline]");
+    if (!node || !scroller || before === undefined) return;
+    const by = node.offsetHeight - before;
+    if (by && node.getBoundingClientRect().top < scroller.getBoundingClientRect().top) scroller.scrollTop += by;
+  });
+}
+
+/** Resolves once a picture can be drawn at once, with its size. */
+async function drawable(src: string): Promise<PictureSize | null> {
+  const picture = new Image();
+  picture.src = src;
+  await picture.decode();
+  return picture.naturalWidth && picture.naturalHeight ? [picture.naturalWidth, picture.naturalHeight] : null;
+}
+
 type Listener = (image: LoadedImage | null) => void;
 type Read = { source: ImageSource; size: ImageSize; listeners: Set<Listener>; started: boolean };
 const pending = new Map<string, Read>();
@@ -30,6 +97,15 @@ let cachedLength = 0;
 let active = 0;
 
 const isRemote = () => !!useStore.getState().app?.remoteClient;
+/** A picture that a message or a step carries, among the others of its conversation. */
+export const carriedKey = (itemId: string, index: number) => `${itemId}:${index}`;
+
+/** The same for a file. A tool and a reply can name one file in different ways. */
+export function pictureKey({ cwd, path }: ImageSource) {
+  const whole = isAbsolutePath(path) ? path : `${cwd.replace(/[\\/]+$/, "")}/${path}`;
+  return `file:${normalizePathKey(whole)}`;
+}
+
 const keyOf = (source: ImageSource, size: ImageSize) => JSON.stringify([source.tool, source.cwd, source.path, size]);
 
 async function readImage(read: Read) {
@@ -81,9 +157,13 @@ function drain() {
     if (read.started) continue;
     read.started = true;
     active++;
-    void readImage(read).then((content) => {
+    void readImage(read).then(async (content) => {
       if (content?.kind !== "image") return null;
       const image = { src: `data:${content.mimeType};base64,${content.base64}`, fullSize: content.fullSize };
+      if (read.size === "shown") {
+        const size = await drawable(image.src).catch(() => null);
+        setSizes([[pictureKey(read.source), image.fullSize ?? size]]);
+      }
       store(key, image);
       return cache.get(key)?.image ?? image;
     }).catch(() => null).then((image) => {
@@ -97,6 +177,9 @@ function drain() {
 }
 
 const known = (source: ImageSource, size: ImageSize) => cache.get(keyOf(source, size))?.image;
+
+/** A smaller copy that was read before. */
+export const copyOf = (source: ImageSource) => known(source, "shown") ?? known(source, "thumbnail");
 
 /** Tells `listener` the picture, or null when there is none. An old one shows until it is read again. */
 export function loadImage(source: ImageSource, size: ImageSize, listener: Listener) {

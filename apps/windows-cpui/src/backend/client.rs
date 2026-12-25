@@ -58,6 +58,28 @@ async fn side_turns_survive_other_deadlines_and_close_individually() {
     assert!(pending.is_empty());
 }
 
+/// A conversation that opens in one half of a split window leaves the other half alone.
+#[cfg(test)]
+#[test]
+fn an_open_drops_only_the_older_opens_of_its_pane() {
+    let pane = |pane: u64, count: u64| pane << 40 | count;
+    let mut pending = PendingRequests::new();
+    let waiting = [
+        Command::Open(pane(0, 4), "a".into()),
+        Command::Earlier(pane(0, 3), "a".into(), 9, 9),
+        Command::Open(pane(1, 7), "b".into()),
+        Command::Open(pane(2, 1), "c".into()),
+        Command::Rpc(1, "threads.list", json!({})),
+    ];
+    for (id, command) in (1..).zip(waiting) {
+        pending.insert(id, (command, None));
+    }
+    Command::Open(pane(1, 8), "d".into()).supersede(&mut pending);
+    let mut left: Vec<u64> = pending.keys().copied().collect();
+    left.sort_unstable();
+    assert_eq!(left, [1, 2, 4, 5]);
+}
+
 #[cfg(all(test, windows))]
 #[tokio::test]
 async fn malformed_download_reply_rejects_the_original_ui_request() {
@@ -149,6 +171,7 @@ impl Command {
                 ("threads.open", Owned(page))
             }
             Self::Rpc(_, method, params) => (*method, Borrowed(params)),
+            Self::Submission(_, method, params) => (*method, Borrowed(params.as_ref())),
             Self::Subscriptions(_) => unreachable!("subscriptions bypass RPC admission"),
         };
         // A read of one whole item defers nothing.
@@ -177,8 +200,12 @@ impl Command {
     fn supersede(&self, pending: &mut PendingRequests) -> bool {
         match self {
             Self::Open(generation, _) => {
+                // Each pane of a split window opens conversations of its own.
+                let pane = crate::split::pane_of(*generation);
                 pending.retain(|_, (waiting, _)| match waiting {
-                    Self::Open(old, _) | Self::Earlier(old, ..) => *old >= *generation,
+                    Self::Open(old, _) | Self::Earlier(old, ..) => {
+                        *old >= *generation || crate::split::pane_of(*old) != pane
+                    }
                     _ => true,
                 });
                 false
@@ -208,7 +235,11 @@ fn deadline_for(method: &str) -> Option<Instant> {
         "voice.install" => 900,
         // A side turn can keep working without sending intermediate replies.
         "threads.sideQuestion" | "threads.sideChat" => return None,
-        "agents.authenticate" | "workspace.createWorktree" => 310,
+        "agents.authenticate" | "workspace.createWorktree" | "workspace.applyTurnChanges" => 310,
+        // Downloads, and a user who signs in on a page, take their time.
+        "harnesses.changeCodex" | "agents.mcpSignInEnd" => 900,
+        "agents.checkMcp" => 310,
+        "agents.mcpAccount" | "agents.mcpSignIn" | "agents.mcpSignOut" => 90,
         "voice.transcribe" => 150,
         "voice.cleanup" => 45,
         _ => 30,
@@ -261,7 +292,9 @@ impl Client<'_> {
             #[cfg(windows)]
             Incoming::Packet(kind, id, body) => Ok(match kind {
                 packet::Kind::Event | packet::Kind::Delta => {
-                    Received::Event(Arc::new(packet::event(kind, id, &body)?))
+                    // A newer host can have events that this window does not know.
+                    packet::event(kind, id, &body)
+                        .map_or(Received::Other, |event| Received::Event(Arc::new(event)))
                 }
                 packet::Kind::Reply | packet::Kind::Catalog => {
                     Received::Reply(Reply::Binary(id, body))
@@ -445,7 +478,9 @@ impl Client<'_> {
                 _ => None,
             };
             let rpc = match &command {
-                Command::Rpc(id, method, _) => Some((*id, *method)),
+                Command::Rpc(id, method, _) | Command::Submission(id, method, _) => {
+                    Some((*id, *method))
+                }
                 _ => None,
             };
             if let Err(error) = self.reply(command, reply).await {
@@ -710,7 +745,15 @@ impl Client<'_> {
                 Reply::Asset(_, asset) => Update::Asset(id, asset),
                 other => Update::Reply(id, other.result()?),
             },
-            Command::Rpc(id, ..) => Update::Reply(id, reply.result()?),
+            Command::Rpc(id, ..) | Command::Submission(id, ..) => match reply {
+                Reply::Desktop(DesktopReply::Opened(_, open)) => {
+                    Update::History(id, HistoryReply::Opened(open))
+                }
+                Reply::Desktop(DesktopReply::Items(_, page)) => {
+                    Update::History(id, HistoryReply::Items(page))
+                }
+                other => Update::Reply(id, other.result()?),
+            },
             Command::Subscriptions(_) => return Ok(()),
         };
         self.mailbox.post(update).await;

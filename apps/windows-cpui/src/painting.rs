@@ -18,44 +18,49 @@ pub(super) fn paint_block(
     )
 }
 
-/// The original's header strip of a code block: the language in small muted monospace ("text"
-/// when the fence names none), a border line under it, and a quiet 24-pixel copy button that
-/// confirms with a check for 1.2 seconds.
+/// The top of a code block: its language with the icon of such a file, and a quiet button that
+/// copies the code and confirms with a check for 1.2 seconds. The code follows on the same
+/// surface.
 pub(super) fn code_header(ui: &mut Ui<'_>, language: &str, text: &str) {
-    let border = assets::color(&assets::current_palette()["border"]);
+    let (name, file) = crate::syntax::named(language);
     ui.row()
         .w_fill()
-        .h(32)
-        .pl(12)
-        .pr(4)
+        .h(34)
+        .pl(CODE_PAD)
+        .pr(5)
+        .gap(7)
         .items_center()
         .children(|ui| {
-            let label = if language.is_empty() {
-                "text"
-            } else {
-                language
-            };
+            let icon = file
+                .and_then(|file| assets::file_icon(ui, file, 14., 0.))
+                .unwrap_or_else(|| {
+                    assets::icon_color_at(ui, "code", false, ui.theme().muted_foreground, 14.)
+                });
+            ui.image(&icon).size(14, 14);
             let shown = ui
-                .text(label)
-                .mono()
+                .text(name)
+                .font_medium()
                 .text_size(12.)
                 .muted()
                 .w_fill()
                 .truncate()
                 .response();
-            let font = cpui::Font::new(cpui::FontKind::Mono, ui.theme().text_size(12.));
-            assets::tooltip_if_clipped(ui, &shown, label, font, shown.rect().w);
+            let font = cpui::Font::ui(ui.theme().text_size(12.)).weight(cpui::FontWeight::MEDIUM);
+            assets::tooltip_if_clipped(ui, &shown, name, font, shown.rect().w);
             copy_code(ui, text);
-            ui.column()
-                .absolute()
-                .inset_x(0)
-                .bottom(0)
-                .h(1)
-                .bg(border)
-                .children(|_| {});
         });
-    // Room between that line and the first line of code, which brings its own leading.
-    ui.column().w_fill().h(4).children(|_| {});
+}
+
+/// Where code starts in its card.
+pub(crate) const CODE_PAD: f32 = 13.;
+/// The room under a line of code, beside its leading. The last line of a block that still streams
+/// has the room of the block's end, so nothing moves when that arrives.
+pub(crate) fn under_code(line: CodeLine) -> f32 {
+    if line == CodeLine::Last {
+        code_blocks::END
+    } else {
+        1.
+    }
 }
 
 pub(super) fn copy_code(ui: &mut Ui<'_>, text: &str) {
@@ -110,7 +115,7 @@ pub(super) fn paint_block_sized(
     let size = match style {
         BlockStyle::Message => default_size,
         BlockStyle::Preamble => 12.,
-        BlockStyle::Reasoning => 14.,
+        BlockStyle::Reasoning => 13.,
     };
     BlockPainter {
         math,
@@ -150,7 +155,12 @@ impl BlockPainter<'_> {
                 );
             }
             Block::Paragraph(text, relative) => {
-                let em = *relative * size / typography::BODY;
+                // A thought is a note. Its headings are as small as its words.
+                let relative = match self.style {
+                    BlockStyle::Reasoning => typography::BODY,
+                    _ => *relative,
+                };
+                let em = relative * size / typography::BODY;
                 if matches!(self.style, BlockStyle::Message) {
                     return message_paragraph(ui, text, em, self.math, font).map(PaintAction::Link);
                 }
@@ -164,9 +174,7 @@ impl BlockPainter<'_> {
             Block::CodeHeader(language, text) => {
                 code_card(ui, true, false, |ui| code_header(ui, language, text))
             }
-            Block::CodeEnd => code_card(ui, false, true, |ui| {
-                ui.column().w_fill().h(8).children(|_| {});
-            }),
+            Block::CodeEnd => code_end(ui),
             Block::Thought(text) => thought(ui, text),
             Block::Table(cells, header) => {
                 return plain_table(ui, cells, *header, size, self.math, font);
@@ -174,13 +182,13 @@ impl BlockPainter<'_> {
             Block::Formula(src) => formula(ui, src, size, self.math),
             Block::Diagram(source) => return diagram(ui, source, size),
             Block::Image(pic) => {
-                let act = attachment(ui, pic)?;
+                let act = attachment(ui, self.images, pic)?;
                 return Some(PaintAction::Picture(inline_images::Opening {
                     copy: act == inline_images::Act::Copy,
                     ..pic.clone().into()
                 }));
             }
-            Block::Request(_) | Block::TurnEnd => {}
+            Block::Request(_) | Block::TurnEnd | Block::From(_) => {}
             Block::Note(text) if text.starts_with("Handoff · quoted history\n") => {
                 handoff(ui, text);
             }
@@ -258,6 +266,7 @@ fn paint_inline(
     (size, font): (f32, cpui::FontKind),
 ) -> Option<PaintAction> {
     let (max_w, max_h) = inline_images::REPLY;
+    let most = (inline_images::across(ui).min(max_w), max_h);
     let (preview, key) = images.reply(cwd, path);
     match preview {
         // The text left the picture out, so its link stands in where there is none.
@@ -269,23 +278,44 @@ fn paint_inline(
             };
             runs(ui, &[link], size, false, math, font).map(PaintAction::Link)
         }
-        inline_images::Preview::Picture(picture) => {
+        inline_images::Preview::Picture(picture) if !undecoded(&picture) => {
+            if let Some(size) = picture.borrow().size() {
+                images.takes(ui, inline_images::room(ui, size, most).1);
+            }
             let act = draw_picture(ui, &picture, false, max_h, Some(max_w))?;
             Some(PaintAction::Picture(images.opening(&key?, picture, act)))
         }
-        inline_images::Preview::Loading(size) => {
-            // Its room is kept where its size is known, so that the text below stays put.
-            let (w, h) = size.map_or((0., 0.), |(w, h)| (w as f32, h as f32));
-            let factor = (ui.available_width().min(max_w) / w.max(1.))
-                .min(max_h / h.max(1.))
-                .min(ui.scale_factor().recip());
+        preview => {
+            // Until it can be drawn, its room is kept, so that what is around it stays put.
+            let size = match &preview {
+                inline_images::Preview::Loading(size) => *size,
+                _ => images.known_size(key.as_ref()?),
+            };
+            if let inline_images::Preview::Picture(picture) = &preview {
+                await_decoding(ui, picture);
+            }
+            let (w, h) = size.map_or((160., 90.), |size| inline_images::room(ui, size, most));
+            images.takes(ui, h);
             let surface = ui.theme().muted;
-            let (w, h) = size.map_or((160., 90.), |_| (w * factor, h * factor));
             ui.column().w(w).h(h).rounded(8).bg(surface).children(|ui| {
                 ui.text("").aria_label(alt);
             });
             None
         }
+    }
+}
+
+/// Whether the bytes of a picture are here, but nothing that can be drawn.
+fn undecoded(picture: &RefCell<Picture>) -> bool {
+    let picture = picture.borrow();
+    picture.loading() && picture.size().is_none()
+}
+
+/// Has a picture decoded, and the window drawn again once it is.
+fn await_decoding(ui: &mut Ui<'_>, picture: &RefCell<Picture>) {
+    picture.borrow_mut().frame(Instant::now(), ui.waker());
+    if let Some(retry) = picture.borrow().retry() {
+        ui.request_repaint_after(retry);
     }
 }
 fn highlighted(
@@ -300,11 +330,8 @@ fn highlighted(
     code_card(ui, false, last, |ui| {
         ui.column()
             .w_fill()
-            .px(12)
-            .pt(2)
-            // The frame's bottom edge takes a pixel, so the row keeps its height when
-            // the next line arrives.
-            .pb(if last { 1. } else { 2. })
+            .px(CODE_PAD)
+            .pb(under_code(line))
             .children(|ui| {
                 link = runs(ui, text, size * 0.9, false, math, cpui::FontKind::Mono);
             });
@@ -406,11 +433,11 @@ fn diagram(ui: &mut Ui<'_>, source: &str, size: f32) -> Option<PaintAction> {
             ui.column().w_fill().h(160.).children(|_| {});
             return;
         }
-        // The card's border and the 12-pixel margins on each side.
-        let room = (measured - 26.).max(1.);
+        // The card's border and the margins on each side.
+        let room = (measured - 2. * CODE_PAD - 2.).max(1.);
         let shown = crate::diagrams::get(ui, source, room);
         if let crate::diagrams::Shown::Failed = shown {
-            ui.column().w_fill().px(12).pt(2).pb(8).children(|ui| {
+            ui.column().w_fill().px(CODE_PAD).pb(10).children(|ui| {
                 ui.text(source)
                     .mono()
                     .text_size(size * 0.9)
@@ -431,9 +458,9 @@ fn diagram(ui: &mut Ui<'_>, source: &str, size: f32) -> Option<PaintAction> {
         };
         ui.column()
             .w_fill()
-            .px(12)
+            .px(CODE_PAD)
             .pt(4)
-            .pb(12)
+            .pb(14)
             .items_center()
             .children(|ui| match shown {
                 crate::diagrams::Shown::Ready {
@@ -480,19 +507,17 @@ pub(super) fn left_out_attachment(
     };
     match images.look(&key) {
         inline_images::Preview::Picture(picture) => {
-            let act = attachment(ui, &picture)?;
+            let act = attachment(ui, images, &picture)?;
             Some(PaintAction::Picture(images.opening(&key, picture, act)))
         }
         inline_images::Preview::Loading(size) => {
-            let (w, h) = size.map_or(ATTACHMENT, |(w, h)| (w as f32, h as f32));
-            let factor = (ATTACHMENT.0 / w.max(1.))
-                .min(ATTACHMENT.1 / h.max(1.))
-                .min(1.);
+            let (w, h) = size.map_or(ATTACHMENT, |size| inline_images::room(ui, size, ATTACHMENT));
+            images.takes(ui, h + 2.);
             let theme = ui.theme();
             ui.row().w_fill().justify_end().children(|ui| {
                 ui.column()
-                    .w(w * factor)
-                    .h(h * factor)
+                    .w(w + 2.)
+                    .h(h + 2.)
                     .rounded(12)
                     .border(1, theme.border)
                     .bg(theme.muted)
@@ -507,22 +532,26 @@ pub(super) fn left_out_attachment(
     }
 }
 
-fn attachment(ui: &mut Ui<'_>, pic: &Rc<RefCell<Picture>>) -> Option<inline_images::Act> {
+fn attachment(
+    ui: &mut Ui<'_>,
+    images: &mut inline_images::Images,
+    pic: &Rc<RefCell<Picture>>,
+) -> Option<inline_images::Act> {
     let palette = assets::current_palette();
     let frame = pic.borrow_mut().frame(Instant::now(), ui.waker());
-    let (width, height) = frame
+    let size = frame
         .as_ref()
         .map(|(bitmap, _)| bitmap.size())
         .or_else(|| pic.borrow().size())
+        .or_else(|| pic.borrow().stored_size())
         .unwrap_or((224, 20));
-    let limit = (ui.available_width() - 2.).clamp(1., ATTACHMENT.0);
-    let factor = (limit / width.max(1) as f32)
-        .min(ATTACHMENT.1 / height.max(1) as f32)
-        .min(1.);
+    let limit = (inline_images::across(ui) - 2.).clamp(1., ATTACHMENT.0);
+    let (width, height) = inline_images::room(ui, size, (limit, ATTACHMENT.1));
+    images.takes(ui, height + 2.);
     ui.row().w_fill().justify_end().children(|ui| {
         ui.column()
-            .w(width as f32 * factor + 2.)
-            .h(height as f32 * factor + 2.)
+            .w(width + 2.)
+            .h(height + 2.)
             .rounded(12)
             .border(1, assets::color(&palette["border"]))
             .overflow_hidden()

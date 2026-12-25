@@ -1,14 +1,15 @@
 use super::*;
 impl RpcCall<'_> {
     pub(super) async fn application(self) -> Result<Output> {
-        let Self { state, client, .. } = self;
+        let Self { state, .. } = self;
         let core = &state.core;
         match self.method {
             "app.hello" => self.application_hello(),
             "app.ping" => empty(),
             "app.notify" => self.application_notify(),
             "app.setBadge" => self.application_set_badge(),
-            "app.checkUpdate" => output(core.check_update(client.remote()).await?),
+            "app.checkUpdate" => output(core.check_update().await?),
+            "app.launchAtLogin" => output(core.launch_at_login(parse(self.params)?).await?),
             "app.installUpdate" => self.application_install_update().await,
             "settings.get" => self.settings_get(),
             "prefs.get" => self.preferences_get(),
@@ -43,6 +44,8 @@ impl RpcCall<'_> {
         connection.hello = true;
         let relay = matches!(client, Client::Relay(_));
         connection.deflate = relay && params.deflate == Some(true);
+        connection.tool_summaries = relay && params.tool_summaries == Some(true);
+        connection.old_events = relay && params.new_events != Some(true);
         connection.content_only = params.content_only == Some(true);
         let mut info = core.app_info(client.remote());
         info.relay_actions_v1 = relay;
@@ -50,68 +53,33 @@ impl RpcCall<'_> {
     }
 
     fn application_notify(self) -> Result<Output> {
-        let Self {
-            state,
-            client,
-            params,
-            ..
-        } = self;
+        let Self { state, params, .. } = self;
         let core = &state.core;
 
-        client.desktop()?;
         core.notify(parse(params)?);
         empty()
     }
 
     fn application_set_badge(self) -> Result<Output> {
-        let Self {
-            state,
-            client,
-            params,
-            ..
-        } = self;
+        let Self { state, params, .. } = self;
         let core = &state.core;
 
-        client.desktop()?;
         let params: BadgeParams = parse(params)?;
         core.set_badge(params.count);
         empty()
     }
 
     async fn application_install_update(self) -> Result<Output> {
-        let Self {
-            state,
-            client,
-            params,
-            ..
-        } = self;
-        let core = &state.core;
-
-        client.desktop()?;
-        output(core.install_update(parse(params)?).await?)
+        let (core, elsewhere) = (self.state.core.clone(), self.client.remote());
+        let params = parse(self.params)?;
+        output(finish(async move { core.install_update(params, elsewhere).await }).await?)
     }
 
     fn settings_get(self) -> Result<Output> {
-        let Self { state, client, .. } = self;
+        let Self { state, .. } = self;
         let core = &state.core;
 
-        let mut settings = core.home.settings();
-        if client.remote() {
-            for agent in settings.agents.values_mut() {
-                agent.mcp_servers = None;
-                agent
-                    .env
-                    .values_mut()
-                    .for_each(|value| *value = "***".into());
-            }
-            for agent in &mut settings.custom_acp_agents {
-                agent
-                    .env
-                    .values_mut()
-                    .for_each(|value| *value = "***".into());
-            }
-        }
-        output(settings)
+        output(core.home.settings())
     }
 
     fn preferences_get(self) -> Result<Output> {
@@ -154,15 +122,10 @@ impl RpcCall<'_> {
     }
 
     async fn settings_update(self) -> Result<Output> {
-        let Self {
-            state,
-            client,
-            params,
-            ..
-        } = self;
+        let Self { state, params, .. } = self;
         let core = &state.core;
 
-        client.desktop()?;
-        output(core.update_settings(parse(params)?).await?)
+        let (core, params) = (core.clone(), parse(params)?);
+        output(finish(async move { core.update_settings(params).await }).await?)
     }
 }

@@ -18,6 +18,12 @@ use super::{Fingerprint, file_mark, modified_ms};
 use crate::internal;
 
 mod claude;
+#[cfg(any(feature = "codex", feature = "pi"))]
+mod place;
+#[cfg(any(feature = "codex", feature = "pi"))]
+pub(super) use place::ReadPlace;
+#[cfg(feature = "codex")]
+use place::identity;
 #[cfg(feature = "acp")]
 pub(super) mod deepseek;
 
@@ -43,14 +49,25 @@ pub(super) struct NativeFile {
 /// What one read of the agents' own stores leaves in memory for the next.
 #[derive(Default)]
 pub(crate) struct ReadCache {
+    #[cfg(feature = "pi")]
+    pub(super) pi: super::ingest::pi::Files,
     #[cfg(feature = "codex")]
     pub(super) codex: codex::StoreCache,
+}
+
+impl ReadCache {
+    /// Lets go of what nobody has asked for in a while.
+    pub(crate) fn expire(&self) {
+        #[cfg(feature = "codex")]
+        self.codex.expire();
+    }
 }
 
 pub(super) fn inventory(
     agent: &str,
     roots: &[PathBuf],
-    #[cfg_attr(not(feature = "codex"), expect(unused_variables))] cache: &ReadCache,
+    #[cfg_attr(not(any(feature = "codex", feature = "pi")), expect(unused_variables))]
+    cache: &ReadCache,
 ) -> Result<Inventory> {
     arco_agent_api::blocking::check()?;
     let mut inventory = Inventory::default();
@@ -63,7 +80,10 @@ pub(super) fn inventory(
         "pi" if !roots.is_empty() => {
             for path in arco_agent_pi::session_files(&roots[0]).map_err(internal)? {
                 if let Some(id) = arco_agent_pi::session_id(&path).map(str::to_owned) {
-                    insert_file(&mut inventory.files, id, vec![path], String::new(), false);
+                    let paths = vec![path.clone()];
+                    if !insert_file(&mut inventory.files, id, paths, String::new(), false) {
+                        missing(&mut inventory, &path);
+                    }
                 }
             }
             inventory.authoritative = true;
@@ -97,6 +117,10 @@ pub(super) fn inventory(
     for file in inventory.files.values_mut() {
         arco_agent_api::blocking::check()?;
         file.mark = super::native_mark(&file.mark);
+        #[cfg(feature = "pi")]
+        if agent == "pi" {
+            cache.pi.preview(file)?;
+        }
     }
     Ok(inventory)
 }
@@ -128,13 +152,16 @@ fn add_profile_roots(
                         extra.field(mark.as_bytes());
                     }
                 }
-                insert_file(
+                let paths = vec![path.clone()];
+                if !insert_file(
                     &mut inventory.files,
                     id.into(),
-                    vec![path],
+                    paths,
                     extra.finish(),
                     false,
-                );
+                ) {
+                    missing(inventory, &path);
+                }
             }
         }
     }
@@ -199,6 +226,16 @@ fn uuid(id: &str) -> bool {
                 byte.is_ascii_hexdigit()
             }
         })
+}
+
+/// A file that is there and still tells nothing leaves the list incomplete. The index would drop
+/// its conversation from a complete one, with the options that the user chose.
+fn missing(inventory: &mut Inventory, path: &Path) {
+    if path.try_exists().unwrap_or(true) {
+        inventory
+            .errors
+            .push(format!("Could not stat {}", path.display()));
+    }
 }
 
 fn insert_file(
@@ -424,13 +461,16 @@ fn skip_record(line: &[u8]) -> bool {
 #[cfg(feature = "codex")]
 pub(crate) use codex::ProjectionCache;
 #[cfg(feature = "codex")]
-pub(super) use codex::{fallback as codex_fallback, read_tail, rollout_task, usage as codex_usage};
+pub(super) use codex::{
+    conversation_files as codex_files, fallback as codex_fallback, has_tool as codex_has_tool,
+    read_tail, rollout_task, usage as codex_usage, went_back as codex_went_back,
+};
 
 #[cfg(feature = "codex")]
 mod codex;
 
 #[cfg(feature = "codex")]
-pub(crate) use codex::thread_home;
+pub(crate) use codex::{kept_settings, thread_home};
 
 #[cfg(test)]
 mod fingerprint_tests {

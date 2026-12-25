@@ -1,17 +1,26 @@
 //! Explicit, per-agent MCP launch options. Never edit an agent's own files.
-use arco_proto::rpc::McpServer;
+use arco_proto::rpc::{McpInvalid as Invalid, McpServer};
 use serde_json::{Value, json};
 use std::collections::HashSet;
 
-pub fn validate(servers: &[McpServer]) -> Result<(), &'static str> {
+#[cfg(all(feature = "claude", feature = "codex"))]
+pub(crate) mod host;
+#[cfg(any(feature = "claude", feature = "codex"))]
+mod keys;
+#[cfg(all(feature = "claude", feature = "codex"))]
+pub(crate) mod probe;
+#[cfg(all(feature = "claude", feature = "codex"))]
+pub(crate) mod sign_in;
+#[cfg(any(feature = "claude", feature = "codex"))]
+pub use keys::{MAX_KEY, variables};
+#[cfg(any(feature = "claude", feature = "codex"))]
+pub(crate) use keys::{check_keys, launch_env, owner, stored_key};
+
+pub fn validate(servers: &[McpServer]) -> Result<(), Invalid> {
     let mut names = HashSet::new();
-    if servers.len() > 32
-        || serde_json::to_vec(servers)
-            .map_err(|_| "Invalid MCP data")?
-            .len()
-            > 8192
-    {
-        return Err("MCP limit: 32 servers / 8 KiB per agent");
+    let size = serde_json::to_vec(servers).map_or(usize::MAX, |json| json.len());
+    if servers.len() > 32 || size > 8192 {
+        return Err(Invalid::TooMany);
     }
     for s in servers {
         if s.name.is_empty()
@@ -22,7 +31,7 @@ pub fn validate(servers: &[McpServer]) -> Result<(), &'static str> {
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
             || !names.insert(s.name.to_ascii_lowercase())
         {
-            return Err("Use a unique MCP name (A-Z, a-z, 0-9, _ or -, up to 64 characters)");
+            return Err(Invalid::Name);
         }
         for key in s
             .env_vars
@@ -33,7 +42,10 @@ pub fn validate(servers: &[McpServer]) -> Result<(), &'static str> {
                 || key.starts_with(|c: char| c.is_ascii_digit())
                 || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
             {
-                return Err("Enter an environment variable name, not a secret");
+                return Err(Invalid::Variable);
+            }
+            if arco_agent_api::process::decides_code(key) {
+                return Err(Invalid::CodeVariable);
             }
         }
         if s.url.is_empty() {
@@ -44,10 +56,10 @@ pub fn validate(servers: &[McpServer]) -> Result<(), &'static str> {
                     .chain([&s.command])
                     .any(|a| a.chars().any(char::is_control))
             {
-                return Err("Invalid stdio command or arguments");
+                return Err(Invalid::Command);
             }
         } else {
-            let url = reqwest::Url::parse(&s.url).map_err(|_| "Invalid MCP URL")?;
+            let url = reqwest::Url::parse(&s.url).map_err(|_| Invalid::Address)?;
             let local = matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
             if !(url.scheme() == "https" || (url.scheme() == "http" && local))
                 || !url.username().is_empty()
@@ -59,7 +71,7 @@ pub fn validate(servers: &[McpServer]) -> Result<(), &'static str> {
                 || !s.args.is_empty()
                 || !s.env_vars.is_empty()
             {
-                return Err("Use HTTPS or loopback HTTP without credentials, query or fragment");
+                return Err(Invalid::Address);
             }
         }
     }
@@ -166,7 +178,7 @@ pub(crate) async fn check_native(
 /// agent's home follows the registry, so a profile named by an inherited `CODEX_HOME` is not
 /// checked in its place.
 #[cfg(feature = "codex")]
-pub fn native_path(
+pub(crate) fn native_path(
     home: &std::path::Path,
     id: &str,
     settings: &arco_proto::rpc::Settings,
@@ -195,7 +207,10 @@ pub fn native_path(
 }
 
 #[cfg(feature = "codex")]
-pub fn native_names(path: &std::path::Path, claude: bool) -> Result<Vec<String>, &'static str> {
+pub(crate) fn native_names(
+    path: &std::path::Path,
+    claude: bool,
+) -> Result<Vec<String>, &'static str> {
     use std::io::Read;
     let file = match std::fs::File::open(path) {
         Ok(file) => file,
@@ -262,6 +277,20 @@ mod tests {
         assert!(validate(&[s.clone(), s.clone()]).is_err());
         s.name = "x.y".into();
         assert!(validate(&[s]).is_err());
+    }
+
+    #[cfg(feature = "codex")]
+    #[test]
+    fn native_names_do_not_export_agent_secrets() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config");
+        let codex =
+            "[mcp_servers.local]\ncommand='unused'\n[mcp_servers.local.env]\nKEY='private'\n";
+        std::fs::write(&path, codex).unwrap();
+        assert_eq!(native_names(&path, false).unwrap(), ["local"]);
+        let claude = r#"{"mcpServers":{"remote":{"url":"https://example.test"}}}"#;
+        std::fs::write(&path, claude).unwrap();
+        assert_eq!(native_names(&path, true).unwrap(), ["remote"]);
     }
 
     #[cfg(feature = "codex")]

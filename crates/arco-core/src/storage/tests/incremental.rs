@@ -56,11 +56,9 @@ fn growing_live_index_comparison() {
 fn append_turn(items: &mut Vec<arco_proto::Item>, turn: usize) {
     use arco_proto::{ContentBlock, Item, ItemKind};
     for kind in [
-        ItemKind::UserMessage {
-            content: vec![ContentBlock::Text {
-                text: "repeat this prompt".into(),
-            }],
-        },
+        ItemKind::user(vec![ContentBlock::Text {
+            text: "repeat this prompt".into(),
+        }]),
         ItemKind::AgentMessage {
             text: format!(
                 "answer{turn} {}",

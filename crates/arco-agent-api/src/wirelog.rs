@@ -158,7 +158,7 @@ impl WireLog {
         self.state.lock().unwrap().file_error.clone()
     }
 
-    pub(crate) fn record(&self, direction: RawDirection, mut text: String) {
+    pub fn record(&self, direction: RawDirection, mut text: String) {
         if !(self.filter)(&text) {
             return;
         }
@@ -171,6 +171,7 @@ impl WireLog {
             direction,
             text,
         };
+        hide_tool_servers(&mut entry);
         if let Some(routing) = &self.routing {
             let mut routing = routing.lock().unwrap();
             routing.redact_config_reply(&mut entry);
@@ -199,6 +200,32 @@ impl WireLog {
         state.bytes += bytes;
         state.entries.push_back(entry);
         state.next += 1;
+    }
+}
+
+/// Agents receive tool servers together with the tokens for them.
+fn hide_tool_servers(entry: &mut RawEntry) {
+    let names = |mark: &str| entry.text.contains(mark);
+    if entry.direction != RawDirection::Sent
+        || !(names("\"mcpServers\":[{") || names("\"mcp_servers."))
+    {
+        return;
+    }
+    let Ok(mut message) = serde_json::from_str::<Value>(&entry.text) else {
+        return;
+    };
+    let Some(params) = message["params"].as_object_mut() else {
+        return;
+    };
+    let mut hidden = false;
+    for key in ["mcpServers", "config"] {
+        if let Some(servers) = params.get_mut(key) {
+            *servers = "<redacted>".into();
+            hidden = true;
+        }
+    }
+    if hidden {
+        entry.text = message.to_string();
     }
 }
 
@@ -447,6 +474,28 @@ mod tests {
         assert!(entries[0].text.contains("session/new"));
         assert!(entries[1].text.contains("session/update") && entries[1].text.contains("created"));
         assert!(entries[2].text.contains("result"));
+    }
+
+    #[test]
+    fn tokens_of_tool_servers_stay_out_of_every_log() {
+        let log = WireLog::default().multiplexed();
+        let new = r#"{"id":1,"method":"session/new","params":{"cwd":"C:/p","mcpServers":[{"name":"arco","headers":[{"name":"Authorization","value":"Bearer private"}]}]}}"#;
+        log.record(RawDirection::Sent, new.into());
+        let reply = r#"{"id":1,"result":{"sessionId":"one"}}"#;
+        log.record(RawDirection::Received, reply.into());
+        let session = log.session("one").snapshot();
+        assert_eq!(session.len(), 2);
+        for entry in log.snapshot().iter().chain(&session) {
+            assert!(!entry.text.contains("private"), "{}", entry.text);
+        }
+        assert!(session[0].text.contains("C:/p"));
+        let resume = r#"{"id":3,"method":"thread/resume","params":{"threadId":"one","config":{"mcp_servers.arco":{"http_headers":{"Authorization":"Bearer private"}}}}}"#;
+        log.record(RawDirection::Sent, resume.into());
+        let resumed = &log.snapshot().pop().unwrap().text;
+        assert!(resumed.contains("thread/resume") && !resumed.contains("private"));
+        let none = r#"{"id":2,"method":"session/new","params":{"mcpServers":[]}}"#;
+        log.record(RawDirection::Sent, none.into());
+        assert_eq!(log.snapshot().last().unwrap().text, none);
     }
 
     #[test]

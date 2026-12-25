@@ -194,12 +194,7 @@ impl Conversation {
     pub(crate) fn start_add_device(&mut self) {
         let status = &self.product.host.remote;
         if self.product.settings_page.as_deref() != Some("remote")
-            || !self
-                .product
-                .host
-                .app_info
-                .as_ref()
-                .is_some_and(|info| !info.remote_client)
+            || !self.full_access()
             || self.pairing_busy("relayInvitation")
             || self.pairing_busy("relayAnswer")
         {
@@ -235,11 +230,7 @@ impl Conversation {
 
     fn setup_current(&self, value: &Value, pending: &PendingSetup) -> bool {
         let status = &self.product.host.remote;
-        self.product
-            .host
-            .app_info
-            .as_ref()
-            .is_some_and(|app| !app.remote_client)
+        self.full_access()
             && self.product.settings_page.as_deref() == Some("remote")
             && status["relayProfileId"] == pending.previous
             && status["relaySavedId"] == pending.saved
@@ -285,6 +276,7 @@ impl Conversation {
     }
 
     pub(crate) fn relay_settings(&mut self, ui: &mut Ui<'_>, width: f32) {
+        let own = !self.remote_files();
         let creating = self.relay.invites.profile.is_some() && self.pairing_busy("relayInvitation");
         let answering = self.pairing_busy("relayAnswer");
         let status = &self.product.host.remote;
@@ -317,14 +309,18 @@ impl Conversation {
             ui.column().w_fill().gap(10).pb(10).children(|ui| {
                 (request, connect_other) = self
                     .relay
-                    .active(ui, id, status, creating, answering, width);
+                    .active(ui, id, status, creating, answering, width, own);
             });
         }
         if connect_other {
             self.leave_add_device();
             self.open_add_computer();
         } else if let Some((method, params, key)) = request {
-            self.fetch(method, params, key)
+            if method == "remote.set" {
+                self.set_remote(params);
+            } else {
+                self.fetch(method, params, key)
+            }
         }
     }
 }
@@ -560,6 +556,8 @@ impl Panel {
         self.setup = Setup::default();
     }
 
+    /// `own` is the relay of this PC, which also has the list of other computers.
+    #[allow(clippy::too_many_arguments)]
     fn active(
         &mut self,
         ui: &mut Ui<'_>,
@@ -568,6 +566,7 @@ impl Panel {
         creating: bool,
         answering: bool,
         width: f32,
+        own: bool,
     ) -> (Option<Request>, bool) {
         let online = status["relayOnline"] == true;
         let mut request = None;
@@ -578,57 +577,63 @@ impl Panel {
             .as_str()
             .filter(|_| until > now() && online);
         let has_offer = !self.offer.is_null();
-        ui.row().w_fill().gap(12).items_center().children(|ui| {
-            ui.row().w_fill().items_center().gap(8).children(|ui| {
-                ui.text(assets::t("settings.devices"))
-                    .text_size(14.)
-                    .font_semibold()
-                    .truncate();
-                if let Some(devices) = status["devices"]
-                    .as_array()
-                    .filter(|items| !items.is_empty())
+        ui.row()
+            .w_fill()
+            .pl(4)
+            .gap(12)
+            .items_center()
+            .children(|ui| {
+                ui.row().w_fill().items_center().gap(8).children(|ui| {
+                    ui.text(assets::t("settings.devices"))
+                        .text_size(13.)
+                        .font_semibold()
+                        .truncate();
+                    if let Some(devices) = status["devices"]
+                        .as_array()
+                        .filter(|items| !items.is_empty())
+                    {
+                        let tint = ui.theme().muted_foreground;
+                        ui.row()
+                            .rounded(8)
+                            .px(6)
+                            .bg(tint.alpha(0.10))
+                            .children(|ui| {
+                                ui.text(devices.len())
+                                    .text_size(11.)
+                                    .line_height(17)
+                                    .muted()
+                                    .tabular_nums(true);
+                            });
+                    }
+                });
+                if claim.is_none()
+                    && ui
+                        .button(if creating {
+                            tr("正在生成…", "Generating…")
+                        } else if has_offer || self.invites.expired {
+                            tr("重新生成", "Regenerate")
+                        } else {
+                            tr("添加设备", "Add device")
+                        })
+                        .primary()
+                        .small()
+                        .disabled(!online || creating || answering)
+                        .clicked()
                 {
-                    let tint = ui.theme().muted_foreground;
-                    ui.row()
-                        .rounded(8)
-                        .px(6)
-                        .bg(tint.alpha(0.10))
-                        .children(|ui| {
-                            ui.text(devices.len())
-                                .text_size(11.)
-                                .line_height(17)
-                                .muted()
-                                .tabular_nums(true);
-                        });
+                    request = Some(self.begin_invitation(profile));
                 }
+                let trigger = more(ui);
+                ui.dropdown_menu(&trigger).children(|ui| {
+                    connect_other = own
+                        && ui
+                            .menu_item(tr("连接另一台电脑", "Connect another computer"))
+                            .clicked();
+                    if ui.menu_item(tr("停止中继", "Stop relay")).clicked() {
+                        self.invitation(Value::Null);
+                        request = Some(("remote.set", json!({"enabled":false}), "remote"));
+                    }
+                });
             });
-            if claim.is_none()
-                && ui
-                    .button(if creating {
-                        tr("正在生成…", "Generating…")
-                    } else if has_offer || self.invites.expired {
-                        tr("重新生成", "Regenerate")
-                    } else {
-                        tr("添加设备", "Add device")
-                    })
-                    .primary()
-                    .small()
-                    .disabled(!online || creating || answering)
-                    .clicked()
-            {
-                request = Some(self.begin_invitation(profile));
-            }
-            let trigger = more(ui);
-            ui.dropdown_menu(&trigger).children(|ui| {
-                connect_other = ui
-                    .menu_item(tr("连接另一台电脑", "Connect another computer"))
-                    .clicked();
-                if ui.menu_item(tr("停止中继", "Stop relay")).clicked() {
-                    self.invitation(Value::Null);
-                    request = Some(("remote.set", json!({"enabled":false}), "remote"));
-                }
-            });
-        });
         if connect_other || request.is_some() || creating {
             return (request, connect_other);
         }
@@ -654,7 +659,7 @@ impl Panel {
                             .muted();
                     });
                     ui.text(tr(
-                        "请逐组核对两台设备上的 5 组代码。全部一致才允许访问本机，否则请拒绝。",
+                        "请逐组核对两台设备上的 5 组代码。全部一致才允许访问，否则请拒绝。",
                         "Check all five groups on both devices. Deny access unless every group matches.",
                     ))
                     .muted()

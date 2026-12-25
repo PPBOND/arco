@@ -1,7 +1,7 @@
 //! A conversation in its own Pi process.
 
 use std::{
-    collections::{BTreeMap, HashMap, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     path::PathBuf,
     sync::{Arc, Mutex, Weak},
     time::{Duration, Instant},
@@ -9,18 +9,22 @@ use std::{
 
 use arco_agent_api::{
     AgentError, AgentOptions, EventSink, ItemDraft, Result, Session, SessionEvent, WireLog,
-    async_trait, output_speed, process::SpawnSpec,
+    async_trait,
+    children::{self, ToolServer},
+    output_speed,
+    process::SpawnSpec,
 };
 use arco_proto::{
-    ConfigOption, ContentBlock, InteractionRequest, ItemKind, NoticeLevel, OutputSpeedBasis,
-    PermissionOption, PermissionOptionKind, Question, QuestionChoice, RequestBody,
-    RequestResolution, SlashCommand, StopReason, ThreadStatus, ThreadUsage, TokenUsage, ToolStatus,
-    rpc::ErrorCode,
+    ACCESS_OPTION, ConfigOption, ContentBlock, InteractionRequest, ItemKind, NoticeLevel,
+    OutputSpeedBasis, PermissionOption, PermissionOptionKind, Question, QuestionChoice,
+    RequestBody, RequestResolution, SlashCommand, StopReason, ThreadStatus, ThreadUsage,
+    TokenUsage, ToolStatus, rpc::ErrorCode,
 };
 use serde_json::{Value, json};
 use tokio::sync::{Mutex as AsyncMutex, mpsc};
 
 use crate::{
+    access::{self, Access, Call},
     bad_request,
     items::{self, Calls, Progress},
     options::{self, Model},
@@ -44,6 +48,7 @@ pub(crate) struct PiSession {
     weak: Weak<Self>,
     id: String,
     rpc: Arc<Rpc>,
+    folder: Option<PathBuf>,
     sink: Mutex<EventSink>,
     state: Mutex<State>,
     /// One message or setting at a time.
@@ -58,8 +63,17 @@ struct State {
     model: Option<Model>,
     level: String,
     levels: Vec<String>,
+    access: Access,
+    /// Pi holds its tool calls until Arco has decided about them.
+    held: bool,
+    /// Pi may start child sessions in Arco.
+    child_tools: bool,
+    /// The calls that the user allowed for the rest of the session.
+    allowed: HashSet<String>,
     commands: Vec<SlashCommand>,
     turn: Option<Turn>,
+    /// Pi shortens the conversation and refuses messages until that is done.
+    compacting: bool,
     /// The reply that streams now.
     reply: Option<Reply>,
     calls: Calls,
@@ -124,6 +138,8 @@ impl Part {
 struct Dialog {
     draft: ItemDraft,
     method: String,
+    /// The tool call that Arco asks about, when this is not an extension's own question.
+    call: Option<Call>,
 }
 
 impl Dialog {
@@ -182,7 +198,8 @@ impl PiSession {
             Launch::Fork(path) => spec.args.extend(["--fork".into(), path.into()]),
         }
         spec.args.extend(own);
-        let (rpc, reports) = Rpc::start(spec).await?;
+        let folder = spec.cwd.clone();
+        let (rpc, mut reports) = Rpc::start(spec).await?;
         let found = rpc.call(json!({"type":"get_state"}), START).await?;
         let id = string(&found, "sessionId")
             .ok_or_else(|| rpc::unavailable("Pi did not name its session"))?
@@ -194,11 +211,16 @@ impl PiSession {
             ask("get_commands"),
             ask("get_session_stats"),
         );
+        // Extensions start before Pi answers anything, so their reports are here by now.
+        let early: Vec<_> = std::iter::from_fn(|| reports.try_recv().ok()).collect();
+        let held = |report: &Report| matches!(report, Report::Event(e) if access::is_held(e));
         let tokens = stats.map(|stats| items::token_usage(&stats["tokens"]));
         let mut state = State {
             services,
             models: read_models(&models?),
             commands: options::commands(&commands.unwrap_or_default()),
+            held: early.iter().any(held),
+            child_tools: ToolServer::offered().is_some(),
             usage: ThreadUsage {
                 total: tokens
                     .ok()
@@ -212,21 +234,20 @@ impl PiSession {
             weak: weak.clone(),
             id,
             rpc,
+            folder,
             sink: Mutex::new(sink),
             state: Mutex::new(state),
             writes: AsyncMutex::new(()),
         });
-        tokio::spawn(Self::receive(Arc::downgrade(&session), reports));
+        tokio::spawn(Self::receive(Arc::downgrade(&session), early, reports));
         // The model decides which thinking levels there are.
-        for id in [options::MODEL, options::THINKING] {
+        let known = [ACCESS_OPTION, options::MODEL, options::THINKING];
+        for id in known {
             if let Some(value) = choices.get(id) {
                 session.choose(id, value).await?;
             }
         }
-        if let Some(id) = choices
-            .keys()
-            .find(|id| ![options::MODEL, options::THINKING].contains(&id.as_str()))
-        {
+        if let Some(id) = choices.keys().find(|id| !known.contains(&id.as_str())) {
             return Err(bad_request(format!("Unknown Pi option: {id}")));
         }
         session.announce();
@@ -283,16 +304,82 @@ impl PiSession {
         let _ = self.sink.lock().unwrap().send(event);
     }
 
-    async fn receive(weak: Weak<Self>, mut reports: mpsc::Receiver<Report>) {
-        while let Some(report) = reports.recv().await {
-            let Some(session) = weak.upgrade() else {
+    async fn receive(weak: Weak<Self>, early: Vec<Report>, mut reports: mpsc::Receiver<Report>) {
+        let mut early = early.into_iter();
+        loop {
+            let report = match early.next() {
+                Some(report) => Some(report),
+                None => reports.recv().await,
+            };
+            let (Some(report), Some(session)) = (report, weak.upgrade()) else {
                 return;
             };
             match report {
-                Report::Event(record) => session.accept(&record),
+                Report::Event(record) => match Call::read(&record) {
+                    Some(call) => session.weigh(&record, call).await,
+                    None => session.accept(&record),
+                },
                 Report::Closed(reason) => session.close(reason),
             }
         }
+    }
+
+    /// Lets a tool call of Pi's run if the user allows such calls, and asks the user otherwise.
+    async fn weigh(&self, record: &Value, call: Call) {
+        let Some(id) = string(record, "id") else {
+            return;
+        };
+        let stays = match self.folder.clone().filter(|_| call.edits()) {
+            Some(folder) => {
+                let call = call.clone();
+                tokio::task::spawn_blocking(move || call.stays_in(&folder))
+                    .await
+                    .unwrap_or_default()
+            }
+            None => false,
+        };
+        {
+            let mut state = self.state.lock().unwrap();
+            let runs = match state.access {
+                Access::Never => true,
+                Access::Edits if stays => true,
+                _ => call.only_reads() || state.allowed.contains(&call.key()),
+            };
+            if !runs {
+                let request = call.request(id, stays || !call.edits());
+                let mut events = Vec::new();
+                state.request(request, "input", Some(call), &mut events);
+                for event in events {
+                    self.emit(event);
+                }
+                return;
+            }
+        }
+        let allow = json!({"value": access::ALLOW});
+        // Pi ends the call when it is gone, and so does the session.
+        let _ = self.rpc.answer(id, allow).await;
+    }
+
+    /// The calls that wait for the user go on when nothing is asked about any more.
+    async fn set_access(&self, value: &str) -> Result<()> {
+        let waiting: Vec<_> = {
+            let mut state = self.state.lock().unwrap();
+            let access = Access::read(value)
+                .filter(|access| state.held || *access == Access::Never)
+                .ok_or_else(|| bad_request("This Pi cannot be made to ask first"))?;
+            state.access = access;
+            let dialogs = state.dialogs.iter();
+            let calls = dialogs.filter(|(_, dialog)| dialog.call.is_some());
+            let waiting = calls.map(|(id, _)| id.clone());
+            waiting.filter(|_| access == Access::Never).collect()
+        };
+        for id in waiting {
+            let option_id = access::ALLOW.into();
+            let _ = self
+                .respond(&id, RequestResolution::Selected { option_id })
+                .await;
+        }
+        Ok(())
     }
 
     fn close(&self, reason: Option<String>) {
@@ -371,7 +458,7 @@ impl PiSession {
                 id: item.clone(),
                 ts: None,
                 turn_id: Some(turn.clone()),
-                kind: ItemKind::UserMessage { content },
+                kind: ItemKind::user(content),
             };
             // Until the agent has it, a suggested answer is only a proposal.
             if arco_agent_api::SUGGESTED_INPUT.try_with(|_| ()).is_ok() {
@@ -458,6 +545,12 @@ impl PiSession {
         let mut state = self.state.lock().unwrap();
         state.sent.retain(|sent| sent != item);
         let mut events = Vec::new();
+        if active {
+            // It is on screen, and a new try shows it again.
+            events.push(SessionEvent::Unread {
+                item_id: item.to_owned(),
+            });
+        }
         if !active
             && state
                 .turn
@@ -478,6 +571,7 @@ impl PiSession {
 
     async fn choose(&self, id: &str, value: &str) -> Result<()> {
         match id {
+            ACCESS_OPTION => return self.set_access(value).await,
             options::MODEL => {
                 let current = self.state.lock().unwrap().model.as_ref().map(Model::value);
                 if current.as_deref() == Some(value) {
@@ -527,8 +621,17 @@ impl State {
             let service = self.services.get(id).map(String::as_str);
             service.unwrap_or(crate::account::name(id)).to_owned()
         };
-        let model = self.model.as_ref();
-        options::options(&self.models, model, &self.levels, &self.level, provider)
+        let access = self.access.option(self.held);
+        let mut options = options::options(
+            &self.models,
+            self.model.as_ref(),
+            &self.levels,
+            &self.level,
+            access,
+            provider,
+        );
+        children::show(&mut options, self.child_tools);
+        options
     }
 
     fn status(&self) -> ThreadStatus {
@@ -631,6 +734,7 @@ impl State {
                 }
             }
             Some("compaction_start") => {
+                self.compacting = true;
                 let id = Some(self.compaction_id());
                 let text = "Pi is compacting the conversation";
                 self.note(id, NoticeLevel::Info, text, None, events);
@@ -681,6 +785,7 @@ impl State {
     }
 
     fn compaction_end(&mut self, record: &Value, events: &mut Vec<SessionEvent>) {
+        self.compacting = false;
         let id = Some(self.compaction_id());
         let result = &record["result"];
         if result.is_object() {
@@ -728,7 +833,7 @@ impl State {
                         id: native_id,
                         ts: Some(items::stamp(message)),
                         turn_id,
-                        kind: ItemKind::UserMessage { content },
+                        kind: ItemKind::user(content),
                     }));
                 }
             }
@@ -988,6 +1093,17 @@ impl State {
             body,
             resolution: None,
         };
+        self.request(request, method, None, events);
+    }
+
+    fn request(
+        &mut self,
+        request: InteractionRequest,
+        method: &str,
+        call: Option<Call>,
+        events: &mut Vec<SessionEvent>,
+    ) {
+        let id = request.request_id.clone();
         let draft = ItemDraft {
             id: format!("request:{id}"),
             ts: None,
@@ -995,8 +1111,12 @@ impl State {
             kind: ItemKind::Request(request),
         };
         events.push(SessionEvent::Item(draft.clone()));
-        let method = method.to_owned();
-        self.dialogs.insert(id.into(), Dialog { draft, method });
+        let dialog = Dialog {
+            draft,
+            method: method.to_owned(),
+            call,
+        };
+        self.dialogs.insert(id, dialog);
         events.push(SessionEvent::Status(self.status()));
     }
 }
@@ -1005,6 +1125,10 @@ impl Dialog {
     fn answer(&self, resolution: &RequestResolution) -> Result<Value> {
         Ok(match resolution {
             RequestResolution::Cancelled => json!({"cancelled":true}),
+            RequestResolution::Selected { option_id } if self.call.is_some() => {
+                let answer = access::answer(option_id);
+                answer.ok_or_else(|| bad_request("Unknown choice"))?.0
+            }
             RequestResolution::Selected { option_id } if self.method == "confirm" => {
                 json!({"confirmed": option_id == "yes"})
             }
@@ -1039,7 +1163,8 @@ impl Session for PiSession {
     fn steerable_turn(&self) -> Option<String> {
         let state = self.state.lock().unwrap();
         let turn = state.turn.as_ref()?;
-        (state.closed.is_none() && state.dialogs.is_empty() && turn.running && !turn.interrupted)
+        let waits = !state.dialogs.is_empty() || state.compacting;
+        (state.closed.is_none() && !waits && turn.running && !turn.interrupted)
             .then(|| turn.id.clone())
     }
 
@@ -1056,7 +1181,15 @@ impl Session for PiSession {
             turn.interrupted = true;
         }
         // Pi would go on with the messages that wait in its queue.
-        let _ = self.rpc.call(json!({"type":"clear_queue"}), SETTING).await;
+        if let Ok(cleared) = self.rpc.call(json!({"type":"clear_queue"}), SETTING).await {
+            let count = |kind: &str| cleared[kind].as_array().map_or(0, Vec::len);
+            let dropped = count("steering") + count("followUp");
+            let mut state = self.state.lock().unwrap();
+            let read = state.sent.len().saturating_sub(dropped);
+            for item_id in state.sent.split_off(read) {
+                self.emit(SessionEvent::Unread { item_id });
+            }
+        }
         let stopped = self.rpc.call(json!({"type":"abort"}), SETTING).await;
         if stopped.is_err()
             && let Some(turn) = &mut self.state.lock().unwrap().turn
@@ -1087,10 +1220,25 @@ impl Session for PiSession {
             let answer = answer.answer(&resolution)?;
             (state.dialogs.remove(request_id).ok_or_else(gone)?, answer)
         };
+        let lasting = match (&dialog.call, &resolution) {
+            (Some(call), RequestResolution::Selected { option_id }) => access::answer(option_id)
+                .filter(|(_, lasting)| *lasting)
+                .map(|_| (call.edits(), call.key())),
+            _ => None,
+        };
         let sent = self.rpc.answer(request_id, answer).await;
         let mut state = self.state.lock().unwrap();
         if sent.is_ok() {
             self.emit(dialog.resolved(resolution));
+            match lasting {
+                // The level that the composer shows says the same.
+                Some((true, _)) => {
+                    state.access = Access::Edits;
+                    self.emit(SessionEvent::Options(state.options()));
+                }
+                Some((false, key)) => drop(state.allowed.insert(key)),
+                None => {}
+            }
         } else if state.closed.is_none() {
             state.dialogs.insert(request_id.into(), dialog);
         }

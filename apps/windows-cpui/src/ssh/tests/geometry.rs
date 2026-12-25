@@ -1,5 +1,8 @@
 use super::*;
 
+/// The panel ends this far from the edges of the window.
+const EDGE: f32 = crate::surface::MARGIN + 1.;
+
 #[test]
 fn a_short_terminal_window_keeps_the_minimum_pane_inside_the_viewport() {
     use cpui::App;
@@ -15,10 +18,10 @@ fn a_short_terminal_window_keeps_the_minimum_pane_inside_the_viewport() {
     let mut d = crate::test_driver::Driver::with_size(Page(app), 900., 350.);
     d.frame();
     assert_eq!(d.app.0.ssh.height, DEFAULT_HEIGHT);
-    assert_eq!(d.app.0.ssh.shown_height, 94.);
+    assert_eq!(d.app.0.ssh.shown_height, 76.);
     let rect = d.app.0.ssh.tabs[0].viewport.unwrap();
     assert!(
-        (rect.y + rect.h + INSET + FOOTER - 350.).abs() < 0.1,
+        (rect.y + rect.h + INSET + FOOTER + EDGE - 350.).abs() < 0.1,
         "{rect:?}"
     );
 }
@@ -44,7 +47,7 @@ fn terminal_height_keys_match_original_steps_bounds_and_accessible_values() {
         (Key::Up, 304.),
         (Key::Down, 280.),
         (Key::Home, 160.),
-        (Key::End, 464.),
+        (Key::End, 446.),
     ] {
         d.key(key);
         assert_eq!(d.app.0.ssh.height, expected);
@@ -63,7 +66,7 @@ fn terminal_height_keys_match_original_steps_bounds_and_accessible_values() {
     d.frame();
     d.app.0.ssh.open = true;
     d.frame();
-    assert_eq!(d.app.0.ssh.height, 464.);
+    assert_eq!(d.app.0.ssh.height, 446.);
 }
 
 #[test]
@@ -115,8 +118,8 @@ fn terminal_geometry_keeps_original_header_actions_and_screen_insets() {
     let mut d = crate::test_driver::Driver::with_size(Page(app), 1152., 720.);
     d.frame();
     let rect = d.app.0.ssh.tabs[0].viewport.unwrap();
-    assert!((rect.x - 264.).abs() < 0.1, "{rect:?}");
-    assert!((rect.y - (480. - FOOTER)).abs() < 0.1, "{rect:?}");
+    assert!((rect.x - 265.).abs() < 0.1, "{rect:?}");
+    assert!((rect.y - (480. - FOOTER - EDGE)).abs() < 0.1, "{rect:?}");
     assert!((rect.h - 232.).abs() < 0.1, "{rect:?}");
     let label = assets::t("ssh.newSessionTo").replace("{target}", "Host 1");
     let button = d.node(Role::Button, &label).bounds().unwrap();

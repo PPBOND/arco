@@ -14,7 +14,7 @@ use arco_proto::rpc::{
 use cpui::Ui;
 use serde_json::{Value, json};
 
-use crate::{Conversation, application::Pending, assets};
+use crate::{Conversation, application::Pending, assets, sidebar::grid};
 use canvas::{Canvas, Hit};
 pub(crate) use editor::Editor;
 
@@ -309,13 +309,9 @@ impl Conversation {
         let show_recent = state.show_recent;
         let mut acts = Vec::new();
         let theme = ui.theme();
-        ui.column().w_fill().px(8).pb(6).gap(1).children(|ui| {
+        let column = ui.column().w_fill().px(grid::EDGE).pb(4).gap(1);
+        column.children(|ui| {
             let label = assets::t("workflow.sidebar");
-            let ink = if active {
-                theme.accent
-            } else {
-                theme.foreground
-            };
             ui.row()
                 .w_fill()
                 .h(34)
@@ -324,32 +320,21 @@ impl Conversation {
                 .children(|ui| {
                     if ui
                         .action_row(label, Some(active), |ui, r| {
-                            let fill = if active {
-                                theme.accent.alpha(0.10)
-                            } else if r.hovered() {
-                                hover
+                            let share = if active { 1. } else { 0.25 };
+                            let icon_ink = theme.muted_foreground.mix(theme.foreground, share);
+                            let row = ui.row().w_fill().h(32).px(grid::PAD).gap(grid::PAD);
+                            let row = row.items_center().rounded(crate::sidebar::ROUND);
+                            let row = if active {
+                                crate::sidebar::open_row(row, &theme)
                             } else {
-                                hover.alpha(0.)
+                                row.bg(if r.hovered() { hover } else { hover.alpha(0.) })
                             };
-                            ui.row()
-                                .w_fill()
-                                .h(32)
-                                .px(10)
-                                .gap(9)
-                                .items_center()
-                                .rounded(8)
-                                .bg(fill)
-                                .children(|ui| {
-                                    let icon =
-                                        assets::icon_color_at(ui, "git-fork", false, ink, 16.);
-                                    ui.image(&icon).size(16, 16);
-                                    ui.text(label)
-                                        .text_size(13.)
-                                        .font_medium()
-                                        .text_color(ink)
-                                        .truncate()
-                                        .w_fill();
-                                });
+                            row.children(|ui| {
+                                let icon =
+                                    assets::icon_color_at(ui, "git-fork", false, icon_ink, 16.);
+                                ui.image(&icon).size(16, 16);
+                                ui.text(label).text_size(13.5).truncate().w_fill();
+                            });
                         })
                         .clicked()
                         && !matches!(state.page, Some(Page::List))

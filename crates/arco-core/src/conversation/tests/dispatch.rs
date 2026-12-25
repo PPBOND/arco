@@ -180,7 +180,7 @@ async fn repaired_dispatch_consumes_buffered_acp_ack_and_rejection() {
 }
 
 #[tokio::test]
-async fn candidate_is_private_across_restart_and_released_by_proof() {
+async fn an_unproven_switch_is_remembered_across_a_restart() {
     let dir = tempfile::tempdir().unwrap();
     let create = || {
         let home = crate::home::Home::open(dir.path().join(".arco"), dir.path().into()).unwrap();
@@ -195,8 +195,11 @@ async fn candidate_is_private_across_restart_and_released_by_proof() {
             s.provisional.insert("test".into(), ("B".into(), None));
         })
         .unwrap();
-    assert!(core.private_candidate("B:native"));
-    assert!(!core.private_candidate("BB:native"));
+    let target = |core: &Core| {
+        let of = |state: &crate::home::State| state.provisional.get("test").cloned();
+        core.home.read_state(of).map(|(_, target)| target)
+    };
+    assert_eq!(target(&core), Some(None));
     let seq = core
         .ledger(|db| {
             db.execute_batch(
@@ -211,20 +214,19 @@ async fn candidate_is_private_across_restart_and_released_by_proof() {
         })
         .await
         .unwrap();
-    assert!(core.private_candidate("B:native"));
-    assert!(!core.private_candidate("B:other"));
+    assert_eq!(target(&core), Some(Some("B:native".into())));
     core.finish_ledger().await;
     drop(core);
     let core = create();
     core.ledger_ready().await;
-    assert!(core.private_candidate("B:native"));
+    assert_eq!(target(&core), Some(Some("B:native".into())));
     let mut events = core.events.subscribe();
     core.ledger(move |db| {
         apply_reply(db, seq, Some(arco_agent_api::SubmissionReply::Received)).map_err(internal)
     })
     .await
     .unwrap();
-    assert!(!core.private_candidate("B:native"));
+    assert_eq!(target(&core), None);
     while let Ok(event) = events.try_recv() {
         assert!(!matches!(
             event.as_ref(),

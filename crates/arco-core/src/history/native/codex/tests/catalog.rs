@@ -158,7 +158,7 @@ fn cancelled_database_discovery_cannot_become_a_missing_profile() {
         assert!(databases(root.path()).is_err());
         assert!(
             ProjectionCache::default()
-                .find(root.path(), "missing", "test")
+                .find_whole(root.path(), "missing", "test")
                 .is_err()
         );
     });
@@ -175,9 +175,9 @@ fn codex_child_task_labels_survive_state_and_rollout_discovery() {
     state.execute("INSERT INTO threads VALUES ('child',?1,NULL,NULL),('renamed',?1,NULL,'My title'),('other',?1,'/root/mobile',NULL)", [source.to_string()]).unwrap();
     let result = inventory(root.path(), false).unwrap();
     let title = |id: &str| result.files[id].record.as_ref().unwrap().title.as_str();
-    assert_eq!(title("child"), "drive_relay");
+    assert_eq!(title("child"), "Drive relay");
     assert_eq!(title("renamed"), "My title");
-    assert_eq!(title("other"), "mobile");
+    assert_eq!(title("other"), "Mobile");
     let path = root.path().join("child.jsonl");
     fs::write(
         &path,
@@ -185,7 +185,7 @@ fn codex_child_task_labels_survive_state_and_rollout_discovery() {
     )
     .unwrap();
     let child = rollout_header(&path, "child".into()).unwrap().unwrap();
-    assert_eq!(child.title, "drive_relay");
+    assert_eq!(child.title, "Drive relay");
     state.execute_batch("ALTER TABLE threads ADD COLUMN first_user_message; ALTER TABLE threads ADD COLUMN preview;").unwrap();
     state.execute("UPDATE threads SET first_user_message=?1,preview='Later follow-up' WHERE id IN ('child','renamed')",
         ["Task: Review worker.rs startup. Then test it."]).unwrap();
@@ -224,7 +224,7 @@ fn codex_child_task_labels_survive_state_and_rollout_discovery() {
         .unwrap();
     let result = inventory(root.path(), false).unwrap();
     let record = result.files[id].record.as_ref().unwrap();
-    assert_eq!(record.title, "drive_relay");
+    assert_eq!(record.title, "Drive relay");
     let summary = crate::service::summary("codex", record.clone());
     assert_eq!(
         read_tail(root.path(), &path, &summary, None)
@@ -232,7 +232,7 @@ fn codex_child_task_labels_survive_state_and_rollout_discovery() {
             .unwrap()
             .summary
             .title,
-        "drive_relay"
+        "Drive relay"
     );
     let lines = [
         json!({"type":"session_meta","payload":{"id":id,"source":source}}),
@@ -248,10 +248,12 @@ fn codex_child_task_labels_survive_state_and_rollout_discovery() {
             .join("\n"),
     )
     .unwrap();
-    assert_eq!(
-        rollout_task(&path, id, Some("drive_relay")).as_deref(),
-        Some("修复侧栏状态")
-    );
+    for automatic in ["drive_relay", "Drive relay"] {
+        assert_eq!(
+            rollout_task(&path, id, Some(automatic)).as_deref(),
+            Some("修复侧栏状态")
+        );
+    }
     assert!(rollout_task(&path, id, Some("My title")).is_none());
     assert_eq!(
         inventory(root.path(), false).unwrap().files[id]
@@ -298,6 +300,59 @@ fn codex_child_task_labels_survive_state_and_rollout_discovery() {
         crate::history::native_mark(&result.files[id].mark)
     );
     assert_eq!(batch.summary.title, "Fix parser");
+}
+
+/// While Codex copies what the parent knows, there is only the file of the child to go by.
+#[test]
+fn a_copied_history_does_not_describe_the_conversation_that_holds_it() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("rollout.jsonl");
+    let header = |id: &str, time: &str, source: Value| json!({"type":"session_meta","payload":{"id":id,"timestamp":time,"cwd":id,"source":source}});
+    let said =
+        |text: &str| json!({"type":"event_msg","payload":{"type":"user_message","message":text}});
+    let read = |rows: &[Value]| {
+        let lines: Vec<_> = rows.iter().map(Value::to_string).collect();
+        fs::write(&path, lines.join("\n") + "\n").unwrap();
+        rollout_header(&path, "own".into()).unwrap().unwrap()
+    };
+    let old = header("other", "2026-01-01T00:00:00Z", json!("vscode"));
+    let spawned = json!({"subagent":{"thread_spawn":{"parent_thread_id":"other",
+        "agent_path":"/root/client_io","agent_nickname":"Ada"}}});
+
+    let child = read(&[
+        header("own", "2026-02-02T00:00:00Z", spawned.clone()),
+        old.clone(),
+        said("Plan the release"),
+    ]);
+    assert_eq!(child.parent_native_id.as_deref(), Some("other"));
+    assert_eq!((child.title.as_str(), child.preview), ("Client io", None));
+    assert!(!child.resumable);
+    assert_eq!(child.cwd.as_deref(), Some(Path::new("own")));
+    let own_time = child.created_at;
+    assert_eq!(
+        rollout_task(&path, "own", None).as_deref(),
+        Some("Client io")
+    );
+
+    // A copy that the user made goes on with the conversation, and is called like it.
+    let copy = read(&[
+        header("own", "2026-02-02T00:00:00Z", json!("vscode")),
+        old,
+        said("Plan the release"),
+    ]);
+    assert_eq!(copy.title, "Plan the release");
+    assert_eq!(copy.cwd.as_deref(), Some(Path::new("own")));
+    assert_eq!(copy.created_at, own_time);
+
+    // Codex can write the header of a conversation again when it goes on.
+    let moved =
+        json!({"type":"session_meta","payload":{"id":"own","cwd":"moved","source":spawned}});
+    let again = read(&[
+        header("own", "2026-02-02T00:00:00Z", json!("vscode")),
+        moved,
+    ]);
+    assert_eq!(again.cwd.as_deref(), Some(Path::new("moved")));
+    assert_eq!(again.parent_native_id.as_deref(), Some("other"));
 }
 
 #[test]

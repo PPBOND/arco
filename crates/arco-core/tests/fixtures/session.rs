@@ -45,9 +45,7 @@ impl FakeSession {
             turn_id: Some(format!("turn-{}", prompts.len())),
             ..draft(
                 &format!("user-{}", prompts.len()),
-                ItemKind::UserMessage {
-                    content: content.clone(),
-                },
+                ItemKind::user(content.clone()),
             )
         }));
         prompts.push(content);

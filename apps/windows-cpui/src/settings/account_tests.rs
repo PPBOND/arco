@@ -683,7 +683,7 @@ fn harnesses_say_what_is_newer_and_run_only_what_the_user_starts() {
 }
 
 #[test]
-fn a_paired_device_reads_the_pages_and_changes_nothing() {
+fn a_computer_with_an_older_version_is_only_read() {
     for page in [
         "agents",
         "agents/codex",
@@ -692,15 +692,10 @@ fn a_paired_device_reads_the_pages_and_changes_nothing() {
         "harnesses/claude",
     ] {
         let mut scene = Scene::open(page);
-        scene
-            .app()
-            .product
-            .host
-            .app_info
-            .as_mut()
-            .unwrap()
-            .remote_client = true;
-        scene.save("paired");
+        let info = scene.app().product.host.app_info.as_mut().unwrap();
+        info.remote_client = true;
+        info.full_access = false;
+        scene.save("older");
         for label in [
             "添加智能体",
             "检查更新",
@@ -720,6 +715,197 @@ fn a_paired_device_reads_the_pages_and_changes_nothing() {
         }
         assert_eq!(scene.requests(), []);
     }
+}
+
+/// What this window offers in the settings of another computer is what that one's own window does.
+#[cfg(windows)]
+#[test]
+fn the_settings_of_another_computer_offer_what_its_own_window_does() {
+    let home = tempfile::tempdir().unwrap();
+    let card = "4b7d2e6a-61a4-4c8e-9f1d-2a5c7e0b3d91";
+    let controls = |page: &str, elsewhere: bool| -> Vec<String> {
+        let mut scene = Scene::open(page);
+        let app = scene.app();
+        app.product.host.autostart = Some(Some(true));
+        if elsewhere {
+            let info = app.product.host.app_info.as_mut().unwrap();
+            info.remote_client = true;
+            let app = std::mem::take(app);
+            let view = crate::Conversation::sample_computer(card, "工作室", home.path(), app);
+            *scene.app() = *view;
+        }
+        scene.save(if elsewhere { "elsewhere" } else { "own" });
+        let nodes = scene.driver.nodes();
+        let works = nodes.iter().filter(|(_, node)| {
+            use Role::{
+                Button, ComboBox, Link, MenuItem, RadioButton, SpinButton, Switch, TextInput,
+            };
+            let works = [
+                Button,
+                ComboBox,
+                Link,
+                MenuItem,
+                RadioButton,
+                SpinButton,
+                Switch,
+                TextInput,
+                KEY,
+            ];
+            works.contains(&node.role())
+        });
+        works
+            .map(|(_, node)| {
+                let off = if node.is_disabled() { " (off)" } else { "" };
+                format!(
+                    "{:?} {}{off}",
+                    node.role(),
+                    node.label().unwrap_or_default()
+                )
+            })
+            .collect()
+    };
+    for page in [
+        "general",
+        "threads",
+        "appearance",
+        "notifications",
+        "agents",
+        "agents/codex",
+        "agents/claude",
+        "agents/pi",
+        "agents/claude-0123456789abcdef",
+        "harnesses",
+        "harnesses/codex",
+        "harnesses/claude",
+        "harnesses/goose",
+        "mcp",
+        "voice",
+        "remote",
+        "about",
+    ] {
+        let mut own = controls(page, false);
+        if page == "remote" {
+            // The list of computers to connect to belongs to this PC.
+            own.retain(|control| !control.contains("连接另一台电脑"));
+        }
+        assert_eq!(controls(page, true), own, "{page}");
+        assert!(own.len() > 12, "{page}: {own:?}");
+    }
+}
+
+/// Nobody may be at the other computer, so the question about its restart comes here, and before
+/// the download.
+#[cfg(windows)]
+#[test]
+fn an_update_of_another_computer_is_agreed_to_here() {
+    let found = json!({"latestVersion": "1.2.0", "available": true, "canAutoInstall": true});
+    let install = |scene: &mut Scene| {
+        scene.app().product.updates.status = found.clone();
+        scene.settle();
+        scene.requests();
+        scene.click(Role::Button, "安装并重启");
+    };
+    let mut own = Scene::open("about");
+    install(&mut own);
+    assert_eq!(own.requests(), [("app.installUpdate", json!({}))]);
+
+    let home = tempfile::tempdir().unwrap();
+    let mut scene = Scene::open("about");
+    let app = scene.app();
+    app.product.host.app_info.as_mut().unwrap().remote_client = true;
+    let app = std::mem::take(app);
+    let card = "4b7d2e6a-61a4-4c8e-9f1d-2a5c7e0b3d91";
+    *scene.app() = *crate::Conversation::sample_computer(card, "工作室", home.path(), app);
+    install(&mut scene);
+    let (_, _, question) = scene.app().product.dialogs.confirm.clone().unwrap();
+    assert!(question.contains("「工作室」"), "{question}");
+    assert_eq!(scene.requests(), []);
+    scene.save("elsewhere-confirm");
+    scene.click(Role::Button, "确认");
+    let agreed = json!({"force": true});
+    assert_eq!(scene.requests(), [("app.installUpdate", agreed)]);
+}
+
+/// A program and an account folder of another computer are chosen among its own files.
+#[cfg(windows)]
+#[test]
+fn programs_and_folders_of_another_computer_are_chosen_there() {
+    let home = tempfile::tempdir().unwrap();
+    let elsewhere = |page: &str| {
+        let mut scene = Scene::open(page);
+        let app = scene.app();
+        app.product.host.app_info.as_mut().unwrap().remote_client = true;
+        let app = std::mem::take(app);
+        let card = "4b7d2e6a-61a4-4c8e-9f1d-2a5c7e0b3d91";
+        *scene.app() = *crate::Conversation::sample_computer(card, "工作室", home.path(), app);
+        scene.settle();
+        scene
+    };
+    let entry = |name: &str, folder: bool| json!({"name": name, "path": format!("C:\\Users\\me\\{name}"), "isDir": folder});
+    let listing = json!({"path": "C:\\Users\\me", "parent": "C:\\Users", "entries": [
+        entry(".codex-work", true), entry("code", true), entry("codex.exe", false),
+    ]});
+    // The newest request for a list, and its answer.
+    let list = |scene: &mut Scene, answer: Result<Value, (&str, &str)>| {
+        let mut asked = None;
+        while let Ok(command) = scene.sent.try_recv() {
+            if let Command::Rpc(id, "fs.list", params) = command {
+                asked = Some((id, params));
+            }
+        }
+        let (id, params) = asked.expect("a request for a list");
+        match answer {
+            Ok(value) => scene.app().receive_reply(id, value),
+            Err((code, message)) => scene.app().reject_reply(id, code.into(), message.into()),
+        }
+        scene.settle();
+        params
+    };
+    let changed = |scene: &mut Scene| {
+        let requests = scene.requests();
+        let update = requests
+            .into_iter()
+            .find(|(method, _)| *method == "settings.update");
+        update.expect("a change of the settings").1["patch"]["agents"]["codex"]["binaryPath"]
+            .clone()
+    };
+
+    let mut scene = elsewhere("harnesses/codex");
+    assert!(scene.has("工作室"));
+    scene.click(Role::Button, "选择程序…");
+    assert_eq!(list(&mut scene, Ok(listing.clone())), json!({}));
+    scene.save("program");
+    scene.click(Role::Button, "codex.exe");
+    assert_eq!(changed(&mut scene), "C:\\Users\\me\\codex.exe");
+    // Its path can also be entered. No folder is there, so it is the program.
+    scene.click(Role::Button, "选择程序…");
+    list(&mut scene, Ok(listing.clone()));
+    scene.driver.type_text("D:\\tools\\codex.exe");
+    scene.settle();
+    scene.click(Role::Button, "前往 D:\\tools\\codex.exe");
+    let refusal = (
+        "bad_request",
+        "Expected an existing absolute directory: D:\\tools\\codex.exe",
+    );
+    list(&mut scene, Err(refusal));
+    assert_eq!(changed(&mut scene), "D:\\tools\\codex.exe");
+
+    let mut scene = elsewhere("agents");
+    scene.click(Role::Button, "添加智能体");
+    scene.click(Role::Button, "选择目录…");
+    list(&mut scene, Ok(listing.clone()));
+    scene.save("account-folder");
+    assert!(scene.has(".codex-work") && !scene.has("codex.exe"));
+    scene.click(Role::Button, ".codex-work");
+    let folder = "C:\\Users\\me\\.codex-work";
+    let inside = json!({"path": folder, "parent": "C:\\Users\\me", "entries": []});
+    assert_eq!(list(&mut scene, Ok(inside)), json!({"path": folder}));
+    scene.click(Role::Button, "选择 .codex-work");
+    scene.save("account-chosen");
+    scene.click(Role::Button, "添加");
+    let requests = scene.requests();
+    assert_eq!(requests[0].0, "agents.add");
+    assert_eq!(requests[0].1["folder"], folder);
 }
 
 #[test]

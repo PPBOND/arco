@@ -111,7 +111,10 @@ impl Agent for ScriptAgent {
         _: Option<&Path>,
         _: &BTreeMap<String, String>,
     ) -> Result<AgentOptions> {
-        unreachable!()
+        Err(arco_agent_api::AgentError::new(
+            ErrorCode::AgentUnavailable,
+            "It has not said what it offers",
+        ))
     }
     async fn list(&self, _: Option<String>) -> Result<SessionPage> {
         Ok(SessionPage::default())
@@ -239,7 +242,7 @@ impl ScriptSession {
             let _ = self.sink.send(SessionEvent::Item(draft(
                 &format!("{turn}-u"),
                 &turn,
-                ItemKind::UserMessage { content },
+                ItemKind::user(content),
             )));
         }
         let _ = self.sink.send(SessionEvent::Status(ThreadStatus::Running));
@@ -758,6 +761,45 @@ async fn stopping_a_step_pauses_the_run_and_continue_resumes_it() {
     assert!(f.received("Build")[1].contains("Please continue and finish this step."));
 }
 
+/// The user stops the session of a step and not the step. What they had queued there waits for their
+/// own next message, so the instruction to go on passes it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stopped_session_goes_on_with_its_step_past_what_the_user_queued() {
+    let f = fixture(&[("Build", &[None, Some("built")])]);
+    let template = WorkflowTemplate {
+        id: "stop".into(),
+        name: "Stop".into(),
+        start: Vec::new(),
+        steps: vec![agent("build", "Build", &[])],
+        updated_at: 0,
+    };
+    let run = f.start(template).await;
+    let run = f
+        .wait(&run.id, |r| {
+            let step = state(r, "build");
+            step.status == WorkflowStepStatus::Running && step.thread_id.is_some()
+        })
+        .await;
+    let id = state(&run, "build").thread_id.as_deref().unwrap();
+    let thread = f.core.thread(id).await.unwrap();
+    let later = vec![ContentBlock::Text {
+        text: "Then tag it".into(),
+    }];
+    let queue = Some(arco_proto::rpc::ThreadSendMode::Queue);
+    thread.send(later, queue, None).await.unwrap();
+    thread.interrupt().await.unwrap();
+    f.wait(&run.id, |r| !r.attention.is_empty()).await;
+    let params = WorkflowStepParams {
+        run_id: run.id.clone(),
+        step_id: "build".into(),
+    };
+    f.core.resume_workflow_step(params).unwrap();
+    let done = f.wait(&run.id, is(WorkflowRunStatus::Done)).await;
+    assert_eq!(state(&done, "build").result.as_deref(), Some("built"));
+    assert_eq!(f.received("Build").len(), 2);
+    assert_eq!(thread.snapshot(Some(1)).queue.len(), 1);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stopping_workflow_holds_an_accepted_followup_for_the_user() {
     let f = fixture(&[("Design", &[None])]);
@@ -798,10 +840,7 @@ async fn stopping_workflow_holds_an_accepted_followup_for_the_user() {
     assert_eq!(queued.len(), 1);
     assert_eq!(queued[0].content, content);
     assert_eq!(f.received("Design").len(), 1);
-    thread
-        .cancel_queued(&queued[0].id, "local", false)
-        .await
-        .unwrap();
+    thread.cancel_queued(&queued[0].id).await.unwrap();
     assert!(thread.snapshot(Some(1)).queue.is_empty());
 }
 
@@ -943,15 +982,6 @@ async fn outdated_confirmation_and_removed_projects_cannot_launch_or_receive_upd
         .await;
     assert!(result.is_err());
     assert_eq!(f.script.lock().unwrap().sessions, 0);
-    let p = ProjectAddParams {
-        path: cwd,
-        create: None,
-    };
-    assert!(!f.core.workflow_event_allowed(f.project.path()));
-    f.core.add_project(p.clone()).unwrap();
-    assert!(f.core.workflow_event_allowed(f.project.path()));
-    f.core.remove_project(p).unwrap();
-    assert!(!f.core.workflow_event_allowed(f.project.path()));
 }
 
 #[tokio::test]
@@ -1141,14 +1171,11 @@ async fn history_pages_and_restart_use_the_run_file() {
     let second = f.start(first.template.clone()).await;
     let page = |before_id| {
         f.core
-            .workflow_runs(
-                WorkflowRunsParams {
-                    limit: Some(1),
-                    before_id,
-                    ..Default::default()
-                },
-                None,
-            )
+            .workflow_runs(WorkflowRunsParams {
+                limit: Some(1),
+                before_id,
+                ..Default::default()
+            })
             .unwrap()
     };
     let one = page(None);

@@ -16,16 +16,37 @@ impl Conversation {
         })
     }
 
+    /// A child at work in its parent's session, which passes on what the user says and a Stop.
+    pub(crate) fn guided_child(&self) -> bool {
+        self.product.thread.as_ref().is_some_and(|thread| {
+            thread.parent_led
+                && thread.id == self.selected
+                && crate::work_projection::running(Some(thread))
+        })
+    }
+
     pub(crate) fn can_steer(&self) -> bool {
-        self.main_turn_running()
-            && self
-                .product
-                .thread
-                .as_ref()
-                .is_some_and(|t| t.resumable && t.can_accept_direct_input.unwrap_or(t.live))
-            && self
-                .composer_agent()
-                .is_some_and(|agent| agent.capabilities.mid_turn_input)
+        self.guided_child()
+            || self.main_turn_running()
+                && self
+                    .product
+                    .thread
+                    .as_ref()
+                    .is_some_and(|t| t.resumable && t.can_accept_direct_input.unwrap_or(t.live))
+                && self
+                    .composer_agent()
+                    .is_some_and(|agent| agent.capabilities.mid_turn_input)
+    }
+    /// Whether queued messages wait for the user and not for the end of a turn, as after a stop.
+    pub(crate) fn queue_waits(&self) -> bool {
+        self.product.thread.as_ref().is_some_and(|thread| {
+            thread.id == self.selected
+                && thread.resumable
+                && matches!(
+                    thread.status,
+                    arco_proto::ThreadStatus::Idle | arco_proto::ThreadStatus::Error
+                )
+        })
     }
     pub(crate) fn can_stop_and_send(&self) -> bool {
         self.main_turn_running()
@@ -40,7 +61,10 @@ impl Conversation {
                 .is_some_and(|agent| !agent.capabilities.mid_turn_input)
     }
     pub(crate) fn default_send_mode(&self) -> &'static str {
-        if self.can_steer() && self.product.prefs["runningSendMode"] != "queue" {
+        // There is no later turn that a message for such a child could wait for.
+        if self.guided_child()
+            || self.can_steer() && self.product.prefs["runningSendMode"] != "queue"
+        {
             "steer"
         } else {
             "queue"
@@ -97,22 +121,20 @@ impl Conversation {
             .find(|project| project.path == self.product.cwd)
             .filter(|_| !self.product.cwd.is_empty());
         let exists = project.map(|project| project.exists);
-        let title = project
-            .map(|project| project.name.as_str())
-            .unwrap_or_else(|| assets::t("new.title"));
+        let title = project.map_or_else(
+            || assets::t("new.ask").to_owned(),
+            |project| assets::t("new.askIn").replace("{project}", &project.name),
+        );
         // The original's `mb-6` under the heading, with the 12-pixel gap.
         let row = ui.row().w_fill().px(inset).pb(12).gap(10);
         row.justify_center().items_center().children(|ui| {
-            match exists {
-                Some(true) => assets::project_folder(ui, 28.),
-                Some(false) => {
-                    let muted = ui.theme().muted_foreground.alpha(0.7);
-                    let icon = assets::icon_color_at(ui, "folder-x", false, muted, 28.);
-                    ui.image(&icon).size(28, 28);
-                }
-                None => {}
+            // The tray below the message names the project's folder, except one that is gone.
+            if exists == Some(false) {
+                let muted = ui.theme().muted_foreground.alpha(0.7);
+                let icon = assets::icon_color_at(ui, "folder-x", false, muted, 26.);
+                ui.image(&icon).size(26, 26);
             }
-            ui.text(title).text_size(30.).truncate();
+            ui.text(&title).text_size(26.).font_semibold().truncate();
         });
     }
 
@@ -217,13 +239,78 @@ impl Conversation {
                 && thread.id == self.selected
                 && !thread.live
                 && !thread.resumable
+                && !self.guided_child()
         })
+    }
+
+    /// Stands where a child of the agent's own would take messages if its parent did not alone
+    /// give it work: where to ask for more, and how to go on without the parent.
+    fn child_footer(&mut self, ui: &mut Ui<'_>, inset: f32, parent: &str) {
+        let Some(thread) = self.product.thread.as_ref() else {
+            return;
+        };
+        let (id, led) = (thread.id.clone(), thread.parent_led);
+        let copies = self
+            .composer_agent()
+            .is_some_and(|agent| agent.capabilities.fork.whole);
+        let theme = ui.theme();
+        let icon = if led { "corner-down-left" } else { "lock" };
+        let icon = assets::icon_color_at(ui, icon, false, theme.muted_foreground, 16.);
+        let title = assets::t(if led {
+            "child.done"
+        } else {
+            "composer.readOnly"
+        });
+        let (mut open, mut copy) = (false, false);
+        ui.column().w_fill().px(inset).pb(16).children(|ui| {
+            ui.column()
+                .w_fill()
+                .p(14)
+                .gap(10)
+                .rounded(12)
+                .bg(theme.muted)
+                .children(|ui| {
+                    ui.row().w_fill().gap(8).items_center().children(|ui| {
+                        ui.image(&icon).size(16, 16);
+                        ui.text(title).font_medium();
+                    });
+                    ui.text(assets::t("child.doneHint"))
+                        .text_sm()
+                        .muted()
+                        .w_fill();
+                    ui.row().w_fill().gap(8).flex_wrap().children(|ui| {
+                        open = ui
+                            .button(assets::t("thread.openParent"))
+                            .small()
+                            .outline()
+                            .clicked();
+                        copy = copies
+                            && ui
+                                .button(assets::t("child.copy"))
+                                .small()
+                                .outline()
+                                .disabled(!self.product.connected)
+                                .clicked();
+                    });
+                });
+        });
+        if open {
+            self.open(parent.to_owned());
+        } else if copy {
+            self.action("threads.fork", json!({"threadId": id}));
+        }
     }
 
     pub(super) fn read_only_footer(&mut self, ui: &mut Ui<'_>, inset: f32) {
         let Some(thread) = self.read_only_thread() else {
             return;
         };
+        if arco_proto::harness_of(&thread.agent_id) == "codex"
+            && let Some(link) = thread.parent.as_ref().filter(|link| !link.delegated)
+        {
+            let parent = link.thread_id.clone();
+            return self.child_footer(ui, inset, &parent);
+        }
         let name = self
             .composer_agent()
             .map_or(thread.agent_id.as_str(), |agent| &agent.name);
@@ -378,6 +465,7 @@ impl Conversation {
                 .thread
                 .as_ref()
                 .is_some_and(|thread| thread.resumable || thread.live)
+                || self.guided_child()
         };
         self.product.connected
             && !self.opening

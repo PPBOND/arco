@@ -430,48 +430,64 @@ pub(crate) fn row(
     let available = (ui.available_width() - 2.).max(1.);
     let (widths, content_width, last) = measured_widths(ui, layout, &style, math, available);
     let first = layout.is_first();
+    // Each row draws its part of one frame, which is as wide as the columns.
+    let width = content_width.min(available) + 2.;
+    let palette = assets::current_palette();
+    let [border, page] = ["border", "background"].map(|token| assets::color(&palette[token]));
+    let muted = crate::code_surface();
+    let round = |edge: bool, radius: f32| if edge { radius } else { 0. };
     let mut clicked = None;
-    ui.column()
-        .w_fill()
-        .gap(0)
-        .px(1)
-        .pt(if first { 1. } else { 0. })
-        .pb(1)
-        .clip_children()
-        .children(|ui| {
-            let (_, response) = ui
-                .scroll()
-                .flex_row()
-                .w_fill()
-                .gap(0)
-                .scrollbar(if last {
-                    Scrollbar::Hover
-                } else {
-                    Scrollbar::Never
-                })
-                .children_with_response(|ui| {
-                    clicked = paint_cells(
-                        ui,
-                        layout,
-                        cells,
-                        header,
-                        &style,
-                        math,
-                        (&widths, content_width),
-                    );
-                });
-            // Keep a stable viewport while individual cells finish measuring.
-            // Only a table that actually overflows needs shared scroll state.
-            if content_width > available + 0.5 {
-                sync_viewport(ui, layout, &response);
-            }
-            if !last {
-                row_border(ui, header, content_width.min(available));
-            }
-            if first {
-                table_copy_button(ui, layout, &response);
-            }
-        });
+    ui.column().w_fill().gap(0).children(|ui| {
+        let response = ui
+            .column()
+            .w(width)
+            .gap(0)
+            .px(1)
+            .pt(if first { 1. } else { 0. })
+            .pb(1)
+            .rounded_t(round(first, crate::CARD))
+            .rounded_b(round(last, crate::CARD))
+            .bg(border)
+            .children(|ui| {
+                ui.scroll()
+                    .flex_row()
+                    .w_fill()
+                    .gap(0)
+                    .rounded_t(round(first, crate::CARD - 1.))
+                    .rounded_b(round(last, crate::CARD - 1.))
+                    .bg(if header { muted } else { page })
+                    // A body row under the pointer is tinted, so the eye keeps its line across
+                    // wide columns.
+                    .when(!header, |row| {
+                        row.hover(|style| style.bg(page.mix(muted, 0.6)))
+                    })
+                    .scrollbar(if last {
+                        Scrollbar::Hover
+                    } else {
+                        Scrollbar::Never
+                    })
+                    .children_with_response(|ui| {
+                        clicked = paint_cells(
+                            ui,
+                            layout,
+                            cells,
+                            header,
+                            &style,
+                            math,
+                            (&widths, content_width),
+                        );
+                    })
+                    .1
+            });
+        // Keep a stable viewport while individual cells finish measuring.
+        // Only a table that actually overflows needs shared scroll state.
+        if content_width > available + 0.5 {
+            sync_viewport(ui, layout, &response);
+        }
+        if first {
+            table_copy_button(ui, layout, &response, (width, available + 2.), muted);
+        }
+    });
     clicked
 }
 
@@ -503,23 +519,10 @@ fn paint_cells(
     let mut clicked = None;
     let size = style.size;
     let font = style.font;
-    let palette = assets::current_palette();
-    let muted = assets::color(&palette["muted"]);
-    let background = assets::color(&palette["background"]);
     ui.row()
         .w(content_width)
         .gap(0)
         .items_stretch()
-        .bg(if header {
-            background.mix(muted, 0.7)
-        } else {
-            background
-        })
-        // A body row under the pointer is tinted, so the eye keeps its line
-        // across wide columns.
-        .when(!header, |row| {
-            row.hover(|style| style.bg(background.mix(muted, 0.6)))
-        })
         .children(|ui| {
             for (column, cell) in cells.iter().enumerate() {
                 let align = match layout.table.align.get(column) {
@@ -530,7 +533,7 @@ fn paint_cells(
                 ui.column()
                     .w(widths.get(column).copied().unwrap_or(6. * size * 0.9 + 24.))
                     .px(CELL_PAD)
-                    .py(if header { 8. } else { 6. })
+                    .py(if header { 7. } else { 6.5 })
                     .justify_center()
                     .children(|ui| {
                         let action = match artifact(cell) {
@@ -582,29 +585,27 @@ fn artifact_link(
     crate::web_links::target(hit)
 }
 
-fn row_border(ui: &mut Ui<'_>, header: bool, width: f32) {
-    let palette = assets::current_palette();
-    let border = assets::color(&palette["border"]);
-    ui.row()
-        .absolute()
-        .left(1)
-        .bottom(0)
-        .w(width)
-        .h(1)
-        .bg(if header {
-            border
-        } else {
-            assets::color(&palette["background"]).mix(border, 0.64)
-        })
-        .children(|_| {});
-}
-
-fn table_copy_button(ui: &mut Ui<'_>, layout: &RowLayout, response: &cpui::Response) {
+/// Copies the whole table. It stands beside a narrow table and in the corner of a wide one.
+fn table_copy_button(
+    ui: &mut Ui<'_>,
+    layout: &RowLayout,
+    response: &cpui::Response,
+    (width, room): (f32, f32),
+    surface: cpui::Color,
+) {
     let show_copy = response.hovered() || ui.input().touch;
+    let side = ui.theme().control_height_sm;
+    let beside = room - width >= side + 4.;
     ui.row()
         .absolute()
-        .right(2)
-        .top(1)
+        .left(if beside {
+            width + 4.
+        } else {
+            width - side - 3.
+        })
+        .top(3)
+        .rounded(6)
+        .when(!beside, |button| button.bg(surface))
         .opacity(if show_copy { 1. } else { 0. })
         .hover(|style| style.opacity(1.))
         .focus_within(|style| style.opacity(1.))

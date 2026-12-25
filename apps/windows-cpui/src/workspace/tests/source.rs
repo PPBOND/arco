@@ -170,6 +170,82 @@ fn source_row_context_menu_traces_its_line_without_enabling_blame() {
     }
 }
 
+/// A right click offers a comment on the line of a file, the block of a document or the line of a
+/// change, also where no repository can say who wrote it.
+#[cfg(windows)]
+#[test]
+fn a_right_click_comments_on_what_is_there() {
+    struct Page(Conversation, bool);
+    impl cpui::App for Page {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            if self.1 {
+                self.0.diff_ui(ui);
+            } else {
+                self.0.source_ui(ui);
+            }
+            self.0.review_composer(ui);
+        }
+    }
+    let comment = |app: Conversation, diff: bool, text: &str| {
+        let mut d = crate::test_driver::Driver::with_size(Page(app, diff), 700., 600.);
+        d.frame();
+        let nodes = d.nodes().into_iter();
+        let named = |name: Option<&str>| name.is_some_and(|name| name.starts_with(text));
+        let mut row = nodes.filter(|(_, node)| named(node.label()) || named(node.value()));
+        let row = row.next().expect(text).1.bounds().unwrap();
+        d.ctx.input.pointer = Some((row.x0 as f32 + 6., ((row.y0 + row.y1) / 2.) as f32));
+        d.ctx.input.secondary = true;
+        d.frame();
+        d.ctx.input.secondary = false;
+        d.frame();
+        d.click(cpui::accesskit::Role::MenuItem, assets::t("review.add"));
+        for _ in 0..3 {
+            d.frame();
+        }
+        // The form is open and takes what is typed.
+        d.ctx.input.text.push_str("为什么？");
+        d.frame();
+        assert_eq!(d.app.0.workspace.note, "为什么？", "{text}");
+        d.app.0.workspace.selection.clone().unwrap()
+    };
+    let mut app = trace_fixture();
+    app.workspace.status = Value::Null;
+    assert!(app.workspace.repo_file_path().is_none());
+    assert_eq!(comment(app, false, "second row"), ("source".into(), 2, 2));
+
+    let mut app = Conversation::default();
+    app.read_file("doc.md".into());
+    let text = "# Title\n\nfirst\nsecond\n".into();
+    let language = Some("markdown".into());
+    let mut document = file(
+        "doc.md",
+        FilePreviewContent::Text {
+            text,
+            language,
+            truncated: false,
+        },
+    );
+    document["review"] = json!({"snapshot":"file","lastLine":4,"notes":[]});
+    app.receive_reply(app.product.next, document);
+    assert_eq!(comment(app, false, "first"), ("source".into(), 3, 4));
+
+    for (text, side) in [("removed line", "old"), ("added line", "new")] {
+        let mut app = trace_fixture();
+        app.trace_source_line(2);
+        app.receive_reply(app.product.next, trace_result());
+        let rows = json!([
+            {"kind":"removed","oldLine":7,"newLine":null,"text":"removed line"},
+            {"kind":"added","oldLine":null,"newLine":7,"text":"added line"}]);
+        app.receive_reply(
+            app.product.next,
+            json!({"path":"old/name.rs","oldPath":null,"binary":false,
+            "truncated":false,"notes":[],"snapshot":"commit","rows":rows}),
+        );
+        app.workspace.note_jump = None;
+        assert_eq!(comment(app, true, text), (side.into(), 7, 7));
+    }
+}
+
 #[cfg(windows)]
 #[test]
 fn traced_commit_file_opens_at_its_original_source_line() {

@@ -8,7 +8,11 @@ use super::option_cache::CACHED_OPTIONS;
 use super::*;
 use serde_json::json;
 
-struct StubUpdater;
+#[derive(Default)]
+struct StubUpdater {
+    /// What each installation was told about the user of another device.
+    agreed: std::sync::Mutex<Vec<bool>>,
+}
 
 impl UpdateDriver for StubUpdater {
     fn check(&self) -> crate::updater::UpdateFuture<'_, UpdateCheckResult> {
@@ -28,7 +32,9 @@ impl UpdateDriver for StubUpdater {
     fn install(
         &self,
         _publish: Arc<dyn Fn(ServerEvent) + Send + Sync>,
+        agreed: bool,
     ) -> crate::updater::UpdateFuture<'_, UpdateInstallResult> {
+        self.agreed.lock().unwrap().push(agreed);
         Box::pin(async {
             Ok(UpdateInstallResult {
                 restarting: true,

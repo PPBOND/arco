@@ -307,6 +307,30 @@ async fn suggested_reply_appears_only_as_a_dismissible_action() {
     assert!(!Approval::from_request("b".into(), request).suggested);
 }
 
+/// What waits after a stop goes out with the next message unless the user takes it back.
+#[tokio::test]
+async fn a_queued_message_can_be_taken_back() {
+    let (mut s, mut peer, _) = fixture().await;
+    s.view.queue = queued(vec![QueuedMessage {
+        id: "q:1".into(),
+        content: vec![ContentBlock::Text {
+            text: "Then commit".into(),
+        }],
+    }]);
+    assert_eq!(s.view.queue[0].detail, "Then commit");
+    let gone = Operation::CancelQueued { id: "q:2".into() };
+    assert!(matches!(s.execute(gone).await, Err(Failure::StaleView)));
+    let host = async {
+        let r = read(&mut peer).await;
+        assert_eq!(r.method, "threads.cancelQueued");
+        assert_eq!(r.params, json!({"threadId":"thread","queueId":"q:1"}));
+        send(&mut peer, json!({"id":r.id,"result":{}})).await;
+    };
+    let cancel = Operation::CancelQueued { id: "q:1".into() };
+    let (cancelled, ()) = tokio::join!(s.execute(cancel), host);
+    cancelled.unwrap();
+}
+
 #[tokio::test]
 async fn steering_is_derived_from_current_actions() {
     let (mut s, _peer, _rx) = fixture().await;

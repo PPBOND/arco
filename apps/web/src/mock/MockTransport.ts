@@ -98,7 +98,17 @@ function textOf(item: Item): string {
   }
 }
 
+/** Pages leave out what an MCP tool returned at length. `threads.items` with a limit of 1 reads it. */
+function withoutLongResult(item: Item): Item {
+  if (item.type !== "tool_call" || item.kind !== "mcp") return item;
+  const length = item.content.reduce((sum, block) => sum + (block.type === "text" ? block.text.length : 0), 0);
+  if (length <= 4096) return item;
+  return { ...item, output: null, content: [{ type: "terminal", command: null, cwd: null, output: "", outputDeferred: true, exitCode: null }] };
+}
+
 const remoteClient = new URLSearchParams(location.search).has("remote");
+/** With `?remote`, a host whose Arco keeps its settings and programs to its own desktop. */
+const older = remoteClient && new URLSearchParams(location.search).has("older");
 /** `?setup` starts with remote access off, on a tailnet without HTTPS certificates. */
 const tailscaleSetup = new URLSearchParams(location.search).has("setup");
 /** Every agent leaves a process running, so deleting or editing a conversation asks first. */
@@ -158,6 +168,9 @@ function withSelection(options: { options: Result<"agents.options">["options"]; 
 
 const LIVE_USAGE = { input: 14_200, cachedInput: 9_800, output: 420, reasoning: 120, contextUsed: 14_620, contextWindow: 272_000 };
 
+/** What a turn that fails says. */
+const LIMIT = "The usage limit is reached. It resets at 20:00.";
+
 /** The whole Arco protocol, in the browser, over fixtures. */
 export class MockTransport implements Transport {
   private eventListeners = new Set<(event: ServerEvent) => void>();
@@ -180,6 +193,8 @@ export class MockTransport implements Transport {
   private nextOrdinal = new Map<string, number>();
   private runs = new Map<string, Run>();
   private queues = new Map<string, QueuedMessage[]>();
+  /** Conversations that were stopped. What the user queued there follows their next message. */
+  private rests = new Set<string>();
   private counter = 0;
   private voiceInstalled = new Set<string>();
   private prepared = new Set<string>();
@@ -304,13 +319,16 @@ export class MockTransport implements Transport {
 
   private setQueue(threadId: string, messages: QueuedMessage[]) {
     if (messages.length) this.queues.set(threadId, messages);
-    else this.queues.delete(threadId);
+    else {
+      this.queues.delete(threadId);
+      this.rests.delete(threadId);
+    }
     this.threadEvent(threadId, { type: "queue", messages });
   }
 
   private drainQueue(thread: MockThread) {
     const [next, ...rest] = this.queues.get(thread.summary.id) ?? [];
-    if (!next) return;
+    if (!next || this.rests.has(thread.summary.id)) return;
     this.setQueue(thread.summary.id, rest);
     void this.runTurn(thread, next.content);
   }
@@ -330,7 +348,7 @@ export class MockTransport implements Transport {
       .join(" ");
     this.raw(thread, "sent", JSON.stringify({ method: "turn/start", params: { threadId: thread.summary.nativeId, input: content } }));
     this.addItem(thread, { ...this.base(thread, turnId), type: "user_message", content });
-    this.updateSummary(thread, { status: "running", live: true, preview: prompt.slice(0, 80) });
+    this.updateSummary(thread, { status: "running", live: true, preview: prompt.slice(0, 80), lastTurn: undefined, unseenFailureId: null });
 
     const finish = (stopReason: ItemOf<"turn_end">["stopReason"]) => {
       this.addItem(thread, { ...this.base(thread, turnId), type: "turn_end", stopReason, durationMs: Date.now() - started, usage: LIVE_USAGE });
@@ -338,13 +356,20 @@ export class MockTransport implements Transport {
       this.threadEvent(thread.summary.id, { type: "usage", usage: thread.usage });
       const last = thread.summary.parent?.delegated && stopReason === "end_turn"
         ? thread.items.findLast((item) => item.type === "agent_message" && item.turnId === turnId) : null;
-      this.updateSummary(thread, { status: "idle", ...(thread.summary.parent?.delegated
-        ? { preview: last?.type === "agent_message" ? last.text.slice(0, 240) : null } : {}) });
+      const failed = stopReason === "error" ? { error: LIMIT } : null;
+      this.updateSummary(thread, { status: failed ? "error" : "idle", unseenFailureId: failed && turnId,
+        ...(failed || thread.summary.parent?.delegated ? { lastTurn: { stopReason, endedAt: Date.now(), ...failed } } : {}),
+        ...(thread.summary.parent?.delegated ? { preview: last?.type === "agent_message" ? last.text.slice(0, 240) : null } : {}) });
       if (stopReason === "end_turn") this.emit({ event: "thread.completed", data: { thread: thread.summary } });
       this.runs.delete(thread.summary.id);
       this.drainQueue(thread);
     };
 
+    if (prompt === "mock:fail") {
+      await sleep(2500);
+      this.addItem(thread, { ...this.base(thread, turnId), type: "notice", level: "error", text: LIMIT, detail: null });
+      return finish(run.cancelled ? "cancelled" : "error");
+    }
     if (prompt === "mock:reply-choices") {
       const text = "你希望采用哪种方式？";
       const choices = [{ label: "1. 一次完成（推荐）", description: null }, { label: "2. 保留分期开发", description: null }];
@@ -510,12 +535,12 @@ export class MockTransport implements Transport {
   }
 
   private desktopOnly() {
-    if (remoteClient) throw new RpcFailure("unauthorized", "Local authentication required");
+    if (older) throw new RpcFailure("unauthorized", "Local authentication required");
   }
 
   private startThread(params: Params<"threads.start">): Result<"threads.start"> {
     const trimmed = params.cwd.trim();
-    if (remoteClient && trimmed && !this.projects.some((p) => p.path === trimmed))
+    if (older && trimmed && !this.projects.some((p) => p.path === trimmed))
       throw new RpcFailure("unauthorized", "Remote devices can only start threads in known project folders");
     const agent = this.agents.find((a) => a.id === params.agentId);
     if (!agent?.installed) throw new RpcFailure("agent_unavailable", agent?.error ?? "Agent not available");
@@ -608,7 +633,8 @@ export class MockTransport implements Transport {
     }
     this.addItem(thread, { ...this.base(thread, turnId), type: "agent_message", text: reply, streaming: false });
     this.addItem(thread, { ...this.base(thread, turnId), type: "turn_end", stopReason: "end_turn", usage: null, durationMs: 4200 });
-    this.updateSummary(thread, { status: "idle", ...(thread.summary.parent?.delegated ? { preview: reply.slice(0, 240) } : {}) });
+    this.updateSummary(thread, { status: "idle", ...(thread.summary.parent?.delegated
+      ? { preview: reply.slice(0, 240), lastTurn: { stopReason: "end_turn", endedAt: Date.now() } } : {}) });
     this.emit({ event: "thread.completed", data: { thread: thread.summary } });
     this.drainQueue(thread);
     return {};
@@ -717,6 +743,7 @@ export class MockTransport implements Transport {
       homeDir: HOME,
       dataDir: `${HOME}\\.arco`,
       remoteClient,
+      fullAccess: !older,
       contentConnections: false,
     }),
     "agents.list": () => ({ agents: this.agents }),
@@ -816,6 +843,33 @@ export class MockTransport implements Transport {
       this.piChanged(pi);
       return {};
     },
+    // Only the desktop client manages MCP servers.
+    "agents.signInCallback": () => { throw new RpcFailure("bad_request", "No sign-in waits on this port"); },
+    "agents.mcpKeys": () => ({ stored: {} }),
+    // What only the native window asks for.
+    "agents.mcpHost": () => ({ agents: [], runners: ["npx"], variables: [], connector: null }),
+    "agents.checkMcp": () => ({ tools: [], tunnel: null, cleanupFailed: false, failure: null }),
+    "agents.mcpAccount": () => ({ state: "unknown", tools: [] }),
+    "agents.mcpSignIn": () => ({ id: "mock", page: null, opened: false }),
+    "agents.mcpSignInEnd": () => ({ state: "signed_in", tools: [] }),
+    "agents.cancelMcpSignIn": () => ({}),
+    "agents.mcpSignOut": () => ({ state: "signed_out", tools: [] }),
+    "harnesses.codex": () => ({
+      current: null, version: null, installed: [], previous: null, follow: false, manual: "", catalog: null,
+      catalogIssue: null, fingerprint: "", configured: null, automatic: null,
+    }),
+    "harnesses.codexLatest": () => ({ version: "0.180.0" }),
+    "harnesses.changeCodex": () => { throw new RpcFailure("bad_request", "Not in the preview"); },
+    "workspace.branch": () => ({
+      branch: "main", changed: 0, conflicts: 0, upstream: null, published: false, counts: null, fetchedAt: null,
+      forge: null, cliAvailable: false, outgoing: null,
+    }),
+    "workspace.branchCommits": () => ({ commits: [] }),
+    "workspace.branchRequest": () => ({ request: null, failure: null }),
+    "workspace.repository": ({ cwd }) => ({ cwd, branch: "main", github: null, head: "0".repeat(40) }),
+    "workspace.applyTurnChanges": () => { throw new RpcFailure("bad_request", "Not in the preview"); },
+    "app.launchAtLogin": ({ enabled }) => ({ enabled: enabled ?? false }),
+    "agents.setMcpKeys": () => ({ stored: {} }),
     "harnesses.list": async ({ check }) => {
       if (check) {
         await sleep(900);
@@ -922,7 +976,7 @@ export class MockTransport implements Transport {
     "threads.open": (params) => {
       const thread = this.thread(params.threadId);
       this.opened.add(params.threadId);
-      const items = thread.items.slice(-(params.limit ?? 200));
+      const items = thread.items.slice(-(params.limit ?? 200)).map(withoutLongResult);
       return {
         thread: thread.summary,
         items,
@@ -957,18 +1011,24 @@ export class MockTransport implements Transport {
     "threads.start": (params) => this.startThread(params),
     "threads.send": (params) => {
       const thread = this.thread(params.threadId);
+      if (thread.summary.parentLed && thread.summary.status === "running") {
+        this.addItem(thread, { ...this.base(thread, "led"), type: "user_message", content: params.content });
+        return {};
+      }
       if (!thread.summary.resumable) throw new RpcFailure("not_resumable", "This session is read-only history");
       const run = this.runs.get(params.threadId);
       const active = !!run || thread.summary.status === "awaiting_input" || thread.summary.status === "running";
       const queue = this.queues.get(params.threadId) ?? [];
       if (run && params.mode !== "queue" && this.canSteer(thread) && (params.mode === "steer" || !queue.length)) {
         this.addItem(thread, { ...this.base(thread, run.turnId), type: "user_message", content: params.content });
-      } else if (active || queue.length) {
+      } else if (active || (queue.length && !this.rests.has(params.threadId))) {
         if (queue.length >= 32) throw new RpcFailure("busy", "Thread input queue is full");
-        this.setQueue(params.threadId, [...queue, { id: `q:${++this.counter}`, content: params.content }]);
+        const entry = { id: `q:${++this.counter}`, content: params.content };
+        this.setQueue(params.threadId, this.rests.has(params.threadId) ? [entry, ...queue] : [...queue, entry]);
       } else {
         void this.runTurn(thread, params.content);
       }
+      this.rests.delete(params.threadId);
       return {};
     },
     "threads.cancelQueued": (params) => {
@@ -995,6 +1055,12 @@ export class MockTransport implements Transport {
         run.cancelled = true;
         return {};
       }
+      if (!run && (thread.summary.status === "idle" || thread.summary.status === "error")) {
+        this.rests.delete(params.threadId);
+        this.setQueue(params.threadId, messages.filter((entry) => entry !== item));
+        void this.runTurn(thread, item.content);
+        return {};
+      }
       if (!run || !this.canSteer(thread)) throw new RpcFailure("busy", "The current turn cannot receive this message. It remains queued.");
       this.addItem(thread, { ...this.base(thread, run.turnId), type: "user_message", content: item.content });
       this.setQueue(params.threadId, messages.filter((entry) => entry !== item));
@@ -1005,11 +1071,22 @@ export class MockTransport implements Transport {
       return { thread: source.summary };
     },
     "threads.interrupt": (params) => {
-      if (this.queues.has(params.threadId)) this.setQueue(params.threadId, []);
       const run = this.runs.get(params.threadId);
+      const stopped = this.thread(params.threadId);
+      if (this.queues.has(params.threadId) && !this.rests.has(params.threadId)) {
+        this.rests.add(params.threadId);
+        this.addItem(stopped, { ...this.base(stopped, ""), turnId: null, type: "notice", level: "info", detail: null,
+          text: "已停止，排队的消息会在你的下一条消息之后发出。" });
+      }
       if (run) {
         run.cancelled = true;
         run.resolveRequest?.("reject");
+      }
+      const thread = this.thread(params.threadId);
+      if (thread.summary.parentLed) {
+        thread.summary = { ...thread.summary, status: "idle" };
+        this.threadEvent(params.threadId, { type: "summary", thread: thread.summary });
+        this.emit({ event: "threads.upserted", data: { threads: [thread.summary] } });
       }
       return {};
     },
@@ -1038,7 +1115,7 @@ export class MockTransport implements Transport {
       return { thread: thread.summary };
     },
     "threads.setDeleted": ({ threadId, deleted, purge, force }) => {
-      if (purge && (remoteClient || !deleted)) throw new RpcFailure("bad_request", "Permanent deletion requires a local delete request");
+      if (purge && (older || !deleted)) throw new RpcFailure("bad_request", "Permanent deletion requires a local delete request");
       if (purge && leftover && !force) throw new RpcFailure("background_work", "1 background process(es) are still running");
       if (deleted) {
         if (this.deletedThreads.has(threadId)) return {};
@@ -1176,9 +1253,19 @@ export class MockTransport implements Transport {
       return note;
     },
     "workspace.inlineImage": async (params) => {
-      if (remoteClient) throw new RpcFailure("unauthorized", "Local authentication required");
+      this.desktopOnly();
       return (await this.handlers["workspace.readFile"](params)).content;
     },
+    "workspace.imageSizes": async ({ cwd, paths }) => ({
+      sizes: await Promise.all(paths.map(async (path) => {
+        const file = await Promise.resolve(this.handlers["workspace.readFile"]({ cwd, path })).catch(() => null);
+        if (file?.content.kind !== "image") return null;
+        const picture = new Image();
+        picture.src = `data:${file.content.mimeType};base64,${file.content.base64}`;
+        await picture.decode();
+        return [picture.naturalWidth, picture.naturalHeight] as [number, number];
+      })),
+    }),
     "workspace.readFile": async (params) => {
       const path = params.path.replace(/\\/g, "/");
       const resolvedPath = /^(?:[a-z]:|\/)/i.test(path) || !params.cwd ? path : `${params.cwd}\\${path.replace(/\//g, "\\")}`;

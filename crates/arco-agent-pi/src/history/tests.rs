@@ -1,6 +1,8 @@
 use super::*;
 use arco_proto::ContentBlock;
 
+mod follow;
+
 const AT: i64 = 1_766_500_000_000;
 
 /// Records as Pi writes them, each the child of the one before unless it names another parent.
@@ -58,10 +60,15 @@ impl Rows {
     }
 
     fn text(&self) -> String {
-        let order = ["type", "id", "parentId", "timestamp", "message"];
         self.0
             .iter()
             .map(|row| {
+                // Of these Pi writes the ids behind the text.
+                let order: &[&str] = if row["type"] == "custom_message" {
+                    &["type", "content", "display"]
+                } else {
+                    &["type", "id", "parentId", "timestamp", "message"]
+                };
                 let row = row.as_object().unwrap();
                 let first = order.iter().filter_map(|key| row.get_key_value(*key));
                 let rest = row.iter().filter(|(key, _)| !order.contains(&key.as_str()));
@@ -106,7 +113,7 @@ fn words(items: &[ItemDraft]) -> Vec<String> {
     let mut words = Vec::new();
     for item in items {
         words.push(match &item.kind {
-            ItemKind::UserMessage { content } => match &content[0] {
+            ItemKind::UserMessage { content, .. } => match &content[0] {
                 ContentBlock::Text { text } => format!("user {text}"),
                 other => format!("{other:?}"),
             },

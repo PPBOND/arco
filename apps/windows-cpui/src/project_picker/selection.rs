@@ -186,13 +186,7 @@ impl Conversation {
                 .w(width);
         });
         assets::tooltip_if_clipped(ui, &trigger, branch, Font::ui(size), width);
-        if self
-            .product
-            .host
-            .app_info
-            .as_ref()
-            .is_some_and(|info| !info.remote_client)
-        {
+        if self.full_access() {
             branch_panel::show(self, ui, &trigger, cwd, branch);
         } else {
             place_menu(

@@ -32,21 +32,10 @@ impl Conversation {
         if self.workspace.review["snapshot"] != snapshot {
             return;
         }
-        let result = (|| {
-            let mut review = serde_json::from_value::<arco_proto::rpc::GitReviewResult>(
-                self.workspace.review.clone(),
-            )
-            .map_err(|error| error.to_string())?;
-            let rows: Vec<arco_proto::rpc::GitReviewRow> =
-                serde_json::from_value(value).map_err(|error| error.to_string())?;
-            let inserted_texts = rows.iter().map(|row| row.text.clone()).collect();
-            crate::workspace::expand_context(&mut review, old_line, new_line, count, rows)?;
-            self.workspace.code.inserted(inserted_texts);
-            self.workspace
-                .install_expanded_review(json!(review), count as usize);
-            Ok::<_, String>(())
-        })();
-        if let Err(error) = result {
+        if let Err(error) = self
+            .workspace
+            .insert_context(old_line, new_line, count, value)
+        {
             self.workspace.error = error;
         }
     }
@@ -86,9 +75,9 @@ impl Conversation {
             }
             "agents.authenticate" => {
                 // The core tells about the sign-in itself. Its page is still to be opened when
-                // the agent's program did not do that.
+                // the agent's program did not do that, or did it on another computer.
                 if let Some(url) = value["url"].as_str() {
-                    self.open_link(url);
+                    self.open_sign_in_page(url);
                 }
             }
             "agents.signOut" => {
@@ -115,7 +104,12 @@ impl Conversation {
                 self.fetch("agents.list", json!({}), "agents");
                 self.product.settings_page = Some("agents".into());
             }
-            "remote.revokeDevice" => self.fetch("remote.status", json!({}), "remote"),
+            "remote.revokeDevice" => self.device_revoked(&params),
+            "remote.set" => self.fetch("remote.status", json!({}), "remote"),
+            "workspace.openExternal" if self.remote_files() => self.opened_there(),
+            "app.installUpdate" if value["openedExternal"] == true && self.remote_files() => {
+                self.opened_there();
+            }
             "threads.update" | "threads.acknowledgeFailure" => {
                 if let Ok(result) = serde_json::from_value::<arco_proto::rpc::ThreadResult>(value) {
                     self.upsert(vec![result.thread]);
@@ -125,13 +119,19 @@ impl Conversation {
         }
     }
 
+    /// Something opened on a screen that can be far from here.
+    fn opened_there(&mut self) {
+        let text = crate::assets::t("open.there").replace("{computer}", self.host_name());
+        self.report(text);
+    }
+
     pub(super) fn reply_tool_output(
         &mut self,
         generation: u64,
         id: String,
         ordinal: u64,
         revision: u64,
-        value: Value,
+        value: crate::backend::HistoryReply,
     ) {
         if generation != self.generation {
             return;
@@ -148,7 +148,7 @@ impl Conversation {
             );
             return;
         }
-        match serde_json::from_value::<arco_proto::rpc::ThreadItemsResult>(value) {
+        match value.items() {
             Ok(page) => {
                 if let Some(item) = page.items.into_iter().find(|item| {
                     item.id == id

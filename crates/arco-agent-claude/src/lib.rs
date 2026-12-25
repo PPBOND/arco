@@ -10,7 +10,10 @@ use std::{
 
 use arco_agent_api::{
     Agent, AgentError, AgentOptions, EventSink, Result, Session, SessionPage, SignIn, StartRequest,
-    Transcript, async_trait, gateway_origin, process::SpawnSpec,
+    Transcript, async_trait,
+    children::{self, ToolServer},
+    gateway_origin,
+    process::SpawnSpec,
 };
 use arco_proto::{AgentAuth, AgentCapabilities, AgentInfo, AgentKind, AuthState, rpc::ErrorCode};
 use serde_json::Value;
@@ -35,12 +38,17 @@ struct Prepared {
     created: Instant,
     cwd: PathBuf,
     options: BTreeMap<String, String>,
+    /// Names the tool server that it was started with.
+    tools: Option<String>,
     ready: tokio::sync::oneshot::Receiver<ReadySession>,
 }
 
 impl Prepared {
     fn matches(&self, cwd: &Path, options: &BTreeMap<String, String>) -> bool {
-        self.created.elapsed() < DRAFT_TTL && self.cwd == cwd && &self.options == options
+        self.created.elapsed() < DRAFT_TTL
+            && self.cwd == cwd
+            && &self.options == options
+            && ToolServer::fits(self.tools.as_deref())
     }
 }
 
@@ -277,16 +285,21 @@ impl Agent for ClaudeAgent {
         cwd: Option<&Path>,
         selected: &BTreeMap<String, String>,
     ) -> Result<AgentOptions> {
-        if let Some(cwd) = cwd
-            && selected.contains_key("model")
-            && let Some((created, path, catalogue)) = self.catalogue.lock().unwrap().as_ref()
-            && path == cwd
-            && created.elapsed() < DRAFT_TTL
-            && let Some(options) = catalogue.select(selected)
-        {
-            return Ok(options);
-        }
-        self.probe(cwd, selected).await.map(|(_, options)| options)
+        let (allowed, selected) = children::take(selected)?;
+        let known = || {
+            let catalogue = self.catalogue.lock().unwrap();
+            let (created, path, catalogue) = catalogue.as_ref()?;
+            let fresh = Some(path.as_path()) == cwd && created.elapsed() < DRAFT_TTL;
+            (fresh && selected.contains_key("model"))
+                .then(|| catalogue.select(&selected))
+                .flatten()
+        };
+        let mut found = match known() {
+            Some(options) => options,
+            None => ToolServer::offer(None, self.probe(cwd, &selected)).await?.1,
+        };
+        children::show(&mut found.options, allowed);
+        Ok(found)
     }
 
     async fn list(&self, _cursor: Option<String>) -> Result<SessionPage> {
@@ -327,19 +340,21 @@ impl Agent for ClaudeAgent {
         native_id: Option<&str>,
         options: &BTreeMap<String, String>,
     ) -> Result<()> {
+        let (_, options) = children::take(options)?;
         let Some(cwd) = cwd.filter(|_| native_id.is_none()) else {
             return Ok(());
         };
         let (send, ready) = tokio::sync::oneshot::channel();
         {
             let mut slot = self.prepared.lock().unwrap();
-            if slot.as_ref().is_some_and(|p| p.matches(cwd, options)) {
+            if slot.as_ref().is_some_and(|p| p.matches(cwd, &options)) {
                 return Ok(());
             }
             *slot = Some(Prepared {
                 created: Instant::now(),
                 cwd: cwd.to_owned(),
                 options: options.clone(),
+                tools: ToolServer::offered().map(|server| server.token),
                 ready,
             });
         }
@@ -362,16 +377,17 @@ impl Agent for ClaudeAgent {
 
     async fn start(&self, req: StartRequest, sink: EventSink) -> Result<Arc<dyn Session>> {
         arco_agent_api::preparing_prompt();
+        let (_, options) = children::take(&req.options)?;
         let prepared = self.prepared.lock().unwrap().take();
         let ready = match prepared {
-            Some(p) if p.matches(&req.cwd, &req.options) => p.ready.await.ok(),
+            Some(p) if p.matches(&req.cwd, &options) => p.ready.await.ok(),
             _ => None,
         };
         let session = if let Some((session, events)) = ready.filter(|(s, _)| !s.closed()) {
             session.activate(sink, events);
             session
         } else {
-            self.launch(uuid()?, Some(req.cwd), LaunchMode::New, req.options, sink)
+            self.launch(uuid()?, Some(req.cwd), LaunchMode::New, options, sink)
                 .await?
         };
         if let Err(error) = arco_agent_api::verify_reviewed_access(session.as_ref()) {
@@ -393,6 +409,10 @@ impl Agent for ClaudeAgent {
     ) -> Result<Arc<dyn Session>> {
         self.attach_with_options(native_id, cwd, BTreeMap::new(), sink)
             .await
+    }
+
+    fn defaults_revision(&self) -> Option<String> {
+        arco_agent_api::file_revision(&Path::new(&self.folder()?).join("settings.json"))
     }
 
     fn resume_option_at_launch(&self, id: &str) -> bool {

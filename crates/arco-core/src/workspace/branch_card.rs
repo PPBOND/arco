@@ -1,19 +1,22 @@
-//! Local desktop branch summary. Never fetch or run a remote helper here.
+//! The branch of a folder beside its remote one. Never fetch or run a remote helper here.
 use super::{Repository, native};
 mod requests;
 use crate::{bad_request, internal};
 use arco_agent_api::Result;
+use arco_proto::rpc::{BranchCommit, BranchOverview, BranchRequestResult, CommitRange, Forge};
 use gix::{
     ObjectId,
     bstr::ByteSlice,
     status::{Item, index_worktree::iter::Summary},
 };
-pub use requests::{Merge, Request, RequestError};
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
+use std::{
+    collections::HashSet,
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
-use std::{collections::HashSet, path::Path, time::SystemTime};
 
 // Dropping the async request also interrupts work already running in spawn_blocking.
 #[derive(Default)]
@@ -24,108 +27,111 @@ impl Drop for Cancel {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Forge {
-    GitHub(String),
-    GitLab(String),
-}
-
-#[derive(Debug, Clone, Default)]
-pub struct Overview {
-    pub branch: String,
-    pub changed: usize,
-    pub conflicts: usize,
-    pub upstream: Option<String>,
-    pub published: bool,
-    pub counts: Option<(usize, usize)>,
-    pub fetched: Option<SystemTime>,
-    pub forge: Option<Forge>,
-    pub cli_available: bool,
-    /// Snapshot of the two tips; only walk outgoing subjects on demand.
-    pub outgoing: Option<Range>,
-}
-
-#[derive(Debug, Clone, Copy)]
-pub struct Range(ObjectId, ObjectId);
-
-impl Range {
-    pub async fn commits(self, cwd: &Path) -> Result<Vec<(String, String)>> {
-        let repo = Repository::discover(cwd)
-            .await?
-            .ok_or_else(|| bad_request("No Git worktree"))?;
-        let cancel = Cancel::default();
-        let flag = cancel.0.clone();
-        repo.read(move |repo| {
-            let mut rows = Vec::new();
-            for entry in repo
-                .rev_walk([self.0])
-                .with_hidden([self.1])
-                .selected(|_| !flag.load(Ordering::Relaxed))
-                .map_err(internal)?
-                .take(100)
-            {
-                if flag.load(Ordering::Relaxed) {
-                    break;
-                }
-                let commit = entry.map_err(internal)?.object().map_err(internal)?;
-                let id = commit.id.to_string();
-                let title = commit
-                    .message_raw_sloppy()
-                    .lines()
-                    .next()
-                    .unwrap_or_default()
-                    .to_str_lossy();
-                rows.push((
-                    format!(
-                        "{}  {}",
-                        &id[..8],
-                        title.chars().take(120).collect::<String>()
-                    ),
-                    id,
-                ));
+/// The commits of a range, whose two tips an overview named.
+pub(crate) async fn commits(cwd: &Path, range: &CommitRange) -> Result<Vec<BranchCommit>> {
+    let id = |id: &str| {
+        ObjectId::from_hex(id.as_bytes()).map_err(|_| bad_request("Expected a full commit ID"))
+    };
+    let (tip, base) = (id(&range.tip)?, id(&range.base)?);
+    let repo = worktree(cwd).await?;
+    let cancel = Cancel::default();
+    let flag = cancel.0.clone();
+    repo.read(move |repo| {
+        let mut rows = Vec::new();
+        for entry in repo
+            .rev_walk([tip])
+            .with_hidden([base])
+            .selected(|_| !flag.load(Ordering::Relaxed))
+            .map_err(internal)?
+            .take(100)
+        {
+            if flag.load(Ordering::Relaxed) {
+                break;
             }
-            Ok(rows)
-        })
-        .await
-    }
+            let commit = entry.map_err(internal)?.object().map_err(internal)?;
+            let message = commit.message_raw_sloppy().lines().next();
+            let title = message.unwrap_or_default().to_str_lossy();
+            rows.push(BranchCommit {
+                id: commit.id.to_string(),
+                title: title.chars().take(120).collect(),
+            });
+        }
+        Ok(rows)
+    })
+    .await
 }
 
-pub async fn overview(cwd: &Path) -> Result<Overview> {
-    let repo = Repository::discover(cwd)
+async fn worktree(cwd: &Path) -> Result<Repository> {
+    Repository::discover(cwd)
         .await?
-        .ok_or_else(|| bad_request("No Git worktree"))?;
+        .ok_or_else(|| bad_request("No Git worktree"))
+}
+
+/// The newest pull request for the branch, as the forge's own command says.
+pub(crate) async fn request(cwd: &Path) -> Result<BranchRequestResult> {
+    let (branch, forge) = worktree(cwd)
+        .await?
+        .read(|repo| {
+            let place = Place::read(repo)?;
+            Ok((place.branch, place.forge))
+        })
+        .await?;
+    let Some(forge) = forge else {
+        return Err(bad_request(
+            "This repository is on no forge that Arco knows",
+        ));
+    };
+    let found = requests::lookup(&forge, &branch).await;
+    Ok(BranchRequestResult {
+        failure: found.as_ref().err().copied(),
+        request: found.ok().flatten(),
+    })
+}
+
+pub(crate) async fn overview(cwd: &Path) -> Result<BranchOverview> {
+    let repo = worktree(cwd).await?;
     let cancel = Cancel::default();
     let flag = cancel.0.clone();
     repo.read(move |repo| read(repo, flag)).await
 }
 
-pub async fn branches(cwd: &Path) -> Result<Vec<String>> {
-    let repo = Repository::discover(cwd)
-        .await?
-        .ok_or_else(|| bad_request("No Git worktree"))?;
-    let cancel = Cancel::default();
-    let flag = cancel.0.clone();
-    Ok(repo
-        .read(move |repo| native::branch_list(repo, || flag.load(Ordering::Relaxed)))
-        .await?
-        .branches)
+/// What HEAD and the configuration alone say.
+struct Place<'r> {
+    head: gix::Head<'r>,
+    branch: String,
+    remote: String,
+    forge: Option<Forge>,
 }
 
-fn read(repo: &gix::Repository, stop: Arc<AtomicBool>) -> Result<Overview> {
-    let head = repo.head().map_err(internal)?;
-    let branch = native::branch(&head).ok_or_else(|| bad_request("No current branch"))?;
-    let config = repo.config_snapshot();
-    let remote = config
-        .plumbing()
-        .string_by("branch", Some(branch.as_bytes().as_bstr()), "remote");
-    let remote = remote
-        .as_ref()
-        .map_or("origin", |v| v.to_str().unwrap_or(""));
-    let forge = config
-        .plumbing()
-        .string_by("remote", Some(remote.as_bytes().as_bstr()), "url")
-        .and_then(|url| parse_forge(url.to_str().ok()?));
-    let (tip, upstream) = tracking_branch(&head, repo, remote, &branch)?;
+impl<'r> Place<'r> {
+    fn read(repo: &'r gix::Repository) -> Result<Self> {
+        let head = repo.head().map_err(internal)?;
+        let branch = native::branch(&head).ok_or_else(|| bad_request("No current branch"))?;
+        let config = repo.config_snapshot();
+        let value = |section: &str, name: &str, key: &str| {
+            let value = config.plumbing();
+            let value = value.string_by(section, Some(name.as_bytes().as_bstr()), key)?;
+            Some(value.to_str().unwrap_or_default().to_owned())
+        };
+        let remote = value("branch", &branch, "remote").unwrap_or_else(|| "origin".into());
+        let forge = value("remote", &remote, "url").and_then(|url| parse_forge(&url));
+        Ok(Self {
+            head,
+            branch,
+            remote,
+            forge,
+        })
+    }
+}
+
+fn read(repo: &gix::Repository, stop: Arc<AtomicBool>) -> Result<BranchOverview> {
+    let Place {
+        head,
+        branch,
+        remote,
+        forge,
+    } = Place::read(repo)?;
+    let (tip, upstream) = tracking_branch(&head, repo, &remote, &branch)?;
     let counts = head
         .id()
         .zip(tip)
@@ -152,22 +158,27 @@ fn read(repo: &gix::Repository, stop: Arc<AtomicBool>) -> Result<Overview> {
         }
         paths.insert(item.location().to_vec());
     }
-    Ok(Overview {
+    Ok(BranchOverview {
         outgoing: head
             .id()
             .zip(tip)
             .filter(|_| counts.is_some_and(|(a, _)| a > 0))
-            .map(|(id, tip)| Range(id.detach(), tip)),
+            .map(|(id, tip)| CommitRange {
+                tip: id.to_string(),
+                base: tip.to_string(),
+            }),
         branch,
-        changed: paths.len(),
+        changed: u32::try_from(paths.len()).unwrap_or(u32::MAX),
         conflicts,
         upstream,
         published: tip.is_some(),
         counts,
-        fetched,
+        fetched_at: fetched
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .and_then(|time| i64::try_from(time.as_millis()).ok()),
         cli_available: forge
             .as_ref()
-            .is_some_and(|forge| forge.executable().is_some()),
+            .is_some_and(|forge| requests::executable(forge).is_some()),
         forge,
     })
 }
@@ -207,7 +218,7 @@ fn distance(
     local: ObjectId,
     remote: ObjectId,
     stop: &AtomicBool,
-) -> Option<(usize, usize)> {
+) -> Option<(u32, u32)> {
     if local == remote {
         return Some((0, 0));
     }
@@ -218,7 +229,7 @@ fn distance(
             .with_hidden([exclude])
             .selected(|_| !stop.load(Ordering::Relaxed))
             .ok()?
-            .try_fold(0usize, |n, c| c.ok().map(|_| n + 1))
+            .try_fold(0_u32, |n, c| c.ok().map(|_| n + 1))
     };
     Some((unique(local, remote)?, unique(remote, local)?))
 }
@@ -323,10 +334,18 @@ mod tests {
         assert_eq!(card.changed, 1);
         assert_eq!(card.upstream.as_deref(), Some("origin/topic"));
         assert_eq!(card.counts, Some((1, 1)));
-        let outgoing = card.outgoing.unwrap().commits(cwd).await.unwrap();
+        let range = card.outgoing.unwrap();
+        let outgoing = commits(cwd, &range).await.unwrap();
         assert_eq!(outgoing.len(), 1);
-        assert!(outgoing[0].0.ends_with("local"));
-        assert_eq!(card.fetched, None);
-        assert_eq!(branches(cwd).await.unwrap().len(), 2);
+        assert_eq!(
+            (&outgoing[0].id, outgoing[0].title.as_str()),
+            (&range.tip, "local")
+        );
+        assert_eq!(card.fetched_at, None);
+        let wrong = CommitRange {
+            base: "origin/topic".into(),
+            ..range
+        };
+        assert!(commits(cwd, &wrong).await.is_err());
     }
 }

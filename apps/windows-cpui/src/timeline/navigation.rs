@@ -66,7 +66,7 @@ impl Timeline {
         self.actions
             .users_after(after)
             .find(
-                |item| matches!(&item.kind, ItemKind::UserMessage { content } if carries(content)),
+                |item| matches!(&item.kind, ItemKind::UserMessage { content, .. } if carries(content)),
             )
             .map(|item| item.ordinal)
     }
@@ -190,12 +190,21 @@ impl Timeline {
     fn tail_start(&self) -> u64 {
         self.last_end.map_or(0, |end| end + 1)
     }
-    /// When the current turn's first message was sent, in Unix milliseconds.
-    pub(crate) fn turn_sent(&self) -> Option<i64> {
-        self.user_times
-            .range(self.tail_start()..)
-            .next()
-            .map(|(_, ts)| *ts)
+    pub(super) fn note_step(&mut self, ordinal: u64, ts: i64) {
+        let from = self.tail_start();
+        let earlier = |(first, _)| first >= from && first <= ordinal;
+        if ordinal >= from && !self.first_step.is_some_and(earlier) {
+            self.first_step = Some((ordinal, ts));
+        }
+    }
+    /// When the current turn began, in Unix milliseconds: with its first message, or for a child
+    /// that only its parent sets to work, which is `led`, with its first step.
+    pub(crate) fn turn_began(&self, led: bool) -> Option<i64> {
+        let from = self.tail_start();
+        let sent = self.user_times.range(from..).next().map(|(_, ts)| *ts);
+        let step = self.first_step.filter(|(first, _)| *first >= from);
+        let step = step.map(|(_, ts)| ts);
+        if led { step.or(sent) } else { sent.or(step) }
     }
     pub(crate) fn has_stream(&self, id: &str) -> bool {
         self.streaming.contains_key(id)

@@ -11,8 +11,11 @@ struct Catalog<'a> {
     home: String,
     data: String,
     stats: HashMap<String, ProjectStats<'a>>,
-    selected_path: String,
-    selected_parent: Option<&'a str>,
+    /// The open sessions, each with the project that unfolds for it.
+    selected: Vec<(&'a str, String)>,
+    selected_parents: Vec<&'a str>,
+    /// The first session of each open conversation.
+    open: Vec<&'a str>,
     filters: Filters<'a>,
 }
 
@@ -42,8 +45,11 @@ struct ProjectStats<'a> {
 struct Groups<'a> {
     roots: HashMap<String, Threads<'a>>,
     children: Children<'a>,
-    attention: Threads<'a>,
+    waiting: Threads<'a>,
+    finished: Threads<'a>,
     pins: Threads<'a>,
+    /// The conversations with a row above the projects. They have none below.
+    above: HashSet<&'a str>,
     archived: Threads<'a>,
     workspaces: Vec<Group<'a>>,
     older: Vec<Group<'a>>,
@@ -59,12 +65,29 @@ pub(crate) fn build_sidebar(app: &Conversation, now: i64) -> Built {
     let mut groups = catalog.partition();
     catalog.group_projects(&mut groups, now);
     let (rows, peers) = catalog.rows(&groups);
+    let routes = &app.product.continuity.logical;
+    let lifted = [
+        (&groups.waiting, part::WAITING),
+        (&groups.finished, part::FINISHED),
+    ];
+    let lifted = lifted.into_iter().flat_map(|(list, part)| {
+        let ids = list.iter().map(|thread| routes.root(&thread.id));
+        ids.map(move |id| (id.to_owned(), part))
+    });
+    let lifted = lifted.collect();
     Built {
         rows,
         expiry: groups.expiry,
         peers,
         busy_children: groups.busy_children,
+        lifted,
     }
+}
+
+/// What works has a row, whatever is filtered, archived or hidden: the user has to see it and to be
+/// able to stop it.
+fn works(thread: &ThreadSummary) -> bool {
+    thread.status == ThreadStatus::Running && (!thread.internal || thread.live)
 }
 
 impl<'a> Filters<'a> {
@@ -109,14 +132,15 @@ impl<'a> Filters<'a> {
             ref disabled,
             ..
         } = *self;
-        (!scoped || thread.source == ThreadSource::Arco)
-            && (agents.is_empty() || agents.contains(thread.agent_id.as_str()))
-            && (sources.is_empty() || sources.contains(&thread.source))
-            && (!thread.internal || internal || sources.contains(&ThreadSource::Exec))
-            && (!stub(thread) || internal)
-            && (!hide_disabled
-                || !disabled.contains(thread.agent_id.as_str())
-                || agents.contains(thread.agent_id.as_str()))
+        works(thread)
+            || (!scoped || thread.source == ThreadSource::Arco)
+                && (agents.is_empty() || agents.contains(thread.agent_id.as_str()))
+                && (sources.is_empty() || sources.contains(&thread.source))
+                && (!thread.internal || internal || sources.contains(&ThreadSource::Exec))
+                && (!stub(thread) || internal)
+                && (!hide_disabled
+                    || !disabled.contains(thread.agent_id.as_str())
+                    || agents.contains(thread.agent_id.as_str()))
     }
     fn filtered(&self) -> bool {
         self.scoped || !self.agents.is_empty() || !self.sources.is_empty()
@@ -145,34 +169,29 @@ impl<'a> Catalog<'a> {
             .as_ref()
             .map(|info| path_key(&info.data_dir))
             .unwrap_or_default();
-        let selected = app.product.thread.as_ref().or_else(|| {
-            app.product
-                .catalogue
-                .ids
-                .get(&app.selected)
-                .and_then(|&index| app.catalog.get(index))
-        });
-        let selected_path = path_key(
-            selected
-                .and_then(|thread| thread.cwd.as_deref())
-                .unwrap_or(""),
-        );
-        let selected_path = parents
-            .get(&selected_path)
-            .map(|(main, _)| main.clone())
-            .unwrap_or(selected_path);
-        let selected_parent = selected
-            .and_then(|thread| thread.parent.as_ref())
-            .map(|parent| parent.thread_id.as_str());
+        let mut selected = Vec::new();
+        let mut selected_parents = Vec::new();
+        let mut open = Vec::new();
+        for (session, thread) in app.open_sessions() {
+            let listed = app.product.catalogue.ids.get(session);
+            let thread = thread.or_else(|| app.catalog.get(*listed?));
+            let path = path_key(thread.and_then(|t| t.cwd.as_deref()).unwrap_or(""));
+            let main = parents.get(&path).map(|(main, _)| main.clone());
+            selected.push((session, main.unwrap_or(path)));
+            let parent = thread.and_then(|thread| thread.parent.as_ref());
+            selected_parents.extend(parent.map(|parent| parent.thread_id.as_str()));
+            open.push(app.product.continuity.logical.root(session));
+        }
         Self {
+            open,
             app,
             filters,
             parents,
             stats,
             home,
             data,
-            selected_parent,
-            selected_path,
+            selected,
+            selected_parents,
         }
     }
     fn quick(&self, key: &str) -> bool {
@@ -180,6 +199,61 @@ impl<'a> Catalog<'a> {
         !app.project_by_key(key)
             .is_some_and(|project| project.pinned || project.hidden || project.added)
             && quick(key, &self.home, &self.data)
+    }
+    /// The part above the projects for a conversation that needs the user. `works` says that a
+    /// session below it runs, so it is not done yet.
+    fn needs_user(&self, thread: &ThreadSummary, works: bool) -> Option<u8> {
+        let Filters {
+            archived, internal, ..
+        } = self.filters;
+        // Whoever asks gets an answer: Codex counts its own sub-agents as internal.
+        let asks = thread.status == ThreadStatus::AwaitingInput;
+        let put_away = thread.archived && !archived || thread.internal && !internal && !thread.live;
+        if stub(thread) || put_away && !asks {
+            return None;
+        }
+        let prefs = &self.app.product.prefs;
+        let unread = prefs["unreadCompleted"][&thread.id] == true;
+        match mark(thread, prefs)? {
+            // An answer has to come from the user, whoever started the session.
+            Mark::Input => Some(part::WAITING),
+            Mark::Error if crate::child::tells_user(thread) => Some(part::WAITING),
+            // The parent can have gone on with a child whose reply to the user is still unread.
+            Mark::Error | Mark::Unread
+                if unread && crate::child::keeps_unread(thread) && !works =>
+            {
+                Some(part::FINISHED)
+            }
+            _ => None,
+        }
+    }
+    /// The part above the projects that lists a conversation, if one does. The open one keeps its
+    /// place, so that no row moves under the pointer. It leaves once it works again or is archived.
+    fn part_above(&self, thread: &ThreadSummary, works: bool) -> Option<u8> {
+        let root = self.app.product.continuity.logical.root(&thread.id);
+        if !self.open.contains(&root) {
+            return self.needs_user(thread, works);
+        }
+        let works = mark(thread, &self.app.product.prefs) == Some(Mark::Running);
+        let put_away = thread.archived && !self.filters.archived;
+        let opened_in = self.app.product.sidebar.lifted.get(root).copied();
+        opened_in.filter(|_| !works && !put_away)
+    }
+    /// What a conversation belongs to, for a row that does not stand there.
+    fn home(&self, thread: &ThreadSummary) -> Option<String> {
+        let app = self.app;
+        if let Some(parent) = &thread.parent {
+            let at = *app.product.catalogue.ids.get(&parent.thread_id)?;
+            return Some(app.title_owner(app.catalog.get(at)?).title.clone());
+        }
+        let cwd = thread.cwd.as_deref().unwrap_or("");
+        let key = path_key(cwd);
+        let main = self.parents.get(&key).map(|(main, _)| main.as_str());
+        if self.quick(main.unwrap_or(&key)) {
+            return Some(assets::text(&app.product.prefs, "sidebar.quickChats"));
+        }
+        let name = app.folder_name(main.unwrap_or(cwd));
+        (!name.is_empty()).then(|| name.to_owned())
     }
     fn visible(&self, key: &str) -> bool {
         let app = self.app;
@@ -193,6 +267,7 @@ impl<'a> Catalog<'a> {
         let app = self.app;
         let parents = &self.parents;
         let mut groups = Groups::default();
+        let mut notable = Vec::new();
         let mut seen = HashSet::new();
         // A project can have thousands of sessions with the same raw directory.
         let mut directories = HashMap::new();
@@ -225,20 +300,25 @@ impl<'a> Catalog<'a> {
             }
             // Aggregate at catalogue rebuild time, before child and page
             // folding. Keep running independent of a higher-priority alert.
-            if thread.status == ThreadStatus::Running
-                && !thread.archived
-                && self.filters.accepts(thread)
-            {
-                if let Some(stats) = self.stats.get_mut(key) {
+            if thread.status == ThreadStatus::Running && thread.after_answer.is_none() {
+                let mut root = thread;
+                for above in ancestors(app, thread) {
+                    if let Some(&at) = app.product.catalogue.ids.get(above) {
+                        root = &app.catalog[at];
+                    }
+                    let busy = groups.busy_children.entry(above.to_owned());
+                    busy.or_default().push(thread.id.clone());
+                }
+                // Codex counts its own sub-agents as internal, but not the conversation that has them.
+                if self.filters.accepts(root)
+                    && let Some(stats) = self.stats.get_mut(key)
+                {
                     stats.running.push(&thread.id);
                 }
-                for above in ancestors(app, thread) {
-                    groups
-                        .busy_children
-                        .entry(above.to_owned())
-                        .or_default()
-                        .push(thread.id.clone());
-                }
+            }
+            let root = app.product.continuity.logical.root(&thread.id);
+            if self.open.contains(&root) || self.needs_user(thread, false).is_some() {
+                notable.push(thread);
             }
             if let Some(parent) = &thread.parent {
                 groups
@@ -251,36 +331,56 @@ impl<'a> Catalog<'a> {
             collect_thread(&mut groups, &self.filters, app, thread, key);
         }
         for list in groups.children.values_mut() {
-            list.sort_by(|a, b| {
-                b.updated_at
-                    .cmp(&a.updated_at)
-                    .then_with(|| a.id.cmp(&b.id))
-            });
+            list.sort_by(latest);
         }
-        groups.attention.sort_by(|a, b| {
-            attention_order(a)
-                .cmp(&attention_order(b))
-                .then_with(|| b.updated_at.cmp(&a.updated_at))
-                .then_with(|| a.id.cmp(&b.id))
-        });
+        self.lift(&mut groups, notable);
         groups.pins.sort_by(recent);
         groups.archived.sort_by(recent);
         groups
     }
 
+    /// Takes the conversations that stand above the projects out of the lists below.
+    fn lift(&mut self, groups: &mut Groups<'a>, notable: Threads<'a>) {
+        for thread in notable {
+            let works = groups.busy_children.contains_key(&thread.id);
+            match self.part_above(thread, works) {
+                Some(part::WAITING) => groups.waiting.push(thread),
+                Some(_) => groups.finished.push(thread),
+                None => continue,
+            }
+            groups.above.insert(&thread.id);
+        }
+        // An agent that waits for an answer cannot go on without it.
+        let fails = |thread: &ThreadSummary| thread.status != ThreadStatus::AwaitingInput;
+        groups
+            .waiting
+            .sort_by(|a, b| fails(a).cmp(&fails(b)).then_with(|| latest(a, b)));
+        groups.finished.sort_by(latest);
+        let above = &mut groups.above;
+        groups.archived.retain(|t| !above.contains(t.id.as_str()));
+        groups.pins.retain(|t| !above.contains(t.id.as_str()));
+        above.extend(groups.pins.iter().map(|thread| thread.id.as_str()));
+        // The project of such a one has no row to unfold for.
+        self.selected
+            .retain(|(session, _)| !above.contains(session));
+    }
+
     fn group_projects(&self, groups: &mut Groups<'a>, now: i64) {
         let app = self.app;
         let prefs = &app.product.prefs;
-        let selected_parent = self.selected_parent;
         let days = activity_days(prefs);
         let cutoff = (days > 0).then(|| now.saturating_sub(days * DAY));
         for project in &app.product.catalogue.projects {
             let key = path_key(&project.path);
-            if !self.visible(&key) || self.quick(&key) || self.parents.contains_key(&key) {
+            if self.quick(&key) || self.parents.contains_key(&key) {
                 continue;
             }
             let list = groups.roots.remove(&key).unwrap_or_default();
-            let group = self.project_group(project, &key, list);
+            // A hidden project shows while something works in it.
+            if !self.visible(&key) && list.is_empty() {
+                continue;
+            }
+            let group = self.project_group(project, &key, list, groups);
             self.place_project(
                 groups,
                 group,
@@ -288,25 +388,22 @@ impl<'a> Catalog<'a> {
                 project.pinned || project.thread_count == 0 && !self.filters.scoped,
             );
         }
-        for (key, list) in std::mem::take(&mut groups.roots) {
+        for (key, mut list) in std::mem::take(&mut groups.roots) {
+            list.retain(|thread| !groups.above.contains(thread.id.as_str()));
             if self.quick(&key) {
                 groups.quick.extend(list);
             } else if app.project_by_key(&key).is_none() {
                 groups.unknown.extend(list);
             }
         }
-        order_page(
-            &mut groups.quick,
-            app.product.sidebar.expanded.contains(QUICK),
-            &app.selected,
-            selected_parent,
-        );
-        order_page(
-            &mut groups.unknown,
-            app.product.sidebar.expanded.contains("\0other"),
-            &app.selected,
-            selected_parent,
-        );
+        let expanded = &app.product.sidebar.expanded;
+        let busy = &groups.busy_children;
+        order_page(&mut groups.quick, expanded.contains(QUICK), |thread| {
+            self.always_listed(thread, busy)
+        });
+        order_page(&mut groups.unknown, expanded.contains("\0other"), |t| {
+            self.always_listed(t, busy)
+        });
         groups.workspaces.sort_by(|a, b| {
             b.pinned
                 .cmp(&a.pinned)
@@ -321,22 +418,36 @@ impl<'a> Catalog<'a> {
             .sort_by(|a, b| b.latest.cmp(&a.latest).then_with(|| a.path.cmp(&b.path)));
     }
 
+    /// Whether a child is archived and so has no row below its parent. The list of all children
+    /// still has it.
+    fn put_away(&self, child: &ThreadSummary) -> bool {
+        child.archived && !self.filters.archived && !works(child) && !self.app.has_open(&child.id)
+    }
+
+    /// Whether a short list shows a conversation however old it is: it works, or it is open.
+    fn always_listed(
+        &self,
+        thread: &ThreadSummary,
+        busy_children: &HashMap<String, Vec<String>>,
+    ) -> bool {
+        thread.status == ThreadStatus::Running
+            || busy_children.contains_key(&thread.id)
+            || self.app.has_open(&thread.id)
+            || self.selected_parents.contains(&thread.id.as_str())
+    }
+
     fn project_group(
         &self,
         project: &arco_proto::Project,
         key: &str,
         mut list: Threads<'a>,
+        groups: &Groups<'a>,
     ) -> Group<'a> {
         let app = self.app;
         let prefs = &app.product.prefs;
-        let selected_parent = self.selected_parent;
         let internal = self.filters.internal;
-        order_page(
-            &mut list,
-            internal || app.product.sidebar.expanded.contains(&project.path),
-            &app.selected,
-            selected_parent,
-        );
+        // A row above the projects changes neither the place of its project nor the count.
+        let count = list.len();
         let latest = list
             .iter()
             .map(|thread| thread.updated_at)
@@ -347,20 +458,29 @@ impl<'a> Catalog<'a> {
                 project.last_root_activity_at
             })
             .unwrap_or(0);
-        let selected = key == self.selected_path && !app.selected.is_empty();
-        let state = list.iter().filter_map(|thread| mark(thread, prefs)).min();
+        let selected = self.selected.iter().any(|(_, path)| path == key);
         let stats = &self.stats[key];
-        let count = if stats.unfetched && !self.filters.filtered() {
+        let busy =
+            !stats.running.is_empty() || list.iter().any(|thread| mark(thread, prefs).is_some());
+        list.retain(|thread| !groups.above.contains(thread.id.as_str()));
+        order_page(
+            &mut list,
+            internal || app.product.sidebar.expanded.contains(&project.path),
+            |thread| self.always_listed(thread, &groups.busy_children),
+        );
+        let state = list.iter().filter_map(|thread| mark(thread, prefs)).min();
+        let unfetched = if stats.unfetched && !self.filters.filtered() {
             stats.total.saturating_sub(stats.loaded)
         } else {
             0
         };
-        let page =
-            (count > 0 || stats.pending || stats.failed || stats.has_next).then_some(PageInfo {
-                count,
+        let page = (unfetched > 0 || stats.pending || stats.failed || stats.has_next).then_some(
+            PageInfo {
+                count: unfetched,
                 pending: stats.pending,
                 failed: stats.failed,
-            });
+            },
+        );
         Group {
             path: project.path.clone(),
             name: project.name.clone(),
@@ -369,9 +489,11 @@ impl<'a> Catalog<'a> {
             selected,
             latest,
             page,
-            state,
+            busy,
             running: stats.running.clone(),
+            count,
             list,
+            state,
         }
     }
 
@@ -383,9 +505,9 @@ impl<'a> Catalog<'a> {
         manual: bool,
     ) {
         let selected = group.selected;
-        let busy = !group.running.is_empty() || group.state.is_some();
+        let busy = group.busy;
         let latest = group.latest;
-        if group.list.is_empty() && !manual && !busy && !selected && group.page.is_none() {
+        if group.count == 0 && !manual && !busy && !selected && group.page.is_none() {
             return;
         }
         if group.pinned || busy || selected {
@@ -460,30 +582,15 @@ fn collect_thread<'a>(
     thread: &'a ThreadSummary,
     key: &str,
 ) {
-    let prefs = &app.product.prefs;
-    let archived = filters.archived;
-    let internal = filters.internal;
-    let busy = matches!(
-        thread.status,
-        ThreadStatus::Running | ThreadStatus::AwaitingInput
-    );
-    let active = (needs_attention(thread) || prefs["unreadCompleted"][&thread.id] == true)
-        && !stub(thread)
-        && (busy || archived || !thread.archived)
-        && (thread.live || !thread.internal || internal);
-    if active {
-        groups.attention.push(thread);
-    }
-    if !filters.accepts(thread)
-        || (!filters.hidden && app.project_by_key(key).is_some_and(|p| p.hidden))
-    {
+    let hidden = !filters.hidden && app.project_by_key(key).is_some_and(|p| p.hidden);
+    if !filters.accepts(thread) || hidden && !works(thread) {
         return;
     }
-    if thread.archived && !archived {
+    if thread.archived && !filters.archived && !works(thread) {
         groups.archived.push(thread);
         return;
     }
-    if thread.pinned && !thread.archived && !active {
+    if thread.pinned && !thread.archived {
         groups.pins.push(thread);
     }
     if let Some(list) = groups.roots.get_mut(key) {

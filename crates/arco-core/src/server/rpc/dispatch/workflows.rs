@@ -14,21 +14,13 @@ impl RpcCall<'_> {
     pub(super) async fn workflows(self) -> Result<Output> {
         let Self {
             state,
-            client,
             method,
             params,
             ..
         } = self;
         let core = &state.core;
         if method == "workflows.start" {
-            let mut params: WorkflowStartParams = parse(params)?;
-            if client.remote() {
-                params.cwd = checked_cwd(state, &params.cwd).await?;
-            }
-            if params.isolate_parallel == Some(true) {
-                // Creating worktrees is a desktop workspace action, like workspace.createWorktree.
-                client.desktop()?;
-            }
+            let params: WorkflowStartParams = parse(params)?;
             let core = core.clone();
             // Finish creating worktrees and the first sessions even if the client leaves.
             let run = tokio::spawn(async move { core.start_workflow(params).await })
@@ -36,7 +28,6 @@ impl RpcCall<'_> {
                 .map_err(internal)??;
             return output(WorkflowRunResult { run });
         }
-        let remote = client.remote();
         let core = core.clone();
         let method = method.to_owned();
         // Reads and durable state changes can wait on the filesystem.
@@ -55,39 +46,27 @@ impl RpcCall<'_> {
                 }
                 "workflows.list" => {
                     let params: WorkflowRunsParams = parse(params)?;
-                    let roots = if remote { Some(core.projects()?) } else { None };
-                    let result = core.workflow_runs(params, roots.as_deref())?;
-
-                    Reply::Runs(result)
+                    Reply::Runs(core.workflow_runs(params)?)
                 }
                 "workflows.get" => {
                     let params: WorkflowRunIdParams = parse(params)?;
-                    let run = visible_run(&core, remote, &params.run_id)?;
+                    let run = core.workflow_run(&params.run_id)?;
                     Reply::Run(WorkflowRunResult { run })
                 }
                 "workflows.decide" => {
                     let params: WorkflowDecideParams = parse(params)?;
-                    if remote {
-                        visible_run(&core, true, &params.run_id)?;
-                    }
                     Reply::Run(WorkflowRunResult {
                         run: core.decide_workflow(params)?,
                     })
                 }
                 "workflows.setLimit" => {
                     let params: WorkflowSetLimitParams = parse(params)?;
-                    if remote {
-                        visible_run(&core, true, &params.run_id)?;
-                    }
                     Reply::Run(WorkflowRunResult {
                         run: core.set_workflow_limit(params)?,
                     })
                 }
                 "workflows.resume" | "workflows.stopStep" => {
                     let params: WorkflowStepParams = parse(params)?;
-                    if remote {
-                        visible_run(&core, true, &params.run_id)?;
-                    }
                     let run = if method == "workflows.resume" {
                         core.resume_workflow_step(params)?
                     } else {
@@ -97,18 +76,12 @@ impl RpcCall<'_> {
                 }
                 "workflows.stop" => {
                     let params: WorkflowRunIdParams = parse(params)?;
-                    if remote {
-                        visible_run(&core, true, &params.run_id)?;
-                    }
                     Reply::Run(WorkflowRunResult {
                         run: core.stop_workflow(&params.run_id)?,
                     })
                 }
                 "workflows.archive" => {
                     let params: WorkflowArchiveParams = parse(params)?;
-                    if remote {
-                        visible_run(&core, true, &params.run_id)?;
-                    }
                     Reply::Run(WorkflowRunResult {
                         run: core.archive_workflow(params)?,
                     })
@@ -121,12 +94,4 @@ impl RpcCall<'_> {
         .map_err(internal)??;
         output(reply)
     }
-}
-
-fn visible_run(core: &crate::Core, remote: bool, run_id: &str) -> Result<WorkflowRun> {
-    let run = core.workflow_run(run_id)?;
-    if remote && authorized_directory(core, Path::new(&run.cwd)).is_err() {
-        return Err(crate::not_found("Unknown workflow run"));
-    }
-    Ok(run)
 }

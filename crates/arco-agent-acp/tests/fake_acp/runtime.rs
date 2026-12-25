@@ -168,6 +168,9 @@ impl Runtime<'_> {
         if self.scenario == "dario-options" {
             result["agentCapabilities"]["sessionCapabilities"]["options"] = json!({});
         }
+        if self.scenario == "child-tools" {
+            result["agentCapabilities"]["mcpCapabilities"] = json!({"http": true});
+        }
         if self.scenario == "handshake-version" {
             result["agentInfo"] = json!({"name":"agy", "version":"1.5.30"});
         }
@@ -192,7 +195,13 @@ impl Runtime<'_> {
             assert_eq!(params.as_object().unwrap().len(), 2);
         }
         assert!(params["cwd"].as_str().is_some());
-        assert_eq!(params["mcpServers"], json!([]));
+        let mut servers = json!([]);
+        if self.scenario == "child-tools" && self.session_count == 1 {
+            let grant = format!("Bearer {TOKEN}");
+            servers = json!([{"type":"http","name":"arco","url":TOOLS,
+                "headers":[{"name":"Authorization","value":grant}]}]);
+        }
+        assert_eq!(params["mcpServers"], servers);
         self.session_count += 1;
         let session = json!(format!("new-{}", self.session_count));
         for _ in 0..300 {
@@ -421,6 +430,18 @@ impl Runtime<'_> {
                     &self.expected_session,
                     json!({"sessionUpdate":"tool_call_update","toolCallId":"tool-1","status":"completed","rawOutput":{"ok":true}}),
                 );
+                output(json!({"id":self.prompt_id,"result":{"stopReason":"end_turn"}}));
+            }
+            _ if id == "own" || id == "claude" => {
+                assert_eq!(message["result"]["outcome"]["optionId"], "once");
+                let (next, server) = match id == "own" {
+                    true => ("claude", "arco"),
+                    false => ("other", "other"),
+                };
+                prompts::ask_for_tool(&self.expected_session, next, server);
+            }
+            _ if id == "other" => {
+                assert_eq!(message["result"]["outcome"]["optionId"], "no");
                 output(json!({"id":self.prompt_id,"result":{"stopReason":"end_turn"}}));
             }
             _ if id == "agy-perm-1" || id == "agy-perm-2" => {

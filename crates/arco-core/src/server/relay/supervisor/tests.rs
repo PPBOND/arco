@@ -309,6 +309,7 @@ async fn paired_session(scenario: Scenario) -> Result<()> {
         json!({"clientName":"arco-mobile/1","devicePlatform":"android","deviceModel":"Pixel 9",
             "protocolVersion":arco_proto::PROTOCOL_VERSION,
             "contentOnly":matches!(scenario, Scenario::Content),
+            "toolSummaries":matches!(scenario, Scenario::Normal),
             "deflate":matches!(scenario, Scenario::Normal)}),
     )
     .await?;
@@ -364,6 +365,51 @@ async fn paired_session(scenario: Scenario) -> Result<()> {
         let (kind, id, body) = packet::split(wire)?;
         assert_eq!((kind, id), (packet::Kind::Reply, 15));
         assert!(packet::decode::<Value>(&body)?["prefs"]["fixture"] == words);
+        state.core.sessions.insert_test_status(
+            &state.core,
+            "cards",
+            arco_proto::ThreadStatus::Idle,
+        );
+        let opened = call(
+            &mut client,
+            16,
+            "threads.open",
+            json!({"threadId":"codex:cards"}),
+        )
+        .await?;
+        let seq = opened["result"]["seq"].as_u64().context("missing open")?;
+        for (i, event) in [
+            json!({"type":"item_added","item":{"id":"t","ordinal":1,"type":"tool_call",
+                "callId":"c","kind":"read","title":"read","status":"completed","output":words,
+                "content":[{"type":"text","text":words}],"locations":[],"childThreadIds":[]}}),
+            json!({"type":"text_delta","itemId":"t","delta":words}),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let number = seq + 1 + i as u64;
+            state.core.publish(ServerEvent::Thread {
+                thread_id: "codex:cards".into(),
+                seq: number,
+                event: serde_json::from_value(event)?,
+            });
+            let change = loop {
+                let (kind, id, body) =
+                    timeout(Duration::from_secs(5), client.recv_packet()).await??;
+                let msg = packet::value(kind, id, body)?;
+                if msg["event"] == "thread.event" {
+                    assert_eq!(msg["data"]["seq"], number);
+                    break msg["data"]["event"].clone();
+                }
+            };
+            if i == 0 {
+                assert_eq!(change["item"]["title"], "read");
+                assert_eq!(change["item"]["content"], json!([]));
+                assert!(change["item"]["output"].is_null());
+            } else {
+                assert_eq!(change, json!({"type":"text_delta","itemId":"t","delta":""}));
+            }
+        }
         let active = call(&mut client, 6, "threads.active", json!({})).await?;
         assert!(active["result"]["threads"].is_array());
         let catalog = call(&mut client, 7, "threads.list", json!({"limit":10})).await?;
@@ -392,16 +438,10 @@ async fn paired_session(scenario: Scenario) -> Result<()> {
         )
         .await?;
         assert!(blocked.get("error").is_some());
-        // Downloads follow the paired computer's project permissions, not the HTML asset grant.
+        // A download names any folder, unlike the assets of a page.
         use base64::{Engine as _, engine::general_purpose::STANDARD};
         std::fs::write(page.join("release.zip"), &bytes)?;
         let mut request = json!({"cwd":page, "path":"release.zip", "offset":0, "snapshot":null});
-        let denied = call(&mut client, 91, "workspace.downloadFile", request.clone()).await?;
-        assert!(denied.get("error").is_some());
-        state.core.add_project(arco_proto::rpc::ProjectAddParams {
-            path: page.to_string_lossy().into_owned(),
-            create: None,
-        })?;
         let mut downloaded = Vec::new();
         for id in 92..94 {
             let reply = call(&mut client, id, "workspace.downloadFile", request.clone()).await?;
@@ -420,9 +460,9 @@ async fn paired_session(scenario: Scenario) -> Result<()> {
     let saved = Profile::load(state.core.home.root(), "fixture")?;
     assert_eq!(saved.grants[0].device.model.as_deref(), Some("Pixel 9"));
     assert!(saved.grants[0].device.last_seen_at.is_some());
-    assert!(status["result"].get("relayProfileId").is_none());
-    assert!(status["result"].get("relayOrigin").is_none());
-    assert!(status["result"].get("relaySavedId").is_none());
+    // What the desktop sees of the relay, so that the device can manage it as well.
+    assert_eq!(status["result"]["relayProfileId"], "fixture");
+    assert!(status["result"]["relayOrigin"].is_string());
     if matches!(scenario, Scenario::ControlError) {
         use arco_relay_channel::packet::{self, Kind};
         let payload = "x".repeat(8 * 1024 * 1024);
@@ -505,10 +545,17 @@ async fn paired_session(scenario: Scenario) -> Result<()> {
         "remote.configureRelay",
         "remote.createRelayInvitation",
         "remote.answerRelayPairing",
+        "conversations.targets",
+        "conversations.preview",
+        "settings.update",
+        "agents.setMcpKeys",
+        "workspace.applyTurnChanges",
     ] {
+        // Allowed like on the desktop, which has to say what to do as well.
         assert_eq!(
             call(&mut client, 3, method, json!({})).await?["error"]["code"],
-            "unauthorized"
+            "bad_request",
+            "{method}"
         );
     }
     auth::revoke(&state, &local, &device_id)?;

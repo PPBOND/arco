@@ -111,7 +111,7 @@ impl Conversation {
             self.drafts.remove(&thread);
         }
         // Only what was sent leaves: an attachment added while waiting stays for the next.
-        self.remove_attachments(&thread, &attachments);
+        self.remove_attachments(&thread, &params, attachments);
         self.remove_sent_context(&thread, &reviews, &replies);
         if let Some(receipt) = params["clientMessageId"].as_str() {
             self.product.composer.review_receipts.remove(receipt);
@@ -156,15 +156,32 @@ impl Conversation {
 
     /// The common case is the original draft followed by attachments added
     /// during delivery. Drain once, preserving duplicate counts and order.
-    fn remove_attachments(&mut self, thread: &str, sent: &[arco_proto::ContentBlock]) {
+    fn remove_attachments(&mut self, thread: &str, params: &Value, count: usize) {
+        use crate::application::state::same_block;
         let Some(current) = self.product.composer.attachments.get_mut(thread) else {
             return;
         };
-        if current.starts_with(sent) {
-            current.drain(..sent.len());
+        let sent = params["content"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|part| part["type"] != "text")
+            .take(count);
+        if current.len() >= count
+            && sent
+                .clone()
+                .zip(current.iter())
+                .take_while(|(a, b)| same_block(a, b, false))
+                .count()
+                == count
+        {
+            current.drain(..count);
         } else {
             for part in sent {
-                if let Some(index) = current.iter().position(|candidate| candidate == part) {
+                if let Some(index) = current
+                    .iter()
+                    .position(|candidate| same_block(part, candidate, false))
+                {
                     current.remove(index);
                 }
             }

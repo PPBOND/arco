@@ -6,18 +6,21 @@ use std::{
     time::Duration,
 };
 
-use arco_agent_api::{Agent, SessionEvent, StartRequest, process::SpawnSpec};
+use arco_agent_api::{Agent, SessionEvent, StartRequest, children::ToolServer, process::SpawnSpec};
 use arco_agent_claude::ClaudeAgent;
 use arco_proto::{
-    ContentBlock, ItemKind, NoticeLevel, RawDirection, RequestResolution, StopReason, ThreadSource,
-    ThreadStatus, ToolContent, ToolKind, ToolStatus, rpc::ErrorCode,
+    CHILD_SESSIONS_OPTION, ContentBlock, ItemKind, NoticeLevel, RawDirection, RequestResolution,
+    StopReason, ThreadSource, ThreadStatus, ToolContent, ToolKind, ToolStatus, rpc::ErrorCode,
 };
 use serde_json::{Value, json};
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
 const PROMPT: &str = "  Original prompt: \"你好\"\r\n\n  ";
 const ID: &str = "00c02626-cafe-4abc-baba-000010000019";
+/// What Arco itself says during a turn.
+const NEWS: &str = "A child is done";
 const ASSISTANT_ID: &str = "811be3aa-d4ae-4457-b2f1-304fb4114dbd";
+const TOKEN: &str = "token-of-one-session";
 const PREFIX: &[&str] = &[
     "-p",
     "--input-format",

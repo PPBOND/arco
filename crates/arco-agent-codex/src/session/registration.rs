@@ -6,16 +6,19 @@ impl Live {
         id: String,
         sink: EventSink,
         catalog: Catalog,
+        resuming: bool,
     ) -> Result<Arc<Self>> {
         let live = Arc::new(Self {
             app: Arc::clone(&app),
             id: id.clone(),
-            sink,
-            flow: Arc::default(),
-            state: Mutex::new(State {
-                catalog,
-                ..State::default()
-            }),
+            stream: Stream::new(
+                sink,
+                State {
+                    catalog,
+                    resuming,
+                    ..State::default()
+                },
+            ),
             operations: AsyncMutex::default(),
             responses: AsyncMutex::default(),
             log: app.peer.wire_log().session(&id),
@@ -51,16 +54,23 @@ impl Live {
         Ok(live)
     }
 
+    /// Codex ends an idle thread before it loads it again with other tools, and reports that end
+    /// before it answers the resume. It belongs to the session before.
+    pub(crate) fn resuming(&self) -> bool {
+        self.state.lock().unwrap().resuming
+    }
+
+    /// A session that closed meanwhile knows no settings. It fails here, so that the defaults of
+    /// the catalogue never pass for those of the conversation.
     pub(crate) fn hydrate(
         &self,
         response: &Value,
         revision: u64,
         options: &BTreeMap<String, String>,
-    ) {
+    ) -> Result<()> {
         let mut state = self.state.lock().unwrap();
-        if state.closed {
-            return;
-        }
+        state.resuming = false;
+        check_open(&state)?;
         let thread = &response["thread"];
         state.child_policy = super::launch_policy(response, "sandbox");
         state.selected.clone_from(options);
@@ -126,9 +136,8 @@ impl Live {
             self.emit(SessionEvent::Title(title));
         }
         self.emit(SessionEvent::Model(state.selected.get("model").cloned()));
-        self.emit(SessionEvent::Options(
-            state.catalog.options(&state.selected),
-        ));
+        self.emit(SessionEvent::Options(state.options()));
+        Ok(())
     }
 
     pub(crate) async fn start_turn(
@@ -252,13 +261,16 @@ impl Live {
         getrandom::fill(&mut nonce)
             .map_err(|error| AgentError::new(ErrorCode::Internal, error.to_string()))?;
         let id = format!("local-user:{:032x}", u128::from_le_bytes(nonce));
-        let user = draft(&id, turn, ItemKind::UserMessage { content });
+        let user = draft(&id, turn, ItemKind::user(content));
         state.pending_users.push_back(id);
         Ok(user)
     }
+}
 
+impl Stream {
     pub(crate) fn emit(&self, event: SessionEvent) {
-        self.flow.send(&self.sink, event);
+        let outlet = self.outlet.lock().unwrap();
+        outlet.flow.send(&outlet.sink, event);
     }
 
     pub(crate) fn limits(&self, limits: &[RateLimit]) {
@@ -287,24 +299,35 @@ impl Live {
             self.emit(SessionEvent::Closed { error });
         }
     }
+}
 
+impl Live {
     pub(crate) async fn request(&self, id: Id, method: &str, params: &Value) -> bool {
         if method == "item/tool/call" && super::is_child_tool(params) {
             return self.request_child(id, params).await;
         }
-        let Some(mut pending) = Pending::new(id, method, params) else {
+        self.app.ask(&self.stream, id, method, params).await
+    }
+}
+
+impl App {
+    /// Puts a request before the user, unless there is only one answer to it.
+    pub(crate) async fn ask(&self, stream: &Stream, id: Id, method: &str, params: &Value) -> bool {
+        let Some(pending) = Pending::new(id, method, params) else {
             return false;
         };
         if let Some(response) = pending.automatic_response() {
-            return self
-                .app
-                .peer
-                .respond(pending.id, Ok(response))
-                .await
-                .is_ok();
+            return self.peer.respond(pending.id, Ok(response)).await.is_ok();
         }
+        stream.ask(pending, method, params)
+    }
+}
+
+impl Stream {
+    fn ask(&self, mut pending: Pending, method: &str, params: &Value) -> bool {
         let mut state = self.state.lock().unwrap();
-        if state.closed || self.sink.is_closed() {
+        // A child waits for its answer even while nobody looks at it. Its status says so.
+        if state.closed || !(state.led || self.heard()) {
             return false;
         }
         if method == "item/commandExecution/requestApproval"

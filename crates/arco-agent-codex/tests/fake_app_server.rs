@@ -7,7 +7,10 @@ use std::{
     time::Duration,
 };
 
-use arco_agent_api::{Agent, ChildCall, SessionEvent, StartRequest, process::SpawnSpec};
+use arco_agent_api::{
+    Agent, ChildCall, ChildInput, SessionEvent, StartRequest, children::ToolServer,
+    process::SpawnSpec,
+};
 use arco_agent_codex::CodexAgent;
 use arco_proto::{
     AuthState, ContentBlock, ItemKind, RateLimit, RequestBody, RequestResolution, StopReason,
@@ -52,6 +55,13 @@ fn text(text: &str) -> ContentBlock {
     ContentBlock::Text { text: text.into() }
 }
 
+fn tool_server() -> ToolServer {
+    ToolServer {
+        url: "http://127.0.0.1:4777/api/child-tools".into(),
+        token: "token-of-one-session".into(),
+    }
+}
+
 #[path = "fake_app_server/runtime.rs"]
 mod runtime;
 use runtime::*;
@@ -59,5 +69,7 @@ use runtime::*;
 mod scenarios;
 use scenarios::*;
 
+#[path = "fake_app_server/settings.rs"]
+mod settings;
 #[path = "fake_app_server/side_chat.rs"]
 mod side_chat;

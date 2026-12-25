@@ -20,6 +20,9 @@ use serde_json::{Value, json};
 
 use crate::{internal, items, string};
 
+mod follow;
+pub use follow::Follower;
+
 const TITLE: usize = 100;
 const PREVIEW: usize = 300;
 /// Where the kind, id and parent of a record are, in the order Pi writes them.
@@ -109,13 +112,24 @@ pub(crate) fn locate(root: &Path, id: &str) -> Result<Option<PathBuf>> {
 /// or a tool built on it can leave behind.
 pub fn record(path: &Path, id: &str) -> Result<Option<SessionRecord>> {
     let file = File::open(path).map_err(internal)?;
-    let modified = file
-        .metadata()
-        .and_then(|data| data.modified())
-        .ok()
-        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+    let modified = file.metadata().map(|data| modified(&data));
+    read_record(file, path, id, modified.unwrap_or_default())
+}
+
+/// When a file changed last, for a session whose newest record has no time.
+fn modified(data: &fs::Metadata) -> i64 {
+    let time = data.modified().ok();
+    time.and_then(|time| time.duration_since(UNIX_EPOCH).ok())
         .map(|time| time.as_millis() as i64)
-        .unwrap_or_default();
+        .unwrap_or_default()
+}
+
+fn read_record(
+    file: impl io::Read,
+    path: &Path,
+    id: &str,
+    modified: i64,
+) -> Result<Option<SessionRecord>> {
     let mut record = SessionRecord {
         native_id: id.into(),
         title: String::new(),
@@ -172,11 +186,15 @@ pub fn record(path: &Path, id: &str) -> Result<Option<SessionRecord>> {
     if record.title.is_empty() {
         record.title = "Pi session".into();
     }
-    record.updated_at = find(&last, br#""timestamp":""#)
-        .and_then(iso_millis)
-        .unwrap_or(modified);
+    record.updated_at = written(&last).unwrap_or(modified);
     record.model = last_model(path);
     Ok(Some(record.classify("pi")))
+}
+
+/// When a record was written, if its head says so.
+fn written(line: &[u8]) -> Option<i64> {
+    let head = &line[..line.len().min(HEAD)];
+    find(head, br#""timestamp":""#).and_then(iso_millis)
 }
 
 /// The model of the newest reply.
@@ -203,7 +221,7 @@ pub(super) fn last_reply<T>(path: &Path, take: impl Fn(&Value) -> Option<T>) -> 
     })
 }
 
-fn lines(file: File, mut each: impl FnMut(&[u8])) -> io::Result<()> {
+fn lines(file: impl io::Read, mut each: impl FnMut(&[u8])) -> io::Result<()> {
     let mut reader = BufReader::with_capacity(256 * 1024, file);
     let mut line = Vec::new();
     loop {
@@ -329,50 +347,68 @@ pub(crate) fn read(path: &Path) -> Result<Transcript> {
 
 /// The conversation up to the newest record.
 fn transcript(bytes: &[u8]) -> Result<Transcript> {
-    let mut rows = Vec::new();
-    let mut places: HashMap<&str, usize> = HashMap::new();
-    for line in bytes.split(|byte| *byte == b'\n') {
-        arco_agent_api::blocking::check()?;
-        let line = line.trim_ascii();
-        // A session that is being written can end in half a line.
-        let Some(head) = Head::read(line).filter(|head| head.kind != Kind::Session) else {
-            continue;
-        };
-        places.insert(head.id, rows.len());
-        rows.push((head, line));
-    }
-    let mut path = Vec::new();
-    let mut next = rows.len().checked_sub(1);
-    while let Some(at) = next {
-        path.push(at);
-        // A record follows its parent. Anything else would be a circle.
-        next = rows[at]
-            .0
-            .parent
-            .and_then(|parent| places.get(parent).copied())
-            .filter(|parent| *parent < at);
-    }
-    let mut log = Log::default();
-    for at in path.into_iter().rev() {
-        arco_agent_api::blocking::check()?;
-        let (head, line) = &rows[at];
-        if head.kind == Kind::Other {
-            continue;
-        }
-        if let Ok(row) = serde_json::from_slice::<Value>(line) {
-            log.row(head, &row);
-        }
-    }
-    Ok(log.finish())
+    Ok(Tree::read(bytes)?.log()?.finish())
 }
 
+struct Tree<'a> {
+    rows: Vec<(Head<'a>, &'a [u8])>,
+    /// The rows that lead to the newest one, oldest first.
+    path: Vec<usize>,
+}
+
+impl<'a> Tree<'a> {
+    fn read(bytes: &'a [u8]) -> Result<Self> {
+        let mut rows = Vec::new();
+        let mut places: HashMap<&str, usize> = HashMap::new();
+        for line in bytes.split(|byte| *byte == b'\n') {
+            arco_agent_api::blocking::check()?;
+            let line = line.trim_ascii();
+            // A session that is being written can end in half a line.
+            let Some(head) = Head::read(line).filter(|head| head.kind != Kind::Session) else {
+                continue;
+            };
+            places.insert(head.id, rows.len());
+            rows.push((head, line));
+        }
+        let mut path = Vec::new();
+        let mut next = rows.len().checked_sub(1);
+        while let Some(at) = next {
+            path.push(at);
+            // A record follows its parent. Anything else would be a circle.
+            next = rows[at]
+                .0
+                .parent
+                .and_then(|parent| places.get(parent).copied())
+                .filter(|parent| *parent < at);
+        }
+        path.reverse();
+        Ok(Self { rows, path })
+    }
+
+    fn log(&self) -> Result<Log> {
+        let mut log = Log::default();
+        for at in &self.path {
+            arco_agent_api::blocking::check()?;
+            let (head, line) = &self.rows[*at];
+            if head.kind == Kind::Other {
+                continue;
+            }
+            if let Ok(row) = serde_json::from_slice::<Value>(line) {
+                log.row(head, &row);
+            }
+        }
+        Ok(log)
+    }
+}
+
+#[derive(Clone)]
 struct Turn {
     id: String,
     started: i64,
     usage: TokenUsage,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Log {
     items: Vec<ItemDraft>,
     places: HashMap<String, usize>,
@@ -524,7 +560,7 @@ impl Log {
             id,
             ts: (sent > 0).then_some(sent),
             turn_id,
-            kind: ItemKind::UserMessage { content },
+            kind: ItemKind::user(content),
         });
     }
 

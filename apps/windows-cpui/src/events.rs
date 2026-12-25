@@ -12,7 +12,7 @@ impl Conversation {
         }
         self.timeline
             .projection
-            .set_running(work_projection::running(self.product.thread.as_ref()));
+            .set_running(work_projection::at_work(self.product.thread.as_ref()));
         self.timeline.set_live(item);
     }
 
@@ -43,7 +43,10 @@ impl Conversation {
         }
         match event {
             ThreadEvent::ItemAdded { item } => {
-                if self.snapshot_ready && !self.opening {
+                // The end of a turn takes over the line that a complete answer already has.
+                let shown = matches!(item.kind, arco_proto::ItemKind::TurnEnd { .. })
+                    && (self.product.thread.as_ref()).is_some_and(|t| t.after_answer.is_some());
+                if self.snapshot_ready && !self.opening && !shown {
                     self.arrivals.add(item.ordinal);
                 }
                 self.set_item(item)
@@ -56,7 +59,7 @@ impl Conversation {
             }
             ThreadEvent::Options { options } => {
                 *self.product.revisions.entry("options").or_default() += 1;
-                self.replace_session_options(options);
+                self.report_options(options);
             }
             ThreadEvent::Commands { commands } => {
                 self.product.commands = commands;
@@ -83,14 +86,14 @@ impl Conversation {
             ServerEvent::ThreadsRemoved { thread_ids } => self.remove_threads(thread_ids),
             ServerEvent::ThreadsUpserted { threads } => self.apply_thread_updates(threads),
             ServerEvent::ThreadCompleted { thread } => {
-                self.refresh_workspace_after_turn(thread.cwd.as_deref());
+                self.with_panel(|view| view.refresh_workspace_after_turn(thread.cwd.as_deref()));
                 self.notice_completion(thread)
             }
             ServerEvent::AgentsUpdated { agents } => {
                 self.supersede_fetch("agents");
                 self.product.agents = agents;
                 self.product.sidebar.dirty = true;
-                self.restore_new_target();
+                self.each_pane(Self::restore_new_target);
             }
             ServerEvent::SignInChanged { agent_id, sign_in } => {
                 self.product.accounts.sign_in_changed(agent_id, sign_in);
@@ -169,7 +172,7 @@ impl Conversation {
             self.product.agents.push(agent);
         }
         self.product.sidebar.dirty = true;
-        self.restore_new_target();
+        self.each_pane(Self::restore_new_target);
     }
 
     fn resync_application(&mut self) {
@@ -177,6 +180,11 @@ impl Conversation {
             .mark_all_dirty(hot_sessions::DirtyReason::Resync);
         self.resync_global_state();
         self.refresh();
+        self.each_pane(Self::reread);
+    }
+
+    /// Reads the open conversation again, and the child beside it.
+    fn reread(&mut self) {
         if !self.selected.is_empty() {
             self.reopen()
         }
@@ -236,6 +244,7 @@ impl Conversation {
                 }
             }
             Update::Reply(id, value) => self.receive_reply(id, value),
+            Update::History(id, page) => self.receive_history_reply(id, page),
             #[cfg(windows)]
             Update::Asset(id, asset) => {
                 if let Some(crate::application::Pending::Asset(job)) =
@@ -343,6 +352,12 @@ impl Conversation {
         } else {
             self.recent.clear();
         }
+        // An update ends the core that reported on it. A download that goes on reports again.
+        if !same_host {
+            self.product.updates.status = Default::default();
+        } else if let Some(status) = self.product.updates.status.as_object_mut() {
+            status.remove("progress");
+        }
         let remote = info.remote_client;
         #[cfg(windows)]
         let remote = remote || crate::remote_project::link::target().is_some();
@@ -396,23 +411,31 @@ impl Conversation {
             self.reopen();
         }
         self.reload_child();
+        self.each_other_pane(|view| {
+            view.product.tools.raw.loading = false;
+            view.product.tools.raw.dirty = true;
+            view.product.new_options = Default::default();
+            view.reread();
+        });
         self.workflows_connected();
     }
 
     fn backend_error(&mut self, message: String) {
         self.download = None;
         self.recent.clear();
-        self.snapshot_ready = false;
         self.product.connected = false;
         // Sends still held for their draft write never reached the backend.
         self.settle_deferred_sends();
         self.reset_mcp_transport();
-        self.side_link_lost();
-        self.fail_open(&message);
-        self.loading = false;
+        self.each_pane(|view| {
+            view.snapshot_ready = false;
+            view.side_link_lost();
+            view.fail_open(&message);
+            view.loading = false;
+        });
         let pending: Vec<_> = self.product.pending.keys().copied().collect();
         for id in pending {
-            self.reject_reply(id, "delivery_unknown".into(), message.clone());
+            self.settle_request(id, "delivery_unknown", &message);
         }
         self.product.pending_sends.clear();
         self.update_model(Update::Failed(message));
@@ -422,6 +445,7 @@ impl Conversation {
         if self.selected == open.thread.id {
             // Remember the successful reply, even during multi-frame layout.
             self.remember_thread(true);
+            self.check_children();
         }
         if self.restoring_thread {
             startup_trace::process_mark("previous-conversation-opened");
@@ -437,15 +461,17 @@ impl Conversation {
         self.download = None;
         self.recent
             .mark_all_dirty(hot_sessions::DirtyReason::Disconnected);
-        self.snapshot_ready = false;
         self.product.pref_store.reset_transport();
         self.product.connected = false;
         self.settle_deferred_sends();
         self.reset_mcp_transport();
-        self.side_link_lost();
-        self.fail_open(&message);
-        #[cfg(windows)]
-        self.cancel_voice();
+        self.each_pane(|view| {
+            view.snapshot_ready = false;
+            view.side_link_lost();
+            view.fail_open(&message);
+            #[cfg(windows)]
+            view.cancel_voice();
+        });
         self.status = message;
     }
 

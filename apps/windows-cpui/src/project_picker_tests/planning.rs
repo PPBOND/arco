@@ -74,6 +74,48 @@ fn planning_is_separate_from_access_and_speed_stays_in_the_model_picker() {
     save(&mut d, "access-model-speed-tiers");
 }
 
+/// Pi never asks by itself, so what it may do comes from Arco and speaks the user's language.
+#[test]
+fn pi_offers_what_it_may_do_without_asking() {
+    for (dark, name) in [(false, "access-pi"), (true, "access-pi-dark")] {
+        let (mut app, mut commands) = fixture(dark, "zh");
+        app.product.agent = "pi".into();
+        access_options(
+            &mut app,
+            json!([{"id":"access","name":"Permissions","description":null,"category":"mode",
+                "currentValue":"never","choices":[level("ask", "Ask every time", false),
+                    level("accept-edits", "Accept edits", false),
+                    level("never", "Never ask", true)]}]),
+        );
+        let mut d = driver(app, 1152., 720.);
+        // As when an answer of the core arrives.
+        let options = std::mem::take(&mut d.app.0.product.options);
+        d.app.0.product.replace_options(options);
+        settle(&mut d);
+        d.click(Role::Button, "从不询问");
+        settle(&mut d);
+        save(&mut d, name);
+        while commands.try_recv().is_ok() {}
+        let label = d
+            .nodes()
+            .into_iter()
+            .find(|(_, n)| {
+                let texts = [n.label(), n.value()];
+                texts
+                    .iter()
+                    .flatten()
+                    .any(|text| text.starts_with("自动接受编辑"))
+            })
+            .expect("the level between the two")
+            .1;
+        d.click_node(&label);
+        settle(&mut d);
+        assert_eq!(d.app.0.product.options[2].current_value, "accept-edits");
+        assert!(has(&d, Role::Button, "自动接受编辑"));
+        save(&mut d, &format!("{name}-edits"));
+    }
+}
+
 fn shared_plan_and_access() {
     // A permission mode with planning among its levels, as Claude Code reports it.
     let (mut app, _commands) = fixture(false, "zh");

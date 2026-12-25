@@ -33,6 +33,38 @@ fn object(tool: &Tool) -> &str {
     }
 }
 
+/// The file that a step reads or changes, and the end of the folder it is in.
+pub(super) fn file(tool: &Tool) -> Option<(&str, String)> {
+    let call = &tool.call;
+    if !matches!(
+        call.kind,
+        ToolKind::Read | ToolKind::Edit | ToolKind::Delete | ToolKind::Move
+    ) {
+        return None;
+    }
+    let diff = || {
+        call.content.iter().find_map(|part| match part {
+            ToolContent::Diff { path, .. } => Some(path.as_str()),
+            _ => None,
+        })
+    };
+    let title = call.title.trim();
+    let bare = || (!title.contains(char::is_whitespace)).then_some(title);
+    let path = call.locations.first().map(|at| at.path.as_str());
+    let path = path.or_else(diff).or_else(bare)?;
+    let cut = path.rfind(['/', '\\'])?;
+    let (folder, name) = (&path[..cut], &path[cut + 1..]);
+    if name.is_empty() {
+        return None;
+    }
+    let parts: Vec<_> = folder
+        .split(['/', '\\'])
+        .filter(|part| !part.is_empty())
+        .collect();
+    let shown = &parts[parts.len().saturating_sub(2)..];
+    Some((name, shown.join("/")))
+}
+
 fn fill(key: &'static str, name: &str) -> String {
     assets::t(key).replace("{name}", name)
 }
@@ -61,6 +93,9 @@ pub(crate) fn now(tool: &Tool) -> String {
     if name.is_empty() {
         return assets::t("now.work").to_owned();
     }
+    if crate::child::is_wait(call) {
+        return assets::t("now.children").to_owned();
+    }
     if !call.child_thread_ids.is_empty() {
         return fill("now.child", name);
     }
@@ -74,9 +109,10 @@ pub(crate) fn now(tool: &Tool) -> String {
     }
 }
 
-/// One part of a group's summary, with the lines it changed.
+/// One part of a group's summary, with the icon of such a step and the lines it changed.
 #[derive(Clone, PartialEq, Debug)]
 pub(super) struct Part {
+    pub icon: &'static str,
     pub text: String,
     pub changes: Option<(String, String)>,
 }
@@ -90,16 +126,17 @@ pub(super) fn parts(stats: Totals, single: impl Fn(usize) -> Option<String>) -> 
         )
     });
     [
-        (stats.read, "group.readOne", "group.read"),
-        (stats.edits, "group.editedOne", "group.edited"),
-        (stats.commands, "group.ranOne", "group.ran"),
-        (stats.web, "group.webOne", "group.web"),
-        (stats.images, "group.imagesOne", "group.images"),
+        (stats.read, "file-text", "group.readOne", "group.read"),
+        (stats.edits, "file-pen", "group.editedOne", "group.edited"),
+        (stats.commands, "terminal", "group.ranOne", "group.ran"),
+        (stats.web, "globe", "group.webOne", "group.web"),
+        (stats.images, "image", "group.imagesOne", "group.images"),
     ]
     .into_iter()
     .enumerate()
     .filter(|(_, (count, ..))| *count > 0)
-    .map(|(kind, (count, one, many))| Part {
+    .map(|(kind, (count, icon, one, many))| Part {
+        icon,
         text: (count == 1)
             .then(|| single(kind))
             .flatten()

@@ -1,9 +1,12 @@
+use super::child_manage::ChildFolder;
+use super::child_tools::Allowance;
 use super::hosted_children::HostedCall;
 use super::{
     AgentError, Arc, ContentBlock, Core, ErrorCode, Item, ItemDraft, ItemKind, Path, Result,
     Session, SessionEvent, SlashCommand, StartRequest, Thread, ThreadForkParams, ThreadStartParams,
     ThreadStatus, ThreadSummary, Timeline, internal, mpsc, new_summary,
 };
+use arco_agent_api::children::ToolServer;
 
 impl Core {
     pub(crate) async fn start(
@@ -34,15 +37,17 @@ impl Core {
 
     pub(super) async fn start_in_project(
         self: &Arc<Self>,
-        params: ThreadStartParams,
+        mut params: ThreadStartParams,
         managed: bool,
         waiter: std::sync::Weak<tokio::sync::Notify>,
         owner: Option<(&dyn Session, &str)>,
-        hosted: Option<HostedCall>,
+        hosted: Option<(HostedCall, Option<ChildFolder>)>,
     ) -> Result<(ThreadSummary, Arc<Thread>)> {
         self.check_agent_enabled(&params.agent_id)?;
         let registry = self.registry();
         let agent = registry.get(&params.agent_id)?;
+        let (hosted, folder) = hosted.unzip();
+        let folder = folder.flatten();
         let (child_title, call_id) =
             hosted.map_or((None, None), |call| (call.title, Some(call.call_id)));
         let title = if params.parent_id.is_some() {
@@ -67,14 +72,14 @@ impl Core {
                 let parent = core
                     .store
                     .get(&parent_id)?
-                    .filter(|p| !core.private_summary(p))
                     .ok_or_else(|| crate::bad_request("Parent session unavailable"))?;
                 let project = parent
                     .cwd
                     .as_deref()
                     .ok_or_else(|| crate::bad_request("Parent session has no project"))?;
                 let cwd = crate::files::directory(Path::new(&path))?;
-                if cwd != crate::files::directory(Path::new(project))? {
+                let own = folder.is_some_and(|folder| folder.is(&cwd));
+                if !own && cwd != crate::files::directory(Path::new(project))? {
                     return Err(crate::bad_request(
                         "A child session must use its parent's project",
                     ));
@@ -90,15 +95,19 @@ impl Core {
         .await
         .map_err(internal)??;
         let (sink, events) = mpsc::unbounded_channel();
+        // A child leaves new tasks to its parent.
+        let tools = if params.parent_id.is_none() {
+            self.tools_for_start(&params.agent_id, &mut params.options)?
+        } else {
+            Default::default()
+        };
         let start = || {
-            agent.start(
-                StartRequest {
-                    cwd: cwd.clone(),
-                    content: params.content.clone(),
-                    options: params.options.clone(),
-                },
-                sink.clone(),
-            )
+            let request = StartRequest {
+                cwd: cwd.clone(),
+                content: params.content.clone(),
+                options: params.options.clone(),
+            };
+            ToolServer::offer(tools.server(), agent.start(request, sink.clone()))
         };
         // Keep the registry lease until the session is visible to the busy check.
         let _lease = registry.enter(&params.agent_id, true).await?;
@@ -131,6 +140,14 @@ impl Core {
         );
         summary.live = true;
         summary.status = ThreadStatus::Running;
+        // Only a call of the parent's agent writes to its child. The user can start one as well.
+        let from_parent: Option<Vec<_>> = call_id.is_some().then(|| {
+            let texts = params.content.iter().filter_map(|block| match block {
+                ContentBlock::Text { text } => Some(text.clone()),
+                _ => None,
+            });
+            texts.collect()
+        });
         if let Some(parent) = &params.parent_id {
             if *parent == summary.id {
                 session.detach().await;
@@ -143,10 +160,18 @@ impl Core {
         }
         self.remember_start(params, &summary, &cwd, session.as_ref())
             .await;
-        let mut state = self.new_timeline(summary, session.as_ref());
+        self.bind_tools(&tools, &summary);
+        let mut state = self.new_timeline(summary, session.as_ref(), tools);
         state.managed = managed;
         state.workflow_waiter = waiter;
-        self.register_session(state, session, events).await
+        for text in from_parent.iter().flatten() {
+            state.family.expect(text);
+        }
+        let started = self.register_session(state, session, events).await?;
+        if from_parent.is_some() {
+            started.1.save_family();
+        }
+        Ok(started)
     }
 
     fn initial_title(content: &[ContentBlock], managed: bool) -> String {
@@ -201,9 +226,16 @@ impl Core {
         }
     }
 
-    fn new_timeline(&self, summary: ThreadSummary, session: &dyn Session) -> Timeline {
+    fn new_timeline(
+        &self,
+        summary: ThreadSummary,
+        session: &dyn Session,
+        tools: Allowance,
+    ) -> Timeline {
         let (cached, _) = self.cached_thread_options(&summary);
         let mut state = Timeline::new(summary);
+        self.introduce(&mut state);
+        state.child_tools = tools;
         match session.current_options() {
             Some(options) => state.set_options(&options),
             None => state.show_options(&cached.options),
@@ -244,15 +276,17 @@ impl Core {
         let registry = self.registry();
         let agent = registry.get(&source_summary.agent_id)?;
         let (sink, events) = mpsc::unbounded_channel();
+        let tools = self.tools_for_copy(&source_summary).await?;
         let _lease = registry.enter(&source_summary.agent_id, true).await?;
         let session = self
             .call_guarded(&registry, &source_summary.agent_id, || {
-                agent.fork(
+                let copy = agent.fork(
                     &source_summary.native_id,
                     source_summary.cwd.as_deref().map(Path::new),
                     params.turn_id.as_deref(),
                     sink.clone(),
-                )
+                );
+                ToolServer::offer(tools.server(), copy)
             })
             .await?;
         drop(sink);
@@ -261,12 +295,13 @@ impl Core {
             return Err(internal("Agent returned an invalid forked session id"));
         }
         let summary = self.fork_summary(&source_summary, session.native_id());
+        self.bind_tools(&tools, &summary);
         let native_items = self
             .read_history_items(&agent, &summary)
             .await
             .map(|transcript| transcript.items)
             .unwrap_or_default();
-        let mut state = self.new_timeline(summary, session.as_ref());
+        let mut state = self.new_timeline(summary, session.as_ref(), tools);
         if !source_commands.is_empty() {
             state.commands = source_commands;
         }
@@ -277,6 +312,8 @@ impl Core {
                 state.item(draft);
             }
         }
+        // No turn has run in the copy yet.
+        state.summary.last_turn = None;
         state.update_status();
         self.register_session(state, session, events).await
     }
@@ -289,7 +326,10 @@ impl Core {
                 "Wait for the current turn to finish before forking",
             ));
         }
-        if !state.summary.resumable {
+        // What an agent's own child did can go on in a conversation that the user leads.
+        let own_child = crate::history::is_codex(&state.summary.agent_id)
+            && state.summary.parent.as_ref().is_some_and(|p| !p.delegated);
+        if !state.summary.resumable && !own_child {
             return Err(AgentError::new(
                 ErrorCode::NotResumable,
                 "Thread is read-only",
@@ -313,14 +353,17 @@ impl Core {
         summary.live = true;
         summary.status = ThreadStatus::Idle;
         if let Err(error) = self.home.change_state(|state| {
-            let parent = state
-                .threads
-                .get(&source_summary.id)
+            let source = state.threads.get(&source_summary.id);
+            let parent = source
                 .and_then(|t| t.fork_origin.clone())
                 .unwrap_or_else(|| source_summary.id.clone());
+            let choice = arco_proto::CHILD_SESSIONS_OPTION;
+            let children = source.and_then(|t| t.options.get_key_value(choice));
+            let children = children.map(|(id, value)| (id.clone(), value.clone()));
             let overlay = state.threads.entry(summary.id.clone()).or_default();
             overlay.created_here = true;
             overlay.fork_origin = Some(parent);
+            overlay.options.extend(children);
         }) {
             // The native fork is already real. Keep it attached, as on the 1.0 path,
             // and surface that local metadata needs repair instead of creating a second fork.

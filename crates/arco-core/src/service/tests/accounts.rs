@@ -155,7 +155,7 @@ async fn a_sign_in_takes_a_code_and_ends_with_the_account_or_the_reason() {
     assert_eq!(state().await, AuthState::Required);
     let mut events = core.events.subscribe();
 
-    let answer = core.authenticate(start("page")).await.unwrap();
+    let answer = core.authenticate(start("page"), false).await.unwrap();
     assert_eq!(answer.url, None, "the program has opened the page");
     let shown = told(&mut events).await.unwrap();
     assert_eq!(shown.url.as_deref(), Some(PAGE));
@@ -172,10 +172,11 @@ async fn a_sign_in_takes_a_code_and_ends_with_the_account_or_the_reason() {
     assert_eq!(state().await, AuthState::Required);
 
     // Starting over puts the reason away, and once more gives the running one up.
-    core.authenticate(start("page")).await.unwrap();
+    let answer = core.authenticate(start("page"), true).await.unwrap();
+    assert_eq!(answer.url.as_deref(), Some(PAGE), "it opened out of sight");
     assert_eq!(told(&mut events).await, None);
     assert!(told(&mut events).await.is_some());
-    core.authenticate(start("page")).await.unwrap();
+    core.authenticate(start("page"), false).await.unwrap();
     assert_eq!(told(&mut events).await, None);
     assert!(told(&mut events).await.is_some());
     assert_eq!(agent.given_up.load(Ordering::SeqCst), 1);
@@ -194,7 +195,7 @@ async fn a_sign_in_takes_a_code_and_ends_with_the_account_or_the_reason() {
     let answer = core.sign_out(out).await.unwrap();
     assert!(answer.message.unwrap().contains("environment"));
     assert_eq!(state().await, AuthState::Required);
-    core.authenticate(start("at-once")).await.unwrap();
+    core.authenticate(start("at-once"), false).await.unwrap();
     assert_eq!(state().await, AuthState::Ok);
     assert!(core.sign_ins().is_empty());
 }
@@ -206,14 +207,14 @@ async fn usage_goes_with_the_account_it_belongs_to() {
     let registry = Registry::new([agent as Arc<dyn arco_agent_api::Agent>]).unwrap();
     let core = Core::new(home(temp.path()), registry);
     let shown = async || core.agents(false).await[0].rate_limits.len();
-    core.authenticate(start("at-once")).await.unwrap();
+    core.authenticate(start("at-once"), false).await.unwrap();
     core.agents(false).await;
     let limit = json!({"label": "5h", "usedPercent": 40.0, "resetsAt": null});
     let limit: arco_proto::RateLimit = serde_json::from_value(limit).unwrap();
     core.record_agent_rate_limits("claude", vec![limit]);
     assert_eq!(shown().await, 1);
     // The same account again.
-    core.authenticate(start("at-once")).await.unwrap();
+    core.authenticate(start("at-once"), false).await.unwrap();
     assert_eq!(shown().await, 1);
     let out = SignOutParams {
         agent_id: "claude".into(),
@@ -221,7 +222,7 @@ async fn usage_goes_with_the_account_it_belongs_to() {
     };
     core.sign_out(out).await.unwrap();
     assert_eq!(shown().await, 0);
-    core.authenticate(start("at-once")).await.unwrap();
+    core.authenticate(start("at-once"), false).await.unwrap();
     assert_eq!(shown().await, 0);
 }
 
@@ -232,11 +233,11 @@ async fn giving_up_frees_the_program_for_a_change_of_its_settings() {
     let registry = Registry::new([agent.clone() as Arc<dyn arco_agent_api::Agent>]).unwrap();
     let core = Core::new(home(temp.path()), registry);
     core.agents(false).await;
-    core.authenticate(start("page")).await.unwrap();
+    core.authenticate(start("page"), false).await.unwrap();
     core.cancel_sign_in("claude");
     assert!(core.sign_ins().is_empty());
     core.cancel_sign_in("claude");
-    core.authenticate(start("page")).await.unwrap();
+    core.authenticate(start("page"), false).await.unwrap();
     // Switching the agent off does not wait for a page that nobody looks at.
     let patch = json!({"agents": {"claude": {"enabled": false}}});
     core.update_settings(SettingsUpdateParams { patch })
@@ -244,7 +245,7 @@ async fn giving_up_frees_the_program_for_a_change_of_its_settings() {
         .unwrap();
     assert!(core.sign_ins().is_empty());
     assert_eq!(agent.given_up.load(Ordering::SeqCst), 2);
-    assert!(core.authenticate(start("page")).await.is_err());
+    assert!(core.authenticate(start("page"), false).await.is_err());
 }
 
 #[cfg(all(feature = "claude", feature = "codex"))]

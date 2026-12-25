@@ -85,13 +85,25 @@ impl State {
         } else {
             string(row, "user_message_uuid")
         };
-        if let Some(index) = id.and_then(|id| self.prompts.iter().position(|prompt| prompt == id)) {
-            self.prompts.drain(1..index + 1);
-        }
+        let Some(index) = id.and_then(|id| self.prompts.iter().position(|prompt| prompt == id))
+        else {
+            return;
+        };
+        // One that waits stays behind those that Claude took up before it.
+        let taken = std::mem::take(&mut self.prompts).into_iter().enumerate();
+        self.prompts = taken
+            .filter(|(at, prompt)| {
+                *at == 0 || *at > index || *at < index && self.waiting.contains(prompt)
+            })
+            .map(|(_, prompt)| prompt)
+            .collect();
+        self.waiting.retain(|id| self.prompts.contains(id));
     }
 
     pub(super) fn options(&self) -> Vec<ConfigOption> {
-        self.options_for(&BTreeMap::new())
+        let mut options = self.options_for(&BTreeMap::new());
+        children::show(&mut options, self.child_tools);
+        options
     }
 
     /// Claude says why fast mode cannot serve. Choosing Fast supplies the SDK opt-in, and a pending

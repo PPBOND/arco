@@ -5,7 +5,7 @@ import type { Project } from "~/api/types";
 import { useT } from "~/i18n";
 import { basename, samePath, tildePath } from "~/lib/format";
 import { cn } from "~/lib/utils";
-import { ProjectMonogram } from "../ProjectMonogram";
+import { ProjectIcon } from "../ProjectIcon";
 import { composerControlClass } from "./OptionPicker";
 
 const DAY = 86_400_000;
@@ -149,7 +149,7 @@ export function ProjectPicker({
           current && !current.exists ? (
             <FolderXIcon className="size-3.5 shrink-0 text-muted-foreground/70" />
           ) : (
-            <ProjectMonogram name={currentName} className="size-3.5 shrink-0" />
+            <ProjectIcon className="size-3.5 shrink-0" />
           )
         ) : (
           <MessageSquareIcon />
@@ -202,7 +202,7 @@ export function ProjectPicker({
                           </>
                         ) : (
                           <>
-                            <ProjectMonogram name={option.project.name} className="size-4 shrink-0" />
+                            <ProjectIcon className="size-4 shrink-0" />
                             <span className="flex min-w-0 flex-1 flex-col">
                               <span className="truncate font-medium text-foreground">{option.project.name}</span>
                               <span className="truncate font-mono text-[11px] text-muted-foreground">{tildePath(option.project.path, home)}</span>

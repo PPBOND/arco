@@ -24,12 +24,14 @@ impl Conversation {
         }
         self.product.dialogs.confirm = None;
         self.product.dialogs.confirm_shown = None;
-        self.close_side_chat();
+        self.each_pane(|view| {
+            view.close_side_chat();
+            #[cfg(windows)]
+            view.cancel_voice();
+            view.history.cancel(history_load::Lane::Main);
+            view.history.cancel(history_load::Lane::Child);
+        });
         self.close_background_chats(None);
-        #[cfg(windows)]
-        self.cancel_voice();
-        self.history.cancel(history_load::Lane::Main);
-        self.history.cancel(history_load::Lane::Child);
         self.flush_shutdown_drafts();
         // Opened computers save their drafts and close their circuits before the local core.
         #[cfg(windows)]
@@ -49,9 +51,13 @@ impl Conversation {
                     return false;
                 }
                 #[cfg(windows)]
-                if !self.poll_voice_shutdown() {
-                    self.shutdown = Shutdown::Drafts(action);
-                    return false;
+                {
+                    let mut silent = true;
+                    self.each_pane(|view| silent &= view.poll_voice_shutdown());
+                    if !silent {
+                        self.shutdown = Shutdown::Drafts(action);
+                        return false;
+                    }
                 }
                 #[cfg(windows)]
                 if let ExitAction::PrepareUpdate(installer) = action {

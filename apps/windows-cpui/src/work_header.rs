@@ -115,36 +115,46 @@ impl Header<'_> {
             theme.foreground.mix(theme.muted_foreground, quiet)
         };
         let arrow = self.expanded.map_or(0., |_| 12. * scale + gap);
-        let start = self.icon.map_or(0., |_| TEXT * scale);
+        // A step is a row of a card and lights up as one.
+        let step = self.icon.is_some();
+        let start = if step {
+            TEXT * scale + 2. * STEP_INSET
+        } else {
+            0.
+        };
         let room = ui.available_width() - start - arrow - after * scale;
-        ui.row()
-            .w_fill()
-            .min_h(ROW * scale)
-            .gap(gap)
-            .items_center()
-            .children(|ui| {
-                self.icon(ui, scale);
-                ui.row()
-                    .max_w(room.max(24.))
-                    .gap(6. * scale)
-                    .items_center()
-                    .children(|ui| label(ui, ink));
-                if let Some(open) = self.expanded {
-                    let glyph = if open {
-                        "chevron-down"
-                    } else {
-                        "chevron-right"
-                    };
-                    let ink = if hot {
-                        theme.foreground
-                    } else {
-                        theme.muted_foreground.alpha(0.7)
-                    };
-                    let glyph = assets::icon_color_at(ui, glyph, false, ink, 12. * scale);
-                    ui.image(&glyph).size(12. * scale, 12. * scale);
-                }
-                detail(ui);
-            });
+        let row = ui.row().w_fill().gap(gap).items_center();
+        let row = if step {
+            row.min_h((ROW + 2.) * scale)
+                .px(STEP_INSET)
+                .rounded(7)
+                .bg(theme.foreground.alpha(if hot { 0.045 } else { 0. }))
+        } else {
+            row.min_h(ROW * scale)
+        };
+        row.children(|ui| {
+            self.icon(ui, scale);
+            ui.row()
+                .max_w(room.max(24.))
+                .gap(6. * scale)
+                .items_center()
+                .children(|ui| label(ui, ink));
+            if let Some(open) = self.expanded {
+                let glyph = if open {
+                    "chevron-down"
+                } else {
+                    "chevron-right"
+                };
+                let ink = if hot {
+                    theme.foreground
+                } else {
+                    theme.muted_foreground.alpha(0.7)
+                };
+                let glyph = assets::icon_color_at(ui, glyph, false, ink, 12. * scale);
+                ui.image(&glyph).size(12. * scale, 12. * scale);
+            }
+            detail(ui);
+        });
     }
 
     // Titles can hold entire scripts. A screen reader gets them. No tooltip repeats them, as the
@@ -159,37 +169,24 @@ impl Header<'_> {
     }
 }
 
-/// The line that joins the icons of an open group. A row that has its own icon leaves room for it.
-pub(crate) fn rail(ui: &mut Ui<'_>, icon: bool, above: bool, below: bool) {
-    let scale = ui.theme().text_scale;
-    let (center, clear) = (ROW * scale / 2., 10. * scale);
-    if !icon {
-        segment(ui, 0., None);
-        return;
-    }
-    if above {
-        segment(ui, 0., Some(center - clear));
-    }
-    if below {
-        segment(ui, center + clear, None);
-    }
+/// The line beside an open thought that stands between messages.
+pub(crate) fn rail(ui: &mut Ui<'_>) {
+    let theme = ui.theme();
+    ui.column()
+        .absolute()
+        .left(RAIL * theme.text_scale / 2. - 1.)
+        .top(2)
+        .bottom(8)
+        .w(2)
+        .rounded(1)
+        .bg(theme.foreground.mix(theme.background, 0.88))
+        .children(|_| {});
 }
 
-fn segment(ui: &mut Ui<'_>, top: f32, height: Option<f32>) {
-    let theme = ui.theme();
-    let line = ui
-        .column()
-        .absolute()
-        .left(RAIL * theme.text_scale / 2. - 0.5)
-        .top(top)
-        .w(1)
-        .bg(theme.foreground.mix(theme.background, 0.86));
-    match height {
-        Some(height) => line.h(height),
-        None => line.bottom(0),
-    }
-    .children(|_| {});
-}
+/// The room inside a card of steps, beside its rows.
+pub(crate) const STEP_PAD: f32 = 5.;
+/// The room inside a row of it. Its icon and its words stand behind this.
+pub(crate) const STEP_INSET: f32 = 8.;
 
 #[cfg(all(test, windows))]
 mod tests {

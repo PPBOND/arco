@@ -8,7 +8,6 @@ struct SourceLayout {
     number_width: f32,
     lane: f32,
     blame: bool,
-    can_trace: bool,
     pitch: f32,
     info: cpui::Color,
     text_width: cpui::Sizing,
@@ -87,7 +86,6 @@ impl Conversation {
         lines: &[String],
         highlighted: &mut crate::code_view::SourceRuns,
     ) -> Option<(usize, usize)> {
-        let can_trace = self.workspace.repo_file_path().is_some();
         let wrap = lines.len() <= 200 && self.product.prefs["codeWrap"] != false;
         let family = self.product.prefs["fontMono"].as_str().unwrap_or("");
         if !wrap {
@@ -119,7 +117,6 @@ impl Conversation {
                 number_width,
                 lane,
                 blame,
-                can_trace,
                 pitch,
                 info,
                 text_width,
@@ -160,7 +157,6 @@ impl Conversation {
             number_width,
             lane,
             blame,
-            can_trace,
             pitch,
             info,
             text_width,
@@ -191,17 +187,11 @@ impl Conversation {
                 }
                 let line = number;
                 let gutter = self.source_number(ui, line, number_width);
-                if can_trace {
-                    self.source_line_menu(ui, &gutter, line, generation, lines);
-                }
+                self.source_line_menu(ui, &gutter, line, generation, lines);
                 let text = Self::source_text(ui, lines, i, highlighted, generation, text_width);
-                if can_trace {
-                    self.source_line_menu(ui, &text, line, generation, lines);
-                }
+                self.source_line_menu(ui, &text, line, generation, lines);
             });
-        if can_trace {
-            self.source_line_menu(ui, &row, i as u32 + 1, generation, lines);
-        }
+        self.source_line_menu(ui, &row, number, generation, lines);
     }
     fn source_marker(ui: &mut Ui<'_>, info: cpui::Color) {
         ui.column()

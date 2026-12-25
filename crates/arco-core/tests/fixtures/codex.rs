@@ -603,9 +603,14 @@ pub fn fake() {
 }
 
 fn resume_thread(params: &Value, loaded: &mut bool) -> Value {
+    let mut params = params.clone();
+    // Created without Arco's child tools, the thread gets them from a server.
+    let config = params.as_object_mut().unwrap().remove("config").unwrap();
+    let url = config["mcp_servers.arco"]["url"].as_str().unwrap();
+    assert!(url.ends_with("/api/child-tools"), "{url}");
     assert_eq!(
         params,
-        &json!({"threadId": NATIVE_ID, "excludeTurns": true,
+        json!({"threadId": NATIVE_ID, "excludeTurns": true,
                     "initialTurnsPage": {"limit": 1, "itemsView": "notLoaded"}})
     );
     *loaded = true;

@@ -45,7 +45,7 @@ impl Conversation {
                 return;
             };
             let trace = history_phase(&update);
-            self.update_model(update);
+            self.deliver(update);
             if let Some((phase, count, started)) = trace {
                 eprintln!(
                     "arco-ui: phase={phase} end items={count} elapsed_ms={:.3}",
@@ -56,7 +56,11 @@ impl Conversation {
                 break;
             }
         }
-        let pause = if self.stopping() {
+        let stops = self
+            .split
+            .others()
+            .any(|pane| pane.product.stopping.is_some());
+        let pause = if stops || self.stopping() {
             Duration::from_millis(1)
         } else {
             UPDATE_PAUSE

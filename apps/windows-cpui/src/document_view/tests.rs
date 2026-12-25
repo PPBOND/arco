@@ -1,6 +1,7 @@
 use super::*;
 use crate::{
-    Conversation, Timeline, inline_images, math::Math, test_driver::Driver, timeline_view, work_log,
+    Conversation, Timeline, inline_images, math::Math, test_driver::Driver, timeline_view,
+    typography, work_log,
 };
 use arco_proto::{Item, ItemKind};
 use cpui::{App, Context, Offscreen, Rect, accesskit::Role};
@@ -20,7 +21,7 @@ impl App for Page {
             ui.button("Header neighbor").small();
             let mut tool_requests = Vec::new();
             let mut open_file = None;
-            let mut navigate = None;
+            let mut chosen = None;
             let mut responses = Vec::new();
             let mut toggle = None;
             let projection = &c.timeline.projection;
@@ -44,7 +45,7 @@ impl App for Page {
                     open_file: &mut open_file,
                     catalog: &c.catalog,
                     catalog_ids: &c.product.catalogue.ids,
-                    navigate: &mut navigate,
+                    chosen: &mut chosen,
                     active_child: None,
                     agents: &c.product.agents,
                     unobserved_before: None,

@@ -237,6 +237,7 @@ fn result_content(name: &str, input: &Value, result: &Value, failed: bool) -> Ve
         .collect()
 }
 
+#[derive(Clone)]
 struct Call {
     draft: ItemDraft,
     settled: bool,
@@ -258,7 +259,7 @@ pub(crate) enum Progress {
 }
 
 /// The tool calls of a conversation, by Pi's id for them.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Calls {
     open: HashMap<String, Call>,
     /// Some providers count their calls from zero in every reply.
@@ -266,6 +267,22 @@ pub(crate) struct Calls {
 }
 
 impl Calls {
+    pub fn pending(&self, id: &str) -> bool {
+        self.open.get(id).is_some_and(|call| !call.settled)
+    }
+
+    pub fn running(&self) -> impl Iterator<Item = &ItemDraft> {
+        let running = self.open.values().filter(|call| !call.settled);
+        running.map(|call| &call.draft)
+    }
+
+    /// Drops the calls that have a result. An id that comes again is not told apart afterwards.
+    pub fn forget_settled(&mut self) {
+        self.open.retain(|_, call| !call.settled);
+        self.open.shrink_to_fit();
+        self.used = HashSet::new();
+    }
+
     /// A call as Pi's model wrote it. Its id leads to the item that later reports update.
     pub fn open(
         &mut self,

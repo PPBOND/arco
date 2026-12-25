@@ -5,15 +5,15 @@ use std::{
 };
 
 use arco_agent_api::{
-    AgentError, EventSink, ItemDraft, Result, Session, SessionEvent, WireLog, async_trait,
-    jsonrpc::Id, output_speed,
+    AgentError, EventFlow, EventSink, ItemDraft, Result, Session, SessionEvent, WireLog,
+    async_trait, jsonrpc::Id, output_speed,
 };
 use arco_proto::{
     ConfigOption, ContentBlock, ItemKind, RateLimit, RequestResolution, ThreadStatus, ThreadUsage,
     ToolContent, rpc::ErrorCode,
 };
 use serde_json::{Value, json};
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::{Mutex as AsyncMutex, mpsc};
 
 use crate::{
     App, bad_request,
@@ -27,23 +27,43 @@ use crate::{
 mod children;
 #[path = "recovery.rs"]
 mod recovery;
-pub(crate) use children::{child_option, child_tools, is_child_tool, launch_policy};
+pub(crate) use children::{child_roots, child_tools, has_access_of, is_child_tool, launch_policy};
 
 pub(crate) struct Live {
     app: Arc<App>,
     id: String,
-    sink: EventSink,
-    pub(super) flow: Arc<arco_agent_api::EventFlow>,
-    state: Mutex<State>,
+    stream: Stream,
     operations: AsyncMutex<()>,
     responses: AsyncMutex<()>,
     log: Arc<WireLog>,
+}
+
+impl std::ops::Deref for Live {
+    type Target = Stream;
+
+    fn deref(&self) -> &Stream {
+        &self.stream
+    }
+}
+
+/// What a thread reports while it works, told as the events of a session. A child that Codex runs
+/// inside its parent's session has one too, whether or not anybody listens to it.
+pub(crate) struct Stream {
+    outlet: Mutex<Outlet>,
+    state: Mutex<State>,
+}
+
+struct Outlet {
+    sink: EventSink,
+    flow: Arc<EventFlow>,
 }
 
 #[derive(Default)]
 struct State {
     catalog: Catalog,
     closed: bool,
+    /// Codex has not answered yet that it loaded the thread for this session.
+    resuming: bool,
     active: Option<String>,
     recovery: recovery::Recovery,
     failed: bool,
@@ -53,9 +73,6 @@ struct State {
     last_completed: Option<String>,
     closed_turns: HashSet<String>,
     revision: u64,
-    settings_revision: u64,
-    model_revision: u64,
-    counter: u64,
     usage: ThreadUsage,
     usage_turn: Option<String>,
     output_timing: Option<TurnTiming>,
@@ -68,7 +85,11 @@ struct State {
     pending: HashMap<String, Pending>,
     async_questions: HashSet<String>,
     pending_users: VecDeque<String>,
+    /// Those of `pending_users` that Codex accepted for the running turn.
+    steered: Vec<String>,
     user_aliases: HashMap<String, String>,
+    /// The thread is a child in the session of its parent, and its turns take no input from here.
+    led: bool,
 }
 
 struct TurnTiming {
@@ -122,6 +143,13 @@ impl TurnTiming {
     }
 }
 impl State {
+    fn options(&self) -> Vec<ConfigOption> {
+        let mut options = self.catalog.options(&self.selected);
+        // Arco's core knows which of the two holds.
+        options.push(arco_agent_api::children::option(false));
+        options
+    }
+
     fn side_inference(&self) -> (&InferenceSettings, bool) {
         match (&self.active, &self.turn_inference) {
             (Some(_), Some(turn)) => (turn, true),

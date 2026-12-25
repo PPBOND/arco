@@ -1,6 +1,95 @@
 use super::*;
 
 #[test]
+fn picture_sends_share_the_durable_body_until_ack_or_failure() {
+    use crate::backend::{Backend, Command as Rpc};
+    use serde_json::json;
+    let mut seed = 1234u32;
+    for i in 0..36 {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        let mut app = crate::render_tests::conversation_fixture();
+        app.product.connected = true;
+        app.product.agents.push(serde_json::from_value(json!({"id":"codex","name":"codex","kind":"codex","installed":true,"auth":{"state":"ok","methods":[]},"capabilities":{"imageInput":true,"midTurnInput":true,"resume":true,"listSessions":true}})).unwrap());
+        let (backend, mut commands) = Backend::recording();
+        app.backend = Some(backend);
+        let writes = recording_writer(&mut app);
+        let key = app.selected.clone();
+        let mut original = vec![png("AA==")];
+        for j in 0..seed % 6 {
+            original.push(if (seed >> j) & 1 == 1 {
+                png("AA==")
+            } else {
+                ContentBlock::File {
+                    path: format!("a{j}"),
+                    name: Some("file".into()),
+                }
+            });
+        }
+        let mut expected = vec![ContentBlock::Text {
+            text: "hello".into(),
+        }];
+        expected.extend(original.iter().cloned());
+        app.drafts.insert(key.clone(), "hello".into());
+        app.product
+            .composer
+            .attachments
+            .insert(key.clone(), original.clone());
+        app.send_draft();
+        let id = app.product.next;
+        let revision = app.product.composer.drafts.latest[&key];
+        let patch = written_patch(&writes, revision);
+        assert!(patch.attempt.is_some());
+        assert!(commands.try_recv().is_err());
+        let Pending::Sent { params, .. } = &app.product.pending[&id] else {
+            panic!()
+        };
+        let payload = params.clone();
+        let echo = &app.product.composer.outgoing[&key];
+        assert!(Arc::ptr_eq(&payload, &echo.params));
+        assert_eq!(payload["content"], json!(expected));
+        assert!(echo.carried_by(&expected, false));
+        expected[1] = png("AB==");
+        assert!(!echo.carried_by(&expected, false));
+        let extra = png("AQ==");
+        let current = app.product.composer.attachments.get_mut(&key).unwrap();
+        if seed & 4 == 0 {
+            current.reverse();
+        }
+        current.push(extra.clone());
+        let before = current.clone();
+        if i % 4 == 0 {
+            app.settle_deferred_sends();
+        }
+        for _ in 0..2 {
+            app.draft_reply(Reply::Written {
+                key: key.clone(),
+                revision,
+            });
+        }
+        if i % 4 != 0 {
+            let Rpc::Submission(request, "threads.send", body) = commands.try_recv().unwrap()
+            else {
+                panic!()
+            };
+            assert_eq!(id, request);
+            assert!(Arc::ptr_eq(&body, &payload));
+            if i % 4 == 1 {
+                app.reject_reply(id, "not_sent".into(), "failure".into());
+            } else {
+                app.receive_reply(id, json!({}));
+            }
+        }
+        assert!(commands.try_recv().is_err());
+        if i % 4 <= 1 {
+            assert_eq!(app.drafts[&key], "hello");
+            assert_eq!(app.product.composer.attachments[&key], before);
+        } else {
+            assert_eq!(app.product.composer.attachments[&key], [extra]);
+        }
+    }
+}
+
+#[test]
 fn text_edits_share_the_draft_image_instead_of_copying_it() {
     let mut app = Conversation::default();
     let commands = recording_writer(&mut app);

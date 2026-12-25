@@ -2,7 +2,10 @@ use crate::{Conversation, assets};
 use arco_proto::ThreadSummary;
 use cpui::Ui;
 use serde_json::{Value, json};
-use std::collections::{BTreeSet, HashSet};
+use std::{
+    collections::{BTreeSet, HashSet},
+    time::{Duration, Instant},
+};
 #[cfg(all(test, windows))]
 #[path = "sidebar_filter_tests.rs"]
 mod filter_tests;
@@ -74,7 +77,6 @@ fn dot(ui: &mut Ui<'_>, token: &str, size: f32) {
         .bg(crate::work_header::token(token))
         .children(|_| {});
 }
-/// A thread row's state at its end, in a fixed 16 px slot.
 /// The place at the end of a row for the one thing that says how it stands.
 fn mark_place(ui: &mut Ui<'_>, mark: impl FnOnce(&mut Ui<'_>)) {
     ui.row()
@@ -85,22 +87,164 @@ fn mark_place(ui: &mut Ui<'_>, mark: impl FnOnce(&mut Ui<'_>)) {
         .children(mark);
 }
 fn thread_mark(ui: &mut Ui<'_>, mark: model::Mark) {
+    let sign = |ui: &mut Ui<'_>, icon, token| {
+        let color = crate::work_header::token(token);
+        let image = assets::icon_color_at(ui, icon, false, color, 14.);
+        ui.image(&image).size(14., 14.);
+    };
     mark_place(ui, |ui| match mark {
-        model::Mark::Running => crate::activity::working(ui, 13.),
-        model::Mark::Error => {
-            let color = crate::work_header::token("errorForeground");
-            let image = assets::icon_color_at(ui, "circle-alert", false, color, 14.);
-            ui.image(&image).size(14., 14.);
-        }
-        model::Mark::Input => dot(ui, "warning", 8.),
+        model::Mark::Running => crate::activity::working(ui, 14.),
+        model::Mark::Error => sign(ui, "circle-alert", "errorForeground"),
+        model::Mark::Input => sign(ui, "circle-help", "warningForeground"),
         model::Mark::Unread => dot(ui, "info", 6.),
     });
+}
+/// How long ago a conversation last moved, at the end of its row, where no mark says more.
+fn age(ui: &mut Ui<'_>, at: i64, prefs: &Value) {
+    let now = crate::wall_time::now_ms();
+    let language = assets::current_language();
+    // The words hold for a minute. They stand closer than in a sentence.
+    let text = ui.local(("age", at, now / 60_000, language), || {
+        let text = crate::child::relative_time(at, now, prefs);
+        let close = matches!(language, "zh" | "zh-Hant");
+        std::rc::Rc::<str>::from(if close { text.replace(' ', "") } else { text })
+    });
+    if text.is_empty() {
+        return;
+    }
+    let ink = ui.theme().muted_foreground.alpha(0.85);
+    let text = ui.text(&*text).text_size(11.5).tabular_nums(true);
+    text.text_color(ink);
 }
 /// A change to the row that Arco has not saved yet. It stands in for the row's mark, so that a
 /// row never shows two things turning.
 fn saving_mark(ui: &mut Ui<'_>) {
     mark_place(ui, |ui| crate::activity::loading(ui, 13.));
 }
+/// The lines that every row of the sidebar keeps to, counted from its nearer edge.
+pub(crate) mod grid {
+    /// Fills and icon buttons end here on both sides.
+    pub const EDGE: f32 = 8.;
+    /// Icons, counts and marks end here: the icon of a button has 6 px around it.
+    pub const END: f32 = EDGE + 6.;
+    /// Icons and headings start here.
+    pub const START: f32 = EDGE + PAD;
+    /// Icons of what an arrow opens start here, below the icon of the row with the arrow.
+    pub const OPENED: f32 = 34.;
+    /// Inside a fill, and between an icon and its words.
+    pub const PAD: f32 = 8.;
+    /// Icons, and the arrows that take the place of one.
+    pub const ICON: f32 = 16.;
+    pub const ARROW: f32 = 12.;
+}
+/// A count at the end of a row. One and two digits take the same room, so what stands before
+/// them keeps its place too.
+fn count_slot(ui: &mut Ui<'_>, count: usize) {
+    ui.row().min_w(16).justify_end().children(|ui| {
+        ui.text(count).text_size(12.).tabular_nums(true).muted();
+    });
+}
+/// The keys that do what a row does.
+fn shortcut_hint(ui: &mut Ui<'_>, key: char) {
+    let ink = ui.theme().muted_foreground.alpha(0.75);
+    let keys = if cfg!(target_os = "macos") {
+        "⌘"
+    } else {
+        "Ctrl "
+    };
+    ui.text(format_args!("{keys}{}", key.to_ascii_uppercase()))
+        .text_size(11.)
+        .text_color(ink);
+}
+
+/// A plain entry above or below the list: an icon, its name and something at its end.
+fn nav_row(
+    ui: &mut Ui<'_>,
+    icon: &str,
+    label: &str,
+    hover: cpui::Color,
+    end: impl FnOnce(&mut Ui<'_>),
+) -> cpui::Response {
+    ui.action_row(label, None, |ui, response| {
+        let theme = ui.theme();
+        let hot = response.hovered() || response.focused();
+        ui.row()
+            .w_fill()
+            .h(32)
+            .px(grid::PAD)
+            .gap(grid::PAD)
+            .items_center()
+            .rounded(ROUND)
+            .bg(if hot { hover } else { hover.alpha(0.) })
+            .children(|ui| {
+                let ink = theme.muted_foreground.mix(theme.foreground, 0.25);
+                let image = assets::icon_color_at(ui, icon, false, ink, grid::ICON);
+                ui.image(&image).size(grid::ICON, grid::ICON);
+                ui.text(label).text_size(13.5).w_fill().truncate();
+                end(ui);
+            });
+    })
+}
+
+/// The corners of the sidebar's rows.
+pub(crate) const ROUND: f32 = 9.;
+
+/// The row of what is open: a card on the chrome. It has no hairline, which an item that fills the
+/// card would cover in part.
+pub(crate) fn open_row<'u, 'a>(
+    row: cpui::Container<'u, 'a>,
+    theme: &cpui::Theme,
+) -> cpui::Container<'u, 'a> {
+    let row = row.bg(assets::color(
+        &assets::current_palette()["sidebarRowActive"],
+    ));
+    if theme.is_dark() {
+        return row;
+    }
+    row.shadow(4, 1, theme.foreground.alpha(0.11))
+}
+
+/// The one raised thing at the head of the sidebar.
+fn new_thread_button(ui: &mut Ui<'_>) -> cpui::Response {
+    let theme = ui.theme();
+    let dark = theme.is_dark();
+    ui.action_row(assets::t("sidebar.newThread"), None, |ui, response| {
+        let hot = response.hovered() || response.focused();
+        let card = assets::color(&assets::current_palette()["card"]);
+        let card = card.mix(theme.accent, if hot { 0.05 } else { 0. });
+        ui.row()
+            .w_fill()
+            .h(38)
+            .pl(7)
+            .pr(10)
+            .gap(9)
+            .items_center()
+            .rounded(11)
+            .bg(card)
+            .border(1, theme.foreground.alpha(if dark { 0.09 } else { 0.07 }))
+            .shadow(6, 2, theme.foreground.alpha(if dark { 0. } else { 0.055 }))
+            .children(|ui| {
+                ui.row()
+                    .w(24)
+                    .h(24)
+                    .rounded(7)
+                    .center()
+                    .bg(theme.accent)
+                    .children(|ui| {
+                        let ink = theme.accent_foreground;
+                        let plus = assets::icon_color_at(ui, "plus", false, ink, 15.);
+                        ui.image(&plus).size(15, 15);
+                    });
+                ui.text(assets::t("sidebar.newThread"))
+                    .text_size(13.5)
+                    .font_medium()
+                    .w_fill()
+                    .truncate();
+                shortcut_hint(ui, 'n');
+            });
+    })
+}
+
 /// Let the name shrink before the status, count and disclosure arrow.
 fn project_button(
     ui: &mut Ui<'_>,
@@ -109,9 +253,8 @@ fn project_button(
     running: bool,
     hover: cpui::Color,
 ) -> cpui::Response {
-    const INSET: f32 = 6.;
-    const ICON: f32 = 16.;
-    const GAP: f32 = 8.;
+    use grid::{ICON, PAD as GAP};
+    const INSET: f32 = 4.;
     const NAME_MAX: f32 = 152.;
     let theme = ui.theme();
     let response = ui.action_row(name, None, |ui, response| {
@@ -156,8 +299,8 @@ fn project_button(
     response
 }
 
-/// Which running conversations have their mark in this frame. One conversation can have several
-/// rows: among the active ones, in its project and below its parent. The first in view has it.
+/// Which running conversations have their mark in this frame. Each has one, in its own row or in
+/// that of the folded session or project above it, and nothing moves out of view.
 #[derive(Default)]
 pub(crate) struct Marks {
     seen: std::cell::RefCell<Vec<String>>,
@@ -188,6 +331,65 @@ impl Marks {
             }
         }
         seen.len() > before
+    }
+}
+
+/// Where the rows of conversations are, and when one slid there without the user's doing. A click
+/// that was on its way at that moment was meant for another row.
+#[derive(Default)]
+pub(crate) struct Places {
+    rows: Vec<Place>,
+    drawn: Vec<Place>,
+    frame: Option<Instant>,
+    touched: Option<Instant>,
+    /// When the rows came to where they are now, unless the user moved them.
+    moved: Option<Instant>,
+}
+
+struct Place {
+    row: cpui::Id,
+    top: f32,
+    slid: Option<Instant>,
+}
+
+impl Places {
+    /// How long a click can be on its way, and how long after a click or a key a change of the
+    /// list counts as its result.
+    const SETTLES: Duration = Duration::from_millis(500);
+
+    fn begin(&mut self, input: &cpui::Input) {
+        // The last frame has put the rows where this one finds them.
+        self.moved = self.frame.filter(|at| {
+            let since = self.touched.map(|touched| at.duration_since(touched));
+            since.is_none_or(|time| time >= Self::SETTLES)
+        });
+        let now = Instant::now();
+        self.frame = Some(now);
+        if input.pressed || input.released || input.scroll != 0. || !input.key_events.is_empty() {
+            self.touched = Some(now);
+        }
+        std::mem::swap(&mut self.rows, &mut self.drawn);
+        self.drawn.clear();
+    }
+    /// Whether this row has only just slid to where it is.
+    fn slid(&mut self, row: &cpui::Response) -> bool {
+        let (row, at) = (row.id(), row.rect());
+        if at.h == 0. {
+            // It is new and has no place yet.
+            return false;
+        }
+        let slid = match self.rows.iter().find(|place| place.row == row) {
+            Some(place) if (place.top - at.y).abs() < 1. => place.slid,
+            None if self.rows.is_empty() => None,
+            _ => self.moved,
+        };
+        let top = at.y;
+        self.drawn.push(Place { row, top, slid });
+        slid.is_some_and(|at| at.elapsed() < Self::SETTLES)
+    }
+    #[cfg(test)]
+    pub fn settle(&mut self) {
+        self.drawn.iter_mut().for_each(|place| place.slid = None);
     }
 }
 
@@ -251,15 +453,14 @@ impl PageAction {
                 } else {
                     quiet
                 };
-                ui.row()
-                    .w_fill()
-                    .h(28)
-                    .px(5)
-                    .gap(5)
-                    .rounded(7)
-                    .items_center()
-                    .justify_center()
-                    .bg(theme.foreground.alpha(if hot { 0.065 } else { 0. }))
+                let row = ui.row().w_fill().h(28).rounded(7).items_center();
+                // One for the whole list stands in its middle, the others below their rows.
+                let row = if global {
+                    row.px(5).gap(5).justify_center()
+                } else {
+                    row.px(grid::PAD).gap(grid::PAD + 2.)
+                };
+                row.bg(theme.foreground.alpha(if hot { 0.065 } else { 0. }))
                     .children(|ui| {
                         Self::control_label(
                             ui,
@@ -365,18 +566,16 @@ impl Conversation {
         let lang = assets::language(&self.product.prefs);
         let paired = local.is_some() && remote.is_some();
         let narrow = paired && ui.available_width() < 248.;
-        let inset = if narrow {
-            14
-        } else if nested {
-            if paired { 30 } else { 40 }
+        let icons = if nested && !narrow {
+            grid::OPENED
         } else {
-            14
+            grid::START
         };
         let rule = ui.theme().muted_foreground.alpha(0.22);
         ui.row()
             .w_fill()
-            .pl(inset)
-            .pr(if narrow { 8 } else { 12 })
+            .pl(icons - grid::PAD)
+            .pr(grid::EDGE)
             .h(34)
             .items_center()
             .gap(3)
@@ -473,8 +672,9 @@ fn section_row(
         ui.row()
             .w_fill()
             .h(32)
-            .px(8)
-            .gap(8)
+            .pl(grid::PAD + 2.)
+            .pr(grid::END - grid::EDGE)
+            .gap(grid::PAD + 2.)
             .items_center()
             .rounded(theme.radius)
             .bg(if response.hovered() {
@@ -483,9 +683,9 @@ fn section_row(
                 theme.muted.alpha(0.)
             })
             .children(|ui| {
-                ui.image(icon).size(16, 16);
+                ui.image(icon).size(grid::ARROW, grid::ARROW);
                 ui.text(title).w_fill().truncate();
-                ui.text(count.to_string()).tabular_nums(true);
+                count_slot(ui, count);
             });
     })
 }
@@ -637,6 +837,9 @@ pub fn path_key(path: &str) -> String {
         .to_lowercase()
 }
 
+#[cfg(test)]
+#[path = "sidebar/column_tests.rs"]
+mod column_tests;
 #[path = "sidebar/tests.rs"]
 #[cfg(test)]
 mod tests;

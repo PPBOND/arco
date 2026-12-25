@@ -248,6 +248,13 @@ impl Auth {
     /// Turns remote access back on the way it was when Arco last quit, if the user asked for that.
     /// Tailscale or the network may still be coming up right after sign-in, so this retries briefly.
     pub(crate) async fn resume(&self, state: &HttpState) {
+        let home = &state.core.home;
+        let returns = home.read_state(|home| home.remote_returns);
+        if returns && let Err(error) = home.change_state(|home| home.remote_returns = false) {
+            home.log(&format!(
+                "Could not note that remote access came back: {error}"
+            ));
+        }
         let mut failure = None;
         for attempt in 0..RESUME_ATTEMPTS {
             if attempt > 0 {
@@ -258,8 +265,8 @@ impl Auth {
                 .core
                 .home
                 .read_state(|home| (home.remote.clone(), home.lan_address.clone()));
-            let Some(params) = params.filter(|_| state.core.home.settings_snapshot().remote_resume)
-            else {
+            let resumes = |_: &_| returns || state.core.home.settings_snapshot().remote_resume;
+            let Some(params) = params.filter(resumes) else {
                 return;
             };
             if self.remote.read().unwrap().enabled() || self.relay.active() {

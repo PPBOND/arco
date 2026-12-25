@@ -1,6 +1,9 @@
 use super::*;
 
-pub(super) fn visit_rollouts(dir: &Path, mut visit: impl FnMut(&str, PathBuf)) -> Result<()> {
+pub(super) fn visit_rollouts(
+    dir: &Path,
+    mut visit: impl FnMut(&str, PathBuf, &fs::DirEntry),
+) -> Result<()> {
     let mut dirs = vec![dir.to_owned()];
     while let Some(dir) = dirs.pop() {
         arco_agent_api::blocking::check()?;
@@ -18,12 +21,25 @@ pub(super) fn visit_rollouts(dir: &Path, mut visit: impl FnMut(&str, PathBuf)) -
             } else if kind.is_file() {
                 let name = entry.file_name();
                 if let Some(id) = rollout_id(Path::new(&name)) {
-                    visit(id, entry.path());
+                    visit(id, entry.path(), &entry);
                 }
             }
         }
     }
     Ok(())
+}
+
+/// The mark of a file that was just listed. Asking the file system for every one of them takes
+/// most of a scan. Windows is late to note in a folder how a file that is still open grew, and
+/// Codex keeps the file of a running conversation open, so there only a compressed one, which is
+/// complete, goes by its folder.
+pub(super) fn listed_mark(path: &Path, entry: &fs::DirEntry) -> Option<String> {
+    let complete = cfg!(unix) || path.extension().is_some_and(|ext| ext == "zst");
+    let listed = complete.then(|| entry.metadata().ok()).flatten();
+    match listed {
+        Some(metadata) => crate::history::metadata_mark(&metadata),
+        None => file_mark(path),
+    }
 }
 
 pub(super) fn rollout_id(path: &Path) -> Option<&str> {
@@ -70,17 +86,18 @@ pub(in crate::history) fn rollout_task(
     }
     let fallback = task_label(meta);
     if replacing.is_some_and(|name| {
-        arco_agent_api::codex_worker_title(
-            Some(name),
-            &[],
-            arco_agent_api::codex_worker_names(
-                &meta["source"],
-                meta["agent_path"].as_str(),
-                meta["agent_role"].as_str(),
-                meta["agent_nickname"].as_str(),
-            ),
-        )
-        .is_some()
+        fallback.as_deref() != Some(name)
+            && arco_agent_api::codex_worker_title(
+                Some(name),
+                &[],
+                arco_agent_api::codex_worker_names(
+                    &meta["source"],
+                    meta["agent_path"].as_str(),
+                    meta["agent_role"].as_str(),
+                    meta["agent_nickname"].as_str(),
+                ),
+            )
+            .is_some()
     }) {
         return None;
     }
@@ -110,11 +127,24 @@ fn header_from_rows(
 ) -> Result<Option<SessionRecord>> {
     let mut record = blank(id, path, "Codex thread");
     record.resumable = true;
+    let mut described = false;
     for row in rows {
         let row = row?;
         let payload = &row["payload"];
+        let another = || {
+            let id = payload["id"].as_str();
+            id.is_some_and(|id| id != record.native_id)
+        };
         match row["type"].as_str() {
+            // The copy of another conversation, which begins with that one's own header.
+            Some("session_meta") if described && another() => {
+                if record.parent_native_id.is_some() {
+                    // What a parent knew says nothing about the task of its child.
+                    break;
+                }
+            }
             Some("session_meta") => {
+                described = true;
                 if codex_web_source(&payload["source"]) {
                     return Ok(None);
                 }
@@ -198,7 +228,7 @@ pub(super) fn json_lines<Record: serde::de::DeserializeOwned>(
     json_lines_limited(path, u64::MAX)
 }
 
-fn json_lines_limited<Record: serde::de::DeserializeOwned>(
+pub(super) fn json_lines_limited<Record: serde::de::DeserializeOwned>(
     path: &Path,
     limit: u64,
 ) -> Result<impl Iterator<Item = Result<Record>>> {
@@ -208,21 +238,39 @@ fn json_lines_limited<Record: serde::de::DeserializeOwned>(
     }))
 }
 
+/// How much of a file is read at a time.
+pub(super) const BLOCK: usize = 128 * 1024;
+
 pub(super) fn lines(path: &Path, limit: u64) -> Result<impl Iterator<Item = Result<Vec<u8>>>> {
-    let file = File::open(path).map_err(internal)?;
+    lines_from(path, 0, limit)
+}
+
+/// The lines from a byte of the uncompressed file on.
+pub(super) fn lines_from(
+    path: &Path,
+    from: u64,
+    limit: u64,
+) -> Result<impl Iterator<Item = Result<Vec<u8>>>> {
+    let lines = reader_from(path, from, limit)?.split(b'\n');
+    Ok(lines.map(|line| {
+        arco_agent_api::blocking::check()?;
+        line.map_err(internal)
+    }))
+}
+
+pub(super) fn reader_from(path: &Path, from: u64, limit: u64) -> Result<impl BufRead> {
+    let mut file = File::open(path).map_err(internal)?;
     let reader: Box<dyn Read> = if path.extension().is_some_and(|ext| ext == "zst") {
-        Box::new(zstd::Decoder::new(file).map_err(internal)?)
+        let mut plain = zstd::Decoder::new(file).map_err(internal)?;
+        let skipped = arco_agent_api::blocking::Reader((&mut plain).take(from));
+        std::io::copy(&mut { skipped }, &mut std::io::sink()).map_err(internal)?;
+        Box::new(plain)
     } else {
+        std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(from)).map_err(internal)?;
         Box::new(file)
     };
-    Ok(
-        BufReader::new(arco_agent_api::blocking::Reader(reader.take(limit)))
-            .split(b'\n')
-            .map(|line| {
-                arco_agent_api::blocking::check()?;
-                line.map_err(internal)
-            }),
-    )
+    let reader = arco_agent_api::blocking::Reader(reader.take(limit));
+    Ok(BufReader::with_capacity(BLOCK, reader))
 }
 
 pub(super) fn valid_rollout(path: &Path, id: &str) -> bool {
@@ -253,7 +301,7 @@ pub(super) fn rollout_parts(
     } else {
         let mut parts = Vec::new();
         for folder in ["sessions", "archived_sessions"] {
-            visit_rollouts(&root.join(folder), |candidate, path| {
+            visit_rollouts(&root.join(folder), |candidate, path, _| {
                 if candidate == id {
                     parts.push(path);
                 }
@@ -267,6 +315,44 @@ pub(super) fn rollout_parts(
     Ok(parts)
 }
 
+/// The files of a conversation, as the last scan found them if it did.
+pub(in crate::history) fn conversation_files(
+    root: &Path,
+    id: &str,
+    cached: Option<Vec<PathBuf>>,
+    profile: bool,
+) -> Result<Vec<PathBuf>> {
+    let known_empty = cached.as_ref().is_some_and(Vec::is_empty);
+    let mut files = rollout_parts(root, id, cached)?;
+    if files.is_empty() && !known_empty {
+        files.extend(state_rollout(root, id, profile)?);
+    }
+    Ok(files)
+}
+
+/// The first line of a conversation holds the tools that its client gave it.
+pub(in crate::history) fn has_tool(
+    root: &Path,
+    id: &str,
+    cached: Option<Vec<PathBuf>>,
+    profile: bool,
+    tool: &str,
+) -> Result<bool> {
+    let parts = conversation_files(root, id, cached, profile)?;
+    let Some(first) = parts.first() else {
+        return Ok(false);
+    };
+    let head = json_lines_limited::<Value>(first, 4 * 1024 * 1024)?.next();
+    let tools = head
+        .transpose()?
+        .map(|mut row| row["payload"]["dynamic_tools"].take());
+    let named = |tools: &Value| {
+        let mut tools = tools.as_array().into_iter().flatten();
+        tools.any(|one| one["name"] == tool)
+    };
+    Ok(tools.is_some_and(|tools| named(&tools)))
+}
+
 pub(in crate::history) fn usage(
     root: &Path,
     id: &str,
@@ -274,65 +360,118 @@ pub(in crate::history) fn usage(
     profile: bool,
     cache: &StoreCache,
 ) -> Result<ThreadUsage> {
-    let known_empty = cached.as_ref().is_some_and(Vec::is_empty);
-    let mut parts = rollout_parts(root, id, cached)?;
-    if parts.is_empty() && !known_empty {
-        parts.extend(state_rollout(root, id, profile)?);
-    }
-    Ok(cache.usage(&parts, None)?.usage)
+    let files = conversation_files(root, id, cached, profile)?;
+    let spans = cache.lineage.spans(root, id, &files)?;
+    Ok(cache.log(&spans)?.transcript(None).usage)
 }
 
+/// Reads a history from what Codex keeps on disk. `for_index` leaves out what no search needs, and
+/// goes on from the last such read.
 pub(in crate::history) fn fallback(
     root: &Path,
     id: &str,
     cached: Option<Vec<PathBuf>>,
     profile: bool,
     cache: &StoreCache,
+    for_index: bool,
 ) -> Result<Option<Transcript>> {
-    let known_empty = cached.as_ref().is_some_and(Vec::is_empty);
-    let mut parts = rollout_parts(root, id, cached)?;
-    let compressed = parts
-        .iter()
-        .any(|path| path.extension().is_some_and(|ext| ext == "zst"));
-    let rollout = if compressed {
-        let transcript = read_rollouts(&parts, id)?;
-        if transcript
-            .items
-            .iter()
-            .any(|item| !matches!(item.kind, ItemKind::TurnEnd { .. }))
-        {
-            return Ok(Some(transcript));
-        }
-        Some(transcript)
-    } else {
-        None
-    };
-    let mut projection_error = None;
+    let files = conversation_files(root, id, cached, profile)?;
+    let spans = cache.lineage.spans(root, id, &files)?;
     let mut projection = None;
+    let mut projection_error = None;
+    let mut lines = Vec::new();
     if let Some(path) = databases(root)?.history {
-        match open_readonly(&path)
-            .map_err(internal)
-            .and_then(|conn| read_projection(&conn, id))
-        {
-            Ok(transcript) if !transcript.items.is_empty() => projection = Some(transcript),
-            Ok(_) => {}
+        let read = |conn| cache.read_spans(&conn, &path, &spans, for_index);
+        match open_readonly(&path).map_err(internal).and_then(read) {
+            Ok(Some((transcript, places))) => {
+                projection = Some(transcript);
+                lines = places;
+            }
+            Ok(None) => {}
             Err(error) => projection_error = Some(error),
         }
     }
-    let rollout = rollout.map_or_else(
-        || {
-            if parts.is_empty() && !known_empty {
-                parts.extend(state_rollout(root, id, profile)?);
-            }
-            let Some(projection) = &projection else {
-                return read_rollouts(&parts, id);
-            };
+    let mut mail = Vec::new();
+    let rollout = match &projection {
+        None => read_rollouts(&spans, id),
+        Some(projection) => {
             let last_turn = projection.items.last().and_then(|i| i.turn_id.as_deref());
-            cache.usage(&parts, last_turn)
-        },
-        Ok,
-    );
-    merge_projection(projection, rollout, projection_error)
+            cache.log(&spans).map(|log| {
+                let ended = log.transcript(last_turn);
+                mail = log.mail;
+                ended
+            })
+        }
+    };
+    let mut history = merge_projection(projection, rollout, projection_error)?;
+    if let Some(transcript) = &mut history {
+        place(&mut transcript.items, &lines, &mail);
+    }
+    Ok(history)
+}
+
+impl StoreCache {
+    /// Reads the items that Codex has prepared, together with those that it has not. Nothing comes
+    /// back if older files have to be read in another way, or if an old store cannot tell whether
+    /// a file is missing some.
+    pub(super) fn read_spans(
+        &self,
+        conn: &Connection,
+        store: &Path,
+        spans: &[Span],
+        for_index: bool,
+    ) -> Result<Option<(Transcript, Vec<i64>)>> {
+        // Codex can write in between, and an item would be in both places or in neither.
+        let _moment = conn.unchecked_transaction().map_err(internal)?;
+        if !tells_all(conn, spans)? {
+            return Ok(None);
+        }
+        let mut transcript = Transcript {
+            brief: for_index,
+            ..Transcript::default()
+        };
+        let mut lines = Vec::new();
+        for (at, span) in spans.iter().enumerate() {
+            let mut items = if for_index {
+                self.items.read(conn, store, span)?
+            } else {
+                read_span(conn, store.parent(), span, Payload::All)?
+            };
+            let rest = self.lineage.rest(conn, span)?;
+            for (_, item) in &mut items {
+                if let Some(later) = rest.changed.get(&item.id) {
+                    item.kind = later.kind.clone();
+                }
+            }
+            let more = rest.items.iter();
+            let more = more.filter(|(_, item)| !for_index || is_indexed(&item.kind));
+            items.extend(more.cloned());
+            let range = (span.first, span.end);
+            items.extend(turn_ends(conn, span, range, &spans[at + 1..])?);
+            items.sort_by_key(|(line, _)| *line);
+            let (places, items): (Vec<_>, Vec<_>) = items.into_iter().unzip();
+            lines.extend(places);
+            transcript.items.extend(items);
+        }
+        // Files of whole items hold no more than this. A conversation can have only begun.
+        let all = spans.iter().all(|span| span.whole_items);
+        let shown = |item: &ItemDraft| !matches!(item.kind, ItemKind::TurnEnd { .. });
+        let any = transcript.items.iter().any(shown);
+        Ok((all || any).then_some((transcript, lines)))
+    }
+}
+
+/// Codex compresses a file that it is done with. An old store does not say whether all of it had
+/// been prepared by then.
+fn tells_all(conn: &Connection, spans: &[Span]) -> Result<bool> {
+    for span in spans {
+        let compressed = span.path.as_ref();
+        let compressed = compressed.is_some_and(|path| path.extension() == Some("zst".as_ref()));
+        if compressed && reach(conn, &span.file)? == Reach::Unknown {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 fn merge_projection(
@@ -344,7 +483,8 @@ fn merge_projection(
     if let Some(mut transcript) = projection {
         if let Ok(mut rollout) = rollout {
             transcript.usage = rollout.usage;
-            // A compressed rollout can already contain the matching terminal item.
+            // An old store does not say where turns ended. Others have this one already, and it can
+            // stand before an item that came late.
             if let Some(end) = rollout.items.pop()
                 && matches!(end.kind, ItemKind::TurnEnd { .. })
                 && end.turn_id.is_some()
@@ -352,6 +492,7 @@ fn merge_projection(
                     .items
                     .last()
                     .is_some_and(|tail| tail.turn_id == end.turn_id)
+                && !transcript.items.iter().rev().any(|item| item.id == end.id)
             {
                 transcript.items.push(end);
             }
@@ -365,6 +506,94 @@ fn merge_projection(
     projection_error.map_or(Ok(None), Err)
 }
 
+/// Reads the newest `limit` items before `before`, which counts lines from one. Nothing comes back
+/// if an old store cannot tell whether it has all of them. Also says whether all of them came from
+/// the store. `root` is Codex's folder.
+pub(super) fn read_page(
+    conn: &Connection,
+    root: Option<&Path>,
+    lineage: &Lineage,
+    spans: &[Span],
+    (before, limit): (u64, usize),
+    defer: bool,
+) -> Result<(ThreadItemsResult, bool)> {
+    let mut found: Vec<Placed> = Vec::new();
+    let mut prepared_all = true;
+    let _moment = conn.unchecked_transaction().map_err(internal)?;
+    if !tells_all(conn, spans)? {
+        let page = ThreadItemsResult {
+            items: Vec::new(),
+            has_more: false,
+        };
+        return Ok((page, true));
+    }
+    let before = i64::try_from(before.saturating_sub(1)).unwrap_or(i64::MAX);
+    for (at, span) in spans.iter().enumerate().rev() {
+        let end = span.end.min(before);
+        if end <= span.first {
+            continue;
+        }
+        // One more than fits tells whether there are earlier ones.
+        let room = limit + 1 - found.len();
+        let rest = lineage.rest(conn, span)?;
+        prepared_all &= rest.is_empty();
+        let later = rest.items.iter().rev().filter(|(line, _)| *line < end);
+        let mut part: Vec<_> = later.take(room).cloned().collect();
+        for (_, item) in &mut part {
+            if defer && let ItemKind::ToolCall(tool) = &mut item.kind {
+                crate::transcript::page::defer_output(tool);
+            }
+        }
+        let payload = if defer {
+            Payload::Starts
+        } else {
+            Payload::Page
+        };
+        let mut stmt = select_items(conn, payload)?;
+        let mut starts = Starts::new(conn, root, span);
+        let range = rusqlite::params![span.file, span.first, end];
+        let mut rows = stmt.query(range).map_err(internal)?;
+        let (mut prepared, mut first) = (0, span.first);
+        while prepared < room
+            && let Some(row) = rows.next().map_err(internal)?
+        {
+            arco_agent_api::blocking::check()?;
+            if let Some(mut item) = starts.item(row, defer)? {
+                if let Some(later) = rest.changed.get(&item.id) {
+                    item.kind = later.kind.clone();
+                }
+                let line = row.get(4).map_err(internal)?;
+                part.push((line, item));
+                prepared += 1;
+                if prepared == room {
+                    first = line;
+                }
+            }
+        }
+        part.extend(turn_ends(conn, span, (first, end), &spans[at + 1..])?);
+        part.sort_by_key(|(line, _)| std::cmp::Reverse(*line));
+        found.extend(part);
+        if found.len() > limit {
+            break;
+        }
+    }
+    let has_more = found.len() > limit;
+    found.truncate(limit);
+    let mut items = Vec::with_capacity(found.len());
+    for (line, draft) in found.into_iter().rev() {
+        items.push(Item {
+            id: draft.id,
+            ordinal: u64::try_from(line).map_err(internal)? + 1,
+            ts: draft.ts,
+            turn_id: draft.turn_id,
+            kind: draft.kind,
+        });
+    }
+    Ok((ThreadItemsResult { items, has_more }, prepared_all))
+}
+
+/// A page of a conversation in one file.
+#[cfg(test)]
 pub(super) fn read_projection_page(
     conn: &Connection,
     id: &str,
@@ -372,43 +601,9 @@ pub(super) fn read_projection_page(
     limit: usize,
     defer: bool,
 ) -> Result<ThreadItemsResult> {
-    let mut stmt = projection_statement(conn, true)?;
-    decode_page(&mut stmt, id, before, limit, defer)
-}
-
-pub(super) fn decode_page(
-    stmt: &mut rusqlite::Statement<'_>,
-    id: &str,
-    before: u64,
-    limit: usize,
-    defer: bool,
-) -> Result<ThreadItemsResult> {
-    let before = i64::try_from(before.saturating_sub(1)).unwrap_or(i64::MAX);
-    let mut rows = stmt
-        .query(rusqlite::params![id, before])
-        .map_err(internal)?;
-    let mut items = Vec::with_capacity(limit);
-    let mut has_more = false;
-    while let Some(row) = rows.next().map_err(internal)? {
-        arco_agent_api::blocking::check()?;
-        let Some(draft) = projection_item(row, defer)? else {
-            continue;
-        };
-        if items.len() == limit {
-            has_more = true;
-            break;
-        }
-        let ordinal = u64::try_from(row.get::<_, i64>(4).map_err(internal)?).map_err(internal)? + 1;
-        items.push(Item {
-            id: draft.id,
-            ordinal,
-            ts: draft.ts,
-            turn_id: draft.turn_id,
-            kind: draft.kind,
-        });
-    }
-    items.reverse();
-    Ok(ThreadItemsResult { items, has_more })
+    let (whole, lineage) = ([Span::whole(id, None)], Lineage::default());
+    let page = read_page(conn, None, &lineage, &whole, (before, limit), defer)?;
+    Ok(page.0)
 }
 
 #[test]

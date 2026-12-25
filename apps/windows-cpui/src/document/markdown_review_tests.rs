@@ -1,25 +1,24 @@
 use super::*;
+use crate::typography::{GAP, ITEM_GAP, heading_room, heading_size};
 
 #[test]
 fn prepared_blocks_are_send_and_localize_images_without_decoding_or_changing_order() {
     fn is_send<T: Send>() {}
     is_send::<PreparedBlock>();
-    let prepared = prepare(ItemKind::UserMessage {
-        content: vec![
-            ContentBlock::Text {
-                text: "Message after the image".into(),
-            },
-            ContentBlock::Image {
-                mime_type: "image/png".into(),
-                data: Some("encoded".into()),
-                uri: None,
-            },
-            ContentBlock::File {
-                path: "file.txt".into(),
-                name: None,
-            },
-        ],
-    });
+    let prepared = prepare(ItemKind::user(vec![
+        ContentBlock::Text {
+            text: "Message after the image".into(),
+        },
+        ContentBlock::Image {
+            mime_type: "image/png".into(),
+            data: Some("encoded".into()),
+            uri: None,
+        },
+        ContentBlock::File {
+            path: "file.txt".into(),
+            name: None,
+        },
+    ]));
     let localized: Vec<_> = prepared.into_iter().map(localize).collect();
     let Block::Image(image) = &localized[0] else {
         panic!("Image must keep the original first slot")
@@ -248,9 +247,9 @@ fn ordered_nested_and_task_lists_keep_structure_outside_selectable_body_bytes() 
     );
     assert_eq!(blocks[2].markup().unwrap().path.len(), 2);
     assert_eq!(blocks[3].markup().unwrap().path.len(), 3);
-    assert_eq!(block_gap(&blocks[0], &blocks[1]), 4.);
-    assert_eq!(block_gap(&blocks[1], &blocks[2]), 4.);
-    assert_eq!(block_gap(&blocks[3], &blocks[4]), 10.4);
+    assert_eq!(block_gap(&blocks[0], &blocks[1]), ITEM_GAP);
+    assert_eq!(block_gap(&blocks[1], &blocks[2]), ITEM_GAP);
+    assert_eq!(block_gap(&blocks[3], &blocks[4]), GAP);
 
     let blocks = markdown("1. > List then quote\n\n> 1. Quote then list\n");
     assert_eq!(blocks.len(), 2);
@@ -265,8 +264,8 @@ fn ordered_nested_and_task_lists_keep_structure_outside_selectable_body_bytes() 
     assert_eq!(paragraph(&blocks[0]), "List then quote");
     assert_eq!(paragraph(&blocks[1]), "Quote then list");
     let blocks = markdown("> Quote paragraph\n>\n> 1. First list inside the quote\n");
-    assert_eq!(block_gap(&blocks[0], &blocks[1]), 10.4);
-    assert_eq!(blocks[1].markup().unwrap().inner_before, 10.4);
+    assert_eq!(block_gap(&blocks[0], &blocks[1]), GAP);
+    assert_eq!(blocks[1].markup().unwrap().inner_before, GAP);
     assert_eq!(blocks[1].markup().unwrap().before, Some(0.));
 }
 
@@ -278,12 +277,14 @@ fn soft_and_hard_breaks_preserve_one_paragraph_and_heading_and_quote_margins() {
     assert_eq!(blocks.len(), 5);
     assert_eq!(paragraph(&blocks[0]), "alpha\nbeta\ngamma");
     assert_eq!(ranges[0], (1, 3));
-    assert_eq!(block_gap(&blocks[0], &blocks[1]), 20.);
-    assert_eq!(block_gap(&blocks[1], &blocks[2]), 10.4);
-    assert_eq!(block_gap(&blocks[2], &blocks[3]), 10.4);
+    // A heading stands closer to what it opens than to what it ends.
+    let (above, below) = heading_room(heading_size(1));
+    assert_eq!(block_gap(&blocks[0], &blocks[1]), above);
+    assert_eq!(block_gap(&blocks[1], &blocks[2]), below);
+    assert_eq!(block_gap(&blocks[2], &blocks[3]), GAP);
     let second = blocks[4].markup().unwrap();
     assert_eq!(second.continuing, 1);
-    assert_eq!(second.inner_before, 10.4);
+    assert_eq!(second.inner_before, GAP);
     assert_eq!(second.before, Some(0.));
 }
 
@@ -377,20 +378,16 @@ fn web_images_open_from_their_caption_and_plan_steps_show_their_status() {
         })
         .collect();
     assert_eq!(notes, ["✓ Read", "● Fix", "○ Test"]);
-    let file = prepare(ItemKind::UserMessage {
-        content: vec![ContentBlock::File {
-            path: r"C:\work\notes\plan.md".into(),
-            name: None,
-        }],
-    });
+    let file = prepare(ItemKind::user(vec![ContentBlock::File {
+        path: r"C:\work\notes\plan.md".into(),
+        name: None,
+    }]));
     assert!(matches!(&file[0], Block::Note(name) if name == "plan.md"));
-    let saved = prepare(ItemKind::UserMessage {
-        content: vec![ContentBlock::Image {
-            mime_type: "image/png".into(),
-            data: None,
-            uri: Some("C:/work/shot.png".into()),
-        }],
-    });
+    let saved = prepare(ItemKind::user(vec![ContentBlock::Image {
+        mime_type: "image/png".into(),
+        data: None,
+        uri: Some("C:/work/shot.png".into()),
+    }]));
     assert!(matches!(&saved[0], Block::InlineImage { path, .. } if path == "C:/work/shot.png"));
 }
 

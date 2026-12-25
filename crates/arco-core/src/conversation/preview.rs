@@ -89,10 +89,7 @@ impl Core {
                 break;
             }
             if owner.queue_blocked() && owner.reservation.load(Ordering::Acquire) != 2 {
-                return Err(AgentError::new(
-                    ErrorCode::Busy,
-                    "Discard your held messages or continue on the desktop",
-                ));
+                return Err(AgentError::new(ErrorCode::Busy, owner.how_to_unblock()));
             }
             if self.is_shutting_down() {
                 return Err(busy());

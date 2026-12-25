@@ -1,16 +1,23 @@
+import { AgentIcon } from "../AgentIcon";
+import { PicturesContext } from "../ui/ZoomableImage";
 import { GroupImages, isImageStep } from "./ImageStep";
+import { expectSizes } from "./inlineImages";
+import { replyPictures } from "./Markdown";
+import { ChildNews } from "./MessageSource";
+import { conversationPictures } from "./pictures";
 import { foldedPreambleIds } from "./foldedPreambles";
-import { ArrowDownIcon } from "~/components/icons";
+import { ArrowDownIcon, FilePenIcon, FileTextIcon, GlobeIcon, ImageIcon, SparklesIcon, TerminalIcon, WrenchIcon } from "~/components/icons";
 import { Fragment, memo, type ReactNode, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { ContentBlock, Item, ItemOf, RewindFilesResult } from "~/api/types";
 import { type MessageKey, type Translate, useT } from "~/i18n";
 import { pageVisible } from "~/lib/pageVisible";
 import { formatDuration } from "~/lib/format";
-import { turnRunning } from "~/lib/turnRunning";
+import { atWork, turnRunning } from "~/lib/turnRunning";
 import { lowerBound } from "~/lib/lowerBound";
+import { isCatalogStub } from "~/lib/sidebarPlaces";
 import { cn } from "~/lib/utils";
 import { streamText, threadEvents, useLiveItem } from "~/state/liveText";
-import { actions, isCatalogStub, itemListChanges, useStore } from "~/state/store";
+import { actions, itemListChanges, useStore } from "~/state/store";
 import { errorMessage, toast } from "~/state/toast";
 import { useNow } from "../hooks";
 import { editedFilesByTurn, TurnChangesCard } from "../drawer/ChangesPanel";
@@ -19,7 +26,8 @@ import { Button } from "../ui/button";
 import { Dialog, DialogDescription, DialogPopup, DialogTitle } from "../ui/overlay";
 import { WorkingMark } from "../ui/Activity";
 import { Spinner } from "../ui/primitives";
-import { ThreadCwdContext, UnobservedCallsContext } from "./threadContext";
+import { isChildEnd } from "./childActivity";
+import { ThreadCwdContext, UnobservedCallsContext, unobservedBefore } from "./threadContext";
 import { AnswerFooter, AgentMessage, NoticeRow, PlanCard, Reasoning, reasoningPreview, RequestItem, ToolCallRow, toolTitle, TurnEnd, UserMessage } from "./Items";
 import { stripRefTagsToMarkdown } from "./math";
 import { useTimelineWindow } from "./timelineWindow";
@@ -209,6 +217,17 @@ function last(segment: Segment) {
   return segment.kind === "item" ? segment.item : segment.items.at(-1)!;
 }
 
+/** Arco tells of child sessions there, and the user wrote nothing. */
+function isNews(item: Item) {
+  return item.type === "user_message" && item.from?.type === "arco";
+}
+
+/** Whether the agent answers this message. News that joined a running turn interrupts nobody. */
+function isAnswered(message: Segment, before: Segment | undefined) {
+  const item = last(message);
+  return item.type === "user_message" && (!isNews(item) || !before || last(before).type === "turn_end");
+}
+
 function rowKey(segment: Segment) {
   return segment.kind === "item" ? segment.item.id : `group:${segment.id}`;
 }
@@ -220,6 +239,7 @@ function spacing(previous: Segment | undefined, current: Segment) {
   if (item.type === "turn_end") return "pt-1.5";
   if (before.type === "turn_end") return "pt-6";
   if (item.type === "user_message") return "pt-6";
+  if (isNews(before)) return "pt-4";
   const prevLog = previous.kind === "group" || isLogRow(before);
   const currLog = current.kind === "group" || isLogRow(item);
   if (prevLog && currLog) return "";
@@ -261,6 +281,7 @@ function buildPart(items: Item[], running: boolean, dockRequests: boolean, turnI
     return (
       (item.type !== "agent_message" || item.streaming || item.text.trim() !== "") &&
       (item.type !== "reasoning" || item.streaming || item.text.trim() !== "") &&
+      !isChildEnd(item) &&
       !(dockRequests && isPendingRequest(item))
     );
   });
@@ -364,10 +385,6 @@ function rowContaining(segments: Segment[], itemId: string, ordinal: number) {
   return -1;
 }
 
-function isRunningStatus(status: string | undefined) {
-  return status === "running" || status === "awaiting_input";
-}
-
 const ItemView = memo(function ItemView({
   item: baseItem,
   threadId,
@@ -390,6 +407,7 @@ const ItemView = memo(function ItemView({
   const item = useLiveItem(threadId, baseItem);
   switch (item.type) {
     case "user_message":
+      if (item.from?.type === "arco") return <ChildNews item={item} news={item.from.children} />;
       return <UserMessage item={item} onEdit={onEdit} onRewindFiles={onRewindFiles} />;
     case "agent_message":
       return <AgentMessage item={item} source={baseItem} />;
@@ -421,9 +439,9 @@ function plural(t: Translate, n: number, one: MessageKey, many: MessageKey) {
   return n === 1 ? t(one) : t(many, { n });
 }
 
-/** What a run of steps did, in words. A file or command that is the only one of its kind goes by its
- *  name. */
-function workSummary(items: Item[], t: Translate): ReactNode[] {
+/** What a run of steps did, in words with the icon of such a step. A file or command that is the
+ *  only one of its kind goes by its name. */
+function workSummary(items: Item[], t: Translate): { icon?: ReactNode; text: ReactNode }[] {
   let failed = 0, web = 0, images = 0, additions = 0, deletions = 0;
   const read: ItemOf<"tool_call">[] = [], edits: ItemOf<"tool_call">[] = [], commands: ItemOf<"tool_call">[] = [];
   for (const tool of items) {
@@ -442,24 +460,26 @@ function workSummary(items: Item[], t: Translate): ReactNode[] {
   }
   const words = (tools: ItemOf<"tool_call">[], one: MessageKey, many: MessageKey) =>
     (tools.length === 1 && doneWords(tools[0]!, toolTitle(tools[0]!, t), t)) || plural(t, tools.length, one, many);
-  const parts: ReactNode[] = [];
-  if (read.length) parts.push(words(read, "group.readOne", "group.read"));
-  if (edits.length) parts.push(
-    <span key="edits">
-      {words(edits, "group.editedOne", "group.edited")}
-      {additions + deletions > 0 ? <Changes additions={additions} deletions={deletions} /> : null}
-    </span>,
-  );
-  if (commands.length) parts.push(words(commands, "group.ranOne", "group.ran"));
-  if (web) parts.push(plural(t, web, "group.webOne", "group.web"));
-  if (images) parts.push(plural(t, images, "group.imagesOne", "group.images"));
-  if (!parts.length) parts.push(items.every((item) => item.type === "reasoning") ? t("item.thought")
-    : plural(t, items.length, "group.workedOne", "group.worked"));
-  if (failed) parts.push(
-    <span key="failed" className="text-destructive-foreground">
-      {plural(t, failed, "group.failedOne", "group.failed")}
-    </span>,
-  );
+  const parts: ReturnType<typeof workSummary> = [];
+  if (read.length) parts.push({ icon: <FileTextIcon />, text: words(read, "group.readOne", "group.read") });
+  if (edits.length) parts.push({
+    icon: <FilePenIcon />,
+    text: (
+      <>
+        {words(edits, "group.editedOne", "group.edited")}
+        {additions + deletions > 0 ? <Changes additions={additions} deletions={deletions} /> : null}
+      </>
+    ),
+  });
+  if (commands.length) parts.push({ icon: <TerminalIcon />, text: words(commands, "group.ranOne", "group.ran") });
+  if (web) parts.push({ icon: <GlobeIcon />, text: plural(t, web, "group.webOne", "group.web") });
+  if (images) parts.push({ icon: <ImageIcon />, text: plural(t, images, "group.imagesOne", "group.images") });
+  if (!parts.length) parts.push(items.every((item) => item.type === "reasoning")
+    ? { icon: <SparklesIcon />, text: t("item.thought") }
+    : { icon: <WrenchIcon />, text: plural(t, items.length, "group.workedOne", "group.worked") });
+  if (failed) parts.push({
+    text: <span className="text-destructive-foreground">{plural(t, failed, "group.failedOne", "group.failed")}</span>,
+  });
   return parts;
 }
 
@@ -485,8 +505,21 @@ function GroupItems({ items, threadId }: { items: Item[]; threadId: string }) {
   );
 }
 
-const WorkGroup = memo(function WorkGroup({ id, items, live, working, threadId, className }: {
-  id: string; items: Item[]; live: boolean; working: boolean; threadId: string; className: string;
+/** The mark and the name of the agent that answers. */
+function Speaker({ threadId }: { threadId: string }) {
+  const agentId = useStore((s) => (s.threads[threadId] ?? s.open[threadId]?.summary)?.agentId);
+  const name = useStore((s) => s.agents.find((agent) => agent.id === agentId)?.name);
+  if (!agentId) return null;
+  return (
+    <div className="mb-1.5 flex items-center gap-2">
+      <span className="grid size-6 shrink-0 place-items-center rounded-lg border border-foreground/9 bg-card"><AgentIcon agentId={agentId} className="size-3.5" /></span>
+      <span className="truncate text-[13px] font-semibold">{name ?? agentId}</span>
+    </div>
+  );
+}
+
+const WorkGroup = memo(function WorkGroup({ id, items, live, working, threadId, className, speaks }: {
+  id: string; items: Item[]; live: boolean; working: boolean; threadId: string; className: string; speaks: boolean;
 }) {
   const t = useT();
   const [open, setOpen] = useState(false);
@@ -499,7 +532,10 @@ const WorkGroup = memo(function WorkGroup({ id, items, live, working, threadId, 
   const carried = live && working && isCarried(last);
   const tail = live && !working && items.length > 1 ? last : undefined;
   const row = (content: ReactNode) => (
-    <div data-row-id={`group:${id}`} data-work-group={live ? "live" : "done"} className={content ? className : undefined}>{content}</div>
+    <div data-row-id={`group:${id}`} data-work-group={live ? "live" : "done"} className={content ? className : undefined}>
+      {content && speaks ? <Speaker threadId={threadId} /> : null}
+      {content}
+    </div>
   );
   if (items.length === 1 && last.type !== "agent_message") {
     return row(carried && !open ? null : (
@@ -518,11 +554,11 @@ const WorkGroup = memo(function WorkGroup({ id, items, live, working, threadId, 
         aside={open ? null : <GroupImages items={done} />}
         label={
           <span title={plural(t, done.length, "group.workedOne", "group.worked")}>
-            {workSummary(done, t).map((part, index) => (
-              <Fragment key={index}>
-                {index > 0 ? <span className="mx-1.5 text-muted-foreground/60">·</span> : null}
-                {part}
-              </Fragment>
+            {workSummary(done, t).map(({ icon, text }, index) => (
+              <span key={index} className={cn(index > 0 && "ms-4")}>
+                {icon ? <span className="me-1.5 inline-block align-[-2px] text-icon-muted [&>svg]:size-3.5">{icon}</span> : null}
+                {text}
+              </span>
             ))}
           </span>
         }
@@ -582,7 +618,7 @@ function NowLine({ text, detail, elapsed, onClick }: { text: string; detail?: st
         onClick && "cursor-pointer rounded-md transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/70",
       )}
     >
-      <WorkingMark />
+      <WorkingMark className="-ms-0.5 size-6" />
       <span className="min-w-0 max-w-[70%] shrink-0 truncate font-medium">{text}</span>
       {detail ? <span className="min-w-0 truncate text-muted-foreground">{detail}</span> : null}
       <span className="shrink-0 tabular-nums text-muted-foreground">· {elapsed}</span>
@@ -597,7 +633,10 @@ const TimelineRows = memo(function TimelineRows({ rows, previous, bottom, model,
   const cwd = useStore((s) => s.open[threadId]?.summary.cwd ?? null);
   const threadStatus = useStore((s) => s.open[threadId]?.summary.status);
   const running = threadStatus === "running" || threadStatus === "awaiting_input";
-  const working = useStore((s) => turnRunning(s.open[threadId]?.summary.status, s.open[threadId]?.pendingRequests));
+  const afterAnswer = useStore((s) => s.open[threadId]?.summary.afterAnswer);
+  const working = useStore((s) => turnRunning(s.open[threadId]?.summary.status, s.open[threadId]?.pendingRequests)) && !afterAnswer;
+  // The core says so only while an answer is the last thing in the turn.
+  const answered = afterAnswer ? items.findLast((item) => item.type !== "notice")?.id : undefined;
   const forkCaps = useStore((s) => {
     const summary = s.threads[threadId] ?? s.open[threadId]?.summary;
     if (!summary?.resumable || summary.status === "running" || summary.status === "awaiting_input") return 0;
@@ -638,11 +677,9 @@ const TimelineRows = memo(function TimelineRows({ rows, previous, bottom, model,
     return {};
   };
 
-  const unobservedBefore = useMemo(
-    () => (observed ? -1 : (items.findLast((item) => item.type === "turn_end")?.ordinal ?? -1)),
-    [observed, items],
-  );
+  const unobserved = useMemo(() => unobservedBefore(observed, items), [observed, items]);
 
+  const led = useStore((s) => !!(s.threads[threadId] ?? s.open[threadId]?.summary)?.parentLed);
   const { turnKey, seedTs } = useMemo(() => {
     let lastEndIdx = -1;
     for (let index = items.length - 1; index >= 0; index -= 1) {
@@ -652,28 +689,38 @@ const TimelineRows = memo(function TimelineRows({ rows, previous, bottom, model,
       }
     }
     const tail = items.slice(lastEndIdx + 1);
-    const firstUser = tail.find((entry) => entry.type === "user_message");
+    // A message begins the turn, except for a child that only its parent sets to work. What the
+    // user says to that one comes in the middle.
+    const sent = led ? undefined : tail.find((entry) => entry.type === "user_message");
+    const first = sent ?? tail.find((entry) => entry.type !== "user_message" && entry.ts !== null);
     return {
       turnKey: lastEndIdx >= 0 ? items[lastEndIdx]!.id : "init",
-      seedTs: firstUser?.ts ?? null,
+      seedTs: first?.ts ?? null,
     };
-  }, [items]);
+  }, [items, led]);
 
   const [revealed, setRevealed] = useState<{ id: string; nonce: number } | null>(null);
   // The last thing in the turn that has not ended. An approval has its own card.
   const under = working ? items.findLast((item) => item.type !== "request" && isUnsettled(item)
     && !(item.type === "tool_call" && item.status === "pending")) : undefined;
 
+  const pictures = useCallback(
+    () => conversationPictures(useStore.getState().open[threadId]?.items ?? [], cwd, t),
+    [threadId, cwd, t],
+  );
+
   return (
     <ThreadCwdContext value={cwd}>
+      <PicturesContext value={pictures}>
       <StepRevealContext value={revealed}>
-      <UnobservedCallsContext value={unobservedBefore}>
+      <UnobservedCallsContext value={unobserved}>
         {segments.map((current, index) => {
           const preceding = segments[index - 1] ?? previous;
+          const speaks = !!preceding && isAnswered(preceding, segments[index - 2]) && first(current).type !== "user_message";
           if (current.kind !== "item") {
             return (
               <WorkGroup key={`group:${current.id}`} id={current.id} items={current.items} live={current.live}
-                working={current.live && working} threadId={threadId} className={spacing(preceding, current)} />
+                working={current.live && working} threadId={threadId} className={spacing(preceding, current)} speaks={speaks} />
             );
           }
           const isLastTurn = current.item.type === "turn_end" && current.item.id === lastTurnEndId;
@@ -691,6 +738,7 @@ const TimelineRows = memo(function TimelineRows({ rows, previous, bottom, model,
           const undoId = isLastTurn && canRewind && !running && latestTurnStart && latestTurnStart.turnId === turnId ? latestTurnStart.id : null;
           return (
             <div key={item.id} data-item-id={item.id} data-row-id={item.id} className={spacing(preceding, current)}>
+              {speaks ? <Speaker threadId={threadId} /> : null}
               <ItemView
                 item={item}
                 threadId={threadId}
@@ -707,9 +755,10 @@ const TimelineRows = memo(function TimelineRows({ rows, previous, bottom, model,
                 <TurnChangesCard files={files} turnId={turnId}
                   onUndo={undoId ? () => setHistoryEdit({ kind: "rewind", userMessageId: undoId }) : undefined} />
               ) : null}
-              {item.type === "agent_message" && readAnswer ? (
+              {item.type === "agent_message" && (readAnswer || item.id === answered) ? (
                 <div className="mt-1.5">
-                  <AnswerFooter readAnswer={readAnswer} />
+                  <AnswerFooter readAnswer={readAnswer ?? (() => stripRefTagsToMarkdown(item.text))}
+                    runs={item.id === answered ? afterAnswer : undefined} />
                 </div>
               ) : null}
             </div>
@@ -717,6 +766,7 @@ const TimelineRows = memo(function TimelineRows({ rows, previous, bottom, model,
         })}
       </UnobservedCallsContext>
       </StepRevealContext>
+      </PicturesContext>
       {bottom > 0 ? <div aria-hidden style={{ height: bottom }} /> : null}
       {working ? <WorkingRow key={`${threadId}:${turnKey}`} threadId={threadId} turnKey={turnKey} seedTs={seedTs}
         step={under} onOpen={(id) => setRevealed((last) => ({ id, nonce: (last?.nonce ?? 0) + 1 }))} /> : null}
@@ -746,7 +796,7 @@ function turnOpeners(items: Item[], hasMore: boolean) {
   for (const item of items) {
     if (item.type !== "user_message" || !item.turnId || opened.has(item.turnId)) continue;
     opened.add(item.turnId);
-    openers.add(item.id);
+    if (!isNews(item)) openers.add(item.id);
   }
   return openers;
 }
@@ -956,6 +1006,18 @@ function ScrollingTimeline({
     const older = thread.pendingRequests.filter(item => item.ordinal < (page[0]?.ordinal ?? Infinity));
     return older.length ? [...older, ...page] : page;
   }, [dockRequests, thread?.items, thread?.pendingRequests]);
+  const cwd = thread?.summary.cwd ?? null;
+  const measuredRef = useRef(new Set<string>());
+  // The pictures of a page have their room before the reader gets to them.
+  useEffect(() => {
+    const sources = [];
+    for (const item of items) {
+      if (item.type !== "agent_message" || item.streaming || measuredRef.current.has(item.id)) continue;
+      measuredRef.current.add(item.id);
+      for (const picture of replyPictures(item.text, cwd)) sources.push(picture.source);
+    }
+    if (sources.length) expectSizes(sources);
+  }, [items, cwd]);
   const scrollerRef = useRef<HTMLDivElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
   const [memory] = useState(() => scrollMemory.get(threadId));
@@ -997,7 +1059,7 @@ function ScrollingTimeline({
   const startOrdinalRef = useRef(startOrdinal);
   startOrdinalRef.current = startOrdinal;
 
-  const running = isRunningStatus(thread?.summary.status);
+  const running = atWork(thread?.summary);
   const model = useMemo(() => buildRows(items, running, dockRequests), [items, running, dockRequests]);
   const segments = model.segments;
   const segmentsRef = useRef(segments);
@@ -1179,7 +1241,7 @@ function ScrollingTimeline({
       setStalled(true);
       return;
     }
-    const rows = buildRows(after.items, isRunningStatus(after.summary.status), dockRequests).segments;
+    const rows = buildRows(after.items, atWork(after.summary), dockRequests).segments;
     const index = rowAtOrdinal(rows, start);
     if (index <= 0 || index === rows.length) return;
     showOlderRows(currentScroller, rows, Math.max(0, index - PAGE_ROWS));
@@ -1251,7 +1313,7 @@ function ScrollingTimeline({
         const scroller = scrollerRef.current;
         const current = useStore.getState().open[threadId];
         if (seq !== revealSeqRef.current || !mountedRef.current || !scroller || !current) return;
-        const all = buildRows(current.items, isRunningStatus(current.summary.status), dockRequests).segments;
+        const all = buildRows(current.items, atWork(current.summary), dockRequests).segments;
         const row = rowContaining(all, occurrence.itemId, occurrence.ordinal);
         if (row < 0) return;
         restoredRef.current = true;
@@ -1718,6 +1780,7 @@ function ScrollingTimeline({
       ) : null}
       <div
         ref={scrollerRef}
+        data-timeline
         tabIndex={-1}
         onScroll={(event) => {
           const el = event.currentTarget;
@@ -1788,7 +1851,7 @@ function ScrollingTimeline({
           isPrimary && "thread-scrollbar",
         )}
       >
-        <div ref={attachContent} className="mx-auto w-full max-w-(--chat-content-max-width) ps-(--workspace-gutter) pe-[var(--thread-rail-width,var(--workspace-gutter))] pt-4 pb-8">
+        <div ref={attachContent} className="mx-auto w-full max-w-[calc(var(--chat-content-max-width)_+_2_*_var(--workspace-gutter))] ps-(--workspace-gutter) pe-[var(--thread-rail-width,var(--workspace-gutter))] pt-4 pb-8">
           {canLoadMore ? (
             <div className="mb-4 flex justify-center">
               <Button

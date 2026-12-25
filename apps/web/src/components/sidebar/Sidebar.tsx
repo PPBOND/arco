@@ -26,6 +26,7 @@ import {
   PinOffIcon,
   SearchIcon,
   SettingsIcon,
+  PlusIcon,
   SquarePenIcon,
   SquareTerminalIcon,
   Trash2Icon,
@@ -36,18 +37,21 @@ import { createContext, memo, useCallback, useContext, useEffect, useMemo, useRe
 import type { AppInfo, Project, ThreadSummary } from "~/api/types";
 import { useT } from "~/i18n";
 import { normalizePathKey as normalize, relativeTime } from "~/lib/format";
+import { childrenBelow } from "~/lib/childSessions";
+import { type Above, alwaysListed, busyParents, hasUnseenFailure, isCatalogStub, isRunning, liftThreads, shortList } from "~/lib/sidebarPlaces";
 import { cn, copyText, isMac } from "~/lib/utils";
 import { RpcFailure } from "~/api/protocol";
 import { type SidebarScope, setSidebarGroupOpen, setSidebarScope, THREAD_SOURCES, usePrefs } from "~/state/prefs";
-import { actions, compareActive, hasUnseenFailure, hiddenProjectKeys, isActiveRootThread, isCatalogStub, needsThreadAttention, useIsLocalDesktop, useStore } from "~/state/store";
+import { actions, hiddenProjectKeys, needsThreadAttention, useFullAccess, useStore } from "~/state/store";
 import { errorMessage, toast } from "~/state/toast";
 import { AgentIcon } from "../AgentIcon";
 import { UsageOverviewButton } from "../chat/RateLimits";
 import { FolderBrowser } from "../FolderBrowser";
 import { useNow } from "../hooks";
-import { ProjectMonogram } from "../ProjectMonogram";
+import { ProjectIcon } from "../ProjectIcon";
 import { RenameDialog } from "../RenameDialog";
 import { DeleteThreadDialog } from "./DeleteThreadDialog";
+import { useSteadyClicks } from "./steadyClicks";
 import { preloadSettingsView } from "../settings/SettingsRoute";
 import { Button } from "../ui/button";
 import {
@@ -73,25 +77,35 @@ import { ArcoMark } from "../ArcoMark";
 
 const PAGE = 5;
 const QUICK_KEY = "\u0000quick";
+const FINISHED_KEY = "\u0000finished";
+const ARCHIVED_KEY = "\u0000archived";
 
 const rowBase =
   "group/sidebar-row relative flex w-full cursor-pointer select-none items-center gap-2.5 overflow-hidden rounded-md text-left outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring";
 
-/** A running session has its mark in the first row that lists it. A later one says it in words. */
-function StatusLabel({ thread, iconOnly, repeated }: { thread: ThreadSummary; iconOnly?: boolean; repeated?: boolean }) {
+function UnreadDot() {
   const t = useT();
-  if (thread.status === "running") {
-    return repeated ? <span className="text-xs font-medium text-info-foreground">{t("status.running")}</span>
-      : <span title={t("status.running")}><WorkingMark className="size-3.5" /></span>;
-  }
+  return <span className="size-1.5 rounded-full bg-info" aria-label={t("sidebar.unread")} />;
+}
+
+/** Something works here. Each conversation has one row, and so one mark that moves. */
+function RunningMark() {
+  const t = useT();
+  return <span title={t("status.running")} className="inline-flex shrink-0"><WorkingMark className="-m-0.5 size-5" /></span>;
+}
+
+function StatusLabel({ thread, childWorks, iconOnly }: { thread: ThreadSummary; childWorks?: boolean; iconOnly?: boolean }) {
+  const t = useT();
+  const unread = useStore((s) => !!s.unreadCompleted[thread.id]);
   const status =
     thread.status === "awaiting_input"
-        ? { Icon: CircleHelpIcon, className: "text-warning-foreground" }
-        : hasUnseenFailure(thread)
-          ? { Icon: CircleAlertIcon, className: "text-error-foreground" }
-          : null;
-  if (!status || thread.status === "idle") return null;
-  const label = t(`status.${thread.status}`);
+      ? { label: t("status.awaiting_input"), Icon: CircleHelpIcon, className: "text-warning-foreground" }
+      : hasUnseenFailure(thread)
+        ? { label: t("status.error"), Icon: CircleAlertIcon, className: "text-error-foreground" }
+        : null;
+  // Once it has answered, only a hook of the user still runs.
+  if (!status) return isRunning(thread) || childWorks ? <RunningMark /> : unread ? <UnreadDot /> : null;
+  const { label } = status;
   return (
     <span className={cn("inline-flex items-center gap-1 text-xs font-medium", status.className)} title={iconOnly ? label : undefined}>
       <status.Icon className={iconOnly ? "size-3.5" : "size-3"} aria-label={iconOnly ? label : undefined} />
@@ -102,11 +116,11 @@ function StatusLabel({ thread, iconOnly, repeated }: { thread: ThreadSummary; ic
 
 const ROW_HEIGHT = { project: 40, thread: 37, more: 29, empty: 29, loadall: 37, section: 40, heading: 32, subgroup: 30 } as const;
 
-type Heading = "active" | "pinned" | "quick" | "projects";
+type Heading = Above | "pinned" | "quick" | "projects";
 
 type SidebarRow =
-  | { kind: "project"; key: string; project: Pick<Project, "path" | "name" | "exists" | "pinned" | "hidden">; suffix?: string; count: number; archivable: number; collapsed: boolean; attention: string | null }
-  | { kind: "thread"; key: string; thread: ThreadSummary; context?: string; childrenOpen?: boolean; parentId?: string; repeated?: boolean }
+  | { kind: "project"; key: string; project: Pick<Project, "path" | "name" | "exists" | "pinned" | "hidden">; suffix?: string; count: number; archivable: number; collapsed: boolean; attention: string | null; running: boolean }
+  | { kind: "thread"; key: string; thread: ThreadSummary; context?: string; childrenOpen?: boolean; childWorks?: boolean; parentId?: string }
   | { kind: "more"; key: string; path: string; hidden: number; remote: number; expanded: boolean; flat?: boolean }
   | { kind: "section"; key: string; group: SectionGroup; count: number; open: boolean }
   | { kind: "subgroup"; key: string; group: string; count: number; open: boolean }
@@ -201,7 +215,7 @@ function copy(text: string, t: ReturnType<typeof useT>) {
 
 function ThreadMenuItems({ thread }: { thread: ThreadSummary }) {
   const t = useT();
-  const local = useIsLocalDesktop();
+  const local = useFullAccess();
   const app = useStore((s) => s.app);
   const { rename, deleteThread } = useContext(ThreadMenuContext);
   const cwd = thread.cwd?.trim() ? thread.cwd : null;
@@ -290,23 +304,23 @@ const ThreadRow = memo(function ThreadRow({
   now,
   context,
   childrenOpen,
+  childWorks,
   onToggleChildren,
   parentId,
-  repeated,
 }: {
   thread: ThreadSummary;
   active: boolean;
   now: number;
   context?: string;
   childrenOpen?: boolean;
+  /** A session that this row stands for works. */
+  childWorks?: boolean;
   onToggleChildren?: (threadId: string) => void;
-  /** Set for a linked child listed under its parent: opening it shows the parent with the child in the drawer. */
+  /** Set for a linked child: opening it shows the parent with the child in the drawer. */
   parentId?: string;
-  /** Another row above lists the same session. */
-  repeated?: boolean;
 }) {
   const t = useT();
-  const busy = needsThreadAttention(thread);
+  const busy = needsThreadAttention(thread) || !!childWorks;
   const unread = useStore((s) => !!s.unreadCompleted[thread.id]);
   const toggle = (event: React.SyntheticEvent) => {
     event.preventDefault();
@@ -326,16 +340,16 @@ const ThreadRow = memo(function ThreadRow({
           actions.navigate({ view: "thread", threadId: parentId });
           actions.openChildDrawer(thread.id, parentId);
         }}
-        title={context ? `${thread.title} · ${thread.cwd ?? context}` : undefined}
+        title={context ? `${thread.title} · ${parentId ? context : (thread.cwd ?? context)}` : undefined}
         className={cn(
           rowBase,
-          parentId ? "h-9 ps-4 pe-2.5" : "h-9 px-2.5",
+          parentId && !context ? "h-9 ps-4 pe-2.5" : "h-9 px-2.5",
           active
-            ? "bg-sidebar-row-active text-sidebar-foreground light:ring-1 light:ring-inset light:ring-sidebar-border/70"
+            ? "bg-sidebar-row-active text-sidebar-foreground ring-1 ring-foreground/6 ring-inset light:shadow-[0_1px_5px_rgb(20_24_43/6%)]"
             : "text-sidebar-foreground hover:bg-sidebar-row-hover data-popup-open:bg-sidebar-row-hover",
         )}
       >
-        {parentId ? <CornerDownRightIcon className="size-3 shrink-0 text-sidebar-muted-foreground/60" /> : null}
+        {parentId && !context ? <CornerDownRightIcon className="size-3 shrink-0 text-sidebar-muted-foreground/60" /> : null}
         <span
           className={cn(
             "flex shrink-0 items-center transition-opacity",
@@ -383,7 +397,7 @@ const ThreadRow = memo(function ThreadRow({
         ) : null}
         <span className="ml-auto flex h-6 shrink-0 items-center justify-end gap-1.5 tabular-nums text-secondary-label text-xs">
           {busy ? (
-            <StatusLabel thread={thread} iconOnly={!!context} repeated={repeated} />
+            <StatusLabel thread={thread} childWorks={childWorks} iconOnly={!!context} />
           ) : (
             <>
               {!parentId ? (
@@ -412,10 +426,13 @@ const ThreadRow = memo(function ThreadRow({
                   {thread.archived ? <ArchiveRestoreIcon className="size-3.5" /> : <ArchiveIcon className="size-3.5" />}
                 </span>
               ) : null}
-              {unread ? <span className="size-1.5 rounded-full bg-info" aria-label={t("sidebar.unread")} /> : null}
-              <span className={cn(!parentId && "group-focus-within/sidebar-row:hidden group-hover/sidebar-row:hidden")}>
-                {relativeTime(thread.updatedAt, t, now)}
-              </span>
+              {unread ? <UnreadDot /> : null}
+              {/* Beside the dot and the name of its project, a title needs the room. */}
+              {unread && context ? null : (
+                <span className={cn(!parentId && "group-focus-within/sidebar-row:hidden group-hover/sidebar-row:hidden")}>
+                  {relativeTime(thread.updatedAt, t, now)}
+                </span>
+              )}
             </>
           )}
         </span>
@@ -426,7 +443,7 @@ const ThreadRow = memo(function ThreadRow({
 
 function ProjectMenuItems({ project, onArchive, onRemove }: { project: Pick<Project, "path" | "name" | "exists" | "pinned" | "hidden">; onArchive: () => void; onRemove: () => void }) {
   const t = useT();
-  const local = useIsLocalDesktop();
+  const local = useFullAccess();
   return (
     <>
       {project.exists ? (
@@ -479,7 +496,7 @@ function ProjectMenuItems({ project, onArchive, onRemove }: { project: Pick<Proj
 
 const ProjectHeader = memo(function ProjectHeader({ row }: { row: Extract<SidebarRow, { kind: "project" }> }) {
   const t = useT();
-  const { project, collapsed, count, archivable, attention, suffix } = row;
+  const { project, collapsed, count, archivable, attention, running, suffix } = row;
   const [refusal, setRefusal] = useState<string | null>(null);
   const [archiveOpen, setArchiveOpen] = useState(false);
   const [archiving, setArchiving] = useState(false);
@@ -531,7 +548,7 @@ const ProjectHeader = memo(function ProjectHeader({ row }: { row: Extract<Sideba
           className="flex h-8 w-full cursor-pointer items-center gap-2.5 rounded-(--control-radius) px-(--sidebar-row-content-inset) text-left outline-none hover:bg-sidebar-row-hover focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring data-popup-open:bg-sidebar-row-hover"
         >
           {project.exists && real ? (
-            <ProjectMonogram name={project.name} className={cn("size-4 shrink-0", project.hidden && "opacity-55")} />
+            <ProjectIcon className={cn("size-4 shrink-0", project.hidden && "opacity-55")} />
           ) : project.exists ? (
             <FolderIcon className="size-4 shrink-0 text-sidebar-muted-foreground" />
           ) : (
@@ -545,7 +562,7 @@ const ProjectHeader = memo(function ProjectHeader({ row }: { row: Extract<Sideba
                 (project.exists
                   ? "group-hover/project-folder:pe-13 group-focus-within/project-folder:pe-13 group-has-[[data-popup-open]]/project-folder:pe-13"
                   : "group-hover/project-folder:pe-7 group-focus-within/project-folder:pe-7 group-has-[[data-popup-open]]/project-folder:pe-7"),
-              real && !attention && "pointer-coarse:pe-8",
+              real && !attention && !running && "pointer-coarse:pe-8",
             )}
           >
             {project.name}
@@ -559,14 +576,16 @@ const ProjectHeader = memo(function ProjectHeader({ row }: { row: Extract<Sideba
               )}
             />
           ) : null}
-          {attention ? (
+          {attention || running ? (
             <span
               className={cn(
-                "size-1.5 shrink-0 rounded-full",
-                attention,
+                "flex shrink-0 items-center gap-1.5",
                 real && "group-hover/project-folder:hidden group-focus-within/project-folder:hidden group-has-[[data-popup-open]]/project-folder:hidden pointer-coarse:me-8",
               )}
-            />
+            >
+              {attention ? <span className={cn("size-1.5 rounded-full", attention)} /> : null}
+              {running ? <RunningMark /> : null}
+            </span>
           ) : null}
           {collapsed && count > 0 ? (
             <span
@@ -668,18 +687,26 @@ const ProjectHeader = memo(function ProjectHeader({ row }: { row: Extract<Sideba
 
 function HeadingRow({ row }: { row: Extract<SidebarRow, { kind: "heading" }> }) {
   const t = useT();
-  const label =
-    row.heading === "active"
-      ? t("sidebar.active")
-      : row.heading === "pinned"
-        ? t("thread.pinned")
-        : row.heading === "quick"
-          ? t("sidebar.quickChats")
-          : t("sidebar.projects");
+  const label = {
+    waiting: t("sidebar.waiting"),
+    finished: t("sidebar.finished"),
+    pinned: t("thread.pinned"),
+    quick: t("sidebar.quickChats"),
+    projects: t("sidebar.projects"),
+  }[row.heading];
   return (
     <div className="flex h-full items-end gap-2 px-(--sidebar-row-content-inset) pb-1 text-xs font-medium text-sidebar-muted-foreground">
       <span className="min-w-0 flex-1 truncate">{label}</span>
       {row.heading !== "projects" && row.heading !== "quick" && row.count > 0 ? <span className="tabular-nums text-sidebar-muted-foreground/70">{row.count}</span> : null}
+      {row.heading === "finished" ? (
+        <span className="-me-1.5 -mb-0.5 -ms-1 flex items-center">
+          <Tip label={t("sidebar.readAll")}>
+            <Button size="icon-xs" variant="ghost-muted" aria-label={t("sidebar.readAll")} onClick={() => actions.readFinished()}>
+              <CheckCheckIcon />
+            </Button>
+          </Tip>
+        </span>
+      ) : null}
       {row.heading === "quick" ? (
         <span className="-me-1.5 -mb-0.5 flex items-center gap-1">
           {row.count > 0 ? <span className="tabular-nums text-sidebar-muted-foreground/70">{row.count}</span> : null}
@@ -774,6 +801,8 @@ function VirtualRows({
     for (const row of rows) list.push(list.at(-1)! + rowHeight(row));
     return list;
   }, [rows]);
+  const tops = useMemo(() => rows.flatMap((row, at) => (row.kind === "thread" ? [[row.key, offsets[at]!] as const] : [])), [rows, offsets]);
+  const steady = useSteadyClicks(tops);
 
   useEffect(() => {
     const scroller = scrollerRef.current;
@@ -792,12 +821,14 @@ function VirtualRows({
     <div
       ref={scrollerRef}
       onScroll={(event) => setView({ top: event.currentTarget.scrollTop, height: event.currentTarget.clientHeight })}
+      onClickCapture={steady}
+      onContextMenuCapture={steady}
       className="min-h-0 flex-1 overflow-y-auto px-2 pb-2 [scrollbar-gutter:stable]"
     >
       <div style={{ height: offsets.at(-1), position: "relative" }}>
         <div style={{ transform: `translateY(${offsets[start]}px)` }}>
           {rows.slice(start, end).map((row) => (
-            <div key={row.key} style={{ height: rowHeight(row) }} className={row.kind === "thread" ? "pb-px" : undefined}>
+            <div key={row.key} data-row={row.key} style={{ height: rowHeight(row) }} className={row.kind === "thread" ? "pb-px" : undefined}>
               {row.kind === "project" ? (
                 <ProjectHeader row={row} />
               ) : row.kind === "thread" ? (
@@ -807,9 +838,9 @@ function VirtualRows({
                   now={now}
                   context={row.context}
                   childrenOpen={row.childrenOpen}
+                  childWorks={row.childWorks}
                   onToggleChildren={row.parentId ? undefined : onToggleChildren}
                   parentId={row.parentId}
-                  repeated={row.repeated}
                 />
               ) : row.kind === "more" ? (
                 <MoreRow row={row} onToggle={onToggleMore} />
@@ -1050,12 +1081,12 @@ export function SidebarContent() {
   const filters = useStore((s) => s.filters);
   const app = useStore((s) => s.app);
   const activeId = useStore((s) => s.route.view === "thread" ? s.route.threadId : null);
+  const opened = useStore((s) => s.opened);
   const quickStart = useStore((s) => s.route.view === "new" && !s.route.projectPath);
   const settingsSelected = useStore((s) => s.route.view === "settings");
   const connection = useStore((s) => s.connection);
   const updateCheck = useStore((s) => s.updateCheck);
   const updateInstalling = useStore((s) => s.updateInstalling);
-  const remoteClient = useStore((s) => s.app?.remoteClient ?? false);
   const openSummary = useStore((s) => (activeId ? s.open[activeId]?.summary : undefined));
   const activityDays = usePrefs((s) => s.sidebarActivityDays);
   const hideDisabled = usePrefs((s) => s.hideDisabledAgentHistory);
@@ -1082,6 +1113,7 @@ export function SidebarContent() {
     actions.prefetchWorktrees(candidates);
   }, [projects, quickKey]);
 
+  const busyIds = useMemo(() => busyParents(threads), [threads]);
   const catalog = useMemo(() => {
     const all = Object.values(threads)
       .filter((thread) => !thread.parent)
@@ -1095,7 +1127,10 @@ export function SidebarContent() {
       (!thread.internal || filters.showInternal || filters.sources.includes("exec")) &&
       (!isCatalogStub(thread) || filters.showInternal) &&
       !disabled(thread.agentId);
-    const matches = (thread: ThreadSummary) => baseMatches(thread) && (filters.showArchived || !thread.archived);
+    const hiddenPaths = hiddenProjectKeys(projects);
+    const visiblePath = (key: string) => filters.showHidden || !hiddenPaths.has(key);
+    const matches = (thread: ThreadSummary, key: string) =>
+      alwaysListed(thread) || (baseMatches(thread) && visiblePath(key) && (filters.showArchived || !thread.archived));
 
     const knownByKey = new Map(projects.map((project) => [normalize(project.path), project]));
     const worktreeParent = new Map<string, { mainKey: string; label: string }>();
@@ -1125,45 +1160,33 @@ export function SidebarContent() {
       loaded.set(rawKey, (loaded.get(rawKey) ?? 0) + 1);
     }
     const byProject = new Map<string, ThreadSummary[]>();
-    for (const thread of all) {
-      if (!matches(thread)) continue;
+    const projectKey = (thread: ThreadSummary) => {
       const rawKey = normalize(thread.cwd);
-      const key = worktreeParent.get(rawKey)?.mainKey ?? rawKey;
+      return worktreeParent.get(rawKey)?.mainKey ?? rawKey;
+    };
+    for (const thread of all) {
+      const key = projectKey(thread);
+      if (!matches(thread, key)) continue;
       const list = byProject.get(key);
       if (list) list.push(thread);
       else byProject.set(key, [thread]);
     }
     for (const list of byProject.values()) list.sort(byPinThenRecent);
-    const hiddenPaths = hiddenProjectKeys(projects);
-    const visiblePath = (key: string) => filters.showHidden || !hiddenPaths.has(key);
 
-    const attention = all.filter((thread) => isActiveRootThread(thread, filters, unreadCompleted)).sort(compareActive);
-    const attentionIds = new Set(attention.map((thread) => thread.id));
-    const pinnedThreads = all.filter(
-      (thread) =>
-        thread.pinned &&
-        !thread.archived &&
-        !attentionIds.has(thread.id) &&
-        matches(thread) &&
-        visiblePath(worktreeParent.get(normalize(thread.cwd))?.mainKey ?? normalize(thread.cwd)),
-    );
+    const pinned = all.filter((thread) => thread.pinned && !thread.archived && matches(thread, projectKey(thread)));
     const archivedShelf = filters.showArchived
       ? []
-      : all.filter(
-          (thread) =>
-            thread.archived &&
-            baseMatches(thread) &&
-            visiblePath(worktreeParent.get(normalize(thread.cwd))?.mainKey ?? normalize(thread.cwd)),
-        );
+      : all.filter((thread) => thread.archived && !alwaysListed(thread) && baseMatches(thread) && visiblePath(projectKey(thread)));
 
     const quick = [...byProject.entries()]
-      .filter(([key]) => quickKey(key) && visiblePath(key))
+      .filter(([key]) => quickKey(key))
       .flatMap(([, list]) => list)
       .sort(byPinThenRecent);
 
     const shown = projects.filter(
       (project) =>
-        (filters.showHidden || !project.hidden) &&
+        // A hidden project shows while something works in it.
+        (filters.showHidden || !project.hidden || byProject.has(normalize(project.path))) &&
         !worktreeParent.has(normalize(project.path)) &&
         !quickKey(normalize(project.path)) &&
         (scope === "all" || project.pinned || project.threadCount === 0 || byProject.has(normalize(project.path))),
@@ -1195,7 +1218,7 @@ export function SidebarContent() {
       const list = byProject.get(key) ?? [];
       const newest = list.reduce<number | null>((max, thread) => Math.max(max ?? 0, thread.updatedAt), null);
       const latest = newest ?? (project.threadCount === 0 ? project.lastActivityAt : project.lastRootActivityAt);
-      const busy = list.some((thread) => needsThreadAttention(thread) || !!unreadCompleted[thread.id]);
+      const busy = list.some((thread) => needsThreadAttention(thread) || !!unreadCompleted[thread.id] || busyIds.has(thread.id));
       // Folders the user added (no sessions of their own yet) or pinned stay listed even when empty.
       const manual = project.pinned || (project.threadCount === 0 && !scoped);
       const entry = { project, key, list, latest: latest ?? 0, containsActive: false, manual, sticky: project.pinned || busy };
@@ -1214,11 +1237,22 @@ export function SidebarContent() {
     workspaces.sort(byProjectActivity);
     older.sort((a, b) => b.latest - a.latest);
     missing.sort((a, b) => b.latest - a.latest);
-    return { workspaces, older, missing, other, quick, attention, pinnedThreads, archivedShelf, worktreeParent, suffixes, loaded, classifiedAt, nextExpiry, entries };
-  }, [threads, projects, worktrees, unreadCompleted, filters, agentSettings, quickKey, activityDays, activityRevision, scope, scoped]);
+    return { workspaces, older, missing, other, quick, pinned, archivedShelf, worktreeParent, suffixes, loaded, classifiedAt, nextExpiry, entries };
+  }, [threads, projects, worktrees, unreadCompleted, filters, agentSettings, quickKey, activityDays, activityRevision, scope, scoped, busyIds]);
+
+  // Each conversation has one row. Those with one above the projects have none below.
+  const above = useMemo(() => {
+    const places = { unreadCompleted, showArchived: filters.showArchived, showInternal: filters.showInternal, opened };
+    const { waiting, finished } = liftThreads(threads, places, busyIds);
+    const ids = new Set([...waiting, ...finished].map((thread) => thread.id));
+    const pinned = catalog.pinned.filter((thread) => !ids.has(thread.id));
+    for (const thread of pinned) ids.add(thread.id);
+    return { waiting, finished, pinned, ids };
+  }, [threads, unreadCompleted, filters.showArchived, filters.showInternal, opened, busyIds, catalog.pinned]);
 
   const activeThread = activeId ? (threads[activeId] ?? openSummary) : undefined;
-  const rawActiveKey = activeThread ? normalize(activeThread.cwd) : "";
+  // Its project has no row to unfold for while it stands above.
+  const rawActiveKey = activeThread && !above.ids.has(activeThread.id) ? normalize(activeThread.cwd) : "";
   const activeKey = catalog.worktreeParent.get(rawActiveKey)?.mainKey ?? rawActiveKey;
   const groups = useMemo(() => {
     const entry = activeKey ? catalog.entries.get(activeKey) : undefined;
@@ -1300,45 +1334,55 @@ export function SidebarContent() {
   const rows = useMemo(() => {
     const out: SidebarRow[] = [];
     const explicit = (path: string): boolean | undefined => projectExpanded[path] ?? projectExpanded[normalize(path)];
-    const activeThread = activeId ? (threads[activeId] ?? openSummary) : undefined;
-
-    const listedAbove = new Set<string>();
-    const repeated = (thread: ThreadSummary) => listedAbove.has(thread.id) || !listedAbove.add(thread.id);
-    const pushThread = (thread: ThreadSummary, prefix: string, context?: string) => {
-      const open = thread.childCount > 0 && !!childrenOpen[thread.id];
-      out.push({ kind: "thread", key: `${prefix}:${thread.id}`, thread, context, childrenOpen: open, repeated: repeated(thread) });
-      if (!open) return;
-      const children = childrenOf.get(thread.id) ?? [];
-      if (children.length === 0) {
-        out.push({ kind: "empty", key: `ce:${prefix}:${thread.id}`, text: childrenLoading[thread.id] || t("drawer.noChildren"), nested: true });
-      }
-      for (const child of children) out.push({ kind: "thread", key: `c:${prefix}:${thread.id}:${child.id}`, thread: child, parentId: thread.id, repeated: repeated(child) });
+    const activeParent = activeId ? (threads[activeId] ?? openSummary)?.parent?.threadId : undefined;
+    const works = (thread: ThreadSummary) => isRunning(thread) || busyIds.has(thread.id);
+    const below = (list: ThreadSummary[]) => list.filter((thread) => !above.ids.has(thread.id));
+    /** A short list shows what works and what is open, however old it is. */
+    const short = (list: ThreadSummary[], expanded: boolean, size = PAGE) =>
+      expanded ? list : shortList(list, size, (thread) => works(thread) || thread.id === activeId || thread.id === activeParent);
+    /** What a conversation belongs to, for a row that does not stand there. */
+    const home = (thread: ThreadSummary) => {
+      if (thread.parent) return threads[thread.parent.threadId]?.title;
+      const key = normalize(thread.cwd);
+      const main = groups.worktreeParent.get(key)?.mainKey ?? key;
+      return quickKey(thread.cwd) ? t("sidebar.quickChats") : groups.entries.get(main)?.project.name || basename(thread.cwd) || undefined;
     };
 
-    if (groups.attention.length > 0) {
-      out.push({ kind: "heading", key: "h:active", heading: "active", count: groups.attention.length });
-      for (const thread of groups.attention) {
-        pushThread(thread, "a", quickKey(thread.cwd) ? t("sidebar.quickChats") : basename(thread.cwd) || undefined);
+    const pushThread = (thread: ThreadSummary, prefix: string, context?: string) => {
+      const open = thread.childCount > 0 && !!childrenOpen[thread.id];
+      out.push({ kind: "thread", key: `${prefix}:${thread.id}`, thread, context, childrenOpen: open, childWorks: !open && busyIds.has(thread.id), parentId: thread.parent?.threadId });
+      if (!open) return;
+      const children = childrenOf.get(thread.id) ?? [];
+      const { listed, archived } = childrenBelow(children, above.ids, (child) => filters.showArchived || works(child) || child.id === activeId);
+      if (children.length === 0 || (listed.length === 0 && archived > 0)) {
+        const text = archived > 0 ? `${t("sidebar.archived")} ${archived}` : childrenLoading[thread.id] || t("drawer.noChildren");
+        out.push({ kind: "empty", key: `ce:${prefix}:${thread.id}`, text, nested: true });
       }
-    }
+      for (const child of listed) {
+        out.push({ kind: "thread", key: `c:${prefix}:${thread.id}:${child.id}`, thread: child, childWorks: busyIds.has(child.id), parentId: thread.id });
+      }
+    };
+    const pushList = (list: ThreadSummary[], prefix: string, key: string, size: number, context?: (thread: ThreadSummary) => string | undefined) => {
+      const expanded = !!expandedMore[key];
+      const shown = short(list, expanded, size);
+      for (const thread of shown) pushThread(thread, prefix, context?.(thread));
+      const hidden = list.length - shown.length;
+      if (hidden > 0 || (expanded && list.length > size)) out.push({ kind: "more", key: `m:${prefix}`, path: key, hidden, remote: 0, expanded, flat: true });
+    };
 
-    if (groups.pinnedThreads.length > 0) {
-      out.push({ kind: "heading", key: "h:pinned", heading: "pinned", count: groups.pinnedThreads.length });
-      for (const thread of groups.pinnedThreads) {
-        pushThread(thread, "pin", quickKey(thread.cwd) ? t("sidebar.quickChats") : basename(thread.cwd) || undefined);
-      }
+    for (const heading of ["waiting", "finished", "pinned"] as const) {
+      const list = above[heading];
+      if (list.length === 0) continue;
+      out.push({ kind: "heading", key: `h:${heading}`, heading, count: list.length });
+      if (heading === "finished") pushList(list, heading, FINISHED_KEY, PAGE, home);
+      else for (const thread of list) pushThread(thread, heading, home(thread));
     }
 
     const quickSection = () => {
-      const quick = groups.quick;
+      const quick = below(groups.quick);
       if (quick.length === 0) return;
       out.push({ kind: "heading", key: "h:quick", heading: "quick", count: quick.length });
-      const expanded = !!expandedMore[QUICK_KEY];
-      const activeIndex = quick.findIndex((thread) => thread.id === activeId);
-      const limit = expanded ? quick.length : Math.max(PAGE, activeIndex + 1);
-      for (const thread of quick.slice(0, limit)) pushThread(thread, "q");
-      const hidden = quick.length - Math.min(limit, quick.length);
-      if (hidden > 0 || expanded) out.push({ kind: "more", key: "m:quick", path: QUICK_KEY, hidden, remote: 0, expanded, flat: true });
+      pushList(quick, "quick", QUICK_KEY, PAGE);
     };
 
     const remoteFor = (entry: ProjectEntry) => {
@@ -1355,15 +1399,20 @@ export function SidebarContent() {
       const { project, list } = entry;
       const remote = remoteFor(entry);
       const collapsed = !(explicit(project.path) ?? defaultExpanded);
-      const attention = !collapsed
-        ? null
-        : list.some((thread) => thread.status === "awaiting_input")
-          ? "bg-warning"
-          : list.some(hasUnseenFailure)
-            ? "bg-destructive"
-            : list.some((thread) => thread.status === "running" || !!unreadCompleted[thread.id])
-              ? "bg-info"
-              : null;
+      const rest = below(list);
+      const automated = filters.showInternal ? rest.filter((thread) => thread.internal) : [];
+      const normal = automated.length > 0 ? rest.filter((thread) => !thread.internal) : rest;
+      const group = `auto:${project.path}`;
+      const automatedOpen = groupsOpen[group] ?? automated.some((thread) => thread.id === activeId);
+      // The header stands for the rows that are folded away.
+      const folded = collapsed ? rest : automatedOpen ? [] : automated;
+      const attention = folded.some((thread) => thread.status === "awaiting_input")
+        ? "bg-warning"
+        : folded.some(hasUnseenFailure)
+          ? "bg-destructive"
+          : folded.some((thread) => !works(thread) && !!unreadCompleted[thread.id])
+            ? "bg-info"
+            : null;
       const archivable = list.filter(
         (thread) =>
           normalize(thread.cwd) === entry.key &&
@@ -1373,49 +1422,43 @@ export function SidebarContent() {
           !thread.pinned &&
           !thread.internal,
       ).length;
-      out.push({ kind: "project", key: `p:${project.path}`, project, suffix, count: list.length, archivable, collapsed, attention });
+      out.push({ kind: "project", key: `p:${project.path}`, project, suffix, count: list.length, archivable, collapsed, attention, running: folded.some(works) });
       if (collapsed) return;
-      const automated = filters.showInternal ? list.filter((thread) => thread.internal) : [];
-      const normal = automated.length > 0 ? list.filter((thread) => !thread.internal) : list;
       if (list.length === 0) {
         if (remote > 0) out.push({ kind: "more", key: `m:${project.path}`, path: project.path, hidden: 0, remote, expanded: true });
         else out.push({ kind: "empty", key: `e:${project.path}`, text: project.exists ? t("sidebar.noThreads") : t("sidebar.missing") });
         return;
       }
       const expanded = !!expandedMore[project.path];
-      const activeIndex = normal.findIndex((thread) => thread.id === activeId || thread.id === activeThread?.parent?.threadId);
-      const limit = expanded ? normal.length : Math.max(PAGE, activeIndex + 1);
-      for (const thread of normal.slice(0, limit)) {
+      const shown = short(normal, expanded);
+      for (const thread of shown) {
         const wtInfo = groups.worktreeParent.get(normalize(thread.cwd));
         pushThread(thread, "t", wtInfo?.label);
       }
-      const hidden = normal.length - Math.min(limit, normal.length);
-      if (hidden > 0 || remote > 0 || expanded) out.push({ kind: "more", key: `m:${project.path}`, path: project.path, hidden, remote, expanded });
+      const hidden = normal.length - shown.length;
+      if (hidden > 0 || remote > 0 || (expanded && normal.length > PAGE)) out.push({ kind: "more", key: `m:${project.path}`, path: project.path, hidden, remote, expanded });
       if (automated.length > 0) {
-        const group = `auto:${project.path}`;
-        const open = groupsOpen[group] ?? automated.some((thread) => thread.id === activeId);
-        out.push({ kind: "subgroup", key: `g:${project.path}`, group, count: automated.length, open });
-        if (open) for (const thread of automated) pushThread(thread, "t");
+        out.push({ kind: "subgroup", key: `g:${project.path}`, group, count: automated.length, open: automatedOpen });
+        if (automatedOpen) for (const thread of automated) pushThread(thread, "t");
       }
     };
 
     const section = (group: SectionGroup, entries: ProjectEntry[], extra: ProjectEntry | null) => {
       const count = entries.length + (extra ? 1 : 0);
       if (count === 0) return;
-      const open = groupsOpen[group] ?? false;
+      const extraWorks = !!extra?.list.some(works);
+      const open = groupsOpen[group] ?? extraWorks;
       out.push({ kind: "section", key: `section:${group}`, group, count, open });
       if (!open) return;
       for (const entry of entries) add(entry, false, groups.suffixes.get(entry.project.path));
-      if (extra) add(extra, false);
+      if (extra) add(extra, extraWorks);
     };
 
     const projectsSection = () => {
       out.push({ kind: "heading", key: "h:projects", heading: "projects", count: 0 });
       const start = out.length;
       const ruleExpanded = (entry: ProjectEntry) =>
-        entry.project.pinned ||
-        entry.containsActive ||
-        entry.list.some((thread) => thread.status === "running" || thread.status === "awaiting_input");
+        entry.project.pinned || entry.containsActive || below(entry.list).some(works);
       const workspaces = groups.workspaces.filter(listed);
       const fallback = workspaces.some(ruleExpanded) ? null : (workspaces[0]?.project.path ?? null);
       for (const entry of workspaces) add(entry, ruleExpanded(entry) || entry.project.path === fallback, groups.suffixes.get(entry.project.path));
@@ -1456,23 +1499,18 @@ export function SidebarContent() {
       projectsSection();
       quickSection();
     }
-    if (groups.archivedShelf.length > 0) {
-      const open = groupsOpen.archived ?? groups.archivedShelf.some((thread) => thread.id === activeId);
-      out.push({ kind: "section", key: "section:archived", group: "archived", count: groups.archivedShelf.length, open });
-      if (open) {
-        const expanded = !!expandedMore["\u0000archived"];
-        const limit = expanded ? groups.archivedShelf.length : Math.max(PAGE * 2, groups.archivedShelf.findIndex((th) => th.id === activeId) + 1);
-        for (const thread of groups.archivedShelf.slice(0, limit)) {
-          pushThread(thread, "arch", quickKey(thread.cwd) ? t("sidebar.quickChats") : basename(thread.cwd) || undefined);
-        }
-        const hidden = groups.archivedShelf.length - Math.min(limit, groups.archivedShelf.length);
-        if (hidden > 0 || expanded) out.push({ kind: "more", key: "m:archived", path: "\u0000archived", hidden, remote: 0, expanded, flat: true });
-      }
+    const archived = below(groups.archivedShelf);
+    if (archived.length > 0) {
+      const open = groupsOpen.archived ?? archived.some((thread) => thread.id === activeId);
+      out.push({ kind: "section", key: "section:archived", group: "archived", count: archived.length, open });
+      if (open) pushList(archived, "archived", ARCHIVED_KEY, PAGE * 2, home);
     }
     if (threadsCursor) out.push({ kind: "loadall", key: "loadall" });
     return out;
   }, [
     groups,
+    above,
+    busyIds,
     unreadCompleted,
     projectExpanded,
     expandedMore,
@@ -1506,34 +1544,28 @@ export function SidebarContent() {
           </Tip>
         </div>
         <div className="flex shrink-0 flex-col gap-1 px-2 pb-2">
-          <div className="flex items-center gap-1 pointer-coarse:gap-1.5">
-            <Tip label={`${t("sidebar.search")} · ${isMac ? "⌘K" : "Ctrl K"}`} side="bottom">
-              <button
-                type="button"
-                aria-keyshortcuts={isMac ? "Meta+K" : "Control+K"}
-                onClick={() => useStore.setState({ paletteOpen: true })}
-                className={cn(
-                  rowBase,
-                  "h-8 min-w-0 flex-1 gap-2 rounded-(--control-radius) px-(--sidebar-row-content-inset) text-sm text-sidebar-muted-foreground hover:bg-sidebar-row-hover hover:text-sidebar-foreground active:bg-sidebar-row-active",
-                )}
-              >
-                <SearchIcon className="size-4 shrink-0 text-sidebar-muted-foreground transition-colors group-hover/sidebar-row:text-sidebar-foreground" />
-                <span className="min-w-0 flex-1 truncate font-medium">{t("sidebar.search")}</span>
-              </button>
-            </Tip>
-            <Tip label={t("sidebar.newThread")} side="bottom">
-              <Button
-                size="icon-sm"
-                variant="ghost-muted"
-                aria-label={t("sidebar.newThread")}
-                aria-current={quickStart ? "page" : undefined}
-                onClick={() => actions.navigate({ view: "new", projectPath: null, agentId: null })}
-                className="size-7 shrink-0 text-sidebar-muted-foreground hover:bg-sidebar-row-hover hover:text-sidebar-foreground active:bg-sidebar-row-active pointer-coarse:after:min-w-9"
-              >
-                <SquarePenIcon />
-              </Button>
-            </Tip>
-          </div>
+          <button
+            type="button"
+            aria-current={quickStart ? "page" : undefined}
+            onClick={() => actions.navigate({ view: "new", projectPath: null, agentId: null })}
+            className="mb-0.5 flex h-9.5 w-full cursor-pointer items-center gap-2.5 rounded-[11px] border border-foreground/7 bg-card px-1.5 text-start text-sm font-medium text-sidebar-foreground shadow-[0_2px_6px_rgb(20_24_43/5%)] outline-none transition-colors hover:border-primary/25 focus-visible:ring-2 focus-visible:ring-ring dark:border-foreground/9 dark:shadow-none"
+          >
+            <span className="grid size-6 shrink-0 place-items-center rounded-[7px] bg-primary text-primary-foreground"><PlusIcon className="size-4" /></span>
+            <span className="min-w-0 flex-1 truncate">{t("sidebar.newThread")}</span>
+          </button>
+          <button
+            type="button"
+            aria-keyshortcuts={isMac ? "Meta+K" : "Control+K"}
+            onClick={() => useStore.setState({ paletteOpen: true })}
+            className={cn(
+              rowBase,
+              "h-8 w-full gap-2 rounded-(--control-radius) px-(--sidebar-row-content-inset) text-sm text-sidebar-foreground hover:bg-sidebar-row-hover active:bg-sidebar-row-active",
+            )}
+          >
+            <SearchIcon className="size-4 shrink-0 text-sidebar-muted-foreground transition-colors group-hover/sidebar-row:text-sidebar-foreground" />
+            <span className="min-w-0 flex-1 truncate text-start">{t("sidebar.search")}</span>
+            <span className="text-xs text-sidebar-muted-foreground/80 pointer-coarse:hidden">{isMac ? "⌘K" : "Ctrl K"}</span>
+          </button>
           {scope === "arco" ? (
             <div className="mt-1 flex items-center px-1">
               <button
@@ -1559,10 +1591,8 @@ export function SidebarContent() {
         />
         <footer className="flex shrink-0 items-center justify-between gap-2 px-2 pt-1 pb-[calc(0.5rem+env(safe-area-inset-bottom))]">
           <div className="flex shrink-0 items-center gap-1">
-            <Tip label={t("sidebar.settings")}>
               <button
                 type="button"
-                aria-label={t("sidebar.settings")}
                 onPointerEnter={preloadSettingsView}
                 onFocus={preloadSettingsView}
                 onClick={() => {
@@ -1570,16 +1600,16 @@ export function SidebarContent() {
                   actions.navigate({ view: "settings", section: "general" });
                 }}
                 className={cn(
-                  "inline-flex size-8 shrink-0 cursor-pointer select-none items-center justify-center rounded-(--control-radius) text-sidebar-muted-foreground/80 outline-none transition-colors hover:bg-sidebar-row-hover hover:text-sidebar-foreground active:bg-sidebar-row-active focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
-                  settingsSelected && "bg-sidebar-row-active text-sidebar-foreground",
+                  "inline-flex h-8 min-w-0 cursor-pointer select-none items-center gap-2 rounded-(--control-radius) px-(--sidebar-row-content-inset) text-sm text-sidebar-foreground outline-none transition-colors hover:bg-sidebar-row-hover active:bg-sidebar-row-active focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
+                  settingsSelected && "bg-sidebar-row-active",
                 )}
               >
-                <SettingsIcon className="size-4 shrink-0" />
+                <SettingsIcon className="size-4 shrink-0 text-sidebar-muted-foreground" />
+                <span className="truncate">{t("sidebar.settings")}</span>
               </button>
-            </Tip>
             <UsageOverviewButton />
           </div>
-          {!remoteClient && (updateInstalling || (updateCheck?.available && updateCheck.latestVersion)) ? (
+          {updateInstalling || (updateCheck?.available && updateCheck.latestVersion) ? (
             <button
               type="button"
               onClick={() => actions.navigate({ view: "settings", section: "about" })}

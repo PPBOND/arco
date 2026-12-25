@@ -23,7 +23,9 @@ fn changes_keep_the_tree_and_toolbar_inside_the_split() {
                 })
             })
             .collect::<Vec<_>>();
-        app.0.workspace.review = json!({"rows":rows,"notes":[],"gaps":[]});
+        app.0
+            .workspace
+            .set_review(json!({"rows":rows,"notes":[],"gaps":[]}));
         let (context, target) = render(&mut app, width, 820.);
         save(&target, &format!("changes-{width}"));
         let tree = context.accessibility();
@@ -112,8 +114,9 @@ fn git_history_and_commit_keep_long_paths_and_counts_inside_the_window() {
         }
         app.0.workspace.detail = Detail::CommitDiff(id.into());
         app.0.workspace.path = path.into();
-        app.0.workspace.review =
-            json!({"rows":[{"kind":"added","text":"let ok = true;","newLine":1}],"notes":[]});
+        app.0.workspace.set_review(
+            json!({"rows":[{"kind":"added","text":"let ok = true;","newLine":1}],"notes":[]}),
+        );
         let (_, target) = render(&mut app, width, 820.);
         save(&target, &format!("commit-diff-{width}-{zoom}"));
     }

@@ -147,14 +147,7 @@ impl Conversation {
             if result.options.is_empty() && !self.product.options.is_empty() {
                 return;
             }
-            if let Some(saved) = self.product.thread.as_ref().and_then(|t| t.model.as_ref())
-                && let Some(model) = result.options.iter_mut().find(|option| {
-                    option.category == arco_proto::ConfigCategory::Model
-                        && option.choices.iter().any(|choice| &choice.value == saved)
-                })
-            {
-                model.current_value.clone_from(saved);
-            }
+            self.keep_session_values(&mut result.options);
         }
         if !unconfirmed {
             self.replace_session_options(result.options);
@@ -165,6 +158,22 @@ impl Conversation {
             self.accept_options(was_model, result.needs_session || unconfirmed);
         }
     }
+    /// What the conversation reported itself stays. An older host answers with the values for new
+    /// ones.
+    fn keep_session_values(&self, options: &mut [arco_proto::ConfigOption]) {
+        let saved = self.product.thread.as_ref().and_then(|t| t.model.as_ref());
+        for option in options {
+            let known = self.product.options.iter().find(|o| o.id == option.id);
+            let model = option.category == arco_proto::ConfigCategory::Model;
+            let value = known
+                .map(|known| &known.current_value)
+                .or(saved.filter(|_| model));
+            if let Some(value) = value.filter(|v| option.choices.iter().any(|c| c.value == **v)) {
+                option.current_value.clone_from(value);
+            }
+        }
+    }
+
     fn accept_options(&mut self, was_model: bool, needs_session: bool) {
         let permission_cwd = self.new_permission_cwd();
         let accepted = self.product.new_options.accept(

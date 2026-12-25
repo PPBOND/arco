@@ -78,6 +78,64 @@ async fn mcp_edit_preserves_busy_claude_and_unrelated_codex() {
     assert_eq!(updated.agents, disk.agents);
 }
 
+#[cfg(all(feature = "claude", feature = "codex"))]
+#[tokio::test]
+async fn an_mcp_key_restarts_the_agents_that_use_the_server() {
+    use crate::{home::Home, registry::Registry};
+    use arco_proto::rpc::McpKeysParams;
+    use serde_json::json;
+    let root = tempfile::tempdir().unwrap();
+    let home = Home::open(root.path().join("arco"), root.path().into()).unwrap();
+    let binary = root.path().join("fixture.exe");
+    let config = json!({"agents":{
+        "codex":{"enabled":true,"binaryPath":binary,"env":{"CODEX_HOME":root.path()},
+            "mcpServers":[{"name":"Docs","enabled":true,"command":"docs","envVars":["DOCS_KEY"]}]},
+        "claude":{"enabled":true,"binaryPath":binary,"env":{"CLAUDE_CONFIG_DIR":root.path()},
+            "mcpServers":[{"name":"docs","enabled":false,"command":"docs","envVars":["DOCS_KEY"]}]}
+    }});
+    let (settings, ()) = home.update_settings(config, |_, _| Ok(())).unwrap();
+    let data = home.root().to_owned();
+    let registry = Registry::from_settings(&settings, &data).unwrap();
+    let core = Core::new(home, registry);
+    let set = |server: &str, key: &str| {
+        core.set_mcp_keys(McpKeysParams {
+            server: server.into(),
+            keys: [("DOCS_KEY".to_owned(), key.to_owned())].into(),
+        })
+    };
+    let kept = || crate::mcp::stored_key(&data, "docs", "DOCS_KEY");
+    let same = |old: &Registry, agent: &str| {
+        Arc::ptr_eq(
+            &old.get(agent).unwrap(),
+            &core.registry().get(agent).unwrap(),
+        )
+    };
+    // Nobody uses this one, so nobody starts again.
+    let old = core.registry();
+    set("other", "one").await.unwrap();
+    assert!(same(&old, "codex") && same(&old, "claude"));
+    let result = set("docs", " two ").await.unwrap();
+    assert_eq!(result.stored["docs"], ["DOCS_KEY"]);
+    assert_eq!(result.stored["other"], ["DOCS_KEY"]);
+    assert_eq!(kept().as_deref(), Some("two"));
+    // It is switched off for Claude Code.
+    assert!(!same(&old, "codex") && same(&old, "claude"));
+    // An agent that works keeps running on the key it has, and so does the next start.
+    let busy = core.registry();
+    let lease = busy.enter("codex", true).await.unwrap();
+    assert_eq!(
+        set("docs", "three").await.unwrap_err().code,
+        ErrorCode::Busy
+    );
+    assert_eq!(kept().as_deref(), Some("two"));
+    drop(lease);
+    assert!(!set("docs", "").await.unwrap().stored.contains_key("docs"));
+    assert_eq!(kept(), None);
+    // The settings, which clients read, never had the key.
+    let config = std::fs::read_to_string(data.join("config.json")).unwrap();
+    assert!(config.contains("DOCS_KEY") && !config.contains("two"));
+}
+
 #[cfg(all(windows, feature = "claude"))]
 #[test]
 fn mcp_rejects_batch_launchers_before_commit() {
@@ -204,7 +262,6 @@ fn trim_never_drops_live_held_or_unsaved_threads() {
         state.steering_queue = None;
         state.side_questions = 0;
         state.index_pending = Default::default();
-        state.summary.unseen_failure_id = None;
     });
     drop(held);
     let released = base + Duration::from_secs(3600);
@@ -223,7 +280,7 @@ fn trim_never_drops_live_held_or_unsaved_threads() {
 }
 
 type UnsavedCase = (&'static str, fn(&mut Timeline));
-fn retention_cases() -> [UnsavedCase; 8] {
+fn retention_cases() -> [UnsavedCase; 7] {
     [
         ("live", |state| {
             state.session = Some(Arc::new(QuietSession));
@@ -239,9 +296,6 @@ fn retention_cases() -> [UnsavedCase; 8] {
         ("index", |state| state.index_pending.request_body()),
         ("text", |state| state.index_pending.item(0, false)),
         ("options", |state| state.index_pending.options()),
-        ("failure", |state| {
-            state.summary.unseen_failure_id = Some("failure".into());
-        }),
     ]
 }
 
@@ -450,7 +504,7 @@ async fn an_image_left_out_of_a_page_reads_on_its_own_in_the_size_shown() {
     .unwrap();
     let mut state = Timeline::new(new_summary("queue-fixture", "shot", "T".into(), None));
     let mut message = user("u", None, "look");
-    let ItemKind::UserMessage { content } = &mut message.kind else {
+    let ItemKind::UserMessage { content, .. } = &mut message.kind else {
         unreachable!()
     };
     content.push(ContentBlock::Image {

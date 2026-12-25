@@ -12,6 +12,7 @@ use arco_agent_api::{
     AgentError, ItemDraft, Result, Session, SessionEvent, StartRequest, Transcript,
 };
 use arco_proto::{rpc::*, *};
+use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex as AsyncMutex, mpsc};
 
 use crate::{Core, bad_request, internal, live_index, not_found, now, page_limit};
@@ -67,6 +68,15 @@ pub(crate) fn is_active_summary(thread: &ThreadSummary) -> bool {
     ) || (thread.status == ThreadStatus::Error && thread.unseen_failure_id.is_some())
 }
 
+/// Whether a child session needs the user and not its parent: it asks something, or a turn failed
+/// that the user began.
+pub(crate) fn needs_user(child: &ThreadSummary) -> bool {
+    let began = child.last_turn.as_ref().is_some_and(|turn| turn.for_user);
+    let own = |parent: &ThreadParent| parent.delegated && (parent.call_id.is_none() || began);
+    child.status == ThreadStatus::AwaitingInput
+        || child.unseen_failure_id.is_some() && child.parent.as_ref().is_some_and(own)
+}
+
 /// A snapshot for explicit desktop quit. Never include command lines, message
 /// bodies, credentials or paths in process descriptions.
 #[derive(Debug, PartialEq, Eq)]
@@ -83,7 +93,7 @@ pub enum ExitWork {
 }
 
 #[derive(Default)]
-pub(crate) struct Sessions(Mutex<HashMap<String, Arc<Thread>>>, child_reports::News);
+pub(crate) struct Sessions(Mutex<HashMap<String, Arc<Thread>>>);
 
 pub(crate) struct Thread {
     pub(crate) operations: AsyncMutex<()>,
@@ -94,7 +104,7 @@ pub(crate) struct Thread {
     state: Mutex<Timeline>,
     core: Weak<Core>,
     index_writer: Mutex<live_index::Cache>,
-    raw_generation: Arc<Mutex<u64>>,
+    raw_save: Arc<Mutex<crate::home::RawSave>>,
 }
 
 struct SteerQueueGuard<'a>(&'a Thread);
@@ -125,13 +135,15 @@ struct Timeline {
     subscribers: usize,
     queue: VecDeque<QueuedMessage>,
     managed: bool,
-    queue_owners: HashMap<String, String>,
     queue_ops: HashMap<String, i64>,
     steering_queue: Option<String>,
     /// A queued message could not be sent, or the session closed with messages queued. The queue
     /// then waits for the user's next send instead of sending on its own.
     queue_held: bool,
     queue_stopped: bool,
+    /// The conversation was stopped, which holds the queue as well. What the user sends next goes
+    /// before it then, and nothing else has to wait for it.
+    queue_rests: bool,
     queue_seq: u64,
     accepted_sends: VecDeque<(String, String)>,
     options: Vec<ConfigOption>,
@@ -150,11 +162,20 @@ struct Timeline {
     events: VecDeque<Arc<ServerEvent>>,
     children: HashMap<String, Vec<String>>,
     child_activity: HashMap<String, child_activity::Activity>,
-    /// The conversation to tell when this session's turn ends, and the first possible position
-    /// of its message. Its agent asked for the turn and did not wait for the reply.
-    report_to: Option<(String, usize)>,
-    /// How often this conversation was told about its children since the user last wrote.
-    child_wakes: u32,
+    /// Children that ended during the running turn, with the position of the item before that.
+    unread_children: Vec<(String, ChildTurnResult, usize)>,
+    /// Messages that a child was given and that its own history does not hold yet.
+    passed_on: Vec<String>,
+    /// Set while the session of its parent tells this conversation what the child does.
+    following: Option<follow::Following>,
+    /// Whether this session may start children. Without a session it says nothing.
+    child_tools: child_tools::Allowance,
+    /// Who started this conversation, and which ones it started.
+    family: family::Family,
+    /// What the agent of the parent asked of this conversation.
+    asks: child_reports::Asks,
+    /// What Arco itself has to say here. The user's own messages wait in `queue`.
+    inbox: inbox::Inbox,
     native_children: HashMap<String, Vec<String>>,
     native_user_ids: HashMap<String, String>,
     confirmed_turn_ends: HashSet<String>,
@@ -163,6 +184,10 @@ struct Timeline {
     index_pending: live_index::Pending,
     /// `options` came from the agent's session rather than a cache.
     options_live: bool,
+    /// Options that the session reported with another value, until the saved choices follow.
+    changed_options: Vec<String>,
+    /// The access that held before the session began to plan.
+    before_plan: Option<String>,
     history_reload_needed: bool,
     side_questions: usize,
     /// A live session added items since the timeline was last built from stored history.
@@ -171,9 +196,22 @@ struct Timeline {
     size_cache: Option<((u64, usize), usize)>,
 }
 
+mod child_access;
+#[cfg(test)]
+pub(crate) use child_access::Caller;
 mod child_activity;
+mod child_choices;
+mod child_manage;
+mod child_news;
+pub(crate) use child_news::ChildNews;
 mod child_reports;
+mod child_tools;
+pub(crate) use child_tools::{ChildTools, PATH as CHILD_TOOLS_PATH};
+mod family;
 mod hosted_children;
+mod inbox;
+pub(crate) mod last_turn;
+mod native_children;
 #[cfg(test)]
 pub(crate) use hosted_children::HostedCall;
 mod relay_actions;
@@ -199,6 +237,7 @@ impl Sessions {
         let evicted = Self::trim(&mut threads, Instant::now(), &unread);
         drop(threads);
         drop(evicted);
+        thread.check_failure();
         thread
     }
 
@@ -302,7 +341,7 @@ impl Sessions {
             if state.summary.agent_id != id {
                 return false;
             }
-            if state.has_work()
+            if state.is_busy()
                 || thread.reservation.load(Ordering::Acquire) != 0
                 || thread.operations.try_lock().is_err()
             {
@@ -323,7 +362,7 @@ impl Sessions {
                 if state.summary.agent_id != id {
                     continue;
                 }
-                if state.has_work() || thread.reservation.load(Ordering::Acquire) != 0 {
+                if state.is_busy() || thread.reservation.load(Ordering::Acquire) != 0 {
                     return Ok(false);
                 }
                 if state.session.is_none() {
@@ -446,6 +485,7 @@ mod attachment;
 mod choices;
 mod controls;
 mod events;
+mod follow;
 mod indexing;
 mod lifecycle;
 mod paging;
@@ -535,6 +575,9 @@ pub(crate) fn new_summary(
         status: ThreadStatus::Idle,
         unseen_failure_id: None,
         can_accept_direct_input: None,
+        parent_led: false,
+        after_answer: None,
+        last_turn: None,
         live: false,
         resumable: true,
         parent: None,

@@ -28,11 +28,9 @@ fn accepted_send_leaves_history_and_follows_the_next_reply() {
         let user = item(
             120,
             100,
-            ItemKind::UserMessage {
-                content: vec![ContentBlock::Text {
-                    text: "sent-marker".into(),
-                }],
-            },
+            ItemKind::user(vec![ContentBlock::Text {
+                text: "sent-marker".into(),
+            }]),
         );
         app.event(app.seq + 1, ThreadEvent::ItemAdded { item: user });
         if !receipt_first {
@@ -87,9 +85,7 @@ fn user_item(ordinal: u64, text: &str) -> Item {
     item(
         ordinal,
         100,
-        ItemKind::UserMessage {
-            content: vec![ContentBlock::Text { text: text.into() }],
-        },
+        ItemKind::user(vec![ContentBlock::Text { text: text.into() }]),
     )
 }
 
@@ -259,6 +255,23 @@ fn a_message_sent_during_a_turn_shows_only_in_the_queue() {
     assert_eq!(shown_outside_composer(&bench, "queued-marker"), 1);
 }
 
+/// What was queued before a stop follows the next message, which goes out at once.
+#[test]
+fn a_message_after_a_stop_shows_beside_the_queue() {
+    let mut bench = Bench::new(loaded(&conversation_items(40, "original-tail")), false);
+    let queued = |text: &str| arco_proto::QueuedMessage {
+        id: "q:1".into(),
+        content: vec![ContentBlock::Text { text: text.into() }],
+    };
+    bench.conversation().product.queue = vec![queued("queued-before")];
+    bench.settle(20, None);
+    send_marker(&mut bench, "said-now");
+    bench.frame();
+    assert!(bench.label_visible("Sending…"));
+    assert_eq!(shown_outside_composer(&bench, "said-now"), 1);
+    assert_eq!(shown_outside_composer(&bench, "queued-before"), 1);
+}
+
 /// Another client can start a turn first, so the core queues a message sent while the
 /// conversation looked idle. The queue then shows it instead of the timeline.
 #[test]
@@ -319,7 +332,7 @@ fn the_agent_copy_of_a_message_in_several_blocks_replaces_it() {
     bench.frame();
     assert!(bench.label_visible("Sending…"));
     let app = bench.conversation();
-    let copy = item(40, 100, ItemKind::UserMessage { content: blocks });
+    let copy = item(40, 100, ItemKind::user(blocks));
     app.event(app.seq + 1, ThreadEvent::ItemAdded { item: copy });
     bench.frame();
     assert!(!bench.label_visible("Sending…"));
@@ -379,13 +392,7 @@ fn a_message_with_only_a_file_waits_for_its_own_copy() {
     bench.frame();
     assert!(bench.label_visible("Sending… · 1 attachment"));
     let app = bench.conversation();
-    let copy = item(
-        41,
-        100,
-        ItemKind::UserMessage {
-            content: vec![file],
-        },
-    );
+    let copy = item(41, 100, ItemKind::user(vec![file]));
     app.event(app.seq + 1, ThreadEvent::ItemAdded { item: copy });
     bench.frame();
     assert!(!bench.label_visible("Sending…"));
@@ -505,9 +512,7 @@ fn perf_send_in_long_thread() {
             let user = item(
                 (size + run) as u64,
                 10_000 + run,
-                ItemKind::UserMessage {
-                    content: vec![ContentBlock::Text { text }],
-                },
+                ItemKind::user(vec![ContentBlock::Text { text }]),
             );
             app.event(app.seq + 1, ThreadEvent::ItemAdded { item: user });
             bench.settle(5, Some(&mut echo));
@@ -770,7 +775,7 @@ fn frames_until_open(
 }
 
 /// Opening a conversation whose whole history is already in memory, as after reading it back to
-/// the start: the first frame lays out the tail of every one of its rows.
+/// the start. Separate the first frame on a new surface from reopens on that surface.
 #[test]
 #[ignore]
 fn perf_open_loaded() {
@@ -781,6 +786,7 @@ fn perf_open_loaded() {
         let mut frames = Vec::new();
         let mut samples = Samples::default();
         let mut bench = Bench::new(loaded(&items), true);
+        let mut runs = Vec::new();
         for _ in 0..RUNS {
             bench.reopen();
             let started = Instant::now();
@@ -799,9 +805,34 @@ fn perf_open_loaded() {
             }
             times.push((started.elapsed() - excluded).as_secs_f64() * 1000.);
             frames.push(count as f64);
+            let start = samples.frames.len() - count;
+            let first = &samples.phases[start];
+            runs.push(json!({
+                "open_ms": times.last(),
+                "frames": count,
+                "first_frame_ms": samples.frames[start],
+                "first_passes": first.passes,
+                "first_build_us": first.build.as_micros(),
+                "first_layout_us": first.layout.as_micros(),
+                "first_prepare_us": first.prepare.as_micros(),
+                "first_draw_us": first.draw.as_micros(),
+            }));
         }
+        // Keep the renderer's glyph caches, then replace only the renderer.
+        bench.ctx = Context::new(Theme::light());
+        bench.reopen();
+        let warm_surface = bench.frame().0;
+        bench.settle(20, None);
+        bench.target =
+            Offscreen::with_fonts(WIDTH, HEIGHT, SCALE, &assets::fonts(&prefs())).unwrap();
+        bench.reopen();
+        let fresh_surface = bench.frame().0;
         results.push(json!({
             "messages": size,
+            "runs": runs,
+            "new_context_us":warm_surface.as_micros(),
+            "new_surface_us":fresh_surface.as_micros(),
+            "reopen_ms":stats(&times[1..]),
             "open_ms": stats(&times),
             "open_frames": stats(&frames),
             "frames": report(&samples),
@@ -950,6 +981,102 @@ fn perf_streaming() {
         results.push(json!({"messages": size, "stream": report(&samples)}));
     }
     emit("streaming", json!(results));
+}
+
+/// Long conversations side by side: an answer streams in one of them or in all, the wheel turns in
+/// one, and the window changes its width with every frame.
+#[test]
+#[ignore]
+fn perf_side_by_side() {
+    let mut results = Vec::new();
+    let items = conversation_items(3_000, "tail-marker-split");
+    for panes in [1, 2, 4] {
+        let mut bench = Bench::new(loaded(&items), true);
+        bench.conversation().product.prefs["sidebarCollapsed"] = json!(true);
+        bench.settle(30, None);
+        for pane in 1..panes {
+            let id = ["codex:pane-", &pane.to_string()].concat();
+            let app = bench.conversation();
+            app.upsert(vec![summary(&id, &id)]);
+            app.open_beside(id);
+            app.opening = false;
+            app.snapshot_ready = true;
+            for item in &items {
+                app.timeline.set(item.clone());
+            }
+            bench.settle(30, None);
+        }
+        let mut shown = 0;
+        bench.conversation().each_pane(|_| shown += 1);
+        assert_eq!(shown, panes);
+        let mut one = Samples::default();
+        let mut all = Samples::default();
+        let mut ordinal = items.len() as u64;
+        for run in 0..RUNS * 2 {
+            let everywhere = run % 2 == 1;
+            let samples = if everywhere { &mut all } else { &mut one };
+            ordinal += 1;
+            let id = ["perf-", &ordinal.to_string()].concat();
+            let answer = |text: String, streaming| {
+                let kind = ItemKind::AgentMessage { text, streaming };
+                item(ordinal, usize::MAX / 2, kind)
+            };
+            let tell = |app: &mut Conversation, work: &mut dyn FnMut(&mut Conversation)| {
+                if everywhere {
+                    app.each_pane(|view| work(view));
+                } else {
+                    work(app);
+                }
+            };
+            tell(bench.conversation(), &mut |view| {
+                view.timeline.set(answer(String::new(), true));
+            });
+            bench.settle(5, None);
+            let mut text = String::new();
+            for chunk in stream_chunks().iter().take(120) {
+                tell(bench.conversation(), &mut |view| {
+                    view.timeline.delta(&id, chunk);
+                });
+                text.push_str(chunk);
+                let (elapsed, phases, _) = bench.frame();
+                samples.push(elapsed, phases);
+            }
+            tell(bench.conversation(), &mut |view| {
+                view.timeline.set(answer(text.clone(), false));
+            });
+            bench.settle(30, None);
+        }
+        let (mut up, mut down) = (Samples::default(), Samples::default());
+        let at = bench.conversation().split.focused_place();
+        let at = at.map_or(bench.chat_center(), |at| (at.x + at.w * 0.5, at.y + 90.));
+        for step in 0..RUNS * 200 {
+            let back = step / 100 % 2 == 1;
+            bench.ctx.input.pointer = Some(at);
+            bench.ctx.input.scroll = if back { 60. } else { -60. };
+            bench.ctx.input.scroll_notches = true;
+            let (elapsed, phases, _) = bench.frame();
+            if back { &mut down } else { &mut up }.push(elapsed, phases);
+        }
+        // As while the edge of the window is dragged.
+        bench.conversation().product.prefs["sidebarCollapsed"] = json!(false);
+        bench.settle(30, None);
+        let mut resize = Samples::default();
+        for step in 0..120 {
+            let width = 200 + if step < 60 { step } else { 120 - step } * 2;
+            bench.conversation().product.prefs["sidebarWidth"] = json!(width);
+            let (elapsed, phases, _) = bench.frame();
+            resize.push(elapsed, phases);
+        }
+        results.push(json!({
+            "panes": panes,
+            "stream_one": report(&one),
+            "stream_all": report(&all),
+            "scroll_up": report(&up),
+            "scroll_down": report(&down),
+            "resize": report(&resize),
+        }));
+    }
+    emit("side_by_side", json!(results));
 }
 
 /// Compare the same binary, SDK, conversation and stream with only the launcher

@@ -55,6 +55,7 @@ pub(super) async fn test_adapter() {
         test_turn_recovery("race").await;
         test_warm_and_parallel_catalog().await;
         test_info_rate_limits().await;
+        settings::exercise().await;
     }
     let agent = CodexAgent::new(Some(env::current_exe().unwrap()));
     authenticate(&agent).await;
@@ -102,7 +103,13 @@ pub(super) async fn test_adapter() {
             .iter()
             .any(|o| o.id == "approvalPolicy" && o.current_value == "untrusted")
     );
-    assert!(first.set_option("model", "fixture").await.is_err());
+    // The report of the change before arrives ahead of the answer to this one.
+    let applied = first.set_option("model", "fixture").await.unwrap();
+    assert!(
+        applied
+            .iter()
+            .any(|o| o.id == "model" && o.current_value == "fixture")
+    );
     change_options(first.as_ref()).await;
     interrupt_steering(first.as_ref(), &mut events).await;
     verify_saved_thread(&agent).await;
@@ -248,10 +255,20 @@ async fn check_event_order(
                 }
             }
             SessionEvent::Status(ThreadStatus::Running) => order.push("running"),
+            SessionEvent::AfterAnswer(Some(runs)) => {
+                assert_eq!(runs, "Stop hook");
+                order.push("answered");
+            }
+            SessionEvent::AfterAnswer(None) => order.push("goes on"),
             _ => {}
         }
     }
-    assert_eq!(order, ["complete", "running", "complete"]);
+    assert_eq!(
+        order,
+        [
+            "complete", "running", "answered", "goes on", "answered", "complete"
+        ]
+    );
     assert!(!Arc::ptr_eq(&first.wire_log(), &second.wire_log()));
     let raw = first.wire_log().snapshot();
     assert_eq!(raw[0].direction, arco_proto::RawDirection::Spawn);
@@ -450,8 +467,13 @@ async fn interrupt_steering(
     assert_eq!(blocked.code, arco_proto::rpc::ErrorCode::Busy);
     println!("Managed steering rejected before write");
     first.send(vec![text("steer exactly")]).await.unwrap();
+    // Codex does not have what it refused, so it can be sent again.
+    let turn = first.steerable_turn().unwrap();
+    let refused = first.steer(&turn, vec![text("too late")]).await;
+    assert_eq!(refused.unwrap_err().code, arco_proto::rpc::ErrorCode::Busy);
     first.interrupt().await.unwrap();
     let mut merged_usage = false;
+    let mut steered = Vec::new();
     loop {
         match recv(events).await {
             SessionEvent::Usage(usage) if usage.rate_limits.len() == 2 => {
@@ -470,11 +492,21 @@ async fn interrupt_steering(
                 ) {
                     break;
                 }
+                if matches!(item.kind, ItemKind::UserMessage { .. }) {
+                    steered.push(item.id);
+                }
             }
             _ => {}
         }
     }
     assert!(merged_usage);
+    // It stopped before it took up what it had accepted.
+    let unread = loop {
+        if let SessionEvent::Unread { item_id } = recv(events).await {
+            break item_id;
+        }
+    };
+    assert_eq!(steered, [unread]);
 }
 
 async fn verify_saved_thread(agent: &CodexAgent) {
@@ -498,12 +530,15 @@ async fn verify_saved_thread(agent: &CodexAgent) {
         matches!(&history.items[2].kind, ItemKind::ToolCall(tool) if tool.child_thread_ids == ["codex:child"])
     );
     let (sink, mut forked_events) = mpsc::unbounded_channel();
-    let forked = agent
-        .fork("saved", None, Some("history-turn"), sink)
-        .await
-        .unwrap();
+    let fork = agent.fork("saved", None, Some("history-turn"), sink);
+    let forked = ToolServer::offer(Some(tool_server()), fork).await.unwrap();
     assert_eq!(forked.native_id(), "saved-fork");
     let options = forked.current_options().unwrap();
+    assert!(
+        options
+            .iter()
+            .any(|option| option.id == arco_proto::CHILD_SESSIONS_OPTION)
+    );
     assert!(
         options
             .iter()
@@ -517,9 +552,16 @@ async fn verify_saved_thread(agent: &CodexAgent) {
     while recv(&mut forked_events).await != SessionEvent::Title("Forked".into()) {}
     forked.detach().await;
     let (sink, mut resumed_events) = mpsc::unbounded_channel();
-    let resumed = agent.attach("saved", None, sink).await.unwrap();
+    let attach = agent.attach("saved", None, sink);
+    let resumed = ToolServer::offer(Some(tool_server()), attach)
+        .await
+        .unwrap();
     assert_eq!(resumed.native_id(), "saved");
     while recv(&mut resumed_events).await != SessionEvent::Title("Renamed".into()) {}
+    let log = resumed.wire_log().snapshot();
+    assert!(log.iter().any(|entry| entry.text.contains("<redacted>")));
+    let token = tool_server().token;
+    assert!(log.iter().all(|entry| !entry.text.contains(&token)));
     resumed.detach().await;
 }
 
@@ -692,11 +734,11 @@ pub(super) async fn test_child_activity() {
     let parent = agent.attach("parent", None, sink).await.unwrap();
     assert!(parent.inspect_child("other").await.is_none());
     assert_eq!(
-        parent.inspect_child("allowed").await.unwrap().direct_input,
-        Some(true)
+        parent.inspect_child("allowed").await.unwrap().input,
+        Some(ChildInput::Direct)
     );
     let child = parent.inspect_child("worker").await.unwrap();
-    assert_eq!(child.direct_input, Some(false));
+    assert_eq!(child.input, Some(ChildInput::None));
     assert_eq!(child.status, Some(ThreadStatus::Idle));
     assert_eq!(child.model.as_deref(), Some("chosen"));
     assert_eq!(
@@ -718,11 +760,43 @@ pub(super) async fn test_child_activity() {
                 Some("chosen".into()),
                 Some(Some("high".into()))
             ),
+            (Some(ThreadStatus::Running), None, None),
             (Some(ThreadStatus::Idle), None, None),
             (None, Some("next".into()), Some(None)),
             (Some(ThreadStatus::Running), None, None),
         ]
     );
+    // Only its parent gives this one work. What the user says goes into its mailbox, word for word.
+    for led in ["led", "nested"] {
+        let seen = parent.inspect_child(led).await.unwrap();
+        assert_eq!(seen.input, Some(ChildInput::Relayed), "{led}");
+        let hint = ContentBlock::File {
+            path: "notes.md".into(),
+            name: None,
+        };
+        let id = parent
+            .message_child(led, vec![text("Also check"), hint, text("the README.")])
+            .await
+            .unwrap();
+        assert!(id.starts_with("amsg_") && id.len() == 41, "{id}");
+        parent.interrupt_child(led).await.unwrap();
+    }
+    let picture = ContentBlock::Image {
+        mime_type: "image/png".into(),
+        data: Some(String::new()),
+        uri: None,
+    };
+    for content in [vec![picture], vec![text(" ")]] {
+        assert!(parent.message_child("led", content).await.is_err());
+    }
+    assert!(
+        parent
+            .message_child("other", vec![text("Hi")])
+            .await
+            .is_err()
+    );
+    assert!(parent.interrupt_child("other").await.is_err());
+    follow_children(parent.as_ref(), &mut events).await;
     let (sink, mut worker_events) = mpsc::unbounded_channel();
     let refused = agent
         .attach("worker", None, sink.clone())
@@ -751,6 +825,159 @@ pub(super) async fn test_child_activity() {
     parent.detach().await;
     agent.shutdown().await;
     println!("Codex child activity fixture passed");
+}
+
+/// Whoever opens a child at work gets what is under way with its beginning, and then each step.
+async fn follow_children(
+    parent: &dyn arco_agent_api::Session,
+    parent_events: &mut mpsc::UnboundedReceiver<SessionEvent>,
+) {
+    fn told(events: &mut mpsc::UnboundedReceiver<SessionEvent>) -> Vec<String> {
+        let mut told = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            told.push(match event {
+                SessionEvent::Item(item) => {
+                    let what = match item.kind {
+                        ItemKind::AgentMessage { text, streaming } => {
+                            ["said ", &text, if streaming { "…" } else { "" }].concat()
+                        }
+                        ItemKind::ToolCall(call) => {
+                            let output: Vec<_> = (call.content.iter())
+                                .filter_map(|part| match part {
+                                    ToolContent::Terminal { output, .. } => Some(output.as_str()),
+                                    _ => None,
+                                })
+                                .collect();
+                            [&format!("{:?} ", call.status), output.concat().trim_end()].concat()
+                        }
+                        ItemKind::Notice { text, .. } => ["notice ", &text].concat(),
+                        ItemKind::Request(request) => format!(
+                            "asks {} {:?}",
+                            request.detail.unwrap_or_default(),
+                            request.resolution
+                        ),
+                        ItemKind::TurnEnd { stop_reason, .. } => format!("{stop_reason:?}"),
+                        kind => panic!("unexpected {kind:?}"),
+                    };
+                    format!("{}: {what}", item.id)
+                }
+                SessionEvent::TextDelta { item_id, delta } => {
+                    format!("{item_id}: +{}", delta.trim_end())
+                }
+                SessionEvent::Status(status) => format!("{status:?}"),
+                _ => continue,
+            });
+        }
+        told
+    }
+    // The answer to a request comes after everything that Codex reported before it.
+    let reach = async |part: &str| assert!(parent.inspect_child(part).await.is_none());
+    let follow = |child: &str| {
+        let (sink, events) = mpsc::unbounded_channel();
+        parent.follow_child(child, sink).map(|flow| (flow, events))
+    };
+
+    assert!(follow("busy").is_none(), "nothing is known of it yet");
+    reach("work-begins").await;
+    let (_flow, mut busy) = follow("busy").unwrap();
+    // What nobody saw before it was complete is in the history.
+    let mut under_way = told(&mut busy);
+    under_way.sort();
+    assert_eq!(
+        under_way,
+        ["answer: said Hel…", "build: InProgress step one"]
+    );
+
+    reach("work-goes-on").await;
+    assert_eq!(
+        told(&mut busy),
+        [
+            "answer: +lo",
+            "answer: said Hello",
+            "build: +two",
+            "build: Completed step one\ntwo",
+            "startedinner: Completed ",
+        ]
+    );
+    let (_flow, mut inner) = follow("inner").expect("the session at the top runs it too");
+    assert_eq!(told(&mut inner), ["inner-answer: said Deep…"]);
+
+    // An answer from before its first turn cannot put a child to rest.
+    reach("work-is-given").await;
+    for child in ["busy", "fresh"] {
+        let answer = parent.inspect_child(child).await.unwrap();
+        assert_eq!(answer.status, None, "{child}");
+    }
+    reach("work-is-done").await;
+    let answer = parent.inspect_child("fresh").await.unwrap();
+    assert_eq!(answer.status, Some(ThreadStatus::Idle));
+
+    // Nobody has to look at the moment when a child asks something.
+    drop(inner);
+    reach("work-asks").await;
+    let (_flow, mut inner) = follow("inner").unwrap();
+    let asked = "work:request:s:child-asks: asks make install";
+    let mut waits = told(&mut inner);
+    waits.sort();
+    assert_eq!(
+        waits,
+        [
+            "inner-answer: said Deep…".to_owned(),
+            [asked, " None"].concat()
+        ]
+    );
+    let accept = |child: &'static str| {
+        let option_id = "accept".into();
+        let resolution = RequestResolution::Selected { option_id };
+        parent.respond_child(child, "s:child-asks", resolution)
+    };
+    assert!(accept("busy").await.is_err(), "that one asked nothing");
+    accept("inner").await.unwrap();
+    assert!(accept("inner").await.is_err(), "one answer is enough");
+    let answered = [asked, r#" Some(Selected { option_id: "accept" })"#].concat();
+    assert_eq!(told(&mut inner), [answered, "Running".to_owned()]);
+
+    let (_flow, mut again) = follow("busy").unwrap();
+    reach("work-ends").await;
+    assert!(told(&mut busy).is_empty(), "somebody else listens now");
+    assert_eq!(
+        told(&mut again),
+        [
+            "work:error: notice No more quota",
+            "work:end: Error",
+            "Error",
+            "Running",
+        ],
+        "its parent can go on with a child that has ended"
+    );
+    assert!(told(&mut inner).is_empty());
+    let mut seen: Vec<_> = std::iter::from_fn(|| parent_events.try_recv().ok())
+        .filter_map(|event| match event {
+            SessionEvent::ChildState { native_id, state } => Some((native_id, state)),
+            _ => None,
+        })
+        .collect();
+    let tasks: Vec<_> = seen
+        .iter()
+        .filter_map(|(id, state)| Some([id.clone(), state.task.clone()?]))
+        .collect();
+    seen.dedup_by(|a, b| (&a.0, a.1.status) == (&b.0, b.1.status));
+    let states: Vec<_> = seen.iter().map(|(id, s)| (id.as_str(), s.status)).collect();
+    // Codex creates a child idle and sets it to work right after that, which is no end.
+    assert_eq!(
+        states,
+        [
+            ("busy", Some(ThreadStatus::Running)),
+            ("inner", Some(ThreadStatus::Running)),
+            ("fresh", Some(ThreadStatus::Running)),
+            ("fresh", Some(ThreadStatus::Idle)),
+            ("busy", Some(ThreadStatus::Idle)),
+        ]
+    );
+    for child in ["busy", "inner", "fresh"] {
+        assert!(tasks.contains(&[child.into(), child.into()]), "{tasks:?}");
+    }
+    assert!(tasks.iter().all(|[child, task]| child == task), "{tasks:?}");
 }
 
 pub(super) async fn test_host_child() {

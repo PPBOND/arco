@@ -1,5 +1,5 @@
 use crate::{Conversation, assets};
-use arco_proto::{ContentBlock, Item, ItemKind};
+use arco_proto::{ContentBlock, Item, ItemKind, MessageSource};
 use cpui::Ui;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -319,6 +319,14 @@ impl Index {
             .next_back()
             .is_some_and(|ordinal| !projection.is_preamble(*ordinal))
     }
+    /// The complete answer at the end of a turn that is not over yet.
+    fn closing(&self, ordinal: u64) -> bool {
+        let follows = |last: Option<&u64>| last.is_none_or(|last| *last < ordinal);
+        self.answers.keys().next_back() == Some(&ordinal)
+            && self.settled.contains(&ordinal)
+            && follows(self.ends.keys().next_back())
+            && follows(self.users.keys().next_back())
+    }
     fn fallback(&self, ordinal: u64, running: bool) -> bool {
         let Some(answer) = self.answers.get(&ordinal) else {
             return false;
@@ -374,13 +382,22 @@ pub(crate) struct Caps {
     pub fork: arco_proto::ForkCapabilities,
     pub edit: arco_proto::HistoryEditCapabilities,
     pub idle: bool,
+    /// The agent is at work.
     pub running: bool,
+    /// What still runs now that the last answer is complete.
+    pub after_answer: Option<String>,
 }
 
 #[derive(Default)]
 pub(crate) struct Edit {
     epoch: u64,
     pub target: Option<Target>,
+}
+impl Edit {
+    /// Starts to count at `first`, so that no answer for another conversation fits.
+    pub(crate) fn count_from(&mut self, first: u64) {
+        self.epoch = first;
+    }
 }
 pub(crate) struct Target {
     epoch: u64,

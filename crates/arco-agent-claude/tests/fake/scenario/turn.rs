@@ -156,7 +156,7 @@ impl Turn {
             match next(receiver).await {
                 SessionEvent::TextDelta { item_id, delta } => self.streaming.push((item_id, delta)),
                 SessionEvent::Item(item) => match item.kind {
-                    ItemKind::UserMessage { content } => {
+                    ItemKind::UserMessage { content, .. } => {
                         if content.first() == Some(&text(PROMPT)) {
                             self.prompt_id = Some(item.id);
                         } else {

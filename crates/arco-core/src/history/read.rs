@@ -62,7 +62,9 @@ impl Core {
             {
                 return Ok(Some(Transcript::default()));
             }
-            return self.read_codex_store(summary).await;
+            // An open conversation shows what is read here.
+            let open = self.shows_history(&summary.id);
+            return self.read_codex_store(summary, !open).await;
         }
         agent.read_without_runtime(&summary.native_id).await
     }
@@ -130,8 +132,49 @@ impl Core {
         Ok(Some((root, None)))
     }
 
+    /// Whether Codex lists a conversation of which the last scan found no file.
+    pub(super) fn lists_no_rollout(&self, summary: &ThreadSummary) -> bool {
+        #[cfg(feature = "codex")]
+        {
+            let known = self.codex_rollouts.read().unwrap();
+            let paths = known.get(&summary.agent_id).map(|known| &known.paths);
+            paths
+                .and_then(|paths| paths.get(&summary.native_id))
+                .is_some_and(Vec::is_empty)
+        }
+        #[cfg(not(feature = "codex"))]
+        {
+            let _ = summary;
+            false
+        }
+    }
+
+    /// Whether a conversation was given this tool of its client when it was created, or when the
+    /// one was that it is a copy of. Codex takes such a tool at no other time.
+    pub(crate) async fn has_client_tool(
+        &self,
+        summary: &ThreadSummary,
+        tool: &'static str,
+    ) -> bool {
+        #[cfg(feature = "codex")]
+        if let Ok(Some((root, parts))) = self.codex_location(summary).await {
+            let id = summary.native_id.clone();
+            let profile = arco_proto::is_added_agent(&summary.agent_id);
+            let read = move || native::codex_has_tool(&root, &id, parts, profile, tool);
+            let job = job("tools", &summary.agent_id, Some(&summary.id));
+            let found = blocking_history(self.history_reads.clone(), job, read).await;
+            return found.unwrap_or_default();
+        }
+        let _ = (summary, tool);
+        false
+    }
+
     #[cfg(feature = "codex")]
-    async fn read_codex_store(&self, summary: &ThreadSummary) -> Result<Option<Transcript>> {
+    async fn read_codex_store(
+        &self,
+        summary: &ThreadSummary,
+        for_index: bool,
+    ) -> Result<Option<Transcript>> {
         let Some((root, paths)) = self.codex_location(summary).await? else {
             return Ok(None);
         };
@@ -141,7 +184,7 @@ impl Core {
         blocking_history(
             self.history_reads.clone(),
             job("read", &summary.agent_id, Some(&id)),
-            move || native::codex_fallback(&root, &id, paths, profile, &cache.codex),
+            move || native::codex_fallback(&root, &id, paths, profile, &cache.codex, for_index),
         )
         .await
     }
@@ -154,20 +197,7 @@ impl Core {
         if !is_codex(&summary.agent_id) || summary.live || self.history_rolled_back(summary) {
             return None;
         }
-        let (root, parts) = self.codex_location(summary).await.ok()??;
-        let compressed = parts.as_ref().map(|paths| {
-            paths
-                .iter()
-                .any(|path| path.extension().is_some_and(|ext| ext == "zst"))
-        });
-        let compressed = compressed.or_else(|| {
-            self.store
-                .history_mark(&summary.id)
-                .ok()
-                .flatten()
-                .map(|mark| mark.contains(":compressed"))
-        });
-        (compressed == Some(false)).then_some((root, parts))
+        self.codex_location(summary).await.ok()?
     }
 
     pub(crate) async fn read_history_page(
@@ -179,13 +209,21 @@ impl Core {
     ) -> Option<ThreadItemsResult> {
         #[cfg(feature = "codex")]
         {
-            let (root, _) = self.history_projection(summary).await?;
+            let (root, parts) = self.history_projection(summary).await?;
             let id = summary.native_id.clone();
             let cache = self.projections.clone();
+            let native = self.native_reads.clone();
+            let profile = arco_proto::is_added_agent(&summary.agent_id);
+            // Codex does not let users go on with the children that it starts itself.
+            let plain = summary.parent.is_none() && summary.resumable;
             blocking_history(
                 self.history_reads.clone(),
                 job("page", &summary.agent_id, Some(&summary.id)),
-                move || cache.page(&root, &id, before, limit, defer),
+                move || {
+                    let files = native::codex_files(&root, &id, parts, profile)?;
+                    let place = (before, limit);
+                    cache.page(&root, (&id, plain), &files, &native.codex, place, defer)
+                },
             )
             .await
             .ok()
@@ -205,14 +243,19 @@ impl Core {
     ) -> Option<arco_proto::rpc::ThreadFindResult> {
         #[cfg(feature = "codex")]
         {
-            let (root, _) = self.history_projection(summary).await?;
+            let (root, parts) = self.history_projection(summary).await?;
             let id = summary.native_id.clone();
             let query = query.to_owned();
             let cache = self.projections.clone();
+            let native = self.native_reads.clone();
+            let profile = arco_proto::is_added_agent(&summary.agent_id);
             blocking_history(
                 self.history_reads.clone(),
                 job("find", &summary.agent_id, Some(&summary.id)),
-                move || cache.find(&root, &id, &query),
+                move || {
+                    let files = native::codex_files(&root, &id, parts, profile)?;
+                    cache.find(&root, &id, &files, &native.codex, &query)
+                },
             )
             .await
             .ok()
@@ -306,7 +349,7 @@ impl Core {
         }
         #[cfg(feature = "codex")]
         let local = if is_codex(agent.id()) && !summary.live {
-            match self.read_codex_store(summary).await {
+            match self.read_codex_store(summary, false).await {
                 Ok(Some(transcript)) => return Ok(transcript),
                 result => result,
             }
@@ -321,7 +364,7 @@ impl Core {
                 .map_or(true, |transcript| transcript.items.is_empty())
         {
             let local = if summary.live {
-                self.read_codex_store(summary).await
+                self.read_codex_store(summary, false).await
             } else {
                 local
             };
@@ -332,13 +375,32 @@ impl Core {
         result
     }
 
+    /// Whether the user went back in a conversation here, and only its agent knows what is left.
     pub(super) fn history_rolled_back(&self, summary: &ThreadSummary) -> bool {
-        self.home.read_state(|state| {
+        let went_back = self.home.read_state(|state| {
             state
                 .threads
                 .get(&summary.id)
                 .is_some_and(|overlay| overlay.history_rolled_back)
-        })
+        });
+        went_back && !self.files_tell(summary)
+    }
+
+    /// Codex writes on in another file, which says how much of the one before still counts.
+    fn files_tell(&self, summary: &ThreadSummary) -> bool {
+        #[cfg(feature = "codex")]
+        {
+            let known = self.codex_rollouts.read().unwrap();
+            let paths = known.get(&summary.agent_id).map(|known| &known.paths);
+            paths
+                .and_then(|paths| paths.get(&summary.native_id))
+                .is_some_and(|files| native::codex_went_back(files))
+        }
+        #[cfg(not(feature = "codex"))]
+        {
+            let _ = summary;
+            false
+        }
     }
 
     pub(crate) async fn read_authoritative_history_items(

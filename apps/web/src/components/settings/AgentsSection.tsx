@@ -8,7 +8,7 @@ import { ACCOUNT_HARNESSES, harnessName, harnessOf, isAddedAgent, lacks, takesSe
 import { shortVersion } from "~/lib/format";
 import { cn } from "~/lib/utils";
 import { usePrefs } from "~/state/prefs";
-import { actions, useStore } from "~/state/store";
+import { actions, useReadOnlyHost, useStore } from "~/state/store";
 import { errorMessage, toast } from "~/state/toast";
 import { AccountPanel, accountWords } from "../AgentAccount";
 import { ModelServices } from "../ModelServices";
@@ -39,7 +39,7 @@ function AgentList() {
   const t = useT();
   const agents = useStore((s) => s.agents);
   const { settings } = useSettings();
-  const remoteClient = useStore((s) => s.app?.remoteClient ?? false);
+  const readOnly = useReadOnlyHost();
   const [refreshing, setRefreshing] = useState(false);
   const [adding, setAdding] = useState(false);
   const off = (agent: AgentInfo) => settings?.agents[agent.id]?.enabled === false;
@@ -52,7 +52,7 @@ function AgentList() {
     <section>
       <SectionTitle
         title={t("settings.agents")}
-        action={remoteClient ? undefined : (
+        action={readOnly ? undefined : (
           <div className="flex items-center gap-1.5">
             <Button
               size="icon-sm"
@@ -84,7 +84,7 @@ function AgentList() {
           </div>
         ) : null}
       </Group>
-      {remoteClient ? <p className="mt-3 text-xs text-muted-foreground">{t("settings.remoteReadOnly")}</p> : null}
+      {readOnly ? <p className="mt-3 text-xs text-muted-foreground">{t("settings.remoteReadOnly")}</p> : null}
       {adding ? <AddAgentDialog onClose={() => setAdding(false)} /> : null}
     </section>
   );
@@ -138,7 +138,7 @@ function AgentPage({ agent }: { agent: AgentInfo }) {
   const t = useT();
   const { settings, update } = useSettings();
   const app = useStore((s) => s.app);
-  const readOnly = app?.remoteClient ?? false;
+  const readOnly = useReadOnlyHost();
   const current = settings?.agents[agent.id];
   const [pending, setPending] = useState<boolean | null>(null);
   const [removing, setRemoving] = useState(false);

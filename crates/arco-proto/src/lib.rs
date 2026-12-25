@@ -16,16 +16,24 @@ pub const PROTOCOL_VERSION: u32 = 1;
 
 /// Arco's own option of a new conversation: whether its agent may start child sessions.
 pub const CHILD_SESSIONS_OPTION: &str = "arcoChildSessions";
+/// Arco's own option for an agent that never asks by itself: what it may do without asking.
+pub const ACCESS_OPTION: &str = "access";
 /// The tools that Arco adds to such a conversation. Its transcript keeps their names.
 pub const START_CHILD_TOOL: &str = "arco_start_child";
 pub const READ_CHILD_TOOL: &str = "arco_read_child";
 pub const MESSAGE_CHILD_TOOL: &str = "arco_message_child";
 pub const STOP_CHILD_TOOL: &str = "arco_stop_child";
-pub const CHILD_TOOLS: [&str; 4] = [
+pub const LIST_AGENTS_TOOL: &str = "arco_list_agents";
+pub const LIST_CHILDREN_TOOL: &str = "arco_list_children";
+pub const ARCHIVE_CHILDREN_TOOL: &str = "arco_archive_children";
+pub const CHILD_TOOLS: [&str; 7] = [
     START_CHILD_TOOL,
     READ_CHILD_TOOL,
     MESSAGE_CHILD_TOOL,
     STOP_CHILD_TOOL,
+    LIST_AGENTS_TOOL,
+    LIST_CHILDREN_TOOL,
+    ARCHIVE_CHILDREN_TOOL,
 ];
 
 /// Harnesses that can run several agents, each with a sign-in and conversations of its own.
@@ -194,14 +202,14 @@ pub struct ServiceInfo {
 }
 
 /// A sign-in that an agent's own program is running. Arco passes on what the program asks for and
-/// never sees the credentials. Paired devices are not told about it.
+/// never sees the credentials.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct SignIn {
     pub agent_id: String,
     pub method_id: String,
-    /// The page to sign in on. It is already open in this computer's browser.
+    /// The page to sign in on. The client that asked for the sign-in has opened it already.
     pub url: Option<String>,
     /// To type on that page.
     pub code: Option<String>,
@@ -498,6 +506,67 @@ pub struct ThreadSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub can_accept_direct_input: Option<bool>,
+    /// The parent's session runs this child and alone gives it work. While it works, messages are
+    /// passed on to it and it can be stopped. In between nothing can be sent to it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(as = "Option<bool>", optional)]
+    pub parent_led: bool,
+    /// The agent has given its answer, and only this still runs before the turn is over: a hook of
+    /// the user. `status` stays `running`, because a hook can send the agent back to work.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub after_answer: Option<String>,
+    /// How the last turn ended that Arco ran here, and whether anything has failed since. Arco keeps
+    /// this over a restart: for a child session with `parent.delegated` after every turn, and
+    /// for any other conversation only after a failure.
+    ///
+    /// Without it nobody knows how that turn ended, so an idle `status` does not mean that it went
+    /// well. It is absent
+    /// - while a turn runs or waits for the user, which `status` says,
+    /// - if no turn has ended here since Arco keeps this,
+    /// - after the user took that turn back or somebody went on with the conversation outside of
+    ///   Arco,
+    /// - in a copy of a conversation until it has run one,
+    /// - in a conversation that is no such child session, unless something failed there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub last_turn: Option<LastTurn>,
+}
+
+impl ThreadSummary {
+    /// Whether Arco saw something fail here and no turn has begun since. The `status` is
+    /// [`ThreadStatus::Error`] for as long as that is so.
+    pub fn failed(&self) -> bool {
+        let last = self.last_turn.as_ref();
+        last.is_some_and(|turn| turn.stop_reason == StopReason::Error || turn.error.is_some())
+    }
+}
+
+/// The end of a turn as Arco saw it. This goes before what the agent's own history says: many
+/// agents keep a turn that failed there like one that went well.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct LastTurn {
+    /// `end_turn`: the agent was done. `cancelled`: somebody stopped it, or its session or Arco
+    /// ended before it did. `max_tokens`: its reply is cut short. `refusal`: the model declined.
+    /// `error`: it failed. Where Arco knew of no turn before, that can also be a message that the
+    /// agent did not confirm.
+    pub stop_reason: StopReason,
+    /// When Arco saw that, in milliseconds. After a crash of Arco, when it last saw the turn run.
+    #[ts(type = "number")]
+    pub ended_at: i64,
+    /// What went wrong, as the first line of what was reported. With any other `stop_reason` than
+    /// `error` that was after this turn, for example because the agent did not confirm the next
+    /// message. Either way the `status` of the thread is `error` until a turn begins.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub error: Option<String>,
+    /// In a child session that an agent started: the user began this turn, or wrote the message
+    /// that was not confirmed, so this is news for them. The parent hears of everything else there.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(as = "Option<bool>", optional)]
+    pub for_user: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -529,6 +598,10 @@ pub struct TokenUsage {
 pub enum ItemKind {
     UserMessage {
         content: Vec<ContentBlock>,
+        /// Set by the core for a message that the user did not write.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        from: Option<MessageSource>,
     },
     AgentMessage {
         /// Markdown.
@@ -556,6 +629,51 @@ pub enum ItemKind {
         #[ts(type = "number | null")]
         duration_ms: Option<u64>,
     },
+}
+
+impl ItemKind {
+    /// A message as agents report it. Only the core knows who else than the user wrote one.
+    pub fn user(content: Vec<ContentBlock>) -> Self {
+        Self::UserMessage {
+            content,
+            from: None,
+        }
+    }
+}
+
+/// Who wrote a message that reached an agent in the place of the user's words.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(
+    tag = "type",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
+#[ts(export)]
+pub enum MessageSource {
+    /// Arco tells the conversation that turns of its child sessions have ended.
+    Arco { children: Vec<ChildTurn> },
+    /// The agent of the conversation that started this child session.
+    Parent { thread_id: String },
+}
+
+/// A turn of a child session that ended.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ChildTurn {
+    pub thread_id: String,
+    /// Which turn of the child it was, counted from 1, if Arco knows.
+    pub turn: Option<u32>,
+    pub result: ChildTurnResult,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum ChildTurnResult {
+    Ended,
+    Stopped,
+    Failed,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]

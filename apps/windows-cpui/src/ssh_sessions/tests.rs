@@ -122,12 +122,15 @@ fn long_host_header_retains_ordinal_and_last_close_restores_footer_focus() {
         d.id(Role::Button, assets::t("ssh.title"))
     );
 }
+/// The panel's edges and the room beside it.
+const FRAME: f32 = crate::surface::MARGIN + 2.;
+
 #[test]
 fn session_list_and_menu_preserve_independent_errors_and_original_width_breakpoint() {
     let mut d = crate::test_driver::Driver::with_size(Page(fixture()), 1152., 720.);
     d.frame();
     let viewport = d.app.0.ssh.tabs[0].viewport.unwrap();
-    assert!((viewport.w - 704.).abs() < 0.1, "{viewport:?}");
+    assert!((viewport.w + FRAME - 704.).abs() < 0.1, "{viewport:?}");
     let switch = assets::t("ssh.switchHost");
     d.click(Role::Button, switch);
     d.frame();
@@ -148,11 +151,11 @@ fn session_list_and_menu_preserve_independent_errors_and_original_width_breakpoi
     d.frame();
     assert_eq!(d.app.0.product.prefs["sshSessionList"], false);
     let viewport = d.app.0.ssh.tabs[1].viewport.unwrap();
-    assert!((viewport.w - 880.).abs() < 0.1, "{viewport:?}");
+    assert!((viewport.w + FRAME - 880.).abs() < 0.1, "{viewport:?}");
     let mut narrow = crate::test_driver::Driver::with_size(Page(fixture()), 640., 600.);
     narrow.frame();
     let viewport = narrow.app.0.ssh.tabs[0].viewport.unwrap();
-    assert!((viewport.w - 424.).abs() < 0.1, "{viewport:?}");
+    assert!((viewport.w + FRAME - 424.).abs() < 0.1, "{viewport:?}");
     assert!(
         !narrow
             .nodes()

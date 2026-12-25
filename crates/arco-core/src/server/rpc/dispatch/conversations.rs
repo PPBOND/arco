@@ -30,24 +30,17 @@ impl RpcCall<'_> {
         }
     }
     async fn conversation_capabilities(self) -> Result<Output> {
-        let Self { state, client, .. } = self;
+        let Self { state, .. } = self;
         let core = &state.core;
 
-        client.desktop()?;
         core.ledger_ready().await;
         output(off_runtime(core, |core| Ok(core.conversation_health())).await?)
     }
 
     async fn conversation_recover(self) -> Result<Output> {
-        let Self {
-            state,
-            client,
-            params,
-            ..
-        } = self;
+        let Self { state, params, .. } = self;
         let core = &state.core;
 
-        client.desktop()?;
         if params["confirmed"] != true || params["decision"] != "reset" {
             return Err(bad_request("Explicit reset decision required"));
         }
@@ -59,15 +52,9 @@ impl RpcCall<'_> {
     }
 
     async fn conversation_close_estimate(self) -> Result<Output> {
-        let Self {
-            state,
-            client,
-            params,
-            ..
-        } = self;
+        let Self { state, params, .. } = self;
         let core = &state.core;
 
-        client.desktop()?;
         let thread = params["threadId"]
             .as_str()
             .ok_or_else(|| bad_request("Missing member"))?
@@ -86,15 +73,9 @@ impl RpcCall<'_> {
     }
 
     async fn conversation_set_model_budget(self) -> Result<Output> {
-        let Self {
-            state,
-            client,
-            params,
-            ..
-        } = self;
+        let Self { state, params, .. } = self;
         let core = &state.core;
 
-        client.desktop()?;
         let thread = params["threadId"]
             .as_str()
             .ok_or_else(|| bad_request("Missing thread"))?
@@ -105,15 +86,9 @@ impl RpcCall<'_> {
     }
 
     async fn conversation_set_budget(self) -> Result<Output> {
-        let Self {
-            state,
-            client,
-            params,
-            ..
-        } = self;
+        let Self { state, params, .. } = self;
         let core = &state.core;
 
-        client.desktop()?;
         let policy: arco_proto::conversation::Policy = parse(params)?;
         let id = policy.thread_id.clone();
         core.set_policy(policy).await?;
@@ -121,15 +96,9 @@ impl RpcCall<'_> {
     }
 
     async fn conversation_resume_takeover(self) -> Result<Output> {
-        let Self {
-            state,
-            client,
-            params,
-            ..
-        } = self;
+        let Self { state, params, .. } = self;
         let core = &state.core;
 
-        client.desktop()?;
         let params: ThreadIdParams = parse(params)?;
         core.thread(&params.thread_id)
             .await?
@@ -139,15 +108,9 @@ impl RpcCall<'_> {
     }
 
     async fn conversation_recover_entry(self) -> Result<Output> {
-        let Self {
-            state,
-            client,
-            params,
-            ..
-        } = self;
+        let Self { state, params, .. } = self;
         let core = &state.core;
 
-        client.desktop()?;
         let seq = params["seq"]
             .as_i64()
             .ok_or_else(|| bad_request("Missing held entry"))?;
@@ -158,15 +121,9 @@ impl RpcCall<'_> {
     }
 
     async fn conversation_resume(self) -> Result<Output> {
-        let Self {
-            state,
-            client,
-            params,
-            ..
-        } = self;
+        let Self { state, params, .. } = self;
         let core = &state.core;
 
-        client.desktop()?;
         let params: ThreadIdParams = parse(params)?;
         core.thread(&params.thread_id)
             .await?
@@ -176,28 +133,16 @@ impl RpcCall<'_> {
     }
 
     fn conversation_cached_commands(self) -> Result<Output> {
-        let Self {
-            state,
-            client,
-            params,
-            ..
-        } = self;
+        let Self { state, params, .. } = self;
         let core = &state.core;
 
-        client.desktop()?;
         output(core.composer_catalogue(parse(params)?)?)
     }
 
     fn conversation_targets(self) -> Result<Output> {
-        let Self {
-            state,
-            client,
-            params,
-            ..
-        } = self;
+        let Self { state, params, .. } = self;
         let core = &state.core;
 
-        client.desktop()?;
         let cwd = params["cwd"]
             .as_str()
             .ok_or_else(|| bad_request("Missing workspace"))?;
@@ -205,56 +150,32 @@ impl RpcCall<'_> {
     }
 
     async fn conversation_bindings(self) -> Result<Output> {
-        let Self {
-            state,
-            client,
-            params,
-            ..
-        } = self;
+        let Self { state, params, .. } = self;
         let core = &state.core;
 
-        client.desktop()?;
         let params: ThreadLookupParams = parse(params)?;
         output(core.bindings(params.thread_ids).await?)
     }
 
     async fn conversation_timeline(self) -> Result<Output> {
-        let Self {
-            state,
-            client,
-            params,
-            ..
-        } = self;
+        let Self { state, params, .. } = self;
         let core = &state.core;
 
-        client.desktop()?;
         output(core.timeline_page(parse(params)?).await?)
     }
 
     async fn conversation_active_member(self) -> Result<Output> {
-        let Self {
-            state,
-            client,
-            params,
-            ..
-        } = self;
+        let Self { state, params, .. } = self;
         let core = &state.core;
 
-        client.desktop()?;
         let params: ThreadIdParams = parse(params)?;
         output(core.active_member(params.thread_id).await?)
     }
 
     fn conversation_status(self) -> Result<Output> {
-        let Self {
-            state,
-            client,
-            params,
-            ..
-        } = self;
+        let Self { state, params, .. } = self;
         let core = &state.core;
 
-        client.desktop()?;
         let params: ThreadIdParams = parse(params)?;
         core.check_thread_visible(&params.thread_id)?;
         use arco_proto::conversation::{Phase, ReservationStatus};
@@ -280,15 +201,9 @@ impl RpcCall<'_> {
     }
 
     fn conversation_cancel(self) -> Result<Output> {
-        let Self {
-            state,
-            client,
-            params,
-            ..
-        } = self;
+        let Self { state, params, .. } = self;
         let core = &state.core;
 
-        client.desktop()?;
         let params: ThreadIdParams = parse(params)?;
         let thread = core
             .sessions
@@ -304,15 +219,9 @@ impl RpcCall<'_> {
     }
 
     async fn conversation_choose_route(self) -> Result<Output> {
-        let Self {
-            state,
-            client,
-            params,
-            ..
-        } = self;
+        let Self { state, params, .. } = self;
         let core = &state.core;
 
-        client.desktop()?;
         let expected = params["expectedActive"]
             .as_str()
             .ok_or_else(|| bad_request("Expected active member required"))?
@@ -323,15 +232,9 @@ impl RpcCall<'_> {
     }
 
     async fn conversation_prepare_resend(self) -> Result<Output> {
-        let Self {
-            state,
-            client,
-            params,
-            ..
-        } = self;
+        let Self { state, params, .. } = self;
         let core = &state.core;
 
-        client.desktop()?;
         if params["duplicateRiskAccepted"] != true
             || params["checkedHistory"] != true
             || params["chosenThreadId"] != params["threadId"]
@@ -351,15 +254,9 @@ impl RpcCall<'_> {
     }
 
     async fn conversation_acknowledge_unknown(self) -> Result<Output> {
-        let Self {
-            state,
-            client,
-            params,
-            ..
-        } = self;
+        let Self { state, params, .. } = self;
         let core = &state.core;
 
-        client.desktop()?;
         let seq = params["seq"]
             .as_i64()
             .ok_or_else(|| bad_request("Missing operation"))?;
@@ -377,42 +274,24 @@ impl RpcCall<'_> {
     }
 
     async fn conversation_page(self) -> Result<Output> {
-        let Self {
-            state,
-            client,
-            params,
-            ..
-        } = self;
+        let Self { state, params, .. } = self;
         let core = &state.core;
 
-        client.desktop()?;
         output(core.conversation_page(parse(params)?).await?)
     }
 
     async fn conversation_usage(self) -> Result<Output> {
-        let Self {
-            state,
-            client,
-            params,
-            ..
-        } = self;
+        let Self { state, params, .. } = self;
         let core = &state.core;
 
-        client.desktop()?;
         let params: ThreadIdParams = parse(params)?;
         output(core.conversation_usage(params.thread_id).await?)
     }
 
     async fn conversation_preview(self) -> Result<Output> {
-        let Self {
-            state,
-            client,
-            params,
-            ..
-        } = self;
+        let Self { state, params, .. } = self;
         let core = &state.core;
 
-        client.desktop()?;
         let core = core.clone();
         let intent = parse(params)?;
         output(
@@ -423,15 +302,9 @@ impl RpcCall<'_> {
     }
 
     async fn conversation_submit(self) -> Result<Output> {
-        let Self {
-            state,
-            client,
-            params,
-            ..
-        } = self;
+        let Self { state, params, .. } = self;
         let core = &state.core;
 
-        client.desktop()?;
         let core = core.clone();
         let intent: arco_proto::conversation::Intent = parse(params)?;
         let key = intent.client_message_id.clone();

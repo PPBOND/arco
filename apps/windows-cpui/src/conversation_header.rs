@@ -26,14 +26,27 @@ impl Conversation {
         Some((thread.agent_id.clone(), project))
     }
 
+    /// The conversation that a child belongs to, which says more than the folder it works in.
+    pub(super) fn header_parent(&self) -> Option<String> {
+        let parent = self.product.thread.as_ref()?.parent.as_ref()?;
+        let at = *self.product.catalogue.ids.get(&parent.thread_id)?;
+        Some(single_line(&self.title_owner(self.catalog.get(at)?).title))
+    }
+
     /// A streamed item can pause or scroll away while the agent keeps running.
     pub(super) fn working_since(&mut self) -> Option<Instant> {
-        if !self.main_turn_running() || !self.product.connected || self.open_error.is_some() {
+        let at_work = work_projection::at_work(self.product.thread.as_ref());
+        if !at_work
+            || !self.main_turn_running()
+            || !self.product.connected
+            || self.open_error.is_some()
+        {
             self.working_since = None;
             return None;
         }
         let end = self.timeline.last_end;
-        let sent = self.timeline.turn_sent();
+        let led = self.product.thread.as_ref().is_some_and(|t| t.parent_led);
+        let sent = self.timeline.turn_began(led);
         if let Some((thread, last_end, start, since)) = &self.working_since
             && *thread == self.selected
             && *last_end == end

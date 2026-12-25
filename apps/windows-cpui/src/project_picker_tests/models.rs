@@ -253,12 +253,16 @@ fn model_save_error_preserves_options_confirmed_during_the_request() {
         } else {
             app.change_option("reasoning_effort", "low");
         }
+        let effort = app.product.next;
         let message = "Fixture could not save settings";
         app.reject_reply(request.0, "internal".into(), message.into());
         if !confirmation_first {
             assert_eq!(app.product.options[0].current_value, "gpt-6.1-sol");
             assert_eq!(app.product.options[1].current_value, "low");
             confirm(app);
+            // The effort has no answer yet. Only its refusal brings the confirmed one back.
+            assert_eq!(app.product.options[1].current_value, "low");
+            app.reject_reply(effort, "internal".into(), message.into());
         }
         settle(&mut d);
         assert_eq!(d.app.0.product.options, restored);

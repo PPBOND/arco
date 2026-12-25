@@ -23,8 +23,7 @@ impl Conversation {
             }
             "workspace:commit-diff" if matches!(self.workspace.detail, Detail::CommitDiff(_)) => {
                 value["snapshot"] = json!(self.workspace.detail.commit_id());
-                self.workspace.review = value;
-                self.workspace.index_gaps();
+                self.workspace.set_review(value);
             }
             "workspace:log" => self.workspace.log.receive(value),
             "workspace:find-commit" => self.commit_found(value),
@@ -138,7 +137,6 @@ impl Conversation {
             return;
         }
         self.workspace.context_rows = 0;
-        self.workspace.unexpanded_rows = None;
         self.workspace.code = Default::default();
         if self.workspace.selection.is_some()
             && self.workspace.review["snapshot"].is_string()
@@ -146,8 +144,7 @@ impl Conversation {
         {
             self.workspace.note_blocked = true;
         }
-        self.workspace.review = value;
-        self.workspace.index_gaps();
+        self.workspace.set_review(value);
     }
     pub(crate) fn workspace_note_reply(
         &mut self,
@@ -208,16 +205,16 @@ impl Conversation {
         else {
             return;
         };
-        let context_line = match side.as_str() {
-            "old" => Some(("oldLine", "newLine")),
-            "new" => Some(("newLine", "oldLine")),
-            _ => None,
-        }
-        .and_then(|(field, other)| {
-            review["rows"].as_array()?.iter().find(|row| {
-                row["kind"] == "context" && row[field].as_u64() == Some(start.min(end) as u64)
-            })?[other]
-                .as_u64()
+        let context_line = self.workspace.patch.rows.iter().find_map(|row| {
+            if row.kind != arco_proto::rpc::GitReviewRowKind::Context {
+                return None;
+            }
+            let line = Some(start.min(end));
+            match side.as_str() {
+                "old" if row.old_line == line => row.new_line,
+                "new" if row.new_line == line => row.old_line,
+                _ => None,
+            }
         });
         let text = self.workspace.note.clone();
         let mut params = json!({"cwd":self.workspace.cwd,"path":self.workspace.path,"oldPath":self.workspace.old_path,"snapshot":snapshot,"side":side,"startLine":start.min(end),"endLine":start.max(end),"contextLine":context_line,"text":text,"commit":self.workspace.detail.commit_id()});

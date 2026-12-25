@@ -90,7 +90,7 @@ fn restores_user_images_when_reopening_a_rollout() {
     fs::write(&path, row.to_string()).unwrap();
 
     let transcript = read_rollouts(&[path], "thread", true).unwrap();
-    let ItemKind::UserMessage { content } = &transcript.items[0].kind else {
+    let ItemKind::UserMessage { content, .. } = &transcript.items[0].kind else {
         panic!("expected a user message");
     };
     assert!(matches!(content.as_slice(), [

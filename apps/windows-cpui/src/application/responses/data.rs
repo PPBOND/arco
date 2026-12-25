@@ -24,6 +24,8 @@ impl Conversation {
             "prefs" => self.initial_preferences(value),
             "settings" => self.apply_settings(value),
             "mcp-save" => self.mcp_saved(value),
+            "mcp-keys" | "mcp-restart" => self.mcp_keys(value, false),
+            "mcp-keys-save" => self.mcp_keys(value, true),
             "settings-custom" => self.custom_agents_saved(value),
             "settings-write" => self.settings_written(),
             "agents" => self.apply_agents(value),
@@ -74,6 +76,7 @@ impl Conversation {
             "computerFolders" => self.computer_folders(value),
             #[cfg(windows)]
             "computerProject" => self.computer_project_added(value),
+            "autostart" => self.product.host.autostart = Some(value["enabled"].as_bool()),
             "pairing" => self.pairing_code(value),
             "update" => self.update_available(value),
             "voice" => self.voice_status(value),
@@ -117,7 +120,7 @@ impl Conversation {
         if !self.drafts_loading() {
             self.restore_last_thread();
         }
-        self.restore_new_target();
+        self.each_pane(Self::restore_new_target);
         self.restore_unread();
         self.refresh();
     }
@@ -128,17 +131,24 @@ impl Conversation {
             .product
             .mcp
             .as_mut()
-            .and_then(|center| center.reconcile(&value));
+            .map(|center| center.reconcile(&value))
+            .unwrap_or_default();
         if self.product.settings["agents"] != value["agents"] {
             self.product.preload = Default::default();
         }
+        // The options of a new conversation show this choice as it was when they were loaded.
+        let child_sessions = value["childSessions"].as_bool();
+        let before = std::mem::replace(&mut self.product.child_sessions, child_sessions);
+        if before.is_some() && before != child_sessions {
+            self.each_pane(Self::reload_new_options);
+        }
         self.product.settings = value;
-        if let Some(agent) = changed {
+        for agent in changed {
             self.invalidate_mcp_commands(&agent);
         }
         self.product.notices.configure(&self.product.settings);
         self.product.sidebar.dirty = true;
-        self.restore_new_target();
+        self.each_pane(Self::restore_new_target);
     }
 
     fn settings_written(&mut self) {
@@ -161,7 +171,7 @@ impl Conversation {
         self.product.agents =
             serde_json::from_value(take_field(value, "agents")).unwrap_or_default();
         self.product.sidebar.dirty = true;
-        self.restore_new_target();
+        self.each_pane(Self::restore_new_target);
     }
 
     fn apply_search_results(&mut self, value: Value) {

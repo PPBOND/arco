@@ -154,6 +154,14 @@ impl Conversation {
         self.read_linked_children(None, self.product.catalogue.clock);
     }
 
+    /// The end of a child can get lost with the connection, and the lists that are read again then
+    /// have no children. So one that seems to work is asked for when its parent opens.
+    pub(crate) fn check_children(&mut self) {
+        if self.child_in_hand().is_some() {
+            self.read_linked_children(None, self.product.catalogue.clock);
+        }
+    }
+
     fn read_linked_children(&mut self, cursor: Option<String>, started: u64) {
         // Paired computers can list a parent's children but cannot use threads.lookup.
         let query = params(
@@ -249,7 +257,7 @@ impl Conversation {
             {
                 continue;
             }
-            if thread.archived || thread.parent.is_some() {
+            if thread.archived || !crate::child::keeps_unread(&thread) {
                 clear.insert(thread.id);
             } else if !self
                 .product
@@ -296,7 +304,9 @@ impl Conversation {
                         .ids
                         .get(&id)
                         .and_then(|&index| self.catalog.get(index))
-                        .is_some_and(|thread| !thread.archived && thread.parent.is_none())
+                        .is_some_and(|thread| {
+                            !thread.archived && crate::child::keeps_unread(thread)
+                        })
                 {
                     continue;
                 }
@@ -579,6 +589,7 @@ impl Conversation {
                                 || t.parent.is_some()
                                 || ids.contains(t.id.as_str())
                                 || t.id == self.selected
+                                || self.split.elsewhere(&t.id)
                                 || t.live
                                 || needs_attention(t)
                                 || self.product.prefs["unreadCompleted"][&t.id] == true
@@ -658,6 +669,7 @@ impl Conversation {
                     .as_deref()
                     .is_some_and(|path| paged.contains(path))
                 || thread.id == self.selected
+                || self.split.elsewhere(&thread.id)
                 || thread.live
                 || needs_attention(thread)
                 || self.product.prefs["unreadCompleted"][&thread.id] == true

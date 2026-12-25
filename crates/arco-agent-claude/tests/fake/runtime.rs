@@ -4,6 +4,7 @@ pub(super) fn fake(args: &[String]) {
     check_args(args);
     let mut first = true;
     let mut folded = None;
+    let mut waiting = None;
     let mut checkpoint = Value::Null;
     let mut marker = None;
     match env::var("FAKE_CLAUDE_MODE").as_deref() {
@@ -21,7 +22,16 @@ pub(super) fn fake(args: &[String]) {
         let row: Value = serde_json::from_str(&line.unwrap()).unwrap();
         match row["type"].as_str().unwrap() {
             "control_request" => {
-                if !control(args, &row, &checkpoint, &mut marker) {
+                if row["request"]["subtype"] == "interrupt" {
+                    assert!(waiting.is_none(), "Claude would go on with it");
+                }
+                if row["request"]["subtype"] == "cancel_async_message" {
+                    let taken = waiting.take_if(|id| *id == row["request"]["message_uuid"]);
+                    emit(
+                        json!({"type":"control_response","response":{"subtype":"success",
+                        "request_id":row["request_id"],"response":{"cancelled":taken.is_some()}}}),
+                    );
+                } else if !control(args, &row, &checkpoint, &mut marker) {
                     return;
                 }
             }
@@ -40,6 +50,11 @@ pub(super) fn fake(args: &[String]) {
                 let mut replay = row;
                 replay["isReplay"] = json!(true);
                 emit(replay);
+            }
+            // It waits for the running tool, and does not stop it.
+            "user" if row["message"]["content"][0]["text"] == NEWS => {
+                assert!(row.get("priority").is_none());
+                waiting = Some(row["uuid"].clone());
             }
             "user" => assert_eq!(row["message"]["content"][0]["text"], "interrupt me"),
             "control_response" => handle_permission(&row, &mut folded),
@@ -114,6 +129,22 @@ fn check_args(args: &[String]) {
         "--session-id" | "--resume"
     ));
     let extra = &args[PREFIX.len() + 2..];
+    if let [config, allowed] = extra
+        && let Some(config) = config.strip_prefix("--mcp-config=")
+    {
+        // Other programs can read a command line, so the token is not on it.
+        assert!(!config.contains(TOKEN), "{config}");
+        assert_eq!(env::var(ToolServer::TOKEN).as_deref(), Ok(TOKEN));
+        let config: Value = serde_json::from_str(config).unwrap();
+        let server = &config["mcpServers"]["arco"];
+        assert_eq!(server["url"], "http://127.0.0.1:4777/api/child-tools");
+        let grant = "Bearer ${ARCO_CHILD_TOOLS_TOKEN}";
+        assert_eq!(server["headers"], json!({"Authorization": grant}));
+        assert_eq!(server["alwaysLoad"], true);
+        assert_eq!(allowed, "--allowedTools=mcp__arco");
+        return;
+    }
+    assert!(env::var_os(ToolServer::TOKEN).is_none());
     assert!(
         extra.is_empty()
             || extra == ["--effort", "low"]

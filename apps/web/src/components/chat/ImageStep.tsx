@@ -1,11 +1,11 @@
 import { type ReactNode, useMemo, useState } from "react";
 import type { Item, ItemOf } from "~/api/types";
 import { ImageIcon } from "~/components/icons";
-import { useT } from "~/i18n";
+import { type Translate, useT } from "~/i18n";
 import { formatDuration } from "~/lib/format";
 import { useNow } from "../hooks";
 import { ZoomableImage } from "../ui/ZoomableImage";
-import { type ImageSource, type LoadedImage, useImage } from "./inlineImages";
+import { type ImageSource, type LoadedImage, carriedKey, useImage } from "./inlineImages";
 import { linkPath } from "./Markdown";
 import { useThreadCwd } from "./threadContext";
 import { WorkLogRow } from "./WorkLog";
@@ -24,7 +24,7 @@ export function isImageStep(item: ToolCall) {
 const isGenerated = (item: ToolCall) => item.name === "imageGeneration";
 
 /** Where the picture of a step is: in the call itself, or a file that it names. */
-function pictureOf(item: ToolCall, cwd: string): { inline?: LoadedImage; source?: ImageSource } | null {
+export function pictureOf(item: ToolCall, cwd: string): { inline?: LoadedImage; source?: ImageSource } | null {
   if (item.status !== "completed") return null;
   const inline = item.content.find((part) => part.type === "image");
   if (inline?.data && /^image\/(png|jpeg|webp|gif)$/i.test(inline.mimeType))
@@ -38,8 +38,7 @@ function pictureOf(item: ToolCall, cwd: string): { inline?: LoadedImage; source?
 }
 
 /** The file's own name. A generated file is named after its ID, which says nothing. */
-function useName(item: ToolCall) {
-  const t = useT();
+export function pictureName(item: ToolCall, t: Translate) {
   const path = item.locations[0]?.path;
   return (!isGenerated(item) && path?.split(/[\\/]/).pop()) || t("item.image");
 }
@@ -72,7 +71,7 @@ function GeneratingLabel({ startedAt }: { startedAt: number | null }) {
 /** A step that made or looked at a picture: one row like every other step, which opens it. */
 export function ImageStep({ item, running, trailing }: { item: ToolCall; running: boolean; trailing: ReactNode }) {
   const t = useT();
-  const name = useName(item);
+  const name = pictureName(item, t);
   const { anchor, image, source, retry } = usePicture(item);
   const generated = isGenerated(item);
   const label = running && generated ? <GeneratingLabel startedAt={item.ts} />
@@ -87,7 +86,7 @@ export function ImageStep({ item, running, trailing }: { item: ToolCall; running
   if (item.status !== "completed") return row(null);
   if (image) {
     return (
-      <ZoomableImage src={image.src} fullSize={image.fullSize} whole={source} alt={name}
+      <ZoomableImage src={image.src} fullSize={image.fullSize} whole={source} alt={name} slide={source ? undefined : carriedKey(item.id, 0)}
         trigger="block w-full rounded-md hover:bg-foreground/[0.035]">
         {row(<Tile image={image} />)}
       </ZoomableImage>
@@ -104,7 +103,7 @@ export function ImageStep({ item, running, trailing }: { item: ToolCall; running
 }
 
 function GroupImage({ item, onMissing }: { item: ToolCall; onMissing: (id: string) => void }) {
-  const name = useName(item);
+  const name = pictureName(item, useT());
   const { anchor, image, source } = usePicture(item);
   if (image === null) {
     // Leaves its place to an earlier picture, after this render.
@@ -113,7 +112,7 @@ function GroupImage({ item, onMissing }: { item: ToolCall; onMissing: (id: strin
   }
   if (!image) return <span ref={anchor}><Tile image={undefined} /></span>;
   return (
-    <ZoomableImage src={image.src} fullSize={image.fullSize} whole={source} alt={name} trigger="shrink-0 rounded-[5px]">
+    <ZoomableImage src={image.src} fullSize={image.fullSize} whole={source} alt={name} slide={source ? undefined : carriedKey(item.id, 0)} trigger="shrink-0 rounded-[5px]">
       <Tile image={image} />
     </ZoomableImage>
   );

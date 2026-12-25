@@ -1,56 +1,51 @@
-//! Local desktop branch popover. Work starts on open, never on idle frames.
-use crate::{Conversation, assets};
-use arco_core::workspace::branch_card::{self, Forge, Merge, Overview, Request, RequestError};
-use cpui::{Color, Response, Ui};
-use std::{
-    future::Future,
-    path::Path,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+//! The branch popover. The host reads the repository. Work starts on open, never on idle frames.
+use crate::{
+    Conversation,
+    application::{Asked, answer},
+    assets,
 };
-use tokio::{runtime::Handle, sync::oneshot, task::JoinHandle};
+use arco_proto::rpc::{
+    BranchCommitsResult, BranchOverview, BranchRequestResult, CommitRange, Forge,
+    GitBranchesResult, MergeState, PullRequest, PullRequestFailure,
+};
+use cpui::{Color, Response, Ui};
+use serde_json::json;
+use std::time::{Duration, Instant};
 
 #[path = "branch_words.rs"]
 mod words;
 use words::Words;
 
-struct Job<T> {
-    rx: oneshot::Receiver<T>,
-    handle: JoinHandle<()>,
+type Lookup = Result<Option<PullRequest>, PullRequestFailure>;
+type Choices = Vec<(String, String)>;
+
+/// What the list under the title shows: a name and what to open for each.
+enum Listing {
+    Branches(Asked<GitBranchesResult>),
+    Commits(Asked<BranchCommitsResult>),
 }
-impl<T> Drop for Job<T> {
-    fn drop(&mut self) {
-        self.handle.abort();
-    }
-}
-impl<T: Send + 'static> Job<T> {
-    fn start(
-        runtime: &Handle,
-        ui: &Ui<'_>,
-        future: impl Future<Output = T> + Send + 'static,
-    ) -> Self {
-        let (tx, rx) = oneshot::channel();
-        let wake = ui.waker();
-        let handle = runtime.spawn(async move {
-            let result = future.await;
-            if tx.send(result).is_ok() {
-                wake.wake();
-            }
-        });
-        Self { rx, handle }
-    }
-    fn take(slot: &mut Option<Self>, failed: T) -> Option<T> {
-        let value = match slot.as_mut()?.rx.try_recv() {
-            Ok(result) => result,
-            Err(oneshot::error::TryRecvError::Closed) => failed,
-            Err(oneshot::error::TryRecvError::Empty) => return None,
-        };
-        *slot = None;
-        Some(value)
+
+impl Listing {
+    fn poll(&mut self) -> Option<Option<Choices>> {
+        Some(match self {
+            Self::Branches(asked) => asked.poll()?.ok().map(|result| {
+                let branch = |name: String| {
+                    let target = format!("refs/heads/{name}");
+                    (name, target)
+                };
+                result.branches.into_iter().map(branch).collect()
+            }),
+            Self::Commits(asked) => asked.poll()?.ok().map(|result| {
+                let commit = |commit: arco_proto::rpc::BranchCommit| {
+                    let short: String = commit.id.chars().take(8).collect();
+                    (format!("{short}  {}", commit.title), commit.id)
+                };
+                result.commits.into_iter().map(commit).collect()
+            }),
+        })
     }
 }
 
-type Lookup = Result<Option<Request>, RequestError>;
-type Choices = Vec<(String, String)>;
 #[derive(Default)]
 pub(crate) struct Panel {
     cwd: String,
@@ -59,14 +54,14 @@ pub(crate) struct Panel {
     open: bool,
     drawn: bool,
     list: bool,
-    local: Option<Job<Option<Overview>>>,
-    data: Option<Overview>,
+    local: Option<Asked<BranchOverview>>,
+    data: Option<BranchOverview>,
     updated: Option<Instant>,
     failed: bool,
     outgoing: bool,
     names: Option<Choices>,
-    listing: Option<Job<Option<Choices>>>,
-    remote: Option<Job<Lookup>>,
+    listing: Option<Listing>,
+    remote: Option<Asked<BranchRequestResult>>,
     request: Option<Lookup>,
     checked: Option<Instant>,
     refresh_remote: bool,
@@ -78,7 +73,7 @@ enum Action {
     None,
     Refresh,
     Branches,
-    Outgoing(branch_card::Range),
+    Outgoing(CommitRange),
     Changes,
     History,
     Lookup,
@@ -94,14 +89,14 @@ impl Panel {
             owner: owner.into(),
             branch: "main".into(),
             updated: Some(Instant::now()),
-            data: Some(Overview {
+            data: Some(BranchOverview {
                 branch: "main".into(),
                 changed: if dark { 3 } else { 0 },
                 conflicts: if dark { 1 } else { 0 },
                 upstream: Some("origin/main".into()),
                 published: true,
                 counts: Some(if dark { (2, 1) } else { (0, 0) }),
-                fetched: None,
+                fetched_at: None,
                 forge: Some(if dark {
                     Forge::GitHub("org/app".into())
                 } else {
@@ -111,10 +106,10 @@ impl Panel {
                 outgoing: None,
             }),
             request: dark.then(|| {
-                Ok(Some(Request {
+                Ok(Some(PullRequest {
                     number: 126,
                     title: "Review branch changes".into(),
-                    merge: Merge::Conflict,
+                    merge: MergeState::Conflict,
                 }))
             }),
             checked: Some(Instant::now()),
@@ -149,39 +144,22 @@ impl Panel {
         self.refresh_remote = false;
         self.drawn = false;
     }
-    fn refresh(&mut self, ui: &Ui<'_>, runtime: Option<&Handle>) {
-        if self.local.is_some() {
-            return;
+    fn refresh(&mut self, app: &mut Conversation) {
+        if self.local.is_none() {
+            self.failed = false;
+            self.local = Some(app.ask("workspace.branch", json!({"cwd": self.cwd})));
         }
-        let Some(runtime) = runtime else {
-            self.failed = true;
-            return;
-        };
-        let cwd = self.cwd.clone();
-        self.failed = false;
-        self.local = Some(Job::start(runtime, ui, async move {
-            branch_card::overview(Path::new(&cwd)).await.ok()
-        }));
     }
-    fn query(&mut self, ui: &Ui<'_>, runtime: Option<&Handle>) {
-        if self.remote.is_some() {
-            return;
+    fn query(&mut self, app: &mut Conversation) {
+        let known = self.data.as_ref();
+        if self.remote.is_none() && known.is_some_and(|d| d.cli_available && d.forge.is_some()) {
+            let params = json!({"cwd": self.cwd});
+            self.remote = Some(app.ask("workspace.branchRequest", params));
         }
-        let Some(data) = &self.data else { return };
-        if !data.cli_available {
-            return;
-        }
-        let (Some(forge), Some(runtime)) = (data.forge.clone(), runtime) else {
-            return;
-        };
-        let branch = data.branch.clone();
-        self.remote = Some(Job::start(runtime, ui, async move {
-            forge.lookup(&branch).await
-        }));
     }
     fn poll(&mut self) {
-        if let Some(result) = Job::take(&mut self.local, None) {
-            self.failed = result.is_none();
+        if let Some(result) = answer(&mut self.local) {
+            self.failed = result.is_err();
             if self.failed {
                 self.data = None;
                 self.updated = None;
@@ -189,7 +167,7 @@ impl Panel {
                 self.request = None;
                 self.refresh_remote = false;
             }
-            if let Some(data) = result {
+            if let Ok(data) = result {
                 if self
                     .data
                     .as_ref()
@@ -204,11 +182,19 @@ impl Panel {
                 self.updated = Some(Instant::now());
             }
         }
-        if let Some(result) = Job::take(&mut self.remote, Err(RequestError::Failed)) {
-            self.request = Some(result);
+        if let Some(result) = answer(&mut self.remote) {
+            self.request = Some(match result {
+                Ok(BranchRequestResult {
+                    failure: Some(failure),
+                    ..
+                }) => Err(failure),
+                Ok(result) => Ok(result.request),
+                Err(_) => Err(PullRequestFailure::Failed),
+            });
             self.checked = Some(Instant::now());
         }
-        if let Some(names) = Job::take(&mut self.listing, None) {
+        if let Some(names) = self.listing.as_mut().and_then(Listing::poll) {
+            self.listing = None;
             self.names = names;
         }
     }
@@ -221,34 +207,20 @@ fn icon(ui: &mut Ui<'_>, name: &str, color: Color, size: f32) {
 
 #[cfg(test)]
 #[test]
-fn closing_aborts_pending_read_list_and_remote_and_drops_their_receivers() {
-    fn blocked<T: Send + 'static>(runtime: &Handle) -> (Job<T>, tokio::task::AbortHandle) {
-        let (mut tx, rx) = oneshot::channel::<T>();
-        let handle = runtime.spawn(async move {
-            tx.closed().await;
-        });
-        let probe = handle.abort_handle();
-        (Job { rx, handle }, probe)
-    }
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .build()
-        .unwrap();
-    let (local, a) = blocked(rt.handle());
-    let (listing, b) = blocked(rt.handle());
-    let (remote, c) = blocked(rt.handle());
+fn closing_leaves_nothing_that_waits() {
+    let (_, local) = Asked::new();
+    let (_, listing) = Asked::new();
+    let (_, remote) = Asked::new();
     let mut panel = Panel {
         open: true,
         list: true,
         local: Some(local),
-        listing: Some(listing),
+        listing: Some(Listing::Branches(listing)),
         remote: Some(remote),
         ..Default::default()
     };
     panel.end_frame();
-    rt.block_on(async {
-        tokio::task::yield_now().await;
-    });
-    assert!(panel.idle() && a.is_finished() && b.is_finished() && c.is_finished());
+    assert!(panel.idle());
 }
 
 fn steps(ui: &mut Ui<'_>, p: &Panel, w: &Words, action: &mut Action) {
@@ -361,7 +333,7 @@ fn step_action(p: &Panel, i: usize) -> Action {
     match i {
         0 => Action::Changes,
         1 => d
-            .and_then(|o| o.outgoing)
+            .and_then(|o| o.outgoing.clone())
             .map_or(Action::History, Action::Outgoing),
         2 => d
             .filter(|o| o.published)
@@ -434,7 +406,7 @@ fn summary(ui: &mut Ui<'_>, p: &Panel, w: &Words) {
 }
 
 fn upstream_status(
-    d: &arco_core::workspace::branch_card::Overview,
+    d: &BranchOverview,
     w: &Words,
     bad: cpui::Color,
     warn: cpui::Color,
@@ -487,20 +459,21 @@ fn requests(ui: &mut Ui<'_>, p: &Panel, w: &Words, action: &mut Action) {
         ui.text(w.requests).text_size(13.).font_medium();
         let message = if p.remote.is_some() {
             assets::t("common.loading").into()
-        } else if !data.cli_available || matches!(p.request, Some(Err(RequestError::Missing))) {
+        } else if !data.cli_available || matches!(p.request, Some(Err(PullRequestFailure::Missing)))
+        {
             format!("{} {cli}", w.install)
         } else {
             match &p.request {
                 Some(Ok(Some(r))) => format!("#{} · {} · {}", r.number, w.status(r.merge), r.title),
                 Some(Ok(None)) => w.none.into(),
-                Some(Err(RequestError::Timeout)) => w.timeout.into(),
+                Some(Err(PullRequestFailure::Timeout)) => w.timeout.into(),
                 Some(Err(_)) => format!("{cli} · {}", w.auth),
                 None => format!("{platform} · {}", data.branch),
             }
         };
         let error = !data.cli_available
             || matches!(p.request, Some(Err(_)))
-            || request.is_some_and(|r| r.merge == Merge::Conflict);
+            || request.is_some_and(|r| r.merge == MergeState::Conflict);
         let color = if error { theme.warning } else { theme.accent };
         ui.column()
             .w_fill()

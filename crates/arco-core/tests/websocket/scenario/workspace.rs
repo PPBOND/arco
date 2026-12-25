@@ -85,10 +85,7 @@ pub(super) async fn review_snapshots(
             json!({"cwd": cwd, "path": cwd.join("file.rs")}),
         )
         .await;
-    assert_eq!(
-        (&absolute["path"], &absolute["resolvedPath"]),
-        (&json!("file.rs"), &json!("file.rs"))
-    );
+    assert_eq!(absolute["resolvedPath"], file["resolvedPath"]);
     assert_eq!(absolute["review"]["notes"], json!([note]));
     assert_eq!(
         remote

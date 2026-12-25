@@ -164,14 +164,14 @@ fn device_row(ui: &mut Ui<'_>, device: &Value, prefs: &Value, now: i64) -> Optio
         .gap(12)
         .children(|ui| {
             ui.row()
-                .size(38, 38)
-                .rounded(11)
+                .size(34, 34)
+                .rounded(10)
                 .bg(ink.alpha(0.11))
                 .items_center()
                 .justify_center()
                 .children(|ui| {
-                    let image = assets::icon_color_at(ui, label.icon, false, ink, 23.);
-                    ui.image(&image).size(23., 23.);
+                    let image = assets::icon_color_at(ui, label.icon, false, ink, 20.);
+                    ui.image(&image).size(20., 20.);
                 });
             ui.column().w_fill().gap(2).children(|ui| {
                 ui.row().w_fill().items_center().gap(8).children(|ui| {
@@ -231,6 +231,25 @@ fn device_row(ui: &mut Ui<'_>, device: &Value, prefs: &Value, now: i64) -> Optio
 }
 
 impl Conversation {
+    pub(crate) fn device_revoked(&mut self, params: &Value) {
+        #[cfg(windows)]
+        {
+            let devices = self.product.host.remote["devices"].as_array();
+            let own = devices
+                .into_iter()
+                .flatten()
+                .any(|device| device["current"] == true && device["id"] == params["deviceId"]);
+            if own && self.guest.is_some() {
+                // The access of this very view. Its card here is of no use anymore.
+                self.computer_revoked();
+                return;
+            }
+        }
+        #[cfg(not(windows))]
+        let _ = params;
+        self.fetch("remote.status", json!({}), "remote");
+    }
+
     pub(super) fn paired_devices(&mut self, ui: &mut Ui<'_>) {
         let devices = self.product.host.remote["devices"]
             .as_array()
@@ -253,7 +272,7 @@ impl Conversation {
             for (index, device) in devices.iter().enumerate() {
                 if index > 0 {
                     let line = ui.theme().surface.mix(ui.theme().border, 0.65);
-                    ui.row().w_fill().pl(66).pr(16).children(|ui| {
+                    ui.row().w_fill().pl(62).pr(16).children(|ui| {
                         ui.column().w_fill().h(1).bg(line).children(|_| {});
                     });
                 }

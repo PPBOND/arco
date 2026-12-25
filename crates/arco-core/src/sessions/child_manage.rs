@@ -1,0 +1,181 @@
+//! What a conversation does with the child sessions that its agent started: it lists them, puts
+//! them away, stops them cleanly and gives them folders of their own.
+use super::child_access::Caller;
+use super::hosted_children::{Answer, Outcome};
+use super::{Arc, Core, Duration, Result, Thread, ThreadStatus, ThreadSummary, internal};
+use crate::home::{ChildRecord, ThreadOverlay};
+use arco_agent_api::ChildCall;
+use serde_json::{Map, Value};
+use tokio::{sync::Semaphore, time::Instant};
+
+mod archive;
+mod limits;
+mod list;
+pub(super) mod speed;
+mod start;
+mod stop;
+mod taken_up;
+mod worktree;
+
+pub(super) use start::{Start, Starts, is_ticket};
+pub(super) use worktree::ChildFolder;
+
+/// What a call of one of the tools came to.
+pub(super) enum Called {
+    /// This answers it, together with what else there is to say.
+    Done(Outcome, Map<String, Value>),
+    /// The child is being stopped. Its background work may have to end, too.
+    Stopping(Arc<Thread>, stop::Stopped, bool),
+}
+
+impl From<Outcome> for Called {
+    fn from(outcome: Outcome) -> Self {
+        Self::Done(outcome, Map::new())
+    }
+}
+
+impl From<String> for Called {
+    fn from(text: String) -> Self {
+        Outcome::Text(text).into()
+    }
+}
+
+impl Called {
+    /// Answers the call. This can take a whole turn. `asked` is when the call was made.
+    pub(super) async fn answer(self, caller: &Caller, asked: Instant) -> Result<String> {
+        // Its client counts from there, whatever was done since.
+        let left = |patience: Duration| patience.saturating_sub(asked.elapsed());
+        let mut caller = caller.clone();
+        caller.patience = caller.patience.map(left);
+        let caller = &caller;
+        match self {
+            Self::Done(outcome, more) => with(outcome.text(caller).await?, more),
+            Self::Stopping(child, stopped, background) => {
+                let report = child.answer_parent(caller, Answer::stopped()).await?;
+                let more = child.report_stop(stopped, background).await;
+                with(report, more)
+            }
+        }
+    }
+}
+
+/// Adds to the report of a child. What both say in words goes together.
+fn with(report: String, mut more: Map<String, Value>) -> Result<String> {
+    if more.is_empty() {
+        return Ok(report);
+    }
+    let mut report: Map<String, Value> = serde_json::from_str(&report).map_err(internal)?;
+    if let (Some(Value::String(said)), Some(Value::String(note))) =
+        (report.get("note"), more.get_mut("note"))
+    {
+        note.insert_str(0, &format!("{said} "));
+    }
+    report.extend(more);
+    serde_json::to_string(&report).map_err(internal)
+}
+
+/// A child as its parent hears of it.
+struct Child {
+    /// With what holds at this moment.
+    summary: ThreadSummary,
+    record: ChildRecord,
+    /// In memory, which it always is while it does something.
+    thread: Option<Arc<Thread>>,
+}
+
+impl Child {
+    fn works(&self) -> bool {
+        matches!(
+            self.summary.status,
+            ThreadStatus::Running | ThreadStatus::AwaitingInput
+        )
+    }
+
+    fn call(&self) -> Option<&str> {
+        self.summary.parent.as_ref()?.call_id.as_deref()
+    }
+}
+
+impl Core {
+    /// Does what one of the parent's tools asks.
+    pub(super) async fn child_call(
+        self: &Arc<Self>,
+        caller: &Caller,
+        parent: ThreadSummary,
+        starting: Arc<Semaphore>,
+        call: ChildCall,
+    ) -> Result<Called> {
+        let call = match self.past_start(caller, &parent.id, call).await? {
+            Ok(call) => call,
+            Err(answer) => return Ok(answer.into()),
+        };
+        match call {
+            ChildCall::List { archived } => Ok(self.list_children(&parent, archived).await?.into()),
+            ChildCall::Archive {
+                ids,
+                all_read,
+                except,
+            } => {
+                let done = if all_read {
+                    self.archive_read_children(&parent.id, ids, &except).await?
+                } else {
+                    self.archive_children(&parent.id, ids).await?
+                };
+                Ok(done.report().to_string().into())
+            }
+            ChildCall::Stop { id, background } => {
+                let child = self.requested_child(&parent.id, &id).await?;
+                let stopped = child.stop_for_parent().await?;
+                // This call says how things stand.
+                self.withdraw_news(&parent.id, &id, None);
+                Ok(Called::Stopping(child, stopped, background))
+            }
+            ChildCall::Start { .. } => self.start_child(caller, parent, starting, call).await,
+            ChildCall::Message { ref id, .. } => {
+                let id = id.clone();
+                self.admit_turn(&parent.id, &id).await?;
+                let outcome = self.run_child_call(caller, parent, starting, call).await?;
+                self.bring_back(id).await?;
+                Ok(outcome.into())
+            }
+            ChildCall::Read { .. } | ChildCall::Agents { .. } => {
+                let outcome = self.run_child_call(caller, parent, starting, call).await?;
+                Ok(outcome.into())
+            }
+        }
+    }
+
+    /// The children that the agent of a conversation started, the latest first. Those that the user
+    /// deleted are gone.
+    async fn children_of(self: &Arc<Self>, parent: &str) -> Result<Vec<Child>> {
+        let core = self.clone();
+        let parent = parent.to_owned();
+        let children = tokio::task::spawn_blocking(move || {
+            let kept: std::collections::HashMap<String, ChildRecord> =
+                core.home.read_state(|state| {
+                    let own = state.threads.iter().filter(|(_, child)| {
+                        child.delegated_parent.as_ref() == Some(&parent)
+                            && child.delegated_call.is_some()
+                            && !child.deleted
+                    });
+                    let record = |child: &ThreadOverlay| child.child.clone().unwrap_or_default();
+                    own.map(|(id, child)| (id.clone(), record(child))).collect()
+                });
+            let ids: Vec<_> = kept.keys().cloned().collect();
+            let children = core.store.lookup_catalog(&ids)?.into_iter();
+            Ok(children
+                .map(|summary| {
+                    let thread = core.sessions.get(&summary.id);
+                    let live = |thread: &Arc<Thread>| thread.state.lock().unwrap().child_record();
+                    let live = thread.as_ref().and_then(live);
+                    Child {
+                        record: live.unwrap_or_else(|| kept[&summary.id].clone()),
+                        summary: core.overlay_with_live(summary),
+                        thread,
+                    }
+                })
+                .collect::<Vec<_>>())
+        });
+        children.await.map_err(internal)?
+    }
+}

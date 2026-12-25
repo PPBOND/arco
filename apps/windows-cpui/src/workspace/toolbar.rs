@@ -9,9 +9,7 @@ impl Conversation {
     // legend once rows arrive and the short commit id.
     fn commit_diff_header(&mut self, ui: &mut Ui<'_>, id: &str) {
         let path = self.workspace.path.clone();
-        let rows = self.workspace.review["rows"]
-            .as_array()
-            .is_some_and(|rows| !rows.is_empty());
+        let rows = !self.workspace.patch.rows.is_empty();
         let wide = rows && ui.available_width() >= 416.;
         let mut back = false;
         ui.row()

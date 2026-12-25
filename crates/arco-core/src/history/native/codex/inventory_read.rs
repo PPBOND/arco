@@ -1,24 +1,33 @@
 use super::*;
+use std::{
+    sync::Mutex,
+    time::{Duration, SystemTime},
+};
 
 pub(crate) fn inventory(root: &Path, profile: bool, cache: &StoreCache) -> Result<Inventory> {
     arco_agent_api::blocking::check()?;
     let mut inventory = Inventory::default();
+    // The conversations of the files that go on from another one, by the id of the file.
+    let mut later = HashMap::new();
     for (folder, archived) in [("sessions", false), ("archived_sessions", true)] {
-        let mut by_id: HashMap<String, Vec<PathBuf>> = HashMap::new();
-        visit_rollouts(&root.join(folder), |id, path| {
-            by_id.entry(id.to_owned()).or_default().push(path);
+        let mut by_id: HashMap<String, Vec<(PathBuf, Option<String>)>> = HashMap::new();
+        visit_rollouts(&root.join(folder), |id, path, entry| {
+            if let Some(file) = file_id(&path).filter(|file| *file != id) {
+                later.insert(file.to_owned(), id.to_owned());
+            }
+            let mark = listed_mark(&path, entry);
+            by_id.entry(id.to_owned()).or_default().push((path, mark));
         })?;
         for (id, mut parts) in by_id {
             arco_agent_api::blocking::check()?;
             parts.sort_unstable();
-            let Some(first) = file_mark(&parts[0]) else {
+            let (parts, mut marks): (Vec<_>, Vec<_>) = parts.into_iter().unzip();
+            let Some(first) = marks[0].take() else {
                 continue;
             };
             let mut mark = first.clone();
-            for path in &parts[1..] {
-                if let Some(part) = file_mark(path) {
-                    mark.push_str(&part);
-                }
+            for part in marks.into_iter().flatten() {
+                mark.push_str(&part);
             }
             mark.push_str(":source");
             if parts
@@ -30,12 +39,13 @@ pub(crate) fn inventory(root: &Path, profile: bool, cache: &StoreCache) -> Resul
             insert_marked_file(&mut inventory.files, id, parts, &first, mark, archived);
         }
     }
-    include_web_sessions(root, inventory, profile, cache)
+    include_web_sessions(root, inventory, &later, profile, cache)
 }
 
 fn include_web_sessions(
     root: &Path,
     mut inventory: crate::history::native::Inventory,
+    later: &HashMap<String, String>,
     profile: bool,
     cache: &StoreCache,
 ) -> Result<Inventory> {
@@ -56,7 +66,7 @@ fn include_web_sessions(
         }
     }
     if let Some(path) = db.history
-        && let Err(error) = read_projection_inventory(&path, &mut inventory.files)
+        && let Err(error) = read_projection_inventory(&path, &mut inventory.files, later)
     {
         inventory
             .errors
@@ -81,8 +91,10 @@ fn include_web_sessions(
 
 pub(super) fn append_rollout_mark(mark: &mut String, record: Option<&SessionRecord>) {
     if record.is_none() {
-        // Rollout-only metadata has no record_mark to invalidate old placeholder titles.
+        // Rollout-only metadata has no record_mark to invalidate old placeholder titles. Whether
+        // the title is one of Arco's own shows only when the file is read.
         mark.push_str(":task-name-v3");
+        mark.push_str(crate::history::WORDING);
     }
     if record.is_none_or(|record| {
         record.resumable || record.origin.as_deref() == Some("history projection")
@@ -98,12 +110,14 @@ pub(super) fn read_state(
     profile_root: Option<&Path>,
     cache: &StoreCache,
 ) -> Result<()> {
-    let conn = open_readonly(path).map_err(internal)?;
+    let mut conn = open_readonly(path).map_err(internal)?;
+    // All queries see the table at one moment.
+    let conn = conn.transaction().map_err(internal)?;
     let mut known = cache.take_rows(path);
     let mut current = StateRows::with_capacity(known.len());
-    let mut brief = conn
-        .prepare(&brief_rows(&conn).map_err(internal)?)
-        .map_err(internal)?;
+    let brief = brief_rows(&conn).map_err(internal)?;
+    let indexed = indexed_values(&conn, &brief.indexed).map_err(internal)?;
+    let mut brief = conn.prepare(&brief.query).map_err(internal)?;
     let mut whole = conn
         .prepare("SELECT * FROM threads WHERE id=?1")
         .map_err(internal)?;
@@ -125,7 +139,7 @@ pub(super) fn read_state(
                 .unwrap_or_default();
         }
         // A worker without a name takes its title from the rollout.
-        let digest = row_digest(row, columns, &stamp).map_err(internal)?;
+        let digest = row_digest(row, columns, &stamp, indexed.get(&id)).map_err(internal)?;
         let state = match known.remove(&id).filter(|known| known.digest == digest) {
             Some(known) => known,
             None => {
@@ -156,12 +170,14 @@ pub(super) fn read_state(
     Ok(())
 }
 
+/// What the list shows of a conversation, and the name that Codex gave it if the title is made of
+/// that.
 pub(super) fn summary_record(
     row: &rusqlite::Row<'_>,
     src: Value,
     id: &str,
     rollout: Option<&Path>,
-) -> arco_agent_api::SessionRecord {
+) -> (SessionRecord, Option<String>) {
     let origin = column(row, "originator");
     let spawned_by = parent(&src);
     let native_worker = spawned_by.is_some();
@@ -172,45 +188,29 @@ pub(super) fn summary_record(
     let first_message = (native_worker || preview.is_none())
         .then(|| column(row, "first_user_message"))
         .flatten();
+    let given = ["agent_path", "agent_role", "agent_nickname"].map(|name| column(row, name));
+    let [path, role, nickname] = given.each_ref().map(Option::as_deref);
+    let label = || arco_agent_api::codex_child_label(&src, path, role, nickname);
     let title = if native_worker {
-        let path = column(row, "agent_path");
-        let role = column(row, "agent_role");
-        let nickname = column(row, "agent_nickname");
-        let label = arco_agent_api::codex_child_label(
-            &src,
-            path.as_deref(),
-            role.as_deref(),
-            nickname.as_deref(),
-        );
-        let automatic_names = arco_agent_api::codex_worker_names(
-            &src,
-            path.as_deref(),
-            role.as_deref(),
-            nickname.as_deref(),
-        );
         arco_agent_api::codex_worker_title(
             title.as_deref(),
             &[first_message.as_deref(), preview.as_deref()],
-            automatic_names,
+            arco_agent_api::codex_worker_names(&src, path, role, nickname),
         )
         .or_else(|| rollout.and_then(|file| rollout_task(file, id, None)))
-        .or(label)
+        .or_else(label)
     } else {
         title
             .or_else(|| preview.clone())
             .or_else(|| first_message.clone())
-            .or_else(|| {
-                parent.as_ref()?;
-                let path = column(row, "agent_path");
-                arco_agent_api::codex_child_label(
-                    &src,
-                    path.as_deref(),
-                    column(row, "agent_role").as_deref(),
-                    column(row, "agent_nickname").as_deref(),
-                )
-            })
+            .or_else(|| parent.as_ref().and_then(|_| label()))
     };
-    SessionRecord {
+    let name = title
+        .as_ref()
+        .filter(|title| label().as_ref() == Some(*title));
+    let name = name.and_then(|_| arco_agent_api::codex_given_name(&src, path, role, nickname));
+    let name = name.map(str::to_owned);
+    let record = SessionRecord {
         native_id: id.to_owned(),
         title: title.unwrap_or_else(|| "Codex thread".into()),
         preview: preview.or(first_message),
@@ -223,16 +223,18 @@ pub(super) fn summary_record(
         resumable: !native_worker,
         parent_native_id: parent,
         internal: codex_internal_source(&src),
-    }
-    .classify("codex")
+    };
+    (record.classify("codex"), name)
 }
 
 pub(super) fn read_projection_inventory(
     path: &Path,
     files: &mut HashMap<String, NativeFile>,
+    later: &HashMap<String, String>,
 ) -> Result<()> {
     let conn = open_readonly(path).map_err(internal)?;
     let mut missing = HashMap::new();
+    let mut goes_on = Vec::new();
     let mut stmt = conn
         .prepare("SELECT thread_id, next_rollout_ordinal FROM thread_history_projection_state")
         .map_err(internal)?;
@@ -241,13 +243,22 @@ pub(super) fn read_projection_inventory(
         arco_agent_api::blocking::check()?;
         let id: String = row.get(0).map_err(internal)?;
         let ordinal: i64 = row.get(1).map_err(internal)?;
-        if let Some(file) = files.get_mut(&id) {
+        // Codex keeps the items of such a file under its own id, as if it were a conversation.
+        if let Some(conversation) = later.get(&id) {
+            goes_on.push((conversation, id, ordinal));
+        } else if let Some(file) = files.get_mut(&id) {
             if file.paths.is_empty() {
                 file.mark.push_str(&format!(":{}", path.display()));
             }
             file.mark.push_str(&format!(":{ordinal}"));
         } else {
             missing.insert(id, ordinal);
+        }
+    }
+    goes_on.sort_unstable();
+    for (conversation, _, ordinal) in goes_on {
+        if let Some(file) = files.get_mut(conversation) {
+            file.mark.push_str(&format!(":{ordinal}"));
         }
     }
     if missing.is_empty() {
@@ -356,7 +367,27 @@ pub(super) fn read_catalog(path: &Path, files: &mut HashMap<String, NativeFile>)
 }
 
 pub(super) fn databases(root: &Path) -> Result<Databases> {
+    static KNOWN: Mutex<Option<(PathBuf, SystemTime, Databases)>> = Mutex::new(None);
     arco_agent_api::blocking::check()?;
+    // A folder notes the time when a file comes, goes or gets another name. What happens in the
+    // same moment as the look at it could be missed.
+    let changed = fs::metadata(root).and_then(|folder| folder.modified()).ok();
+    let changed = changed.filter(|at| at.elapsed().is_ok_and(|ago| ago > Duration::from_secs(2)));
+    if let Some(changed) = changed
+        && let Some((path, at, known)) = &*KNOWN.lock().unwrap()
+        && path == root
+        && *at == changed
+    {
+        return Ok(known.clone());
+    }
+    let found = list_databases(root)?;
+    if let Some(changed) = changed {
+        *KNOWN.lock().unwrap() = Some((root.to_owned(), changed, found.clone()));
+    }
+    Ok(found)
+}
+
+fn list_databases(root: &Path) -> Result<Databases> {
     let entries = match fs::read_dir(root) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {

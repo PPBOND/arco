@@ -209,7 +209,8 @@ impl Conversation {
         line.extend(source_text(harness));
         let mut website = false;
         let back = assets::t("harness.title");
-        if item::header(ui, back, id, &harness.name, &line.join(" · "), |ui| {
+        let mark = item::Mark::Agent(id);
+        if item::header(ui, back, mark, &harness.name, &line.join(" · "), |ui| {
             if harness.website.is_some() {
                 let icon = ui.theme().foreground;
                 let icon = assets::icon_color_at(ui, "external-link", false, icon, 13.);
@@ -255,8 +256,9 @@ impl Conversation {
         let connected = self.product.connected;
         group(ui, |ui| {
             if let Some(task) = &harness.task {
+                let elsewhere = self.remote_files();
                 ui.column().w_fill().px(16).py(13).children(|ui| {
-                    cancel = task_rows(ui, harness, task, read_only);
+                    cancel = task_rows(ui, harness, task, read_only, elsewhere);
                 });
                 if task.error.is_none() {
                     return;
@@ -343,14 +345,10 @@ impl Conversation {
         let chosen = self.product.settings["agents"][&harness.id]["binaryPath"].is_string();
         let mut choose = false;
         let mut detect = false;
-        // A program on another computer cannot be picked from a dialog here.
-        #[cfg(windows)]
-        let elsewhere = crate::remote_project::link::target().is_some();
-        #[cfg(not(windows))]
-        let elsewhere = false;
+        let mut show = false;
         group(ui, |ui| {
             let hint = assets::t("harness.programHint");
-            item::path_row(ui, "", hint, path, !read_only && !elsewhere);
+            show = item::path_row(ui, "", hint, path, !read_only);
             if read_only {
                 return;
             }
@@ -364,7 +362,7 @@ impl Conversation {
                     let theme = control_theme(ui);
                     ui.with_theme(theme, |ui| {
                         let button = ui.button(assets::t("harness.choose")).outline().small();
-                        choose = button.disabled(elsewhere).clicked();
+                        choose = button.clicked();
                         if chosen {
                             let button = ui.button(assets::t("harness.detect")).ghost();
                             detect = button.small().clicked();
@@ -372,6 +370,15 @@ impl Conversation {
                     });
                 });
         });
+        #[cfg(windows)]
+        let choose = choose && {
+            let elsewhere = self.remote_files();
+            if elsewhere {
+                let program = crate::remote_project::Purpose::Program(harness.id.clone());
+                self.choose_on_host(ui, program);
+            }
+            !elsewhere
+        };
         if choose {
             self.product.harnesses.choosing = Some(harness.id.clone());
             let folder = std::path::Path::new(path).parent();
@@ -383,6 +390,9 @@ impl Conversation {
         }
         if detect {
             self.use_program(&harness.id, None);
+        }
+        if show {
+            self.show_on_host(path);
         }
     }
 
@@ -396,7 +406,7 @@ impl Conversation {
         }
     }
 
-    fn use_program(&mut self, harness: &str, program: Option<String>) {
+    pub(crate) fn use_program(&mut self, harness: &str, program: Option<String>) {
         if harness == "codex" {
             self.codex_manager.rescan();
         }
@@ -488,6 +498,7 @@ fn task_rows(
     harness: &HarnessInfo,
     task: &arco_proto::rpc::HarnessTask,
     read_only: bool,
+    elsewhere: bool,
 ) -> bool {
     let mut cancel = false;
     let close = |ui: &mut Ui<'_>, key: &'static str| {
@@ -509,7 +520,11 @@ fn task_rows(
                 .w_fill();
             let line = match (&task.output, task.action) {
                 (Some(output), _) => Some(output.as_str()),
-                (None, HarnessAction::Install) => Some(assets::t("harness.inTerminal")),
+                (None, HarnessAction::Install) => Some(assets::t(if elsewhere {
+                    "harness.inTerminalThere"
+                } else {
+                    "harness.inTerminal"
+                })),
                 (None, _) => harness.command.as_deref(),
             };
             if let Some(line) = line {
@@ -561,10 +576,11 @@ fn harness_row(
     let action =
         action.filter(|_| harness.command.is_some() && harness.task.is_none() && !read_only);
     let row = item::Row {
-        icon: &harness.id,
+        mark: item::Mark::Agent(&harness.id),
         name: &harness.name,
         pill: None,
         line: &line.join(" · "),
+        note: "",
         failed: failed.is_some(),
         quiet: false,
         button: action.is_some(),

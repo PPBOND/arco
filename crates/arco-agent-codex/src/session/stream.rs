@@ -28,6 +28,30 @@ impl State {
         }
         self.reasoning.retain(|id, _| self.items.contains_key(id));
     }
+
+    /// Whether the agent waits for a tool, and so writes nothing.
+    pub(super) fn runs_tool(&self) -> bool {
+        let mut under_way = self.items.values();
+        under_way.any(|item| matches!(item.kind, ItemKind::ToolCall(_)))
+    }
+}
+
+#[test]
+fn a_message_of_arco_waits_for_a_tool_and_not_for_a_sentence() {
+    let (sink, _events) = mpsc::unbounded_channel();
+    let stream = Stream::new(sink, State::default());
+    let mut state = stream.state.lock().unwrap();
+    let report = |state: &mut State, item: Value, started: bool| {
+        stream.item_update(state, &item, Some("turn"), started);
+        state.runs_tool()
+    };
+    let text = json!({"type":"agentMessage","id":"text","text":"I run"});
+    let command = json!({"type":"commandExecution","id":"command","command":"make","cwd":"/",
+        "status":"inProgress","commandActions":[]});
+    assert!(!report(&mut state, text.clone(), true));
+    assert!(!report(&mut state, text, false));
+    assert!(report(&mut state, command.clone(), true));
+    assert!(!report(&mut state, command, false));
 }
 
 #[test]
@@ -78,7 +102,77 @@ fn interrupted_streams_finish_once_and_keep_other_turns_intact() {
     assert!(state.items.is_empty());
 }
 
-impl Live {
+impl Stream {
+    pub(super) fn new(sink: EventSink, state: State) -> Self {
+        Self {
+            outlet: Mutex::new(Outlet {
+                sink,
+                flow: Arc::default(),
+            }),
+            state: Mutex::new(state),
+        }
+    }
+
+    /// A child has a stream from its first event on, so that whoever listens later gets the
+    /// beginning of what is under way as well.
+    pub(crate) fn of_child() -> Self {
+        let (nobody, _) = mpsc::unbounded_channel();
+        let state = State {
+            led: true,
+            ..State::default()
+        };
+        Self::new(nobody, state)
+    }
+
+    /// Whether anybody listens.
+    pub(super) fn heard(&self) -> bool {
+        !self.outlet.lock().unwrap().sink.is_closed()
+    }
+
+    pub(super) fn flow(&self) -> Arc<EventFlow> {
+        self.outlet.lock().unwrap().flow.clone()
+    }
+
+    pub(crate) fn congested(&self) -> Option<Arc<EventFlow>> {
+        Some(self.flow()).filter(|flow| flow.congested())
+    }
+
+    pub(crate) fn works(&self) -> bool {
+        self.state.lock().unwrap().active.is_some()
+    }
+
+    /// Whether there is anything here that would be missed.
+    pub(crate) fn in_use(&self) -> bool {
+        self.heard() || self.works()
+    }
+
+    /// Tells `sink` everything from now on, beginning with what is under way. Codex saves an item
+    /// before it says that it is complete, so a history that is read after this misses nothing.
+    pub(crate) fn follow(&self, sink: EventSink) -> Arc<EventFlow> {
+        let state = self.state.lock().unwrap();
+        let flow = Arc::<EventFlow>::default();
+        *self.outlet.lock().unwrap() = Outlet {
+            sink,
+            flow: flow.clone(),
+        };
+        let asked = state.pending.values().map(|pending| &pending.item);
+        let mut under_way: Vec<_> = state.items.values().chain(asked).collect();
+        under_way.sort_by_key(|item| (item.ts.is_none(), item.ts));
+        for item in under_way {
+            self.emit(SessionEvent::Item(item.clone()));
+        }
+        if state.usage != ThreadUsage::default() {
+            self.emit(SessionEvent::Usage(state.usage.clone()));
+        }
+        flow
+    }
+
+    /// What nobody has answered yet.
+    pub(crate) fn asked(&self) -> Vec<Pending> {
+        let state = self.state.lock().unwrap();
+        state.pending.values().cloned().collect()
+    }
+
     pub(super) fn item_update(
         &self,
         state: &mut State,
@@ -86,6 +180,13 @@ impl Live {
         turn: Option<&str>,
         started: bool,
     ) {
+        if state.led && !started && !self.heard() {
+            // It is in the history now, and nobody has to see it change.
+            let id = raw["id"].as_str().unwrap_or_default();
+            state.items.remove(id);
+            state.reasoning.remove(id);
+            return;
+        }
         if raw["type"] == "agentMessage"
             && let Some(id) = raw["id"].as_str()
         {
@@ -97,7 +198,11 @@ impl Live {
                     item_id: id.to_owned(),
                 });
             }
-            if let Some(question) = crate::async_questions::request(raw, turn) {
+            // The answer would be input for the turn, which a child takes only from its parent. So
+            // the question stays a message, as in its history.
+            if !state.led
+                && let Some(question) = crate::async_questions::request(raw, turn)
+            {
                 state.items.remove(id);
                 state.async_questions.insert(id.to_owned());
                 self.emit(SessionEvent::Item(question));
@@ -119,6 +224,7 @@ impl Live {
             let alias = if let Some(existing) = state.user_aliases.get(&item.id).cloned() {
                 Some(existing)
             } else if let Some(local) = state.pending_users.pop_front() {
+                state.steered.retain(|id| *id != local);
                 state.user_aliases.insert(item.id.clone(), local.clone());
                 self.emit(SessionEvent::UserMessageAlias {
                     item_id: local.clone(),

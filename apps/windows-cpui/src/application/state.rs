@@ -41,8 +41,7 @@ pub(crate) struct StopRequest {
 /// What a send shows at the end of its conversation before the agent's copy of it arrives.
 /// The pending request retains the original text for recovery.
 pub(crate) struct Outgoing {
-    /// The sent blocks in their order.
-    pub blocks: Vec<ContentBlock>,
+    pub params: std::sync::Arc<Value>,
     /// Whether the conversation's agent leaves file blocks out of its copy, as Codex does
     /// for every file, typed as `@path` or attached.
     pub drops_files: bool,
@@ -54,6 +53,27 @@ pub(crate) struct Outgoing {
     pub after: Option<u64>,
 }
 
+pub(super) fn same_block(sent: &Value, block: &ContentBlock, echo: bool) -> bool {
+    match block {
+        ContentBlock::Text { text } => sent["type"] == "text" && sent["text"] == text.as_str(),
+        ContentBlock::Image {
+            mime_type,
+            data,
+            uri,
+        } => {
+            sent["type"] == "image"
+                && sent["mimeType"] == mime_type.as_str()
+                && sent["data"].as_str() == data.as_deref()
+                && sent["uri"].as_str() == uri.as_deref()
+        }
+        ContentBlock::File { path, name } => {
+            sent["type"] == "file"
+                && sent["path"] == path.as_str()
+                && (echo || sent["name"].as_str() == name.as_deref())
+        }
+    }
+}
+
 impl Outgoing {
     /// Whether `content` repeats this message block for block in order, comparing files by
     /// path. With `drops_files`, file blocks are skipped on both sides. A different image
@@ -62,17 +82,16 @@ impl Outgoing {
     pub fn carried_by(&self, content: &[ContentBlock], drops_files: bool) -> bool {
         let kept =
             |block: &&ContentBlock| !drops_files || !matches!(block, ContentBlock::File { .. });
-        let mut sent = self.blocks.iter().filter(kept);
+        let mut sent = self.params["content"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|part| !drops_files || part["type"] != "file");
         let mut copy = content.iter().filter(kept);
         loop {
             match (sent.next(), copy.next()) {
                 (None, None) => return true,
-                (
-                    Some(ContentBlock::File { path: sent, .. }),
-                    Some(ContentBlock::File { path: copy, .. }),
-                ) if sent == copy => {}
-                (Some(sent), Some(copy))
-                    if !matches!(sent, ContentBlock::File { .. }) && sent == copy => {}
+                (Some(sent), Some(copy)) if same_block(sent, copy, true) => {}
                 _ => return false,
             }
         }
@@ -103,9 +122,9 @@ pub(crate) struct MessageFinder {
 pub(crate) struct Host {
     pub remote: Value,
     pub pairing: Value,
-    /// Whether Arco starts at sign-in, read from the system when General is next drawn after
-    /// the window shows or Settings opens.
-    pub autostart: Option<bool>,
+    /// Whether Arco starts at sign-in, asked of the host when General is next drawn after the
+    /// window shows or Settings opens. A host without a desktop has nothing to say.
+    pub autostart: Option<Option<bool>>,
     pub voice: Value,
     pub badge: u32,
     pub applied_badge: Option<u32>,
@@ -135,7 +154,8 @@ pub(crate) struct ToolViews {
 
 #[derive(Default)]
 pub(crate) struct Catalogue {
-    pub latest_child: HashMap<String, String>,
+    /// The child sessions that Arco runs, by the ID of the conversation that has them.
+    pub delegated: HashMap<String, Vec<String>>,
     pub projects: Vec<Project>,
     pub(crate) project_index: std::sync::OnceLock<HashMap<String, usize>>,
     pub ids: HashMap<String, usize>,
@@ -163,6 +183,9 @@ pub(crate) struct Sidebar {
     pub expires: Option<i64>,
     pub rows: Vec<crate::sidebar::Row>,
     pub busy_children: HashMap<String, Vec<String>>,
+    /// The part of each conversation that stood above the projects because it needs the user.
+    pub lifted: HashMap<String, u8>,
+    pub places: crate::sidebar::Places,
     pub marks: crate::sidebar::Marks,
 }
 impl Default for Sidebar {
@@ -176,6 +199,8 @@ impl Default for Sidebar {
             expires: None,
             rows: Vec::new(),
             busy_children: HashMap::new(),
+            lifted: HashMap::new(),
+            places: Default::default(),
             marks: Default::default(),
         }
     }

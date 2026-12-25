@@ -320,7 +320,12 @@ pub(crate) fn action_theme(mut theme: cpui::Theme, enabled: bool) -> cpui::Theme
 }
 
 fn send_button(ui: &mut Ui<'_>, label: &str, enabled: bool, stop: bool, loading: bool) -> bool {
-    let mut theme = action_theme(ui.theme(), enabled);
+    // Once there is something to send, it has the full color of the accent.
+    let mut theme = if enabled && !stop && !loading {
+        ui.theme()
+    } else {
+        action_theme(ui.theme(), enabled)
+    };
     theme.control_height = 32.;
     theme.radius = 16.;
     if enabled && stop {

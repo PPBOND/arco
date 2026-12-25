@@ -43,10 +43,10 @@ async fn check_worktree_location(root: PathBuf, plain: PathBuf, repo: &Path, hea
     );
 
     assert_eq!(
-        core.git_branches(&plain, false).await.unwrap(),
+        core.git_branches(&plain).await.unwrap(),
         GitBranchesResult::default()
     );
-    let branches = core.git_branches(repo, false).await.unwrap();
+    let branches = core.git_branches(repo).await.unwrap();
     assert!(branches.is_repo);
     assert_eq!(branches.current.as_deref(), Some("main"));
     let error = core
@@ -71,7 +71,7 @@ async fn check_worktree_location(root: PathBuf, plain: PathBuf, repo: &Path, hea
     let slot = path.parent().unwrap();
     assert_eq!(slot.parent().unwrap(), root.join(".arco").join("worktrees"));
     assert_eq!(slot.file_name().unwrap().len(), 4);
-    let listed = core.worktrees(repo, false).await.unwrap();
+    let listed = core.worktrees(repo).await.unwrap();
     assert_eq!(
         listed.main_root.as_deref(),
         Some(repo.to_string_lossy().as_ref())
@@ -82,7 +82,7 @@ async fn check_worktree_location(root: PathBuf, plain: PathBuf, repo: &Path, hea
             .iter()
             .any(|worktree| worktree.path == created.path && worktree.detached)
     );
-    let from_worktree = core.worktrees(&path, false).await.unwrap();
+    let from_worktree = core.worktrees(&path).await.unwrap();
     assert_eq!(from_worktree.main_root, listed.main_root);
 }
 
@@ -135,13 +135,13 @@ async fn commit_notes_stay_with_their_commit_and_side() {
         old_path: None,
     };
     let notes = core
-        .git_commit_diff(&repo, diff(&second), false)
+        .git_commit_diff(&repo, diff(&second))
         .await
         .unwrap()
         .notes;
     assert_eq!(notes.len(), 2);
     let notes = core
-        .git_commit_diff(&repo, diff(&first), false)
+        .git_commit_diff(&repo, diff(&first))
         .await
         .unwrap()
         .notes;
@@ -165,7 +165,7 @@ async fn check_commit_reviews(cwd: &str, second: &str, repo: &Path, core: &Arc<C
     let dir = Some(repo.to_owned());
     for (id, side) in [("01", ReviewSide::New), ("02", ReviewSide::Old)] {
         let note = core
-            .save_review(dir.clone(), save(id, side, 2, second), false)
+            .save_review(dir.clone(), save(id, side, 2, second))
             .await
             .unwrap();
         assert_eq!(
@@ -178,11 +178,7 @@ async fn check_commit_reviews(cwd: &str, second: &str, repo: &Path, core: &Arc<C
         save("04", ReviewSide::New, 2, first),
         save("05", ReviewSide::Source, 2, second),
     ] {
-        assert!(
-            core.save_review(dir.clone(), rejected, false)
-                .await
-                .is_err()
-        );
+        assert!(core.save_review(dir.clone(), rejected).await.is_err());
     }
 }
 
@@ -215,7 +211,7 @@ async fn source_notes_share_workspace_identity_across_absolute_and_relative_open
     })
     .unwrap();
     let snapshot = core
-        .read_workspace_file(params(&workspace_path, relative), false)
+        .read_workspace_file(params(&workspace_path, relative))
         .await
         .unwrap()
         .review
@@ -226,7 +222,7 @@ async fn source_notes_share_workspace_identity_across_absolute_and_relative_open
     let core = Core::new(Home::open(home_path, root).unwrap(), Registry::default());
     for request in [params(&workspace_path, relative), params("", &absolute)] {
         let review = core
-            .read_workspace_file(request, false)
+            .read_workspace_file(request)
             .await
             .unwrap()
             .review
@@ -236,7 +232,7 @@ async fn source_notes_share_workspace_identity_across_absolute_and_relative_open
         assert!(review.notes.iter().all(|note| note.path == relative));
     }
     let other = core
-        .read_workspace_file(params(&other.to_string_lossy(), relative), false)
+        .read_workspace_file(params(&other.to_string_lossy(), relative))
         .await
         .unwrap();
     assert!(other.review.unwrap().notes.is_empty());
@@ -277,14 +273,11 @@ async fn verify_legacy_notes(
         text: "absolute".into(),
         commit: None,
     };
-    assert_eq!(
-        core.save_review(None, save, false).await.unwrap().path,
-        relative
-    );
+    assert_eq!(core.save_review(None, save).await.unwrap().path, relative);
 }
 
 #[tokio::test]
-async fn links_outside_the_workspace_open_on_the_desktop_and_paired_devices() {
+async fn links_outside_the_workspace_open_where_they_point() {
     let temp = tempfile::tempdir().unwrap();
     let root = files::normalize(temp.path());
     let workspace = root.join("workspace");
@@ -313,44 +306,81 @@ async fn links_outside_the_workspace_open_on_the_desktop_and_paired_devices() {
 
     // A link the agent wrote opens where it points, from the thread's workspace or from none.
     let report = reports.join("index.html");
-    for remote in [false, true] {
-        for cwd in [workspace_path.as_str(), ""] {
-            let file = core
-                .read_workspace_file(params(cwd, &report), remote)
-                .await
-                .unwrap();
-            assert_eq!(file.resolved_path, report.to_string_lossy(), "{cwd:?}");
-            assert_eq!(file.review.unwrap().last_line, 1);
-        }
+    for cwd in [workspace_path.as_str(), ""] {
+        let file = core
+            .read_workspace_file(params(cwd, &report))
+            .await
+            .unwrap();
+        assert_eq!(file.resolved_path, report.to_string_lossy(), "{cwd:?}");
+        assert_eq!(file.review.unwrap().last_line, 1);
     }
-    // A paired device names a file inside the workspace relatively, however it asked for it.
-    let inside = core
-        .read_workspace_file(params(&workspace_path, &workspace.join("main.rs")), true)
-        .await
-        .unwrap();
-    assert_eq!(
-        (inside.path.as_str(), inside.resolved_path.as_str()),
-        ("main.rs", "main.rs")
-    );
-    // Arco's own state stays on the host; the desktop still reads it.
+    // Arco's own state opens like any other file.
     let state = home_path.join("probe.json");
     std::fs::write(&state, "{}").unwrap();
-    assert_eq!(
-        core.read_workspace_file(params("", &state), true)
-            .await
-            .unwrap_err()
-            .code,
-        ErrorCode::Unauthorized
-    );
-    assert!(
-        core.read_workspace_file(params("", &state), false)
-            .await
-            .is_ok()
-    );
+    assert!(core.read_workspace_file(params("", &state)).await.is_ok());
 }
 
 #[tokio::test]
-async fn page_assets_load_for_the_desktop_and_paired_devices_alike() {
+async fn the_sizes_of_pictures_follow_the_same_rules_as_reading_them() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = files::normalize(temp.path());
+    let (project, other) = (root.join("project"), root.join("other"));
+    for folder in [&project, &other] {
+        std::fs::create_dir(folder).unwrap();
+        image::RgbImage::new(120, 80)
+            .save(folder.join("a.png"))
+            .unwrap();
+    }
+    std::fs::write(project.join("b.png"), "no picture").unwrap();
+    let home_path = root.join(".arco");
+    let core = Core::new(
+        Home::open(home_path.clone(), root.clone()).unwrap(),
+        Registry::default(),
+    );
+    image::RgbImage::new(9, 9)
+        .save(home_path.join("own.png"))
+        .unwrap();
+    core.add_project(ProjectAddParams {
+        path: project.to_string_lossy().into_owned(),
+        create: None,
+    })
+    .unwrap();
+    let sizes = async |cwd: &Path, paths: &[&Path], copies: bool| {
+        let params = WorkspaceImageSizesParams {
+            cwd: cwd.to_string_lossy().into_owned(),
+            paths: paths
+                .iter()
+                .map(|path| path.to_string_lossy().into_owned())
+                .collect(),
+        };
+        core.image_sizes(params, copies)
+            .await
+            .map(|result| result.sizes)
+    };
+    let shown = Some((120, 80));
+    let (relative, absolute) = (Path::new("a.png"), other.join("a.png"));
+    let own = home_path.join("own.png");
+    let asked = [
+        relative,
+        &absolute,
+        Path::new("b.png"),
+        Path::new("gone.png"),
+        &own,
+    ];
+    for copies in [false, true] {
+        let known = sizes(&project, &asked, copies).await.unwrap();
+        assert_eq!(known, [shown, shown, None, None, Some((9, 9))]);
+        // A folder needs no project around it.
+        let outside = sizes(&other, &[relative, &absolute], copies).await;
+        assert_eq!(outside.unwrap(), [shown, shown]);
+    }
+    let network = Path::new("//elsewhere/share/a.png");
+    assert_eq!(sizes(&project, &[network], true).await.unwrap(), [None]);
+    assert!(sizes(&project, &[relative; 65], false).await.is_err());
+}
+
+#[tokio::test]
+async fn page_assets_load_from_the_folder_of_their_page() {
     use base64::{Engine as _, engine::general_purpose::STANDARD};
 
     let temp = tempfile::tempdir().unwrap();
@@ -370,8 +400,7 @@ async fn page_assets_load_for_the_desktop_and_paired_devices_alike() {
         offset,
     };
 
-    // Both callers send this same request and the core has no caller to tell apart. The page
-    // need not be in a known project, and the offset starts at the first byte.
+    // The page need not be in a known project, and the offset starts at the first byte.
     assert_eq!(
         core.read_workspace_asset(params(&page, "assets/app.js", None))
             .await
@@ -387,7 +416,7 @@ async fn page_assets_load_for_the_desktop_and_paired_devices_alike() {
         .await
         .unwrap();
     assert_eq!((rest.base64, rest.size_bytes), (STANDARD.encode("()"), 5));
-    // Arco's own state stays on the host even for the desktop: the page's scripts get the bytes.
+    // Arco's own state stays out of reach of the page's scripts, which get the bytes.
     std::fs::write(home_path.join("probe.json"), "{}").unwrap();
     assert_eq!(
         core.read_workspace_asset(params(&home_path, "probe.json", None))

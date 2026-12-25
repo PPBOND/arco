@@ -5,7 +5,7 @@ use std::{
     time::UNIX_EPOCH,
 };
 
-use arco_agent_api::{AgentError, Result, SessionRecord};
+use arco_agent_api::{AgentError, Result, SessionRecord, children};
 use arco_proto::{
     ConfigCategory, ConfigChoice, ConfigOption, ContentBlock, SlashCommand, ThreadSource, ToolCall,
     ToolContent, ToolKind, ToolLocation, ToolStatus, rpc::ErrorCode,
@@ -501,6 +501,21 @@ pub fn new_tool(call_id: String) -> ToolCall {
     }
 }
 
+/// The name of the tool that a call is for, as far as the agent tells it.
+pub fn tool_name(call: &Value) -> Option<String> {
+    let meta = &call["_meta"];
+    string(call, "name")
+        .or_else(|| string(meta, "cognition.ai/inferenceToolName"))
+        .or_else(|| {
+            // Goose and Claude's adapter title their calls well. Only Arco's own tools have to be
+            // known by name.
+            [&meta["goose"]["toolCall"], &meta["claudeCode"]]
+                .into_iter()
+                .find_map(|meta| string(meta, "toolName"))
+                .filter(|name| children::tool_named(name).is_some())
+        })
+}
+
 pub fn patch_tool(tool: &mut ToolCall, value: &Value) {
     if let Some(kind) = value["kind"].as_str() {
         tool.kind = match kind {
@@ -521,9 +536,7 @@ pub fn patch_tool(tool: &mut ToolCall, value: &Value) {
     if let Some(title) = string(value, "title") {
         tool.title = title;
     }
-    if let Some(name) =
-        string(value, "name").or_else(|| string(&value["_meta"], "cognition.ai/inferenceToolName"))
-    {
+    if let Some(name) = tool_name(value) {
         tool.name = Some(name);
     }
     if let Some(status) = value["status"].as_str() {

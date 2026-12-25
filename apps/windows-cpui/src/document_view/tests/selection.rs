@@ -161,16 +161,17 @@ fn list_markers_quotes_and_paragraph_rhythm_keep_real_geometry_and_cross_block_c
         }
         near(nested.x0 - first.x0, f64::from(size * 1.7333));
         near(deep.x0 - nested.x0, f64::from(size * 1.7333));
-        near(first.y0 - reference.y1, 10.4);
-        near(second.y0 - first.y1, 4.);
-        near(nested.y0 - second.y1, 4.);
+        let (gap, item) = (f64::from(typography::GAP), f64::from(typography::ITEM_GAP));
+        near(first.y0 - reference.y1, gap);
+        near(second.y0 - first.y1, item);
+        near(nested.y0 - second.y1, item);
         let quote = bounds(&d, "First quote paragraph");
         let quote_next = bounds(&d, "Second quote paragraph");
-        near(quote.x0 - reference.x0, 14.8);
-        near(quote_next.y0 - quote.y1, 10.4);
+        near(quote.x0 - reference.x0, 16.);
+        near(quote_next.y0 - quote.y1, gap);
         let quoted_list = bounds(&d, "Quoted list body");
         near(quoted_list.x0 - quote.x0, f64::from(size * 1.8667));
-        near(quoted_list.y0 - quote_next.y1, 10.4);
+        near(quoted_list.y0 - quote_next.y1, gap);
         let image = d.r.snapshot();
         let scale = f64::from(dpi * zoom);
         let y = (((quote.y1 + quote_next.y0) / 2.) * scale).round() as usize;
@@ -208,8 +209,7 @@ fn copy_list_text(mut d: crate::test_driver::Driver<Page>) {
 
 #[test]
 fn inline_code_is_the_original_visible_chip_in_light_and_dark_themes() {
-    // The original's `:not(pre) > code`: foreground at 9% behind 0.85em monospace. The
-    // muted token it replaces is nearly the page color in light themes.
+    // A wash of the text's own ink. The muted token is nearly the page color in light themes.
     let distance = |a: u32, b: u32| {
         (0..3)
             .map(|channel| ((a >> (8 * channel)) & 255).abs_diff((b >> (8 * channel)) & 255))

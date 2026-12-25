@@ -9,11 +9,11 @@ pub(super) fn built_ins(
     let mut agents: Vec<Arc<dyn Agent>> = Vec::new();
     #[cfg(feature = "claude")]
     for (id, folders) in folders.of("claude") {
-        agents.push(claude_agent(settings, id, folders));
+        agents.push(claude_agent(settings, id, folders, data));
     }
     #[cfg(feature = "codex")]
     for (id, folders) in folders.of("codex") {
-        agents.push(codex_agent(settings, id, folders));
+        agents.push(codex_agent(settings, id, folders, data));
     }
     #[cfg(feature = "pi")]
     agents.push(pi_agent(settings, data));
@@ -24,7 +24,7 @@ pub(super) fn built_ins(
     }
     #[cfg(not(any(feature = "claude", feature = "codex", feature = "pi", feature = "acp")))]
     let _ = (settings, folders);
-    #[cfg(not(feature = "pi"))]
+    #[cfg(not(any(feature = "claude", feature = "codex", feature = "pi")))]
     let _ = data;
     agents
 }
@@ -71,14 +71,43 @@ impl Folders {
 }
 
 #[cfg(any(feature = "codex", feature = "claude"))]
-fn managed_args(settings: &Settings, id: &str) -> Vec<String> {
-    settings
-        .agents
-        .get(id)
+fn managed_servers<'a>(settings: &'a Settings, id: &str) -> &'a [arco_proto::rpc::McpServer] {
+    let servers = settings.agents.get(id);
+    servers
         .and_then(|c| c.mcp_servers.as_deref())
         .filter(|servers| crate::mcp::validate(servers).is_ok())
-        .map(|servers| crate::mcp::launch_args(servers, crate::history::is_claude(id)))
         .unwrap_or_default()
+}
+
+#[cfg(any(feature = "codex", feature = "claude"))]
+fn managed_args(settings: &Settings, id: &str) -> Vec<String> {
+    let claude = crate::history::is_claude(id);
+    crate::mcp::launch_args(managed_servers(settings, id), claude)
+}
+
+/// The program of an agent as Arco starts it, for a command of its own.
+#[cfg(all(feature = "codex", feature = "claude"))]
+pub(crate) fn own_command(
+    settings: &Settings,
+    id: &str,
+    program: PathBuf,
+) -> arco_agent_api::process::SpawnSpec {
+    let folders = Folders::read(settings);
+    let folders = folders.0.get(id).map(Vec::as_slice).unwrap_or_default();
+    let mut spec = launch_spec(program, settings.agents.get(id));
+    let variable = if crate::history::is_claude(id) {
+        "CLAUDE_CONFIG_DIR"
+    } else {
+        "CODEX_HOME"
+    };
+    if arco_proto::is_added_agent(id) {
+        if let Some(folder) = folders.first() {
+            spec.env.insert(variable.into(), folder.into());
+        }
+    } else {
+        pin_displaced_folder(&mut spec, variable, folders);
+    }
+    spec
 }
 
 #[cfg(feature = "claude")]
@@ -113,7 +142,7 @@ pub(crate) fn validate_change(previous: &Settings, current: &Settings) -> Result
         if !matches!(arco_proto::harness_of(id), "codex" | "claude") {
             return Err(crate::bad_request("Unsupported MCP agent"));
         }
-        crate::mcp::validate(servers).map_err(crate::bad_request)?;
+        crate::mcp::validate(servers).map_err(|reason| crate::bad_request(reason.message()))?;
         #[cfg(feature = "claude")]
         if crate::history::is_claude(id)
             && servers.iter().any(|s| s.enabled)
@@ -128,7 +157,12 @@ pub(crate) fn validate_change(previous: &Settings, current: &Settings) -> Result
 }
 
 #[cfg(feature = "claude")]
-fn claude_agent(settings: &Settings, id: &str, folders: &[PathBuf]) -> Arc<dyn Agent> {
+fn claude_agent(
+    settings: &Settings,
+    id: &str,
+    folders: &[PathBuf],
+    data: &std::path::Path,
+) -> Arc<dyn Agent> {
     let config = settings.agents.get(id);
     let own = folders.first().cloned().unwrap_or_default();
     let spec = claude_binary(settings, id).map(|path| {
@@ -139,6 +173,8 @@ fn claude_agent(settings: &Settings, id: &str, folders: &[PathBuf]) -> Arc<dyn A
                     .into_iter()
                     .map(std::ffi::OsString::from),
             );
+            let keys = crate::mcp::launch_env(managed_servers(settings, id), data);
+            spec.env.extend(keys);
         }
         if id == "claude" {
             pin_displaced_folder(&mut spec, "CLAUDE_CONFIG_DIR", folders);
@@ -217,11 +253,18 @@ fn pin_folder(
 }
 
 #[cfg(feature = "codex")]
-fn codex_agent(settings: &Settings, id: &str, folders: &[PathBuf]) -> Arc<dyn Agent> {
+fn codex_agent(
+    settings: &Settings,
+    id: &str,
+    folders: &[PathBuf],
+    data: &std::path::Path,
+) -> Arc<dyn Agent> {
     let config = settings.agents.get(id);
     let program = chosen_program(settings, id);
     let mut agent = arco_agent_codex::CodexAgent::from_config(program, |path| {
         let mut spec = launch_spec(path, config);
+        let keys = crate::mcp::launch_env(managed_servers(settings, id), data);
+        spec.env.extend(keys);
         if id == "codex" {
             pin_displaced_folder(&mut spec, "CODEX_HOME", folders);
         }
@@ -272,19 +315,23 @@ fn a_program_is_told_its_folder_when_arco_inherited_another() {
 impl Registry {
     // A server-list change cannot affect executable discovery or unrelated accounts.
     #[cfg(any(feature = "codex", feature = "claude"))]
-    pub(crate) fn replace_mcp(&self, id: &str, settings: &Settings) -> Result<(Self, Self)> {
-        self.get(id)?;
-        let folders = Folders::read(settings);
-        let folders = folders.0.get(id);
-        let folders = folders.ok_or_else(|| crate::bad_request("MCP agent unavailable"))?;
-        let agent = match arco_proto::harness_of(id) {
-            #[cfg(feature = "claude")]
-            "claude" => claude_agent(settings, id, folders),
-            #[cfg(feature = "codex")]
-            "codex" => codex_agent(settings, id, folders),
-            _ => return Err(crate::bad_request("MCP agent unavailable")),
-        };
-        Ok(self.replace(&[id], &Self::new([agent])?))
+    pub(crate) fn replace_mcp(&self, ids: &[String], settings: &Settings) -> Result<(Self, Self)> {
+        let all = Folders::read(settings);
+        let unavailable = || crate::bad_request("MCP agent unavailable");
+        let mut agents = Vec::new();
+        for id in ids {
+            self.get(id)?;
+            let folders = all.0.get(id).ok_or_else(unavailable)?;
+            agents.push(match arco_proto::harness_of(id) {
+                #[cfg(feature = "claude")]
+                "claude" => claude_agent(settings, id, folders, &self.data),
+                #[cfg(feature = "codex")]
+                "codex" => codex_agent(settings, id, folders, &self.data),
+                _ => return Err(unavailable()),
+            });
+        }
+        let ids: Vec<_> = ids.iter().map(String::as_str).collect();
+        Ok(self.replace(&ids, &Self::new(agents)?))
     }
 }
 

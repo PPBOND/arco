@@ -118,9 +118,9 @@ impl Conversation {
         sub_title(ui, assets::t(title), !takes_services(&agent.id));
         let mut code = std::mem::take(&mut self.product.accounts.code);
         let mut action = None;
+        let elsewhere = self.remote_files();
         group(ui, |ui| {
             if read_only {
-                // Signing in and out is for whoever sits at that computer.
                 who(ui, agent, false);
                 return;
             }
@@ -133,7 +133,7 @@ impl Conversation {
                 }
                 Some(stage) => {
                     ui.column().w_fill().px(16).py(14).children(|ui| {
-                        action = under_way(ui, &stage, &mut code);
+                        action = under_way(ui, agent, &stage, &mut code, elsewhere);
                     });
                     return;
                 }
@@ -167,18 +167,18 @@ impl Conversation {
     /// The composer's version, for the agent chosen for a new conversation.
     pub(crate) fn sign_in_card(&mut self, ui: &mut Ui<'_>, agent: &AgentInfo) {
         let read_only = self.settings_read_only();
+        let elsewhere = self.remote_files();
         let mut code = std::mem::take(&mut self.product.accounts.code);
         let mut action = None;
         let mut more = false;
         match self.sign_in_stage(&agent.id) {
             Some(stage @ (Stage::Starting | Stage::Running(_))) => {
-                action = under_way(ui, &stage, &mut code);
+                action = under_way(ui, agent, &stage, &mut code, elsewhere);
             }
             stage => {
                 let services = takes_services(&agent.id);
                 let hint = match (read_only, services) {
-                    (true, true) => assets::t("settings.remoteReadOnly").to_owned(),
-                    (true, false) => assets::t("remote.signInLocal").to_owned(),
+                    (true, _) => assets::t("settings.remoteReadOnly").to_owned(),
                     (false, true) => assets::t("agents.noModelsHint").to_owned(),
                     (false, false) => sign_in_intro(agent),
                 };
@@ -234,14 +234,24 @@ impl Conversation {
     }
 }
 
-fn under_way(ui: &mut Ui<'_>, stage: &Stage<'_>, code: &mut String) -> Option<Action> {
+fn under_way(
+    ui: &mut Ui<'_>,
+    agent: &AgentInfo,
+    stage: &Stage<'_>,
+    code: &mut String,
+    elsewhere: bool,
+) -> Option<Action> {
     let mut action = None;
     let sign_in = match stage {
         Stage::Running(sign_in) => Some(*sign_in),
         _ => None,
     };
+    // Other agents open their page themselves and say nothing about it.
+    let silent = !matches!(harness_of(&agent.id), "codex" | "claude" | "pi");
     let text = match sign_in {
+        None if elsewhere && silent => assets::t("signin.openedThere"),
         None => assets::t("composer.signingIn"),
+        Some(sign_in) if sign_in.terminal && elsewhere => assets::t("signin.inTerminalThere"),
         Some(sign_in) if sign_in.terminal => assets::t("signin.inTerminal"),
         Some(sign_in) if sign_in.code.is_some() => assets::t("signin.enterCode"),
         Some(_) => assets::t("signin.inBrowser"),

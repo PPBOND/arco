@@ -28,12 +28,16 @@ impl AcpSession {
             steer_pending: tokio::sync::Notify::new(),
             responses: AsyncMutex::new(()),
             initial_options: OnceLock::new(),
+            tools: ToolServer::offered().map(|server| server.token),
             log,
             state: Mutex::new(State {
                 sink,
                 replay: capture_replay.then(Replay::default),
                 antigravity: dialect == Dialect::Antigravity,
                 goose: dialect == Dialect::Goose,
+                child_tools: capabilities
+                    .tool_servers
+                    .then(|| ToolServer::offered().is_some()),
                 instance: if capture_replay { 0 } else { live_instance() },
                 ..State::default()
             }),

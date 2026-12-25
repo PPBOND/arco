@@ -1,9 +1,14 @@
 use super::*;
+use arco_agent_api::jsonrpc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// How Codex refuses a request that does not fit what it is doing.
+const INVALID_REQUEST: i64 = -32600;
 
 #[async_trait]
 impl Session for Live {
     fn event_consumer(&self) -> Option<arco_agent_api::EventConsumer> {
-        Some(self.flow.consumer())
+        Some(self.flow().consumer())
     }
 
     fn native_id(&self) -> &str {
@@ -41,32 +46,67 @@ impl Session for Live {
             .await;
     }
     async fn inspect_child(&self, native_id: &str) -> Option<arco_agent_api::ChildThreadState> {
-        let response = self
-            .app
-            .call(
-                "thread/read",
-                json!({
-                    "threadId": native_id, "includeTurns": false,
-                }),
-            )
-            .await
-            .ok()?;
-        let thread = &response["thread"];
-        if thread["id"] != native_id || thread["parentThreadId"] != self.id {
-            return None;
-        }
+        let thread = self.child_thread(native_id).await?;
         let mut app = self.app.state.lock().unwrap();
         if let Some(owner) = app.threads.get(&self.id).and_then(std::sync::Weak::upgrade)
             && std::ptr::eq(owner.as_ref(), self)
         {
             app.track_child(native_id, &owner);
         }
+        // Codex can have answered before it set the child to work, and reported that since.
+        let status = crate::runtime::reported_status(&thread["status"])
+            .filter(|status| *status != ThreadStatus::Idle || !app.child_works(native_id));
         Some(arco_agent_api::ChildThreadState {
-            direct_input: Some(thread["canAcceptDirectInput"].as_bool().unwrap_or(false)),
-            status: crate::runtime::reported_status(&thread["status"]),
-            model: string(thread, "model"),
-            effort: crate::runtime::reported_effort(thread, "reasoningEffort"),
+            input: Some(crate::runtime::child_input(&thread)),
+            status,
+            model: string(&thread, "model"),
+            effort: crate::runtime::reported_effort(&thread, "reasoningEffort"),
+            task: crate::runtime::task_name(crate::runtime::agent_path(&thread)),
         })
+    }
+
+    async fn child_record(&self, native_id: &str) -> Option<arco_agent_api::SessionRecord> {
+        mapping::record(&self.child_thread(native_id).await?)
+    }
+
+    fn follow_child(&self, native_id: &str, sink: EventSink) -> Option<Arc<EventFlow>> {
+        let app = self.app.state.lock().unwrap();
+        Some(app.led_child(native_id, self)?.follow(sink))
+    }
+
+    /// Codex takes no turns from outside for a child that its parent sets to work. It has a
+    /// mailbox though, which the child reads before its next step.
+    async fn message_child(&self, native_id: &str, content: Vec<ContentBlock>) -> Result<String> {
+        arco_agent_api::preparing_prompt();
+        let text = mapping::words(content)?;
+        let thread = self.child_thread(native_id).await.ok_or_else(not_a_child)?;
+        // The message comes from above in the tree. Codex knows no other sender than an agent.
+        let path = crate::runtime::agent_path(&thread).ok_or_else(not_a_child)?;
+        let (sender, _) = path.rsplit_once('/').ok_or_else(not_a_child)?;
+        let id = message_id()?;
+        arco_agent_api::claim_prompt(self)?;
+        self.app
+            .call(
+                "thread/inject_items",
+                json!({"threadId": native_id, "items": [{
+                    "type": "agent_message", "id": id, "author": sender, "recipient": path,
+                    "content": [{"type": "input_text", "text": text}],
+                }]}),
+            )
+            .await?;
+        Ok(id)
+    }
+
+    async fn interrupt_child(&self, native_id: &str) -> Result<()> {
+        self.child_thread(native_id).await.ok_or_else(not_a_child)?;
+        // Without a turn Codex stops whatever runs, so a turn that ends now is no error.
+        self.app
+            .call(
+                "turn/interrupt",
+                json!({"threadId": native_id, "turnId": ""}),
+            )
+            .await?;
+        Ok(())
     }
 
     async fn fork_side_chat(
@@ -111,8 +151,7 @@ impl Session for Live {
     }
 
     fn current_options(&self) -> Option<Vec<ConfigOption>> {
-        let state = self.state.lock().unwrap();
-        Some(state.catalog.options(&state.selected))
+        Some(self.state.lock().unwrap().options())
     }
 
     fn can_send_during_turn(&self, _: &[ContentBlock], awaiting_input: bool) -> bool {
@@ -133,6 +172,12 @@ impl Session for Live {
             return None;
         }
         state.active.clone()
+    }
+
+    /// Codex drops the reply that it is writing and begins it anew. While a tool runs, it takes the
+    /// message up after that.
+    fn joins_between_steps(&self) -> bool {
+        self.state.lock().unwrap().runs_tool()
     }
 
     async fn steer(&self, turn: &str, content: Vec<ContentBlock>) -> Result<()> {
@@ -214,7 +259,7 @@ impl Session for Live {
             None
         };
         let mut params = json!({"threadId": self.id});
-        let (mut selected, revision, refreshed) = {
+        let refreshed = {
             let state = self.state.lock().unwrap();
             check_open(&state)?;
             let refreshed = models.map(|models| {
@@ -227,13 +272,12 @@ impl Session for Live {
             if option_id == "mode" {
                 params["collaborationMode"] = catalog.collaboration(value, &state.selected)?;
             }
-            (state.selected.clone(), state.settings_revision, refreshed)
+            refreshed
         };
         match option_id {
             "mode" => {}
             "approvalPolicy" => params[option_id] = approval_value(value),
             "sandbox" => {
-                selected.remove("permissions");
                 params["sandboxPolicy"] = match value {
                     "read-only" => json!({"type": "readOnly", "networkAccess": false}),
                     "workspace-write" => json!({
@@ -244,41 +288,37 @@ impl Session for Live {
                     _ => return Err(bad_request("Unsupported Codex sandbox")),
                 };
             }
-            "permissions" => {
-                selected.remove("sandbox");
-                params[option_id] = json!(value);
-            }
             _ => params[option_id] = json!(value),
         }
-        self.app.call("thread/settings/update", params).await?;
-        self.publish_options(selected, option_id, value, revision, refreshed)
+        // Codex acknowledges a change before it reports it. So a report ahead of the reply is about
+        // an earlier change, and one after it replaces this one. That needs the order on the wire.
+        let live = self.app.live(&self.id).map(|live| Arc::downgrade(&live));
+        let change = (option_id.to_owned(), value.to_owned());
+        self.app
+            .call_ordered("thread/settings/update", params, move |reply| {
+                if let (Ok(_), Some(live)) = (reply, live.and_then(|live| live.upgrade())) {
+                    live.publish_option(&change.0, &change.1, refreshed);
+                }
+            })
+            .await?;
+        let state = self.state.lock().unwrap();
+        check_open(&state)?;
+        Ok(state.options())
     }
 
     async fn respond(&self, request_id: &str, resolution: RequestResolution) -> Result<()> {
-        let _response = self.responses.lock().await;
-        let (id, payload) = {
-            let mut state = self.state.lock().unwrap();
-            check_open(&state)?;
-            let pending = state.pending.get_mut(request_id).ok_or_else(|| {
-                AgentError::new(ErrorCode::NotFound, "Codex request is no longer pending")
-            })?;
-            let payload = pending.payload(&resolution)?;
-            pending.responding = true;
-            (pending.id.clone(), payload)
-        };
-        let reply = self.app.peer.respond(id, Ok(payload)).await;
-        let mut state = self.state.lock().unwrap();
-        if let Err(error) = reply {
-            if let Some(pending) = state.pending.get_mut(request_id) {
-                pending.responding = false;
-            }
-            return Err(transport_error(error));
-        }
-        if let Some(pending) = state.pending.remove(request_id) {
-            self.emit(SessionEvent::Item(pending.resolved(resolution)));
-            self.emit(SessionEvent::Status(status(&state, &Value::Null)));
-        }
-        Ok(())
+        self.answer(&self.stream, request_id, resolution).await
+    }
+
+    async fn respond_child(
+        &self,
+        native_id: &str,
+        request_id: &str,
+        resolution: RequestResolution,
+    ) -> Result<()> {
+        let child = self.app.state.lock().unwrap().led_child(native_id, self);
+        let child = child.ok_or_else(not_a_child)?;
+        self.answer(&child, request_id, resolution).await
     }
 
     async fn detach(&self) {
@@ -291,15 +331,22 @@ impl Session for Live {
             .app
             .call("thread/unsubscribe", json!({"threadId": self.id}))
             .await;
-        let mut app = self.app.state.lock().unwrap();
-        if app
-            .threads
-            .get(&self.id)
-            .is_some_and(|live| std::ptr::eq(live.as_ptr(), self))
-        {
-            app.threads.remove(&self.id);
-        }
+        let asked = {
+            let mut app = self.app.state.lock().unwrap();
+            if app
+                .threads
+                .get(&self.id)
+                .is_some_and(|live| std::ptr::eq(live.as_ptr(), self))
+            {
+                app.threads.remove(&self.id);
+            }
+            app.close_children(self)
+        };
         self.close(None);
+        // Codex goes on with the children, and nobody is left to ask.
+        for pending in asked {
+            self.app.refuse(pending.id).await;
+        }
     }
 
     fn wire_log(&self) -> Arc<WireLog> {
@@ -324,39 +371,82 @@ impl Session for Live {
 }
 
 impl Live {
-    fn publish_options(
+    async fn answer(
         &self,
-        mut selected: std::collections::BTreeMap<String, String>,
-        option_id: &str,
-        value: &str,
-        revision: u64,
-        refreshed: Option<Catalog>,
-    ) -> Result<Vec<ConfigOption>> {
-        let mut state = self.state.lock().unwrap();
-        check_open(&state)?;
-        if state.settings_revision != revision {
-            // A notification about access can arrive before the model update's empty ACK.
-            // Only an authoritative model notification supersedes the requested model.
-            if option_id != "model" {
-                return Ok(state.catalog.options(&state.selected));
+        stream: &Stream,
+        request_id: &str,
+        resolution: RequestResolution,
+    ) -> Result<()> {
+        let _response = self.responses.lock().await;
+        let (id, payload) = {
+            let mut state = stream.state.lock().unwrap();
+            check_open(&state)?;
+            let pending = state.pending.get_mut(request_id).ok_or_else(|| {
+                AgentError::new(ErrorCode::NotFound, "Codex request is no longer pending")
+            })?;
+            let payload = pending.payload(&resolution)?;
+            pending.responding = true;
+            (pending.id.clone(), payload)
+        };
+        let reply = self.app.peer.respond(id, Ok(payload)).await;
+        let mut state = stream.state.lock().unwrap();
+        if let Err(error) = reply {
+            if let Some(pending) = state.pending.get_mut(request_id) {
+                pending.responding = false;
             }
-            if state.model_revision > revision {
-                if state.selected.get("model").map(String::as_str) != Some(value) {
-                    return Err(AgentError::new(
-                        ErrorCode::Busy,
-                        "Codex reported a different live model",
-                    ));
-                }
-                if let Some(catalog) = refreshed {
-                    state.catalog = catalog;
-                    self.emit(SessionEvent::Options(
-                        state.catalog.options(&state.selected),
-                    ));
-                }
-                return Ok(state.catalog.options(&state.selected));
-            }
-            selected.clone_from(&state.selected);
+            return Err(transport_error(error));
         }
+        if let Some(pending) = state.pending.remove(request_id) {
+            stream.emit(SessionEvent::Item(pending.resolved(resolution)));
+            stream.emit(SessionEvent::Status(status(&state, &Value::Null)));
+        }
+        Ok(())
+    }
+}
+
+fn not_a_child() -> AgentError {
+    AgentError::new(
+        ErrorCode::NotResumable,
+        "Codex no longer runs this child here",
+    )
+}
+
+/// An id in the form that Codex gives such messages itself.
+fn message_id() -> Result<String> {
+    let mut random = [0_u8; 16];
+    getrandom::fill(&mut random).map_err(|error| unavailable(error.to_string()))?;
+    random[6] = random[6] & 0x0f | 0x40;
+    random[8] = random[8] & 0x3f | 0x80;
+    let hex: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
+    let (a, b, c) = (&hex[..8], &hex[8..12], &hex[12..16]);
+    Ok(format!("amsg_{a}-{b}-{c}-{}-{}", &hex[16..20], &hex[20..]))
+}
+
+impl Live {
+    /// A child that runs under this conversation, also one that another child started.
+    async fn child_thread(&self, native_id: &str) -> Option<Value> {
+        let params = json!({"threadId": native_id, "includeTurns": false});
+        let mut response = self.app.call("thread/read", params).await.ok()?;
+        let thread = response["thread"].take();
+        let ours = |key: &str| thread[key] == self.id;
+        (thread["id"] == native_id && native_id != self.id)
+            .then_some(())
+            .filter(|()| ours("parentThreadId") || ours("sessionId"))?;
+        Some(thread)
+    }
+
+    /// Takes over a change that Codex acknowledged.
+    fn publish_option(&self, option_id: &str, value: &str, refreshed: Option<Catalog>) {
+        let mut state = self.state.lock().unwrap();
+        if state.closed {
+            return;
+        }
+        let mut selected = state.selected.clone();
+        match option_id {
+            "sandbox" => selected.remove("permissions"),
+            "permissions" => selected.remove("sandbox"),
+            _ => None,
+        };
         selected.insert(option_id.into(), value.into());
         if let Some(catalog) = refreshed {
             state.catalog = catalog;
@@ -376,7 +466,6 @@ impl Live {
                 }
             }
         }
-        let options = state.catalog.options(&selected);
         state.selected = selected;
         match option_id {
             "serviceTier" => state.inference.service_tier = Some(canonical_tier(value).into()),
@@ -393,8 +482,7 @@ impl Live {
         if option_id == "model" {
             self.emit(SessionEvent::Model(Some(value.into())));
         }
-        self.emit(SessionEvent::Options(options.clone()));
-        Ok(options)
+        self.emit(SessionEvent::Options(state.options()));
     }
 }
 
@@ -427,6 +515,8 @@ impl Live {
         };
         let local_user_id = local_user.id.clone();
         let live = self.app.live(&self.id).map(|live| Arc::downgrade(&live));
+        let refused = Arc::new(AtomicBool::new(false));
+        let (over, refuses) = (turn.to_owned(), refused.clone());
         arco_agent_api::writing_prompt(Some(turn));
         if let Err(error) = self
             .app
@@ -436,10 +526,18 @@ impl Live {
                     "threadId": self.id, "expectedTurnId": turn, "input": input,
                 }),
                 move |reply| {
+                    if matches!(reply, Err(jsonrpc::Error::Remote(e)) if e.code == INVALID_REQUEST)
+                    {
+                        refuses.store(true, Ordering::Release);
+                    }
                     if let (Ok(_), Some(live)) = (reply, live.and_then(|live| live.upgrade())) {
-                        let state = live.state.lock().unwrap();
+                        let mut state = live.state.lock().unwrap();
                         if !state.closed && state.pending_users.contains(&local_user.id) {
+                            state.steered.push(local_user.id.clone());
                             live.emit(SessionEvent::Item(local_user));
+                            if state.last_completed.as_ref() == Some(&over) {
+                                live.drop_steered(&mut state);
+                            }
                         }
                     }
                 },
@@ -451,6 +549,10 @@ impl Live {
                 .unwrap()
                 .pending_users
                 .retain(|id| *id != local_user_id);
+            if refused.load(Ordering::Acquire) {
+                // The turn is over, or it takes no input, as while it only compacts.
+                return Err(AgentError::new(ErrorCode::Busy, error.message));
+            }
             return Err(error);
         }
         Ok(())

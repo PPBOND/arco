@@ -60,7 +60,9 @@ pub(crate) fn prepare_history(item: &Item) -> Prepared {
             ItemKind::AgentMessage { text, .. } => crate::document::history_markdown(text),
             // These are localized or indexed directly from the original item.
             ItemKind::Reasoning { .. } | ItemKind::Request(_) => Vec::new(),
-            ItemKind::UserMessage { content } => crate::document::prepare_history_user(content),
+            ItemKind::UserMessage { content, from } => {
+                crate::document::prepare_history_user(content, from.as_ref())
+            }
             kind => crate::document::prepare(kind.clone()),
         };
         let mut user_spans = Vec::new();
@@ -97,6 +99,7 @@ fn detach(block: Block) -> crate::document::PreparedBlock {
         }
         Block::Paragraph(runs, size) => Block::Paragraph(runs, size),
         Block::User(text) => Block::User(text),
+        Block::From(source) => Block::From(source),
         Block::Answered(rows) => Block::Answered(rows),
         Block::CodeHeader(language, text) => Block::CodeHeader(language, text),
         Block::Highlighted(runs) => Block::Highlighted(runs),
@@ -131,6 +134,8 @@ pub struct Timeline {
     pub(crate) actions: crate::history_actions::Index,
     pub inline_requests: bool,
     pub rows: Vector<Row>,
+    /// Pictures in rows that came in since the window last looked, as the text names them.
+    pub(crate) new_pictures: Vec<String>,
     ids: HashMap<String, u64>,
     streaming: HashMap<String, Stream>,
     pub oldest: Option<u64>,
@@ -142,6 +147,8 @@ pub struct Timeline {
     unsettled: std::collections::BTreeSet<u64>,
     /// When each user message was sent, in Unix milliseconds, by ordinal.
     user_times: std::collections::BTreeMap<u64, i64>,
+    /// The first step of the latest turn that has a time, by ordinal.
+    first_step: Option<(u64, i64)>,
     pub projection: crate::work_projection::Projection,
     pub thoughts: HashMap<String, crate::reasoning::Thought>,
     pub thought_rows: Vector<(u64, String)>,

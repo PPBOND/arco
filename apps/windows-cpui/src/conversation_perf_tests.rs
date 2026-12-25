@@ -19,6 +19,22 @@ const SCALE: f32 = 1.25;
 const FRAME: Duration = Duration::from_micros(16_667);
 const RUNS: usize = 5;
 
+pub(crate) fn compare(name: &str, mut sample: impl FnMut(bool) -> Duration) {
+    let mut values = [Vec::new(), Vec::new()];
+    for i in 0..10 {
+        for fast in [i % 2 == 1, i % 2 == 0] {
+            let elapsed = sample(fast);
+            if i != 0 {
+                values[fast as usize].push(elapsed.as_secs_f64() * 1000.);
+            }
+        }
+    }
+    println!(
+        "PERF {}",
+        json!({"test":name,"before_ms":stats(&values[0]),"after_ms":stats(&values[1]),"samples_ms":values})
+    );
+}
+
 const LATIN: [&str; 6] = [
     "The scheduler keeps each worker busy until the queue drains",
     "Every retry doubles the wait and logs the failing request",
@@ -113,6 +129,41 @@ fn perf_reading_long_replies() {
         results.push(json!({"kind":kind,"parse_ms":stats(&parse),"first_ms":stats(&first),"scroll":report(&scroll)}));
     }
     emit("reading_long_replies", json!(results));
+}
+
+/// A conversation that runs with nothing new to show: what its moving marks cost in a second. The
+/// window sleeps until it asks to be woken, as the real one does.
+#[test]
+#[ignore]
+fn perf_running_marks() {
+    let mut app = loaded(&conversation_items(60, "running"));
+    let thread = app.product.thread.as_mut().unwrap();
+    thread.status = arco_proto::ThreadStatus::Running;
+    let thread = thread.clone();
+    app.upsert(vec![thread]);
+    let mut bench = Bench::new(app, true);
+    bench.settle(120, None);
+    const SECONDS: u32 = 24;
+    // The first turn of a mark prepares its frames.
+    for _ in 0..200 {
+        bench.sleep();
+    }
+    let mut samples = Samples::default();
+    let start = bench.clock.unwrap();
+    while bench.clock.unwrap() - start < Duration::from_secs(SECONDS.into()) {
+        let (elapsed, phases) = bench.sleep();
+        samples.push(elapsed, phases);
+    }
+    let seconds = f64::from(SECONDS);
+    let busy: f64 = samples.frames.iter().sum();
+    emit(
+        "running_marks",
+        json!({
+            "frames_per_second": (samples.frames.len() as f64 / seconds * 10.).round() / 10.,
+            "busy_ms_per_second": (busy / seconds * 1000.).round() / 1000.,
+            "timing": report(&samples),
+        }),
+    );
 }
 
 /// One answer with two dozen Mermaid flowcharts, against the same fences shown as code. The fast
@@ -305,7 +356,7 @@ fn append_turn(turn: usize, icon: &str, items: &mut Vec<arco_proto::Item>) {
         let ordinal = items.len() as u64;
         items.push(item(ordinal, turn, kind));
     };
-    next(ItemKind::UserMessage { content });
+    next(ItemKind::user(content));
     if turn.is_multiple_of(3) {
         for tool in 0..1 + turn % 2 {
             next(ItemKind::ToolCall(ToolCall {
@@ -475,6 +526,14 @@ impl Bench {
         let started = Instant::now();
         let output = self.ctx.frame(&mut self.target, &mut self.page);
         (started.elapsed(), self.ctx.frame_times(), output)
+    }
+    /// One frame, then a sleep until the window asks for the next one.
+    fn sleep(&mut self) -> (Duration, FrameTimes) {
+        let (elapsed, phases, output) = self.frame();
+        if let (false, Some(wake), Some(clock)) = (output.repaint, output.wake, self.clock) {
+            self.clock = Some(wake.max(clock + FRAME) - FRAME);
+        }
+        (elapsed, phases)
     }
     /// Frames until nothing asks for another, at most `limit`.
     fn settle(&mut self, limit: usize, samples: Option<&mut Samples>) -> usize {

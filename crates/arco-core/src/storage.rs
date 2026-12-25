@@ -7,7 +7,9 @@ use std::{
 };
 
 use arco_agent_api::{Result, session_is_internal};
-use arco_proto::{ThreadParent, ThreadSource, ThreadStatus, ThreadSummary, rpc::SearchHit};
+use arco_proto::{
+    LastTurn, StopReason, ThreadParent, ThreadSource, ThreadStatus, ThreadSummary, rpc::SearchHit,
+};
 use rusqlite::{
     Connection, ErrorCode, OpenFlags, OptionalExtension, Row, Transaction, TransactionBehavior,
     params,
@@ -101,6 +103,22 @@ const VISIBLE_HISTORY: &str = concat!(
 );
 /// A Codex desktop catalog entry with no transcript of its own; listed with automated sessions.
 const CATALOG_STUB: &str = "coalesce(t.summary->>'origin','') = 'Codex desktop catalog (local)'";
+/// The list of projects counts all threads again after every change, and every client that connects
+/// asks for the failures. This way both go without reading all summaries.
+fn index_summaries(conn: &Connection) -> rusqlite::Result<()> {
+    let created = conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS threads_projects
+         ON threads(cwd, id, agent, source, updated, archived, internal, summary->>'origin')
+         WHERE cwd IS NOT NULL;
+         CREATE INDEX IF NOT EXISTS threads_failed ON threads(id)
+         WHERE summary->>'unseenFailureId' IS NOT NULL",
+    );
+    match created {
+        // A summary that is no JSON prevents it, and must not take the whole index with it.
+        Err(rusqlite::Error::SqliteFailure(error, _)) if error.code == ErrorCode::Unknown => Ok(()),
+        created => created,
+    }
+}
 const EFFECTIVE_ARCHIVED: &str = "CASE
     WHEN o.value->>'archived' = 1 AND o.value->>'archived_at' IS NOT NULL AND t.updated > (o.value->>'archived_at') THEN t.archived
     ELSE coalesce(o.value->>'archived', t.archived)
@@ -168,6 +186,8 @@ pub(crate) struct NativeMark {
     pub hint: Option<String>,
     pub mark: String,
     pub title: String,
+    /// The index has the transcript as it is at this mark.
+    pub indexed: bool,
 }
 
 /// One read transcript, written by [`Index::index_histories`].
@@ -415,6 +435,7 @@ impl Index {
             .expect("set index cancellation");
         conn.execute_batch(SCHEMA)
             .expect("initialize temporary index");
+        index_summaries(&conn).expect("index summaries");
         initialize_search(&mut conn).expect("initialize title index");
         Self(
             Mutex::new(conn),
@@ -460,6 +481,7 @@ impl Index {
             startup_phase("index.connect", started);
             let started = Instant::now();
             conn.execute_batch(SCHEMA)?;
+            index_summaries(&conn)?;
             initialize_search(&mut conn)?;
             startup_phase("index.schema", started);
             Ok(conn)
@@ -561,19 +583,35 @@ fn save(
 ) -> Result<()> {
     let mut summary = thread.clone();
     summary.internal = internal_flag;
-    // Live/active/error states are ephemeral to the current run and live in the `attached` table.
+    // Live/active states are ephemeral to the current run and live in the `attached` table.
+    let turn_runs = matches!(
+        thread.status,
+        ThreadStatus::Running | ThreadStatus::AwaitingInput
+    );
+    if thread.live && turn_runs && thread.parent.as_ref().is_some_and(|p| p.delegated) {
+        // What has become of this turn if Arco ends before it does.
+        summary.last_turn = Some(LastTurn {
+            stop_reason: StopReason::Cancelled,
+            ended_at: thread.updated_at,
+            error: None,
+            for_user: false,
+        });
+    }
     summary.live = false;
+    summary.parent_led = false;
+    summary.after_answer = None;
     if summary.can_accept_direct_input.take().is_some() {
         // A runtime grant expires with the observed worker. Rediscover it on the next open.
         summary.resumable = false;
     }
-    // The exception is a run that its own history shows as stopped.
-    summary.status = if refused {
+    // An error does last: one that Arco saw, until the next turn, and a run that its own history
+    // shows as stopped.
+    summary.status = if refused || summary.failed() {
         ThreadStatus::Error
     } else {
+        summary.unseen_failure_id = None;
         ThreadStatus::Idle
     };
-    summary.unseen_failure_id = None;
     summary.parent = summary.parent.filter(|p| p.delegated);
     summary.child_count = 0;
     conn.execute(
@@ -596,7 +634,7 @@ fn parent(conn: &Connection, id: &str) -> rusqlite::Result<Option<ThreadParent>>
 }
 
 mod relationships;
-use relationships::{call_rows, dependents, patch_calls, relink, stored_call_rows};
+use relationships::{dependents, patch_calls, reconcile_calls, relink};
 
 mod messages;
 use messages::{

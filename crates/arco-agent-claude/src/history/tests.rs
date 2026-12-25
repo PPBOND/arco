@@ -169,11 +169,9 @@ fn assert_injected_timeline(items: Vec<arco_agent_api::ItemDraft>) {
     );
     assert_eq!(
         items[6].kind,
-        ItemKind::UserMessage {
-            content: vec![ContentBlock::Text {
-                text: "Keep <system-reminder>this</system-reminder> in my message.".into(),
-            }],
-        }
+        ItemKind::user(vec![ContentBlock::Text {
+            text: "Keep <system-reminder>this</system-reminder> in my message.".into(),
+        }])
     );
     assert!(
         matches!(&items[7].kind, ItemKind::Reasoning { text, streaming: false }
@@ -221,7 +219,7 @@ pub(super) fn texts(transcript: &Transcript) -> Vec<&str> {
         .items
         .iter()
         .filter_map(|item| match &item.kind {
-            ItemKind::UserMessage { content } => match &content[0] {
+            ItemKind::UserMessage { content, .. } => match &content[0] {
                 ContentBlock::Text { text } => Some(text.as_str()),
                 _ => None,
             },
@@ -286,6 +284,42 @@ fn latest_user_rows_prefer_messages_over_tool_results() {
         latest_user_rows(root.path(), id).unwrap(),
         ["one", "result"]
     );
+}
+
+#[test]
+fn what_claude_took_up_during_a_turn_is_a_message_of_that_turn() {
+    // As Claude Code 2.1.354 stores it.
+    let queued = |uuid: &str, source: &str, more: Value| {
+        let mut row = json!({"type":"attachment","uuid":uuid,"attachment":{
+            "type":"queued_command","prompt":[{"type":"text","text":source}],
+            "source_uuid":source,"commandMode":"prompt","rowSource":"local"}});
+        for (key, value) in more.as_object().unwrap() {
+            row["attachment"][key] = value.clone();
+        }
+        row
+    };
+    let transcript = read_rows(&[
+        user("one", None, "Build it"),
+        json!({"type":"assistant","uuid":"call","message":{"content":[
+            {"type":"tool_use","id":"t","name":"Bash","input":{"command":"make"}}]}}),
+        json!({"type":"user","uuid":"output","message":{"content":[
+            {"type":"tool_result","tool_use_id":"t","content":"done"}]}}),
+        queued("a", "news", json!({})),
+        // Claude queues things for itself as well.
+        queued("b", "tick", json!({"isMeta":true})),
+        queued("c", "peer", json!({"origin":{"kind":"peer"}})),
+        queued("d", "shell", json!({"commandMode":"bash"})),
+        answer("two", "a", "Both are done"),
+    ]);
+    let items: Vec<_> = transcript
+        .items
+        .iter()
+        .map(|item| (item.id.as_str(), item.turn_id.as_deref()))
+        .collect();
+    assert_eq!(texts(&transcript), ["Build it", "news", "Both are done"]);
+    assert_eq!(items[2], ("news", Some("one")));
+    let ends = |item: &&ItemDraft| matches!(item.kind, ItemKind::TurnEnd { .. });
+    assert_eq!(transcript.items.iter().filter(ends).count(), 1);
 }
 
 #[test]

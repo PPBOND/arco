@@ -7,8 +7,10 @@ use cpui::Ui;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+mod asked;
 mod find;
 mod model_refresh;
+pub(crate) use asked::{Asked, Refusal, answer};
 pub(crate) use find::FindResults;
 
 pub enum PreviewStep {
@@ -53,15 +55,17 @@ pub enum Pending {
     Option(OptionChange),
     Data(&'static str, u64, u64),
     InlineImage(crate::inline_images::Key),
+    ImageSizes(Vec<crate::inline_images::Key>),
     Sent {
         thread: String,
         text: String,
         cleared_text: bool,
-        attachments: Vec<ContentBlock>,
+        // Non-text blocks before any extra @path hints in the immutable request.
+        attachments: usize,
         reviews: Vec<crate::review::Draft>,
         replies: Vec<crate::replies::Reply>,
         method: &'static str,
-        params: Value,
+        params: std::sync::Arc<Value>,
         generation: u64,
     },
     EditQueue {
@@ -88,6 +92,8 @@ pub enum Pending {
     /// A chunk of a file an HTML preview's page asked for, by its request in the browser.
     #[cfg(windows)]
     Asset(u64),
+    /// Whoever asked waits for the answer itself.
+    Asked(asked::Reply),
 }
 
 pub enum WorkspaceRequest {
@@ -180,8 +186,10 @@ pub struct OptionChange {
     cwd: String,
     option: ConfigOption,
     value: String,
-    /// The value shown before this change.
+    /// The value shown before this change, or reported since.
     previous: String,
+    /// The conversation reported this change, so later reports are newer.
+    reported: bool,
     model: String,
     generation: u64,
     revision: u64,
@@ -209,8 +217,10 @@ pub struct AnswerDraft {
 #[path = "option_refresh_tests.rs"]
 mod option_refresh_tests;
 
+mod pane;
 mod preload;
 mod state;
+pub(crate) use pane::{Pane, Revisions};
 pub(crate) use state::StopRequest;
 pub struct Product {
     pub(crate) preload: preload::Preload,
@@ -231,6 +241,8 @@ pub struct Product {
     pub prefs: Value,
     pub settings: Value,
     pub(crate) settings_loaded: bool,
+    /// Whether conversations may start children, as the core last confirmed it.
+    pub(crate) child_sessions: Option<bool>,
     pub agents: Vec<AgentInfo>,
     pub(crate) focused: bool,
     pub(crate) accounts: crate::settings::agents::Accounts,
@@ -260,7 +272,7 @@ pub struct Product {
     pub next: u64,
     pub recovery: HashMap<String, (&'static str, Value)>,
     pub pending_sends: HashSet<String>,
-    pub revisions: HashMap<&'static str, u64>,
+    pub(crate) revisions: Revisions,
     pub connected: bool,
     pub resize_prefs: serde_json::Map<String, Value>,
     pub(crate) pref_store: crate::preferences::Store,
@@ -286,6 +298,7 @@ impl Default for Product {
             prefs: json!({}),
             settings: json!({}),
             settings_loaded: false,
+            child_sessions: None,
             agents: Vec::new(),
             focused: false,
             accounts: Default::default(),
@@ -316,7 +329,7 @@ impl Default for Product {
             next: 0,
             recovery: HashMap::new(),
             pending_sends: HashSet::new(),
-            revisions: HashMap::new(),
+            revisions: Default::default(),
             connected: false,
             resize_prefs: serde_json::Map::new(),
             pref_store: Default::default(),

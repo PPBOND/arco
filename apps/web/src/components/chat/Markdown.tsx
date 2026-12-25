@@ -3,15 +3,16 @@ import { type Token, type Tokens } from "marked";
 import { createContext, Fragment, memo, type MouseEvent, type ReactNode, use, useEffect, useMemo, useRef, useState } from "react";
 import { useT } from "~/i18n";
 import { cn, copyText } from "~/lib/utils";
-import { basename, normalizePathKey, relativeToCwd } from "~/lib/format";
+import { basename, HOME_PATH, isAbsolutePath, normalizePathKey, relativeToCwd, UNC_PATH, WINDOWS_ABSOLUTE } from "~/lib/format";
+import { languageLabel } from "~/lib/languages";
 import type { StreamText } from "~/state/liveText";
-import { actions, useIsLocalDesktop, useStore } from "~/state/store";
+import { actions, useFullAccess, useIsLocalDesktop, useStore } from "~/state/store";
 import { toast } from "~/state/toast";
 import { ContextMenu, MenuItem, MenuSeparator } from "../ui/overlay";
 import { ZoomableImage } from "../ui/ZoomableImage";
-import { useImage } from "./inlineImages";
+import { useImage, useImageSize, useSteadyBelow } from "./inlineImages";
 import { splitHighlighted, useHighlighter } from "./highlight";
-import { type FileRefToken, isClosedFence, isMathCodeLang, lexMarkdown, type MathRenderFn, type MathToken, tokensContainMath, useMathRenderer } from "./math";
+import { type FileRefToken, isClosedFence, isMathCodeLang, lexMarkdown, walkTokens, type MathRenderFn, type MathToken, tokensContainMath, useMathRenderer } from "./math";
 import { useThreadCwd } from "./threadContext";
 import { Spinner } from "../ui/primitives";
 import type { ReviewPage, ReviewSource, SourceRange } from "./markdownReviewPages";
@@ -38,8 +39,9 @@ function CodeBlock({ code, lang, plain = false, sourceLines }: {
   }, [code, html, sourceLines]);
   return (
     <div className="chat-markdown-codeblock group/code relative">
-      <div data-review-ui className="flex h-8 items-center justify-between border-b ps-3 pe-1 text-muted-foreground text-xs">
-        <span className="font-mono">{lang || "text"}</span>
+      <div data-review-ui className="flex h-8.5 items-center gap-1.5 ps-3 pe-1.5 text-muted-foreground text-xs">
+        <CodeIcon aria-hidden className="size-3.5 shrink-0 opacity-80" />
+        <span className="min-w-0 flex-1 truncate font-medium">{languageLabel(lang)}</span>
         <button
           type="button"
           aria-label={t("common.copy")}
@@ -74,9 +76,6 @@ interface FileTarget {
   line?: number;
 }
 
-const WINDOWS_ABSOLUTE = /^[A-Za-z]:[\\/]/;
-const UNC_PATH = /^\\\\[^\\/\s]+[\\/]/;
-const HOME_PATH = /^~[\\/]./;
 const LINE_SUFFIX = /(?:#L(\d+)(?:C\d+)?(?:-L?\d+(?:C\d+)?)?|:(\d+)(?::\d+)?(?:-\d+)?)$/;
 const UNIX_ROOTS = new Set(["Users", "home", "usr", "opt", "etc", "var", "tmp", "private", "Volumes", "mnt", "root", "srv", "Applications", "Library", "nix", "bin", "sbin"]);
 const DOMAIN_LIKE = /^(?:www\.|[\w-]+\.(?:com|org|net|io|dev|ai|app|co|sh)$)/i;
@@ -95,10 +94,6 @@ function splitLine(value: string): FileTarget {
 function hasExtension(name: string) {
   const ext = /\.([A-Za-z0-9]{1,12})$/.exec(name);
   return !!ext && /[A-Za-z]/.test(ext[1]!);
-}
-
-function isAbsolutePath(path: string) {
-  return WINDOWS_ABSOLUTE.test(path) || UNC_PATH.test(path) || HOME_PATH.test(path) || path.startsWith("/");
 }
 
 function safeDecode(value: string) {
@@ -193,6 +188,7 @@ function FileRef({ target, variant, children }: { target: FileTarget; variant: "
 function ActiveFileRef({ target, variant, children }: { target: FileTarget; variant: "code" | "link"; children: ReactNode }) {
   const t = useT();
   const local = useIsLocalDesktop();
+  const opens = useFullAccess();
   const cwd = useThreadCwd();
   const home = useStore((s) => s.app?.homeDir);
   const label = target.line ? `${target.path}:${target.line}` : target.path;
@@ -203,7 +199,7 @@ function ActiveFileRef({ target, variant, children }: { target: FileTarget; vari
     const selection = window.getSelection();
     return event.detail > 0 && !!selection && !selection.isCollapsed && selection.containsNode(event.currentTarget, true);
   };
-  if (!local) {
+  if (!opens) {
     const preview = !!cwd && previewable && !isAbsolutePath(target.path);
     return (
       <button
@@ -246,7 +242,9 @@ function ActiveFileRef({ target, variant, children }: { target: FileTarget; vari
     if (network) copy();
     else if (previewable && (event.ctrlKey || event.metaKey)) edit();
     else if (previewable && !directory && hasExtension(name)) preview();
-    else reveal();
+    // On another device the menu offers what opens on the host's screen.
+    else if (local) reveal();
+    else copy();
   };
   return (
     <ContextMenu
@@ -340,15 +338,22 @@ function LocalLink({ href, text, children }: { href: string; text: string; child
 function WorkspaceImage({ cwd, path, alt }: { cwd: string; path: string; alt: string }) {
   const source = useMemo(() => ({ cwd, path, tool: false }), [cwd, path]);
   const { anchor, image } = useImage<HTMLSpanElement>(source, "shown");
+  const size = useImageSize(source);
+  useSteadyBelow(anchor);
   if (image === null) return null;
-  return <span ref={anchor} className="block min-h-px">
-    {image ? <ZoomableImage src={image.src} fullSize={image.fullSize} whole={source} alt={alt}
-      className="my-2 max-h-72 max-w-full rounded-lg border object-contain" /> : null}
+  // As large as it is, but no wider than the text and no taller than 18rem. It has this room from the
+  // start, so that nothing moves when it arrives.
+  const room = size && { width: `min(100%, ${size[0]}px, ${(18 * size[0]) / size[1]}rem)`, aspectRatio: `${size[0]} / ${size[1]}` };
+  return <span ref={anchor} style={room} className={cn("block", room ? "my-2 rounded-lg" : "min-h-px", room && !image && "bg-muted")}>
+    {image ? <ZoomableImage src={image.src} fullSize={image.fullSize} whole={source} alt={alt} trigger={cn("block rounded-lg", room && "size-full")}
+      className={cn("rounded-lg border object-contain", room ? "block size-full" : "my-2 max-h-72 max-w-full")} /> : null}
   </span>;
 }
 
-function WorkspaceImagePreviews({ candidates }: { candidates: readonly (Tokens.Link | Tokens.Image)[] }) {
-  const cwd = useThreadCwd();
+type PictureToken = Tokens.Link | Tokens.Image;
+
+/** The pictures that `candidates` name, each once, with the folder their paths go from. */
+function namedPictures(candidates: readonly PictureToken[], cwd: string | null) {
   const root = cwd?.replace(/^\\\\\?\\(?=[A-Za-z]:[\\/])/, "") ?? "";
   const windows = WINDOWS_ABSOLUTE.test(root);
   const paths = new Map<string, string>();
@@ -362,19 +367,32 @@ function WorkspaceImagePreviews({ candidates }: { candidates: readonly (Tokens.L
     if ((!isAbsolutePath(path) && (!root || /^[\\/]{2}/.test(root))) || (/^[A-Za-z]:/.test(path) && !WINDOWS_ABSOLUTE.test(path))) continue;
     if (!paths.has(path)) paths.set(path, decode(text) || basename(path));
   }
+  return { root, paths };
+}
+
+function WorkspaceImagePreviews({ candidates }: { candidates: readonly PictureToken[] }) {
+  const { root, paths } = namedPictures(candidates, useThreadCwd());
   return [...paths].map(([path, alt]) => <WorkspaceImage key={JSON.stringify([root, path])} cwd={root} path={path} alt={alt} />);
 }
 
+function pictureTokens(tokens: Token[]) {
+  const candidates: PictureToken[] = [];
+  walkTokens(tokens, (token) => {
+    if (token.type === "link" || token.type === "image") candidates.push(token as PictureToken);
+  });
+  return candidates;
+}
+
 function workspaceImagePreviews(tokens: Token[]) {
-  const candidates: (Tokens.Link | Tokens.Image)[] = [];
-  function collect(children: Token[]) {
-    for (const token of children) {
-      if (token.type === "link" || token.type === "image") candidates.push(token as Tokens.Link | Tokens.Image);
-      if (token.type !== "image" && "tokens" in token && token.tokens) collect(token.tokens);
-    }
-  }
-  collect(tokens);
+  const candidates = pictureTokens(tokens);
   return candidates.length ? <WorkspaceImagePreviews candidates={candidates} /> : null;
+}
+
+/** The pictures that a reply shows below its text, in the order they come. */
+export function replyPictures(text: string, cwd: string | null) {
+  if (!/\.(?:png|jpe?g|gif|webp)\b/i.test(text)) return [];
+  const { root, paths } = namedPictures(pictureTokens(lexMarkdown(text)), cwd);
+  return [...paths].map(([path, alt]) => ({ source: { cwd: root, path, tool: false }, alt }));
 }
 
 function TagFileRef({ path, line, endLine }: { path: string; line?: number; endLine?: number }) {
@@ -482,6 +500,9 @@ function inlineContent(token: Token, renderMath: MathRenderFn | null, key: strin
       }
       case "html":
         return <Fragment key={key}>{token.raw}</Fragment>;
+      // The list item draws its own box.
+      case "checkbox":
+        return null;
       default:
         return <Fragment key={key}>{token.raw}</Fragment>;
     }
@@ -498,6 +519,7 @@ function blocks(tokens: Token[], renderMath: MathRenderFn | null, keyPrefix = ""
     switch (token.type) {
       case "space":
       case "def":
+      case "checkbox":
         return null;
       case "paragraph": {
         const children = (token as Tokens.Paragraph).tokens;

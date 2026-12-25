@@ -1,6 +1,6 @@
-//! Keys of the model services that the user connected. Clients read the settings, so keys have a
-//! file of their own. Windows encrypts them for the user's account. Elsewhere the file is in a
-//! folder that only the user can open, like Arco's other private data.
+//! Keys that the user gives to Arco, for model services and for MCP servers. Clients read the
+//! settings, so keys have a file of their own. Windows encrypts them for the user's account.
+//! Elsewhere the file is in a folder that only the user can open, like Arco's other private data.
 use crate::{home::Home, internal};
 use arco_agent_api::Result;
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -29,6 +29,12 @@ impl ServiceKeys {
     pub fn get(&self, agent: &str, service: &str) -> Option<String> {
         let sealed = STANDARD.decode(self.read().get(&entry(agent, service))?);
         String::from_utf8(open(&sealed.ok()?)?).ok()
+    }
+
+    /// Everything that has a key.
+    #[cfg(any(feature = "claude", feature = "codex"))]
+    pub fn names(&self) -> impl Iterator<Item = String> {
+        self.read().into_keys()
     }
 
     /// Without a key it removes the one that is there.

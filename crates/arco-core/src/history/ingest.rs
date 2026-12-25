@@ -4,6 +4,9 @@ use super::{
     blocking, job, time, transcript_bytes,
 };
 
+#[cfg(feature = "pi")]
+pub(super) mod pi;
+
 enum DrainStep {
     Skipped,
     Recorded,
@@ -119,6 +122,18 @@ impl Core {
             synced.scanned += 1;
             return Ok(DrainStep::Recorded);
         }
+        #[cfg(feature = "pi")]
+        if agent.id() == "pi"
+            && !synced.protocol
+            && synced.queue.is_empty()
+            && window.batch.histories.is_empty()
+            && window.prefetched.is_none()
+            && self.index_pi(registry, &thread, &mark).await?
+        {
+            synced.indexed += 1;
+            synced.scanned += 1;
+            return Ok(DrainStep::Recorded);
+        }
         let (read, generation) = match window.prefetched.take() {
             Some((read_id, read, generation)) if read_id == thread.id => (read, generation),
             _ => {
@@ -178,7 +193,17 @@ impl Core {
                 batch.bytes += transcript_bytes(&transcript);
                 batch.histories.push((thread, mark, transcript));
             }
-            Ok(Ok(None)) => synced.scanned += 1,
+            Ok(Ok(None)) => {
+                synced.scanned += 1;
+                // The scan found no file either, so another mark comes with anything to read. A
+                // rollback is no such mark.
+                if !synced.protocol
+                    && self.lists_no_rollout(&thread)
+                    && !self.history_rolled_back(&thread)
+                {
+                    synced.empty.push((thread.id, mark));
+                }
+            }
             Ok(Err(error)) if id == "devin" && error.code == ErrorCode::AuthRequired => {
                 self.set_agent_auth(id, arco_proto::AuthState::Required)
                     .await;
@@ -273,7 +298,7 @@ impl Core {
     /// Writes every transcript of the batch in one transaction, then publishes the changes. A
     /// batch read under `generation` is written only if no history edit began or ended since;
     /// otherwise its transcripts go back to the queue to be read again.
-    async fn write_batch(
+    pub(super) async fn write_batch(
         &self,
         id: &str,
         batch: &mut ReadBatch,
@@ -283,14 +308,20 @@ impl Core {
         if batch.histories.is_empty() {
             return Ok(());
         }
-        let ReadBatch { histories, .. } = std::mem::take(batch);
+        let ReadBatch { mut histories, .. } = std::mem::take(batch);
+        // A conversation that was opened in the meantime needs all of its history.
+        let opened = histories.extract_if(.., |(thread, _, transcript)| {
+            transcript.brief && self.shows_history(&thread.id)
+        });
+        let opened = opened.map(|(thread, mark, _)| (thread, mark));
+        synced.queue.extend(opened);
         let count = histories.len();
         // Only an open thread takes its transcript once indexed; the others are dropped as soon
         // as they are projected, so the batch is not held twice.
         let prepared: Vec<_> = histories
             .iter()
-            .map(|(thread, _, _)| {
-                let open = self.sessions.get(&thread.id).is_some();
+            .map(|(thread, _, transcript)| {
+                let open = !transcript.brief && self.sessions.get(&thread.id).is_some();
                 (self.overlay(thread.clone()).title, open)
             })
             .collect();
@@ -335,7 +366,7 @@ impl Core {
         .await?;
         for (thread, transcript) in refreshed {
             if let Some(actor) = self.sessions.get(&thread.id) {
-                actor.refresh_history(self.store.get(&thread.id)?.unwrap_or(thread), transcript);
+                actor.show_indexed(self.store.get(&thread.id)?.unwrap_or(thread), transcript);
             }
         }
         self.publish_history(changes);
