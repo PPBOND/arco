@@ -751,7 +751,7 @@ impl OutputSpeed {
             Some(micros) => micros as f64,
             None => self.ms as f64 * 1000.,
         };
-        (self.tokens > 0 && micros > 0.).then(|| self.tokens as f64 * 1_000_000. / micros)
+        (self.tokens > 0 && micros > 0.).then_some(self.tokens as f64 * 1_000_000. / micros)
     }
 }
 

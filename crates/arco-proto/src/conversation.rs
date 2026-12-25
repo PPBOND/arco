@@ -320,6 +320,33 @@ pub fn split_handoff(text: &str) -> Option<(&str, &str)> {
     Some((rows, body))
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Binding {
+    pub root: String,
+    pub active: String,
+    pub revision: u64,
+    pub members: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TimelineRequest {
+    pub thread_id: String,
+    pub revision: Option<u64>,
+    pub segment: Option<i64>,
+    pub before: Option<u64>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TimelinePage {
+    pub root: String,
+    pub revision: u64,
+    pub first: u64,
+    pub model: Option<String>,
+    pub next: Option<i64>,
+    pub page: Page,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -351,31 +378,4 @@ mod tests {
             assert_eq!(serde_json::to_string(&phase).unwrap(), wire);
         }
     }
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct Binding {
-    pub root: String,
-    pub active: String,
-    pub revision: u64,
-    pub members: Vec<String>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TimelineRequest {
-    pub thread_id: String,
-    pub revision: Option<u64>,
-    pub segment: Option<i64>,
-    pub before: Option<u64>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct TimelinePage {
-    pub root: String,
-    pub revision: u64,
-    pub first: u64,
-    pub model: Option<String>,
-    pub next: Option<i64>,
-    pub page: Page,
 }

@@ -77,13 +77,14 @@ fn snapshot_side_by_side_with_panels() {
     app.panel_picker = true;
     scene.frames(4);
     save(&scene.target, "split-picker");
-    let app = &mut scene.app.0;
-    app.panel_picker = false;
-    app.ssh.open = true;
-    scene.frames(4);
-    save(&scene.target, "split-terminal");
-    let app = &mut scene.app.0;
-    app.ssh.open = false;
+    scene.app.0.panel_picker = false;
+    #[cfg(windows)]
+    {
+        scene.app.0.ssh.open = true;
+        scene.frames(4);
+        save(&scene.target, "split-terminal");
+        scene.app.0.ssh.open = false;
+    }
     scene.context.set_window_maximized(true);
     scene.frames(4);
     save(&scene.target, "split-maximized");

@@ -1,5 +1,6 @@
 use super::*;
 
+#[cfg(windows)]
 #[test]
 #[ignore]
 fn perf_native_context() {
