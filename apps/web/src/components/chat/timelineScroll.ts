@@ -6,6 +6,8 @@ export type FollowMode = "following" | "released";
 export interface VisibleAnchor {
   readonly itemId: string;
   readonly offset: number;
+  /** Where the row ends. It stays there when what comes before gives the row space or a name on top. */
+  readonly bottom?: number;
   readonly row?: HTMLElement;
 }
 

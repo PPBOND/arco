@@ -45,14 +45,13 @@ export function isRunning(thread: Pick<ThreadSummary, "status" | "afterAnswer">)
   return thread.status === "running" && !thread.afterAnswer;
 }
 
-/** The child session that its parent names in its header: one that needs the user, or else one that
- *  works. How the others ended is at the steps that started them. */
+/** The child session that comes first: one that needs the user, or else one that works. */
 export function childInHand(threads: ThreadSummary[], parentId: string): ThreadSummary | null {
   const rank = (child: ThreadSummary) =>
     child.status === "awaiting_input" ? 0 : hasUnseenFailure(child) ? 1 : isRunning(child) ? 2 : 3;
   const children = threads.filter((child) =>
     child.parent?.delegated && child.parent.threadId === parentId && !child.archived && rank(child) < 3);
-  // The newest of several, by its start. All that work change all the time, and the name must stay.
+  // The newest of several, by its start.
   children.sort((a, b) => rank(a) - rank(b) || (b.createdAt ?? 0) - (a.createdAt ?? 0) || (a.id < b.id ? -1 : 1));
   return children[0] ?? null;
 }

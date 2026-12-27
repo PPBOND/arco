@@ -52,6 +52,83 @@ test("gap starts one read, buffers deltas, ignores a late reply after closing", 
   assert.equal(current.items[0].text, "before after");
 });
 
+test("relay page sequence covers queued deltas and older updates only on the added rows", async () => {
+  let current;
+  const latest = { ...page(1), hasMore: true, items: [{ ...page(1).items[0], ordinal: 3 }] };
+  const stream = new ThreadStream("A", async () => latest, (s) => { current = s; }, assert.fail);
+  await stream.reopen();
+  const old = { type: "agent_message", id: "old", ordinal: 2, text: "Page" };
+  const change = (seq, event) => stream.push({ threadId: "A", seq, event });
+  change(2, { type: "text_delta", itemId: "old", delta: "duplicate" });
+  stream.prepend({ items: [old], hasMore: true, seq: 4 }, 1);
+  stream.push(delta(3, "!"));
+  change(4, { type: "item_updated", item: { ...old, text: "stale" } });
+  change(5, { type: "text_delta", itemId: "old", delta: "+" });
+  stream.prepend({ items: [{ ...old, ordinal: 1, id: "first", text: "First" }], hasMore: false }, 1);
+  change(6, { type: "text_delta", itemId: "first", delta: "?" });
+  change(7, { type: "usage", usage: {} });
+  assert.deepEqual(current.items.map((item) => item.text), ["First?", "Page+", "hello!"]);
+  assert.equal(current.seq, 7);
+  assert.equal(stream.snapshotSeq, 1);
+  stream.close();
+});
+
+test("a relay page overtaken by a change to one of its rows is read again", async () => {
+  let current;
+  const latest = { ...page(1), hasMore: true, items: [{ ...page(1).items[0], ordinal: 2 }] };
+  const stream = new ThreadStream("A", async () => latest, (s) => { current = s; }, assert.fail);
+  await stream.reopen();
+  const old = { type: "agent_message", id: "old", ordinal: 1, text: "Page" };
+  const fresh = { ...old, text: "Updated" };
+  const pending = Promise.withResolvers();
+  let reads = 0;
+  const reading = stream.loadOlder(() => ++reads === 1 ? pending.promise : { items: [fresh], seq: 2, hasMore: false });
+  stream.push({ threadId: "A", seq: 2, event: { type: "item_updated", item: fresh } });
+  pending.resolve({ items: [old], seq: 1, hasMore: false });
+  assert(await reading);
+  assert.deepEqual(current.items.map((item) => item.text), ["Updated", "hello"]);
+  assert.equal(current.seq, 2);
+  stream.close();
+});
+
+test("empty relay tool deltas advance the stream without invalidating a pending page", async () => {
+  let current;
+  const stream = new ThreadStream("A", async () => ({ ...page(1), hasMore: true }), s => { current = s; }, assert.fail);
+  await stream.reopen();
+  const tool = { id: "tool", type: "tool_call", title: "summary", ordinal: 1 };
+  let reads = 0;
+  const added = await stream.loadOlder(async () => {
+    reads++;
+    stream.push({ threadId: "A", seq: 2, event: { type: "text_delta", itemId: "tool", delta: "" } });
+    stream.push({ threadId: "A", seq: 3, event: { type: "usage", usage: {} } });
+    return { items: [tool], seq: 1, hasMore: false };
+  });
+  assert(added);
+  assert.equal(reads, 1);
+  assert.equal(current.seq, 3);
+  assert.equal(current.items[0].id, "tool");
+  stream.close();
+});
+
+test("a repeatedly stale relay page reports failure and accepts a manual retry", async () => {
+  let current;
+  const latest = { ...page(1), hasMore: true, items: [{ ...page(1).items[0], ordinal: 2 }] };
+  const stream = new ThreadStream("A", async () => latest, s => { current = s; }, assert.fail);
+  await stream.reopen();
+  const item = { id: "old", ordinal: 1, type: "agent_message", text: "Old" };
+  let seq = 1;
+  await assert.rejects(stream.loadOlder(async () => {
+    const result = { items: [item], seq, hasMore: false };
+    stream.push({ threadId: "A", seq: ++seq, event: { type: "item_updated", item } });
+    return result;
+  }), /busy/);
+  assert.equal(seq, 3);
+  assert.equal(current.items.length, 1);
+  assert(await stream.loadOlder(async () => ({ items: [item], seq, hasMore: false })));
+  assert.equal(current.items[0], item);
+  stream.close();
+});
+
 test("tool output consumes sequence numbers without a full refresh", async () => {
   let reads = 0;
   const snapshots = [];
@@ -129,10 +206,10 @@ test("outside-page approvals, stale actions, new incarnations and close", async 
   const request = {id:"r",requestId:"ask",type:"request",ordinal:1,resolution:null};
   const initial = { ...page(1),items:[{...page(1).items[0],ordinal:4}], hasMore:true,
     pendingRequests:[request],pendingActions:[{actionId:"old"}],incarnation:"one",turnId:"first" };
-  let current, checking, reads = 0;
+  let current, reads = 0;
   const stream = new ThreadStream("A", async () => ++reads === 1 ? initial :
     {...initial,seq:5,incarnation:"two",pendingActions:[],turnId:undefined},
-    (s,pending) => { current = s; checking = pending; }, assert.fail,
+    s => { current = s; }, assert.fail,
     () => new Promise(resolve => replies.push(resolve)));
   await stream.reopen();
   const update = (seq,item) => stream.push({threadId:"A",seq,event:{type:"item_updated",item}});
@@ -140,12 +217,10 @@ test("outside-page approvals, stale actions, new incarnations and close", async 
   assert.equal(current.items.length,1);
   assert.deepEqual(current.pendingRequests,[]);
   assert.equal(current.turnId,"first");
-  assert.ok(checking);
   update(3,request);
   assert.equal(replies.length,1);
   replies.shift()({incarnation:"one",turnId:"stale",pendingActions:[]});
   await Promise.resolve();
-  assert.ok(checking);
   assert.equal(current.turnId,"first");
   replies.shift()({incarnation:"one",turnId:"second",pendingActions:[{actionId:"new",requestId:"ask"}]});
   await Promise.resolve();
@@ -216,4 +291,80 @@ test("guards that cannot be read leave nothing to act on", async () => {
   assert.deepEqual(current.pendingActions, []);
   assert.equal(current.thread.status, "idle");
   stream.close();
+});
+
+/** A conversation that asks something, with the checks of it that the host has not answered yet. */
+async function asking() {
+  const question = { actionId: "a", requestId: "ask", uncertain: false };
+  const reads = [], checks = [], sent = [];
+  const wait = list => () => new Promise((resolve, reject) => list.push({ resolve, reject }));
+  const opened = { ...page(1), pendingActions: [question], incarnation: "one" };
+  const state = { question, opened, reads, checks, sent, failures: 0 };
+  state.stream = new ThreadStream("A", wait(reads), s => { state.card = s?.pendingActions[0]?.actionId; }, () => state.failures++, wait(checks));
+  const open = state.stream.reopen();
+  reads.shift().resolve(opened);
+  await open;
+  let seq = 1;
+  /** Something else happens in the conversation, so the host is asked again what still waits. */
+  state.event = () => state.stream.push({ threadId: "A", seq: ++seq, event: { type: "summary", thread: { id: "A" } } });
+  state.answer = () => {
+    const held = { state: "waits" };
+    state.stream.answer("a", async incarnation => { sent.push(incarnation); })
+      .then(() => { held.state = "done"; }, error => { held.state = error.message; });
+    return held;
+  };
+  return state;
+}
+
+test("an answer given during a check goes out after it, once", async () => {
+  const { event, answer, checks, sent, question, ...state } = await asking();
+  event();
+  const held = answer();
+  event();
+  await delay(1);
+  assert.deepEqual([sent, held.state], [[], "waits"]);
+  checks.shift().resolve({ incarnation: "one", pendingActions: [] });
+  await delay(1);
+  assert.deepEqual(sent, [], "a reply that a newer event overtook says nothing");
+  checks.shift().resolve({ incarnation: "one", pendingActions: [question] });
+  await delay(1);
+  assert.deepEqual([sent, held.state], [["one"], "waits"], "the card is still there, and must not be used twice");
+  checks.shift().resolve({ incarnation: "one", pendingActions: [] });
+  await delay(1);
+  assert.deepEqual([sent, held.state, checks.length], [["one"], "done", 0]);
+  state.stream.close();
+});
+
+test("an answer that came too late is not sent, and the user hears of it", async () => {
+  const told = (...pendingActions) => ({ checks }) => checks.shift().resolve({ incarnation: "one", pendingActions });
+  for (const [happens, message, failures] of [
+    [told(), "already_answered", 0],
+    [told({ actionId: "b", uncertain: false }), "already_answered", 0],
+    [told({ actionId: "a", uncertain: true }), "already_answered", 0],
+    [({ checks }) => checks.shift().reject(Error("Response timed out")), "done", 1],
+    [({ stream }) => stream.close(), "done", 0],
+  ]) {
+    const state = await asking();
+    state.event();
+    const held = state.answer();
+    happens(state);
+    await delay(1);
+    assert.deepEqual([state.sent, held.state, state.failures], [[], message, failures]);
+    state.stream.close();
+  }
+});
+
+test("an answer also waits for a conversation that is read again", async () => {
+  const state = await asking();
+  void state.stream.reopen();
+  const held = state.answer();
+  await delay(1);
+  assert.deepEqual([state.sent, held.state, state.card], [[], "waits", "a"]);
+  state.reads.shift().resolve({ ...state.opened, incarnation: "two" });
+  await delay(1);
+  assert.deepEqual(state.sent, ["two"]);
+  state.checks.shift().resolve({ incarnation: "two", pendingActions: [] });
+  await delay(1);
+  assert.equal(held.state, "done");
+  state.stream.close();
 });

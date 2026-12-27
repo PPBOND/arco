@@ -75,7 +75,14 @@ class HostModel(app: Application) : AndroidViewModel(app), DefaultLifecycleObser
     private var scanned: String? = null
     var view by mutableStateOf<View?>(null)
         private set
+    // What streamed into rows since the last snapshot, by row. Each text is a state of its own, so a
+    // batch neither copies the list nor draws any other row again.
+    private val live = mutableStateMapOf<String, MutableState<String>>()
+    private var seq = 0uL
+    fun current(row: Entry) = live[row.id]?.let { row.copy(detail = it.value) } ?: row
     var busy by mutableStateOf(false)
+    private var running: Operation? = null
+    val loadingEarlier get() = busy && running == Operation.Earlier
     var notice by mutableStateOf("")
     private val drafts = mutableStateMapOf<Triple<String, String, String>, String>()
     private fun address(v: View) = Triple(v.card, v.project, v.thread)
@@ -100,6 +107,7 @@ class HostModel(app: Application) : AndroidViewModel(app), DefaultLifecycleObser
         controller?.close()
         controller = null
         view = null
+        live.clear()
         scanned = null
         notice = ""
         busy = false
@@ -128,18 +136,22 @@ class HostModel(app: Application) : AndroidViewModel(app), DefaultLifecycleObser
                         if (drafts[scope] == sent.text) drafts.remove(scope)
                     }
                     view = snapshot
+                    live.clear()
+                    seq = batch.lastSeq
                     notice = when {
                         snapshot.revoked -> tr("访问已撤销","Access revoked")
                         snapshot.failure == Failure.REVOKE_UNCONFIRMED -> tr("未能确认撤销，请在电脑上移除此设备。","Remove this device on the computer to confirm revocation.")
                         snapshot.failure != null -> failureText(snapshot.failure.toString())
                         else -> ""
                     }
-                } else if (before != null && batch.generation == before.generation && batch.firstSeq == before.seq + 1uL) {
-                    val rows = before.items.toMutableList()
-                    val index = rows.indexOfLast { it.id == batch.item }
-                    if (index >= 0) {
-                        rows[index] = rows[index].copy(detail = rows[index].detail + batch.delta)
-                        view = before.copy(items = rows, seq = batch.lastSeq)
+                } else if (before != null && batch.generation == before.generation && batch.firstSeq == seq + 1uL) {
+                    val text = live[batch.item]
+                        ?: before.items.lastOrNull { it.id == batch.item }?.let { row ->
+                            mutableStateOf(row.detail).also { live[row.id] = it }
+                        }
+                    if (text != null) {
+                        text.value += batch.delta
+                        seq = batch.lastSeq
                     }
                 }
                 if (batch.completed) { busy = false }
@@ -164,6 +176,7 @@ class HostModel(app: Application) : AndroidViewModel(app), DefaultLifecycleObser
     fun act(op: Operation) {
         val current = view ?: return
         if (!busy && controller?.submit(current.generation, op) == true) {
+            running = op
             busy = true
         } else notice = tr("请等当前操作完成。","Wait for the current action.")
     }
@@ -192,6 +205,12 @@ private fun failureText(code: String) = when (code) {
     "TOO_LARGE" -> tr("内容过大，请在电脑上查看。", "Open this on your computer.")
     "DUPLICATE_HOST" -> tr("这台电脑已在列表中。", "This computer is already in your list.")
     else -> tr("操作未完成，请在电脑上查看。", "Check the result on your computer.")
+}
+
+// A row names the failure as the controller does, such as TooLarge.
+private fun earlierFailure(code: String): String {
+    val why = failureText(code.replace(Regex("(?<=[a-z])(?=[A-Z])"), "_").uppercase(java.util.Locale.ROOT))
+    return tr("更早的消息没有加载出来：", "Could not load earlier messages: ") + why
 }
 
 private fun friendly(value: String): String = when (value) {
@@ -479,11 +498,56 @@ private fun Review(v: View) {
 
 
 @Composable
+private fun Quoted(detail: String) {
+    var expanded by remember { mutableStateOf(false) }
+    val colors = MaterialTheme.colorScheme
+    TextButton(onClick = { expanded = !expanded }) {
+        Text(tr("已带上之前的对话", "Includes the earlier conversation"), color = colors.onSurfaceVariant)
+        Glyph(R.drawable.down, size = 16)
+    }
+    if (expanded) SelectionContainer {
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            detail.split('\u001e').forEach { quote ->
+                val who = quote.substringBefore('\u001f', "").ifEmpty { tr("你", "You") }
+                Text(who + tr("：", ": ") + quote.substringAfter('\u001f'), color = colors.onSurfaceVariant,
+                    style = MaterialTheme.typography.bodyMedium)
+            }
+        }
+    }
+}
+
+@Composable
+private fun Takeover(detail: String) {
+    val colors = MaterialTheme.colorScheme
+    val model = detail.substringAfter(" · ", "")
+    Row(Modifier.fillMaxWidth().padding(vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+        HorizontalDivider(Modifier.weight(1f), color = colors.outlineVariant)
+        Text(detail.substringBefore(" · ") + tr(" 已接手", " took over") + if (model.isEmpty()) "" else " · " + model,
+            Modifier.widthIn(max = 260.dp).padding(horizontal = 10.dp), textAlign = TextAlign.Center,
+            style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+        HorizontalDivider(Modifier.weight(1f), color = colors.outlineVariant)
+    }
+}
+
+@Composable
 private fun ColumnScope.Conversation(v: View, model: HostModel, compose: Boolean, newChat: () -> Unit, files: () -> Unit, confirm: (Pair<String, Operation>) -> Unit) {
     val colors = MaterialTheme.colorScheme
     val busy = model.busy
     val list = key(v.card, v.project, v.thread, compose) { rememberLazyListState() }
     var agent by remember(v.card, v.project) { mutableStateOf(v.agents.singleOrNull()?.id.orEmpty()) }
+    val offersEarlier = v.older && v.items.firstOrNull()?.title != "EarlierFailed"
+    // The list holds on to its first visible row. That is the button when earlier messages are asked
+    // for, so the first message on screen is held in its place instead.
+    val top = remember(list) { arrayOfNulls<String>(1) }
+    SideEffect {
+        val first = v.items.firstOrNull()?.id
+        if (top[0] != null && top[0] != first) {
+            val at = v.items.withIndex().associate { it.value.id to it.index }
+            val held = list.layoutInfo.visibleItemsInfo.firstOrNull { at[it.key] != null }
+            if (held != null) list.requestScrollToItem(v.attempts.size + (if (offersEarlier) 1 else 0) + at.getValue(held.key as String), -held.offset)
+        }
+        top[0] = first
+    }
     LazyColumn(Modifier.weight(1f).fillMaxWidth(), state = list, verticalArrangement = Arrangement.spacedBy(8.dp), contentPadding = PaddingValues(bottom = 16.dp)) {
         items(v.attempts, key = { "attempt:" + it.id }) { attempt ->
             Text(tr("发送结果待确认，请先查看记录。", "Check history before sending again."), color = colors.error)
@@ -522,8 +586,11 @@ private fun ColumnScope.Conversation(v: View, model: HostModel, compose: Boolean
                 if (v.moreThreads) item { TextButton(onClick = { model.act(Operation.MoreThreads) }) { Text(tr("加载更多", "More")) } }
             }
         } else {
-            if (v.older) item { TextButton(onClick = { model.act(Operation.Earlier) }) { Text(tr("更早的消息", "Earlier messages")) } }
-            items(v.items, key = { it.id }) { row ->
+            if (offersEarlier) item { TextButton(enabled = !busy, onClick = { model.act(Operation.Earlier) }) {
+                Text(if (model.loadingEarlier) tr("正在加载更早的消息…", "Loading earlier messages…") else tr("更早的消息", "Earlier messages"))
+            } }
+            items(v.items, key = { it.id }) { entry ->
+                val row = model.current(entry)
                 when (row.title) {
                     "You" -> Box(Modifier.fillMaxWidth().padding(vertical = 6.dp), contentAlignment = Alignment.CenterEnd) {
                         Surface(Modifier.fillMaxWidth(.88f).wrapContentWidth(Alignment.End), color = colors.surfaceVariant,
@@ -537,6 +604,15 @@ private fun ColumnScope.Conversation(v: View, model: HostModel, compose: Boolean
                         var expanded by remember { mutableStateOf(false) }
                         TextButton(onClick = { expanded = !expanded }) { Text(tr("思考过程", "Reasoning")); Glyph(R.drawable.down, size = 16) }
                         if (expanded) Text(row.detail, color = colors.onSurfaceVariant)
+                    }
+                    "Quoted" -> Quoted(row.detail)
+                    "Takeover" -> Takeover(row.detail)
+                    "EmptyPart" -> Text(tr("这一段没有消息", "No messages in this part"), color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)
+                    "GonePart" -> Text(tr("这一段的记录已经不在了", "The record of this part is gone"), color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)
+                    "EarlierFailed" -> Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(if (model.loadingEarlier) tr("正在加载更早的消息…", "Loading earlier messages…") else earlierFailure(row.detail),
+                            Modifier.weight(1f), color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)
+                        TextButton(enabled = !busy, onClick = { model.act(Operation.Earlier) }) { Text(tr("重试", "Retry")) }
                     }
                     else -> Text(row.detail.split(" · ").joinToString(" · ") { friendly(it) },
                         color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)

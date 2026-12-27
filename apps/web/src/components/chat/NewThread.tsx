@@ -438,6 +438,7 @@ export function NewThread({ projectPath, agentId: routeAgent, parentId }: { proj
           imageInput={agent?.capabilities.imageInput ?? false}
           agent={agent}
           readOnly={!agent}
+          alone={!!parentId}
           sendBlocked={sendBlocked}
           placeholder={t("composer.placeholderNew", { agent: agentName || t("composer.agent") })}
           autoFocus

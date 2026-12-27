@@ -86,7 +86,6 @@ export function shortVersion(version: string | null | undefined) {
 
 const WINDOWS_PATH = /^(?:\\\\\?\\|[A-Za-z]:(?:[\\/]|$)|\\\\[^\\])/;
 
-/** Platform-aware canonical key for comparing workspace paths across Windows and POSIX. */
 export const WINDOWS_ABSOLUTE = /^[A-Za-z]:[\\/]/;
 export const UNC_PATH = /^\\\\[^\\/\s]+[\\/]/;
 export const HOME_PATH = /^~[\\/]./;
@@ -95,6 +94,7 @@ export function isAbsolutePath(path: string) {
   return WINDOWS_ABSOLUTE.test(path) || UNC_PATH.test(path) || HOME_PATH.test(path) || path.startsWith("/");
 }
 
+/** Platform-aware canonical key for comparing workspace paths across Windows and POSIX. */
 export function normalizePathKey(path: string | null | undefined): string {
   const raw = path?.trim() ?? "";
   if (!raw) return "";

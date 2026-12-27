@@ -105,6 +105,7 @@ import type { ThreadAcknowledgeFailureParams } from "./bindings/ThreadAcknowledg
 import type { ThreadForkParams } from "./bindings/ThreadForkParams";
 import type { ThreadDetachParams } from "./bindings/ThreadDetachParams";
 import type { ThreadIdParams } from "./bindings/ThreadIdParams";
+import type { ThreadLookupParams } from "./bindings/ThreadLookupParams";
 import type { ThreadFindParams } from "./bindings/ThreadFindParams";
 import type { ThreadFindResult } from "./bindings/ThreadFindResult";
 import type { ThreadItemsParams } from "./bindings/ThreadItemsParams";
@@ -129,6 +130,9 @@ import type { ThreadSetDeletedParams } from "./bindings/ThreadSetDeletedParams";
 import type { ThreadsListParams } from "./bindings/ThreadsListParams";
 import type { ThreadsListResult } from "./bindings/ThreadsListResult";
 import type { UpdateCheckResult } from "./bindings/UpdateCheckResult";
+import type { ModelTarget } from "./bindings/ModelTarget";
+import type { TimelinePage } from "./bindings/TimelinePage";
+import type { TimelineRequest } from "./bindings/TimelineRequest";
 import type { UpdateInstallParams } from "./bindings/UpdateInstallParams";
 import type { UpdateInstallResult } from "./bindings/UpdateInstallResult";
 import type { VoiceModelParams } from "./bindings/VoiceModelParams";
@@ -153,6 +157,8 @@ import type { CreateWorktreeResult } from "./bindings/CreateWorktreeResult";
 
 export const PROTOCOL_VERSION = 1;
 export const MAX_SEND_BACK_LIMIT = 100;
+/** How many sessions one `threads.lookup` may name. */
+export const THREAD_LOOKUP_LIMIT = 128;
 
 export interface Methods {
   "app.hello": [HelloParams, AppInfo];
@@ -194,10 +200,14 @@ export interface Methods {
   "projects.update": [ProjectUpdateParams, Project];
   "threads.list": [ThreadsListParams, ThreadsListResult];
   "threads.active": [Empty, ThreadsListResult];
+  "threads.lookup": [ThreadLookupParams, ThreadsListResult];
   "threads.open": [ThreadOpenParams, ThreadOpenResult];
   "threads.close": [ThreadIdParams, Empty];
   "threads.items": [ThreadItemsParams, ThreadItemsResult];
   "threads.find": [ThreadFindParams, ThreadFindResult];
+  "conversations.activeMember": [ThreadIdParams, string | null];
+  "conversations.timeline": [TimelineRequest, TimelinePage | null];
+  "conversations.targets": [{ cwd: string }, ModelTarget[]];
   "threads.start": [ThreadStartParams, ThreadResult];
   "threads.send": [ThreadSendParams, Empty];
   "threads.cancelQueued": [ThreadQueueCancelParams, Empty];

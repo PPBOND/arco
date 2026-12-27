@@ -47,6 +47,8 @@ export function errorText(error: unknown) {
       return t("访问已失效，请重新配对。", "Access has expired. Pair again.");
     case "not_found":
       return t("未找到该项目或文件。", "The project or file wasn’t found.");
+    case "already_answered":
+      return t("这个请求已在别处处理，这次没有提交。", "This request was already handled elsewhere. Nothing was sent.");
     default:
       return t("未能完成操作，请检查电脑上的状态。", "Couldn’t complete this action. Check your computer.");
   }

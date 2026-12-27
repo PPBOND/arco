@@ -30,7 +30,7 @@ function NewsLine({ turn, called }: { turn: ChildTurn; called?: string }) {
   const body = (
     <>
       {child ? <AgentIcon agentId={child.agentId} className="size-4 shrink-0" /> : <CornerDownRightIcon className="size-4 shrink-0 text-muted-foreground" />}
-      <span className={cn("min-w-0 truncate font-medium", child && "text-info-foreground")} title={title}>{title}</span>
+      <span className={cn("min-w-0 truncate font-medium", child && "group-hover/news:text-info-foreground")} title={title}>{title}</span>
       <ChildResultIcon activity={OUTCOMES[turn.result]} />
       {turn.turn && turn.turn > 1 ? <span className="shrink-0 text-xs text-muted-foreground">{t("item.childTurn", { n: turn.turn })}</span> : null}
     </>
@@ -39,7 +39,7 @@ function NewsLine({ turn, called }: { turn: ChildTurn; called?: string }) {
   if (!child) return <div className={LINE}>{body}</div>;
   return (
     <button type="button" onClick={() => actions.navigate({ view: "thread", threadId: turn.threadId })}
-      className={cn(LINE, "cursor-pointer outline-none hover:bg-foreground/5 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring")}>
+      className={cn(LINE, "group/news cursor-pointer outline-none hover:bg-foreground/5 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring")}>
       {body}
     </button>
   );

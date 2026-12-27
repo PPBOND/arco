@@ -2,9 +2,12 @@ import { AlertTriangleIcon, ArrowUpIcon, FileIcon, GaugeIcon, PaperclipIcon, Pen
 import { Fragment, type ReactNode, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { client } from "~/api/client";
 import { RpcFailure } from "~/api/protocol";
+import type { ConfigChoice } from "~/api/bindings/ConfigChoice";
 import type { AgentInfo, ConfigOption, ContentBlock, MentionKind, MentionTarget, QueuedMessage, SlashCommand, ThreadSendMode, ThreadUsage } from "~/api/types";
 import { htmlLangTag, useLang, useT } from "~/i18n";
+import { type Call, type Callee, callBefore, calleesOf, callsFrom, callsIn, fitting, matchingCallees, meant, startsName, written } from "~/lib/agentCalls";
 import { harnessOf } from "~/lib/agents";
+import { CHILD_SESSIONS_OPTION } from "~/lib/childSessions";
 import { basename, formatTokens } from "~/lib/format";
 import { pageVisible } from "~/lib/pageVisible";
 import { outputRate, outputSpeedHint } from "~/lib/outputSpeed";
@@ -12,6 +15,7 @@ import { quoteBlock } from "~/lib/quote";
 import { cn } from "~/lib/utils";
 import { usePrefs } from "~/state/prefs";
 import { type DraftAttachment, actions, emptyDraft, hasFullAccess, nextAttachmentId, useStore } from "~/state/store";
+import { AgentIcon } from "../AgentIcon";
 import { Button } from "../ui/button";
 import { errorMessage, toast } from "~/state/toast";
 import { Menu, MenuItem, MenuItemHint, MenuPopup, MenuTrigger, Popover, PopoverPopup, PopoverTrigger, Tip } from "../ui/overlay";
@@ -20,19 +24,27 @@ import { OptionPicker, composerControlClass } from "./OptionPicker";
 import { localizeOption, partitionOptions } from "./composerOptions";
 import { RateLimitBadge, type UsageTone, rateLimitSource, usageChipClass, usageValueClass } from "./RateLimits";
 import { VoiceButton } from "./VoiceButton";
+import { AgentTags, CallWashes } from "./AgentTags";
+import { CallPanel } from "./CallPanel";
 import { ComposerReplies } from "./ComposerReplies";
 import { ComposerSendButton } from "./ComposerSendButton";
+import { useAgentOffer } from "./useAgentOffer";
 
-/** `@` offers files and agent targets. A leading `/` offers commands and skills. */
-type Trigger = { kind: "mention" | "command"; query: string; start: number; end: number };
+/** `@` offers other agents, files and what the agent itself lists. Behind the name of an agent come its
+ *  models and their efforts. A leading `/` offers commands and skills. */
+type Trigger = { query: string; start: number; end: number } & ({ kind: "mention" | "command"; call?: undefined } | { kind: "call"; call: Call });
 
-function findTrigger(text: string, caret: number): Trigger | null {
+function findTrigger(text: string, caret: number, callees: Callee[]): Trigger | null {
   const before = text.slice(0, caret);
   const command = /^\/(\S*)$/.exec(before);
   if (command) return { kind: "command", query: command[1]!, start: 0, end: caret };
-  const mention = /(^|\s)@([^\s@]*)$/.exec(before);
-  if (mention) return { kind: "mention", query: mention[2]!, start: caret - mention[2]!.length - 1, end: caret };
-  return null;
+  const query = /@([^\s@]*)$/.exec(before)?.[1];
+  if (query !== undefined) {
+    const start = caret - query.length - 1;
+    return startsName(before.slice(0, start)) ? { kind: "mention", query, start, end: caret } : null;
+  }
+  const call = callBefore(text, caret, callees);
+  return call && { kind: "call", query: call.query, start: call.start, end: call.end, call };
 }
 
 /** Whether a path still matches the query, so results of an earlier query never offer a wrong row. */
@@ -47,7 +59,15 @@ function stillMatches(path: string, query: string) {
   return true;
 }
 
-type Suggestion = { key: string; kind: "command" | "file" | MentionKind; label: string; detail: string; insert: string; path?: string };
+type Suggestion = {
+  key: string;
+  kind: "agent" | "command" | "file" | MentionKind;
+  label: string;
+  detail: string;
+  insert: string;
+  path?: string;
+  agentId?: string;
+};
 
 const targetCache = new Map<string, { at: number; targets: Promise<MentionTarget[]> }>();
 let nextCodexWarmAt = 0;
@@ -142,6 +162,8 @@ export interface ComposerProps {
   imageInput: boolean;
   /** For a child that its parent leads: words go to it at once, and nothing else can. */
   wordsOnly?: boolean;
+  /** No other agent gets work from here. A child leaves that to its parent, and needs its folder. */
+  alone?: boolean;
   readOnly?: boolean;
   sendBlocked?: string | null;
   placeholder: string;
@@ -167,6 +189,7 @@ export function Composer(props: ComposerProps) {
   const [dragging, setDragging] = useState(false);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const panelRef = useRef<HTMLDivElement>(null);
   const voiceCaretRef = useRef<{ draftKey: string; start: number; end: number } | null>(null);
 
   const setDraft = (text: string) => actions.updateDraft(props.draftKey, (current) => ({ ...current, text }));
@@ -240,8 +263,29 @@ export function Composer(props: ComposerProps) {
   const agy = !!agentId && harnessOf(agentId) === "antigravity";
   const canTarget = !!agentId && !!props.agent?.capabilities.mentionTargets && (!!props.cwd || agy) && !props.readOnly && !props.wordsOnly;
   const targetKey = canTarget ? `${agentId}\n${props.cwd ?? ""}` : "";
-  const targetsOpen = canTarget && trigger !== null && (!agy || trigger.kind === "command");
+  const targetsOpen = canTarget && trigger !== null && trigger.kind !== "call" && (!agy || trigger.kind === "command");
   const targetError = targetsOpen && targets.key === targetKey ? targets.error : undefined;
+  const agents = useStore((s) => s.agents);
+  const settings = useStore((s) => s.settings);
+  const calls = props.readOnly || props.wordsOnly ? "never" : callsFrom(props.options, !!props.alone, settings);
+  const callees = useMemo(() => (calls === "never" ? [] : calleesOf(agents, settings)), [calls, agents, settings]);
+  // An @ in code calls nobody.
+  const inCode = trigger?.kind !== "command" && draft.slice(0, trigger?.start).split("`").length % 2 === 0;
+  const matching = useMemo(
+    () => (trigger?.kind === "mention" && !inCode ? matchingCallees(callees, agentId, trigger.query.toLowerCase()) : []),
+    [trigger, inCode, callees, agentId],
+  );
+  // Only for someone who looks for an agent.
+  const callsOff = calls === "off" && !!trigger?.query && matching.length > 0;
+  const call = calls === "allowed" && !inCode ? (trigger?.call ?? null) : null;
+  const [picked, setPicked] = useState<string | null>(null);
+  const offer = useAgentOffer(call, props.cwd, { agentId, options: props.options }, picked);
+  const [search, setSearch] = useState("");
+  const models = useMemo(() => fitting(offer.models, call?.typing === "model" ? call.query : search), [offer.models, call?.typing, call?.query, search]);
+  const callOpen = !!call && (offer.loading || offer.models.length > 0 || offer.waits || !!offer.error);
+  const names = useMemo(() => callees.map(({ agent, name }) => ({ agentId: agent.id, name })), [callees]);
+  // A longer draft is most likely pasted, and this looks at it with every key.
+  const found = useMemo(() => (calls !== "never" && draft.length <= 65536 ? callsIn(draft, names) : []), [calls, draft, names]);
   useEffect(() => {
     if (!targetsOpen || !agentId) return;
     let current = true;
@@ -257,12 +301,13 @@ export function Composer(props: ComposerProps) {
 
   const suggestions = useMemo((): Suggestion[] => {
     if (!trigger) return [];
+    if (trigger.call) return [];
     const query = trigger.query.toLowerCase();
     const available = targets.key === targetKey && targetsOpen ? targets.list : [];
     const candidates = trigger.kind === "command" ? available.filter((target) => target.kind === "skill") : available;
     const slash = agy && trigger.kind === "command";
     const native = slash ? new Map(props.commands.map((command) => [command.name.replace(/^\//, ""), command])) : null;
-    const agentSuggestions = rankTargets(candidates, query, slash ? candidates.length : query ? 30 : 6).map(
+    const listed = rankTargets(candidates, query, slash ? candidates.length : query ? 30 : 6).map(
       (target): Suggestion => ({
         key: `${target.kind}:${target.insert}`,
         kind: target.kind,
@@ -282,15 +327,23 @@ export function Composer(props: ComposerProps) {
           detail: command.description ?? command.inputHint ?? "",
           insert: `/${command.name.replace(/^\//, "")} `,
         }));
-      return slash ? [...agentSuggestions, ...commands] : [...commands, ...agentSuggestions];
+      return slash ? [...listed, ...commands] : [...commands, ...listed];
     }
     return [
-      ...agentSuggestions,
+      ...(calls === "allowed" ? matching : []).map(({ agent, name }): Suggestion => ({
+        key: `agent:${agent.id}`,
+        kind: "agent",
+        label: agent.name,
+        detail: agent.auth.account ?? "",
+        insert: `@${name} `,
+        agentId: agent.id,
+      })),
+      ...listed,
       ...(files.cwd === props.cwd ? files.paths.filter((path) => stillMatches(path, trigger.query)) : []).map(
         (path): Suggestion => ({ key: `file:${path}`, kind: "file", label: basename(path), detail: path, insert: `@${path} `, path }),
       ),
     ];
-  }, [trigger, props.commands, files, props.cwd, targets, targetKey, targetsOpen, agy]);
+  }, [trigger, props.commands, files, props.cwd, targets, targetKey, targetsOpen, agy, calls, matching]);
   const highlight = Math.max(0, suggestions.findIndex((suggestion) => suggestion.key === highlightKey));
 
   const listRef = useRef<HTMLDivElement>(null);
@@ -298,10 +351,22 @@ export function Composer(props: ComposerProps) {
     listRef.current?.querySelector('[aria-selected="true"]')?.scrollIntoView({ block: "nearest" });
   }, [highlight, suggestions]);
 
+  // The browser reports the caret again after the key that closed a menu, and nothing has moved.
+  const closedAt = useRef("");
+  const closeTrigger = () => {
+    closedAt.current = `${textareaRef.current?.selectionStart}\n${draft}`;
+    setTrigger(null);
+  };
   const updateTrigger = (text: string, caret: number) => {
-    const next = findTrigger(text, caret);
+    if (closedAt.current === `${caret}\n${text}`) return;
+    closedAt.current = "";
+    const next = findTrigger(text, caret, callees);
     setTrigger(next);
     if (next?.kind !== trigger?.kind || next?.query !== trigger?.query) setHighlightKey(null);
+    if (next?.call?.start !== trigger?.call?.start || next?.call?.agentId !== trigger?.call?.agentId) {
+      setSearch("");
+      setPicked(null);
+    }
   };
 
   const accept = (index: number) => {
@@ -314,8 +379,9 @@ export function Composer(props: ComposerProps) {
       text: next,
       mentioned: path && !current.mentioned.includes(path) ? [...current.mentioned, path] : current.mentioned,
     }));
-    setTrigger(null);
     const caret = trigger.start + choice.insert.length;
+    setTrigger(choice.kind === "agent" ? findTrigger(next, caret, callees) : null);
+    setHighlightKey(null);
     requestAnimationFrame(() => {
       textareaRef.current?.focus();
       textareaRef.current?.setSelectionRange(caret, caret);
@@ -323,14 +389,97 @@ export function Composer(props: ComposerProps) {
   };
 
   const openTrigger = (next: string, caret: number) => {
+    closedAt.current = "";
     setDraft(next);
-    setTrigger(findTrigger(next, caret));
+    setTrigger(findTrigger(next, caret, callees));
     setHighlightKey(null);
     requestAnimationFrame(() => {
       textareaRef.current?.focus();
       textareaRef.current?.setSelectionRange(caret, caret);
     });
   };
+
+  // The keys belong to the message until the user steps into the panel, or types in the brackets.
+  const row = !call || models.length === 0 ? null
+    : models.some((model) => model.value === highlightKey) ? highlightKey
+    : call.typing === "model" || search ? models[0]!.value : null;
+
+  const replaceCall = (insert: string) => {
+    if (!call) return;
+    openTrigger(draft.slice(0, call.start) + insert + draft.slice(call.end), call.start + insert.length);
+  };
+  const chooseModel = (model: ConfigChoice) => {
+    replaceCall(`@${call!.name} (${written(model, offer.models)}) `);
+    setPicked(model.value);
+    setSearch("");
+    if (row !== null) setHighlightKey(model.value);
+  };
+  const chooseEffort = (effort: ConfigChoice) => {
+    const model = offer.models.find((choice) => choice.value === offer.model);
+    if (!model || !offer.effort) return;
+    const said = written(effort, offer.effort.choices);
+    replaceCall(`@${call!.name} (${written(model, offer.models)}, ${said.charAt(0).toUpperCase()}${said.slice(1)}) `);
+    if (row !== null) setHighlightKey(model.value);
+  };
+
+  /** Returns whether the panel took the key. */
+  const panelKey = (event: React.KeyboardEvent, searching: boolean) => {
+    const { key } = event;
+    if (!call || !callOpen || event.shiftKey || event.ctrlKey || event.metaKey) return false;
+    const at = models.findIndex((model) => model.value === row);
+    const typed = call.typing === "effort";
+    if (row === null && !typed) {
+      if (models.length === 0 || (key !== "ArrowDown" && key !== "Tab")) return false;
+      setHighlightKey(models.some((model) => model.value === offer.model) ? offer.model : models[0]!.value);
+      return true;
+    }
+    const step = key === "ArrowUp" || key === "ArrowLeft" ? -1 : key === "ArrowDown" || key === "ArrowRight" ? 1 : 0;
+    const sideways = key === "ArrowLeft" || key === "ArrowRight";
+    if (step && sideways && (searching || call.typing)) return false;
+    if (step && !sideways && !typed) {
+      setHighlightKey(models[Math.min(models.length - 1, Math.max(0, at + step))]!.value);
+      return true;
+    }
+    if (step) {
+      // A step to the efforts of another model chooses that one first.
+      if (!typed && row !== offer.model) return chooseModel(models[at]!), true;
+      const efforts = offer.effort?.choices ?? [];
+      const now = efforts.findIndex((effort) => effort.value === offer.effort?.currentValue);
+      const next = efforts[Math.min(efforts.length - 1, Math.max(0, now + step))];
+      if (next && next !== efforts[now]) chooseEffort(next);
+      return true;
+    }
+    if (key !== "Enter" && key !== "Tab") return false;
+    if (typed) {
+      const effort = offer.effort && (meant(call.query, offer.effort.choices) ?? fitting(offer.effort.choices, call.query)[0]);
+      if (effort) chooseEffort(effort);
+    } else if (call.model !== null && row === offer.model) closeTrigger();
+    else chooseModel(models[at]!);
+    return true;
+  };
+
+  const callAgent = (name: string, end: number | null) => {
+    if (end !== null) {
+      const next = draft[end] === " " ? draft : `${draft.slice(0, end)} ${draft.slice(end)}`;
+      openTrigger(next, end + 1);
+      return;
+    }
+    const area = textareaRef.current;
+    const begun = trigger?.kind === "mention" ? trigger : null;
+    const start = begun?.start ?? area?.selectionStart ?? draft.length;
+    const before = draft.slice(0, start);
+    const insert = `${startsName(before) ? "" : " "}@${name}`;
+    openTrigger(before + insert + draft.slice(begun?.end ?? area?.selectionEnd ?? draft.length), start + insert.length);
+  };
+
+  // Nobody would take the task.
+  const allowCalls = (
+    <div className="flex items-center gap-3 px-3 py-2 text-xs text-muted-foreground">
+      <span className="min-w-0 flex-1">{t("composer.agentsOff")}</span>
+      <Button size="xs" variant="outline" disabled={props.changingOption} onMouseDown={(event) => event.preventDefault()}
+        onClick={() => props.onOptionChange(CHILD_SESSIONS_OPTION, "enabled")}>{t("option.childSessionsOn")}</Button>
+    </div>
+  );
 
   const startMention = () => {
     const area = textareaRef.current;
@@ -462,7 +611,7 @@ export function Composer(props: ComposerProps) {
   const contextVisible = showContext && !!contextUsed && contextUsed > 0 && !!contextWindow && contextWindow > 0;
   const limitsVisible = showLimits && limits.limits.length > 0;
   const speed = props.usage?.outputSpeed && outputRate(props.usage.outputSpeed) !== null ? props.usage.outputSpeed : undefined;
-  const canMention = Boolean(props.cwd) && !props.readOnly && !props.wordsOnly;
+  const canMention = (Boolean(props.cwd) || calls === "allowed") && !props.readOnly && !props.wordsOnly;
   const canCommand = !props.readOnly && !props.wordsOnly && (props.commands.length > 0 || canTarget);
 
   // Without a turn the messages wait for the user, as after a stop.
@@ -576,14 +725,30 @@ export function Composer(props: ComposerProps) {
           void addFiles(event.dataTransfer.files);
         }}
       >
-        {trigger && (suggestions.length > 0 || trigger.kind === "mention" || targetError) ? (
-          <div className="dropdown-glass absolute inset-x-0 bottom-full z-20 mb-2 overflow-hidden rounded-xl shadow-[0_16px_40px_-18px_rgb(0_0_0/55%)]">
+        {trigger && (trigger.call ? callOpen : suggestions.length > 0 || trigger.kind === "mention" || targetError) ? (
+          <div className={cn("dropdown-glass absolute inset-x-0 bottom-full z-20 mb-2 overflow-hidden rounded-xl shadow-[0_16px_40px_-18px_rgb(0_0_0/55%)]", trigger.call && "max-w-[420px]")}>
             {targetError ? <p role="status" className="px-3 py-2 text-xs text-warning-foreground">
               {targetError instanceof RpcFailure && targetError.code === "not_resumable"
                 ? t("composer.skillsUnsupported")
                 : t("composer.skillsLoadFailed", { detail: errorMessage(targetError) })}
             </p> : null}
-            <div ref={listRef} className="max-h-64 overflow-y-auto p-1" role="listbox">
+            {callsOff ? <div className="border-b">{allowCalls}</div> : null}
+            {call && callOpen ? (
+              <div ref={panelRef}>
+                <CallPanel call={call} agent={agents.find((agent) => agent.id === call.agentId)} offer={offer} models={models} row={row}
+                  search={search} onSearch={(text) => { setSearch(text); setHighlightKey(null); }}
+                  onSearchKey={(event) => {
+                    if (event.key === "Escape") {
+                      event.preventDefault();
+                      setSearch("");
+                      textareaRef.current?.focus();
+                    } else if (!event.nativeEvent.isComposing && panelKey(event, true)) event.preventDefault();
+                  }}
+                  onModel={chooseModel} onEffort={chooseEffort} onBack={() => replaceCall("@")}
+                  onClose={() => { closeTrigger(); textareaRef.current?.focus(); }} />
+              </div>
+            ) : null}
+            <div ref={listRef} className={cn("max-h-64 overflow-y-auto p-1", call && "hidden")} role="listbox">
               {suggestions.length === 0 ? (
                 trigger.kind === "mention" ? <>
                   <div className="px-2 pt-1 pb-1 text-xs font-medium text-muted-foreground">{t("composer.files")}</div>
@@ -593,8 +758,11 @@ export function Composer(props: ComposerProps) {
                 suggestions.map((suggestion, index) => (
                   <Fragment key={suggestion.key}>
                     {index === 0 || suggestions[index - 1]!.kind !== suggestion.kind ? (
-                      <div role="presentation" className={cn("px-2 pb-1 text-xs font-medium text-muted-foreground", index === 0 ? "pt-1" : "pt-2")}>
-                        {suggestion.kind === "command" ? t("composer.commands") : suggestion.kind === "skill" ? t("composer.skills") : t("composer.files")}
+                      <div role="presentation" className={cn("flex gap-2 px-2 pb-1 text-xs font-medium text-muted-foreground", index === 0 ? "pt-1" : "pt-2")}>
+                        <span className="shrink-0">
+                          {t(suggestion.kind === "agent" ? "settings.agents" : suggestion.kind === "command" ? "composer.commands" : suggestion.kind === "skill" ? "composer.skills" : "composer.files")}
+                        </span>
+                        {suggestion.kind === "agent" ? <span className="min-w-0 truncate font-normal">{t("composer.agentsHint")}</span> : null}
                       </div>
                     ) : null}
                     <button
@@ -606,7 +774,9 @@ export function Composer(props: ComposerProps) {
                       onClick={() => accept(index)}
                       className={cn("flex w-full min-w-0 items-center gap-2 rounded-md px-2 py-1.5 text-left text-sm", index === highlight && "bg-accent")}
                     >
-                      {suggestion.kind === "command" ? (
+                      {suggestion.agentId ? (
+                        <AgentIcon agentId={suggestion.agentId} className="size-3.5 shrink-0" />
+                      ) : suggestion.kind === "command" ? (
                         <SlashIcon className="size-3.5 shrink-0 text-muted-foreground" />
                       ) : suggestion.kind === "skill" ? (
                         <SparklesIcon className="size-3.5 shrink-0 text-muted-foreground" />
@@ -659,6 +829,8 @@ export function Composer(props: ComposerProps) {
             ))}
           </ul>
         ) : null}
+        <div className="relative">
+        <CallWashes text={draft} calls={calls === "allowed" ? found : []} area={textareaRef} />
         <textarea
           ref={textareaRef}
           data-composer={props.draftKey}
@@ -694,6 +866,8 @@ export function Composer(props: ComposerProps) {
               start: event.currentTarget.selectionStart,
               end: event.currentTarget.selectionEnd,
             };
+            // The field that searches the models is a part of the message.
+            if (panelRef.current?.contains(event.relatedTarget)) return;
             setTimeout(() => setTrigger(null), 120);
           }}
           onPaste={(event) => {
@@ -713,6 +887,10 @@ export function Composer(props: ComposerProps) {
           onKeyDown={(event) => {
             if (event.nativeEvent.isComposing || event.keyCode === 229) return;
             if (event.key === "Enter" && window.matchMedia("(pointer: coarse)").matches) return;
+            if (panelKey(event, false)) {
+              event.preventDefault();
+              return;
+            }
             if (trigger && suggestions.length > 0) {
               if (event.key === "ArrowDown" || event.key === "ArrowUp") {
                 event.preventDefault();
@@ -728,7 +906,7 @@ export function Composer(props: ComposerProps) {
             }
             if (event.key === "Escape" && trigger) {
               event.preventDefault();
-              setTrigger(null);
+              closeTrigger();
               return;
             }
             if (event.key === "Enter" && !event.shiftKey) {
@@ -737,8 +915,11 @@ export function Composer(props: ComposerProps) {
               void submit(alternate ?? defaultSendMode);
             }
           }}
-          className="block max-h-[calc(var(--arco-viewport-height,100dvh)*0.4)] min-h-[3.25rem] w-full resize-none bg-transparent px-4 pt-3.5 pb-1 text-base leading-relaxed text-foreground outline-none placeholder:text-placeholder disabled:cursor-not-allowed sm:text-sm"
+          className="relative block max-h-[calc(var(--arco-viewport-height,100dvh)*0.4)] min-h-[3.25rem] w-full resize-none bg-transparent px-4 pt-3.5 pb-1 text-base leading-relaxed text-foreground outline-none placeholder:text-placeholder disabled:cursor-not-allowed sm:text-sm"
         />
+        </div>
+        {calls === "allowed" ? <AgentTags callees={callees} own={agentId} calls={found} onCall={callAgent} />
+          : calls === "off" && found.length > 0 ? <div className="px-1">{allowCalls}</div> : null}
         <div className="flex items-end gap-1.5 px-2 pt-1 pb-2">
           <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-0.5 gap-y-1">
             {props.wordsOnly ? null : <Menu>
@@ -758,7 +939,7 @@ export function Composer(props: ComposerProps) {
                 {canMention ? (
                   <MenuItem onClick={startMention}>
                     <FileIcon />
-                    <span className="min-w-0 flex-1 truncate">{t("composer.mentionFile")}</span>
+                    <span className="min-w-0 flex-1 truncate">{t(calls === "allowed" ? "composer.mention" : "composer.mentionFile")}</span>
                     <kbd className="font-mono text-xs text-muted-foreground">@</kbd>
                   </MenuItem>
                 ) : null}

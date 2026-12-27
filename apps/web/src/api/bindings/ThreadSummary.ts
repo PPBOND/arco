@@ -51,7 +51,7 @@ afterAnswer?: string,
 /**
  * How the last turn ended that Arco ran here, and whether anything has failed since. Arco keeps
  * this over a restart: for a child session with `parent.delegated` after every turn, and
- * for any other conversation only after a failure.
+ * for any other conversation if the turn failed or was cancelled.
  *
  * Without it nobody knows how that turn ended, so an idle `status` does not mean that it went
  * well. It is absent
@@ -60,6 +60,7 @@ afterAnswer?: string,
  * - after the user took that turn back or somebody went on with the conversation outside of
  *   Arco,
  * - in a copy of a conversation until it has run one,
- * - in a conversation that is no such child session, unless something failed there.
+ * - in a conversation that is no such child session, unless something failed there or the turn
+ *   was cancelled, which older versions of Arco did not keep.
  */
 lastTurn?: LastTurn, };

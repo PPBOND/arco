@@ -733,6 +733,8 @@ export function setUsageDisplay(usageDisplay: UsageDisplay) {
 }
 
 function normCwd(cwd: string | null | undefined) {
+  // A legacy lowercase key cannot tell which POSIX directory saved it.
+  if (cwd?.startsWith("/")) return "posix:" + (cwd.replace(/\/+$/, "") || "/");
   return cwd ? cwd.replace(/^\\\\\?\\/, "").replace(/[\\/]+$/, "").toLowerCase() : null;
 }
 

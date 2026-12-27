@@ -1,6 +1,7 @@
 import { useMemo, useRef, useState } from "react";
 import type { Item } from "~/api/types";
 import { useT } from "~/i18n";
+import { splitHandoff } from "~/lib/handoff";
 import { cn } from "~/lib/utils";
 
 export type TimelineMarker = { id: string; ordinal: number; approval: boolean; label: string };
@@ -14,7 +15,7 @@ export function timelineMarkers(items: readonly Item[]): TimelineMarker[] {
     } else if (item.type === "user_message" && item.from?.type !== "arco") {
       if (item.turnId && turns.has(item.turnId)) continue;
       if (item.turnId) turns.add(item.turnId);
-      const label = item.content.find((block) => block.type === "text")?.text.trim().replace(/\s+/g, " ").slice(0, 110) ?? "";
+      const label = (splitHandoff(item.content)?.content ?? item.content).find((block) => block.type === "text")?.text.trim().replace(/\s+/g, " ").slice(0, 110) ?? "";
       markers.push({ id: item.id, ordinal: item.ordinal, approval: false, label });
     }
   }

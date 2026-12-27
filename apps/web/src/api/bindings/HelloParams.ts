@@ -13,8 +13,8 @@ deflate?: boolean,
 contentOnly?: boolean, 
 /**
  * The client passes over events it does not know, so the host may send it newer ones. Without
- * this a relay leaves out `agents.signIn` and `harnesses.updated`, on which older clients give
- * up the connection.
+ * this a relay leaves out `agents.signIn`, `harnesses.updated` and `settings.changed`, on which
+ * older clients give up the connection.
  */
 newEvents?: boolean, 
 /**

@@ -5,4 +5,4 @@ export type WorkspaceFileParams = { cwd: string, path: string,
  * The longest side in pixels that an image is shown at. A larger one is scaled down on the
  * host, so that a thumbnail does not carry the whole picture.
  */
-edge?: number, };
+edge?: number, knownSnapshot?: string, };

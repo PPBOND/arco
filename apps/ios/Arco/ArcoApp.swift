@@ -3,10 +3,24 @@ import AVFoundation
 import VisionKit
 import ImageIO
 
+/// The whole text of a row that streams. Only that row observes it, so a batch neither copies the
+/// list of rows nor draws the others again.
+final class LiveText: ObservableObject {
+    /// For a row that shows what the snapshot says. Nobody changes it.
+    static let idle = LiveText("")
+    @Published var text: String
+    init(_ text: String) { self.text = text }
+}
+
 @MainActor
 final class HostModel: ObservableObject {
     @Published var view: View?
+    /// The rows that streamed since the last snapshot.
+    @Published private(set) var live: [String: LiveText] = [:]
+    private var seq: UInt64 = 0
     @Published var busy = false
+    private var running: Operation?
+    var loadingEarlier: Bool { busy && running == .earlier }
     @Published var drafts: [[String]: String] = [:]
     @Published var notice = ""
     private var current: Controller?
@@ -24,8 +38,19 @@ final class HostModel: ObservableObject {
         reader?.cancel()
         reader = nil
         view = nil
+        live = [:]
         busy = false
         notice = ""
+    }
+
+    private func append(_ batch: Batch) {
+        guard let shown = view, shown.generation == batch.generation, seq + 1 == batch.firstSeq else { return }
+        if let row = live[batch.item] {
+            row.text += batch.delta
+        } else if let row = shown.items.last(where: { $0.id == batch.item }) {
+            live[row.id] = LiveText(row.detail + batch.delta)
+        } else { return }
+        seq = batch.lastSeq
     }
 
     func unlock() {
@@ -43,16 +68,13 @@ final class HostModel: ObservableObject {
                         if drafts[scope] == sent.text { drafts.removeValue(forKey: scope) }
                     }
                     view = next
+                    live = [:]
+                    seq = batch.lastSeq
                     if next.revoked { notice = tr("访问已撤销","Access revoked") }
                     else if next.failure == .revokeUnconfirmed {
                         notice = tr("撤销未确认，请在电脑上移除此设备。","Check revocation on your computer.")
                     } else { notice = next.failure.map { failureText($0) } ?? "" }
-                } else if let previous = view, previous.generation == batch.generation,
-                          previous.seq + 1 == batch.firstSeq,
-                          let index = previous.items.lastIndex(where: { $0.id == batch.item }) {
-                    view?.items[index].detail += batch.delta
-                    view?.seq = batch.lastSeq
-                }
+                } else { append(batch) }
                 if batch.completed { busy = false }
                 if first, let target = resumeTarget {
                     resumeTarget = nil
@@ -65,6 +87,7 @@ final class HostModel: ObservableObject {
     func act(_ operation: Operation) {
         guard !busy, let v = view, current?.submit(generation: v.generation, operation: operation) == true
         else { notice = tr("请等当前操作完成。","Wait for the current action."); return }
+        running = operation
         busy = true
     }
 }
@@ -121,6 +144,13 @@ private func failureText(_ failure: Failure) -> String {
     case .duplicateHost: return tr("这台电脑已在列表中。", "This computer is already in your list.")
     case .revokeUnconfirmed: return tr("撤销未确认，请在电脑上移除此设备。", "Check revocation on your computer.")
     }
+}
+
+// A row names the failure as the controller does.
+private func earlierFailure(_ code: String) -> String {
+    let failures: [String: Failure] = ["Busy": .busy, "TooLarge": .tooLarge,
+                                       "PermissionDenied": .permissionDenied, "StaleView": .staleView]
+    return tr("更早的消息没有加载出来：", "Could not load earlier messages: ") + failureText(failures[code] ?? .busy)
 }
 
 private func friendly(_ s: String) -> String {
@@ -418,6 +448,8 @@ struct Workspace: SwiftUI.View {
     }
 
 
+    var loadingText: String { tr("正在加载更早的消息…", "Loading earlier messages…") }
+
     var conversation: some SwiftUI.View {
         ScrollViewReader { proxy in
             ScrollView {
@@ -438,9 +470,17 @@ struct Workspace: SwiftUI.View {
                     if v.project.isEmpty { projects }
                     else if v.thread.isEmpty { threads }
                     else {
-                        if v.older { Button(tr("更早的消息", "Earlier messages")) { model.act(.earlier) } }
+                        if v.older && v.items.first?.title != "EarlierFailed" {
+                            Button(model.loadingEarlier ? loadingText : tr("更早的消息", "Earlier messages")) { model.act(.earlier) }
+                        }
                         ForEach(v.items, id: \.id) { row in
-                            MessageRow(row: row)
+                            if row.title == "EarlierFailed" {
+                                HStack {
+                                    Text(verbatim: model.loadingEarlier ? loadingText : earlierFailure(row.detail)).foregroundStyle(.secondary)
+                                    Spacer()
+                                    Button(tr("重试", "Retry")) { model.act(.earlier) }
+                                }.font(.callout)
+                            } else { MessageRow(entry: row, live: model.live[row.id] ?? LiveText.idle) }
                         }
                         ForEach(v.queue, id: \.id) { q in
                             HStack {
@@ -455,6 +495,12 @@ struct Workspace: SwiftUI.View {
                         Color.clear.frame(height: 1).id("latest")
                     }
                 }.padding(.horizontal, 20).padding(.vertical, 12)
+            }
+            // Earlier messages go in above the first one, which stays where the reader is.
+            .onChange(of: v.items.first { $0.title != "EarlierFailed" }?.id) { old, _ in
+                if let old, model.view?.items.contains(where: { $0.id == old }) == true {
+                    proxy.scrollTo(old, anchor: .top)
+                }
             }
             .id(v.thread + "/" + v.project)
             .scrollDismissesKeyboard(.interactively)
@@ -556,7 +602,30 @@ struct Workspace: SwiftUI.View {
 extension Entry: Identifiable {}
 
 private struct MessageRow: SwiftUI.View {
-    let row: Entry
+    let entry: Entry
+    // Always there, so that a row stays the same view, folded or not, when it begins to stream.
+    @ObservedObject var live: LiveText
+    private var row: Entry {
+        guard live !== LiveText.idle else { return entry }
+        var row = entry
+        row.detail = live.text
+        return row
+    }
+
+    // Who said it comes first, and is empty for the user.
+    private func quoteText(_ quote: String) -> String {
+        let parts = quote.split(separator: "\u{1f}", maxSplits: 1, omittingEmptySubsequences: false).map(String.init)
+        let who = parts[0].isEmpty ? tr("你", "You") : parts[0]
+        return who + tr("：", ": ") + (parts.count > 1 ? parts[1] : "")
+    }
+
+    // The agent comes first and then its model, if that is known.
+    private func takeoverText(_ detail: String) -> String {
+        var parts = detail.components(separatedBy: " · ")
+        parts[0] += tr(" 已接手", " took over")
+        return parts.joined(separator: " · ")
+    }
+
     var body: some SwiftUI.View {
         switch row.title {
         case "You":
@@ -570,6 +639,25 @@ private struct MessageRow: SwiftUI.View {
         case "Reasoning":
             DisclosureGroup(tr("思考过程", "Reasoning")) { Text(verbatim: row.detail) }
                 .foregroundStyle(.secondary).font(.callout)
+        case "Quoted":
+            DisclosureGroup(tr("已带上之前的对话", "Includes the earlier conversation")) {
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(Array(row.detail.components(separatedBy: "\u{1e}").enumerated()), id: \.offset) { _, quote in
+                        Text(verbatim: quoteText(quote)).textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }
+            }.foregroundStyle(.secondary).font(.callout)
+        case "Takeover":
+            HStack(spacing: 10) {
+                VStack { Divider() }
+                Text(verbatim: takeoverText(row.detail)).multilineTextAlignment(.center).layoutPriority(1)
+                VStack { Divider() }
+            }.foregroundStyle(.secondary).font(.footnote).padding(.vertical, 10)
+        case "EmptyPart":
+            Text(tr("这一段没有消息", "No messages in this part")).foregroundStyle(.secondary).font(.callout)
+        case "GonePart":
+            Text(tr("这一段的记录已经不在了", "The record of this part is gone")).foregroundStyle(.secondary).font(.callout)
         case "Turn":
             if row.detail != "EndTurn" { Text(verbatim: friendly(row.detail)).foregroundStyle(.secondary).font(.footnote) }
         default:

@@ -3,6 +3,7 @@ import { useMemo, useRef, useState } from "react";
 import type { Item, ToolContent } from "~/api/types";
 import { useT } from "~/i18n";
 import { cn } from "~/lib/utils";
+import { pastSegment, usePast } from "~/state/pastHistory";
 import { actions, useStore } from "~/state/store";
 import { basename, normalizePathKey } from "~/lib/format";
 import { ThreadCwdContext } from "../chat/threadContext";
@@ -53,7 +54,9 @@ export function editedFiles(items: Item[]): EditedFile[] {
 }
 
 export function useEditedFiles(threadId: string | undefined, turnId?: string) {
-  const items = useStore((s) => threadId ? s.open[threadId]?.items : undefined);
+  const open = useStore((s) => threadId ? s.open[threadId]?.items : undefined);
+  const past = usePast((s) => threadId && turnId ? pastSegment(s[threadId], turnId)?.items : undefined);
+  const items = past ?? open;
   return useMemo(() => editedFiles(turnId ? (items ?? []).filter((item) => item.turnId === turnId) : items ?? []), [items, turnId]);
 }
 

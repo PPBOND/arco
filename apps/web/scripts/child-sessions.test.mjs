@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { arrangeChildren, calledInNews, childrenBelow, ownWorktree } from "../src/lib/childSessions.ts";
+import { arrangeChildren, calledInNews, childrenBelow, ownWorktree, parentSession } from "../src/lib/childSessions.ts";
 import { liftThreads } from "../src/lib/sidebarPlaces.ts";
 
 const thread = (id, status = "idle", more = {}) => ({ id, status, updatedAt: 9, createdAt: 1, archived: false, ...more });
@@ -57,4 +57,13 @@ test("only a folder that Arco made for a child counts as its worktree", () => {
   assert.equal(own("c:/work/arco/"), null, "the folder of its parent");
   assert.equal(own("/repo/worktrees/feature/arco", {}, "/data/arco"), null, "one that the user made");
   assert.equal(own("C:\\Users\\a\\.arco\\worktrees\\3f2a\\arco", { parent: { ...link, delegated: false } }), null);
+});
+
+test("the parent of a child can be opened, and the run of a workflow is none", () => {
+  const under = (threadId, more = {}) => parentSession({ id: "codex:child", parent: { threadId, delegated: true, callId: "a", confidence: "exact", ...more } });
+  assert.equal(under("claude:parent"), "claude:parent");
+  assert.equal(under("claude:parent", { delegated: false }), "claude:parent", "one that the agent runs itself");
+  assert.equal(under("workflow:1798164952446-a9ba8cd6", { delegated: false, callId: "design" }), undefined);
+  assert.equal(under("codex:child"), undefined, "a damaged link");
+  assert.equal(parentSession({ id: "codex:child", parent: null }), undefined);
 });

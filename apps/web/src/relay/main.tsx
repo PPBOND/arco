@@ -12,7 +12,6 @@ import {
   X,
 } from "lucide-react";
 import { Client, type Host } from "./client";
-import type { ThreadStream } from "./stream";
 import type { Project } from "../api/bindings/Project";
 import type { ServerEvent } from "../api/bindings/ServerEvent";
 import { Brand, Devices, Dialog, More, errorText, t } from "./ui";
@@ -38,7 +37,7 @@ function Computers() {
   const [projects, setProjects] = useState<Project[]>();
   const [pulse, setPulse] = useState(0);
   const [busy, setBusy] = useState(false);
-  const stream = useRef<ThreadStream | null>(null);
+  const workspaceEvent = useRef<((event: ServerEvent) => void) | null>(null);
   function reset() {
     setOffer("");
     setHost("");
@@ -99,11 +98,10 @@ function Computers() {
           break;
         case "event": {
           const event = value as ServerEvent;
-          if (event.event === "thread.event") stream.current?.push(event.data);
+          workspaceEvent.current?.(event);
           if (event.event === "projects.updated") setProjects(event.data.projects);
           if (event.event === "app.resync") {
             setProjects(undefined);
-            void stream.current?.reopen();
             setPulse((p) => p + 1);
           }
           break;
@@ -153,7 +151,7 @@ function Computers() {
         resync={pulse}
         host={host}
         client={client}
-        stream={stream}
+        workspaceEvent={workspaceEvent}
         leave={reset}
         demo={demo === "chat" || demo === "questions" || demo === "suggestion"}
       />

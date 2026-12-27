@@ -12,7 +12,7 @@ import { Popover, PopoverPopup } from "../ui/overlay";
 
 export type ReviewRange = { side: ReviewSide; startLine: number; endLine: number; contextLine?: number };
 type Point = { side: ReviewSide; line: number; group: string; contextLine?: number };
-type Draft = ReviewRange & { id: string; text: string; anchor: HTMLElement; textRange?: Range };
+type Draft = ReviewRange & { id: string; text: string; anchor: HTMLElement; textRange?: Range; resolvedPath?: string };
 
 function workspacePath(root: string, path: string) {
   if (!root || /^(?:[A-Za-z]:)?[/\\]/.test(path)) return path;
@@ -20,7 +20,7 @@ function workspacePath(root: string, path: string) {
   return root.replace(/[/\\]+$/, "") + (windows ? "\\" + path.replaceAll("/", "\\") : "/" + path);
 }
 
-export function useReview({ cwd, path, oldPath, snapshot, commit, notes, blocked, repoRoot, resolvedPath }: {
+export function useReview({ cwd, path, oldPath, snapshot, commit, notes, blocked: reason, repoRoot, resolvedPath }: {
   cwd: string; path: string; oldPath?: string; snapshot: string; notes: ReviewNote[]; blocked?: string;
   /** Full id of the commit whose changes are reviewed, rather than the work tree's. */
   commit?: string;
@@ -35,8 +35,9 @@ export function useReview({ cwd, path, oldPath, snapshot, commit, notes, blocked
   const [error, setError] = useState<string | null>(null);
   const area = useRef<HTMLDivElement>(null);
   const afterSave = useRef<Draft | null>(null);
-  useEffect(() => { afterSave.current = null; }, [snapshot, blocked, path, cwd, commit]);
   const t = useT();
+  const blocked = draft && draft.resolvedPath !== resolvedPath ? t("review.staleDraft") : reason;
+  useEffect(() => { afterSave.current = null; }, [snapshot, blocked, path, cwd, commit, resolvedPath]);
   const drag = useRef<{ from: Point; range: ReviewRange | null; anchor: HTMLElement } | null>(null);
 
   function edit(range: ReviewRange, anchor: HTMLElement, textRange?: Range) {
@@ -46,12 +47,12 @@ export function useReview({ cwd, path, oldPath, snapshot, commit, notes, blocked
     }
     if (pending) {
       if (draft && range.side === draft.side && range.startLine === draft.startLine && range.endLine === draft.endLine) return;
-      afterSave.current = { ...range, anchor, textRange, id: randomId(), text: "" };
+      afterSave.current = { ...range, anchor, textRange, resolvedPath, id: randomId(), text: "" };
       toast.info(t("common.save") + "…");
       return;
     }
     setError(null);
-    setDraft((previous) => ({ ...range, anchor, textRange, id: randomId(), text: previous?.text ?? "" }));
+    setDraft((previous) => ({ ...range, anchor, textRange, resolvedPath, id: randomId(), text: previous?.text ?? "" }));
   }
 
   const cancel = useCallback(() => { setDraft(null); setError(null); }, []);

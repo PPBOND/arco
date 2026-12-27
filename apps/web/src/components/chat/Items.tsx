@@ -35,9 +35,11 @@ import type { ItemOf, Question, ToolKind } from "~/api/types";
 import { htmlLangTag, type Translate, useLang, useT } from "~/i18n";
 import { CHILD_TOOL_TITLES } from "~/lib/childSessions";
 import { clockTime, formatDuration, formatTokens } from "~/lib/format";
+import { splitHandoff } from "~/lib/handoff";
 import { stoppable } from "~/lib/turnRunning";
 import { cn, copyText } from "~/lib/utils";
 import { streamText } from "~/state/liveText";
+import { storedItem } from "~/state/pastHistory";
 import { actions, useStore } from "~/state/store";
 import { AgentIcon } from "../AgentIcon";
 import { Button } from "../ui/button";
@@ -46,10 +48,12 @@ import { Kbd, Spinner, StopMark } from "../ui/primitives";
 import { ImageStep, isImageStep } from "./ImageStep";
 import { ZoomableImage } from "../ui/ZoomableImage";
 import { carriedKey } from "./inlineImages";
+import { CalledText } from "./CalledText";
 import { ChildResultIcon } from "./ChildOutcome";
 import { childActivity, childDuration, childReport, childResult, childTaskDescription, childTaskTitle, exitCodeOf, isChildWait, isStart } from "./childActivity";
 import { Markdown, StreamingMarkdown } from "./Markdown";
 import { ParentName } from "./MessageSource";
+import { QuotedHistory } from "./Takeover";
 import { useUnobservedBefore } from "./threadContext";
 import { useFindReveal } from "./threadFind";
 import { DiffBlock, JsonBlock, TerminalBlock, TextBlock, diffStats } from "./ToolDetails";
@@ -110,7 +114,7 @@ function CollapsibleUserText({ itemId, text }: { itemId: string; text: string })
         )}
       >
         <div ref={innerRef} data-find-text className="chat-prose whitespace-pre-wrap break-words text-sm leading-relaxed">
-          {text}
+          <CalledText text={text} />
         </div>
       </div>
       {overflowing ? (
@@ -165,14 +169,17 @@ export const UserMessage = memo(function UserMessage({
 }) {
   const t = useT();
   const [copied, setCopied] = useState(false);
-  const text = item.content.map((block) => (block.type === "text" ? block.text : "")).join("\n");
-  const answers = useMemo(() => item.content.length === 1 ? questionReply(text) : null, [text, item.content.length]);
-  const images = item.content.filter((block) => block.type === "image");
-  const files = item.content.filter((block) => block.type === "file");
+  const handoff = useMemo(() => splitHandoff(item.content), [item.content]);
+  const content = handoff?.content ?? item.content;
+  const text = content.map((block) => (block.type === "text" ? block.text : "")).join("\n");
+  const answers = useMemo(() => content.length === 1 ? questionReply(text) : null, [text, content.length]);
+  const images = content.filter((block) => block.type === "image");
+  const files = content.filter((block) => block.type === "file");
   const parentId = item.from?.type === "parent" ? item.from.threadId : null;
   return (
     <div className="group flex flex-col items-end gap-1">
       {parentId ? <ParentName threadId={parentId} /> : null}
+      {handoff ? <QuotedHistory quotes={handoff.quotes} /> : null}
       {images.length > 0 ? (
         <div className="flex max-w-[80%] flex-wrap justify-end gap-1.5">
           {images.map((image, index) => {
@@ -387,10 +394,11 @@ function ToolCallContent({ item, threadId, running, after }: {
   useEffect(() => {
     if (!deferred) return;
     let cancelled = false;
-    client().request("threads.items", { threadId, before: item.ordinal + 1, limit: 1 })
+    const { id, ordinal } = storedItem(item);
+    client().request("threads.items", { threadId, before: ordinal + 1, limit: 1 })
       .then(({ items: [full] }) => {
         if (cancelled) return;
-        const sameItem = full?.type === "tool_call" && full.id === item.id && full.ordinal === item.ordinal;
+        const sameItem = full?.type === "tool_call" && full.id === id && full.ordinal === ordinal;
         setResult({ item, attempt, full: sameItem ? full : null });
       })
       .catch(() => {

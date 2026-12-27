@@ -295,8 +295,7 @@
   }
 }
 
-/* The mark of an agent at work (components/ui/Activity.tsx): violet to cyan around the accent.
-   Another accent keeps to its own neighbors. */
+/* The mark of an agent at work (components/ui/Activity.tsx): a picture of a galaxy, which turns. */
 @keyframes working-mark-turn {
   to {
     transform: rotate(1turn);

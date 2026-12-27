@@ -118,7 +118,7 @@ export function SettingsView({ section, item }: { section: SettingsSection; item
   const t = useT();
   const updateAvailable = useStore((s) => !!s.updateCheck?.available);
   useEffect(() => {
-    if (section !== "appearance" && section !== "threads" && section !== "about") {
+    if (section !== "appearance" && section !== "about") {
       void actions.ensureSettings().catch((error) => toast.error(errorMessage(error)));
     }
   }, [section]);

@@ -5,4 +5,4 @@ export type ReviewSaveParams = { cwd: string, path: string, oldPath?: string, id
 /**
  * Full id of the commit whose changes the note is on; `snapshot` must be the same id.
  */
-commit?: string, };
+commit?: string, resolvedPath?: string, };

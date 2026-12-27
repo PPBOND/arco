@@ -1,12 +1,19 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { calledInNews } from "~/lib/childSessions";
+import { splitHandoff } from "~/lib/handoff";
 import { hasUnseenFailure } from "~/lib/sidebarPlaces";
 import { atWork, guidedChild, steerableThread, turnRunning } from "~/lib/turnRunning";
+import { readThreadPages } from "~/state/projectPages";
 import {
   ArrowUp,
+  Ban,
   Check,
   ChevronLeft,
   ChevronDown,
   ChevronRight,
+  CircleAlert,
+  CircleCheck,
+  CornerDownRight,
   FileCode2,
   Folder,
   FolderOpen,
@@ -25,20 +32,24 @@ import {
   Sparkles,
 } from "lucide-react";
 import type { Attempt, Client } from "./client";
+import { Earlier, pastOf, Quoted, Succeeded } from "./earlier";
 import { Brand, More, Dialog, t, errorText } from "./ui";
 import { ThreadStream } from "./stream";
+import { watchFailures } from "./failures";
 import type { RelayThreadOpenResult as Snapshot } from "../api/bindings/RelayThreadOpenResult";
 import type { RelayPendingAction } from "../api/bindings/RelayPendingAction";
+import type { ServerEvent } from "../api/bindings/ServerEvent";
 import type { Question } from "../api/bindings/Question";
 import type { RequestResolution } from "../api/bindings/RequestResolution";
 import type { FilePreviewContent } from "../api/bindings/FilePreviewContent";
 import type { Item } from "../api/bindings/Item";
+import type { ThreadSummary } from "../api/bindings/ThreadSummary";
 import type { Result } from "../api/protocol";
 
 const drafts = new Map<string, string>();
 export function Workspace({
   host,
-  stream,
+  workspaceEvent,
   leave,
   client,
   demo,
@@ -50,17 +61,19 @@ export function Workspace({
   client: Client;
   demo: boolean;
   host: string;
-  stream: React.RefObject<ThreadStream | null>;
+  workspaceEvent: React.RefObject<((event: ServerEvent) => void) | null>;
   leave(): void;
 }) {
   const [projects, setProjects] = useState<Result<"projects.list">["projects"]>([]);
   const [agents, setAgents] = useState<Result<"agents.list">["agents"]>([]);
   const [project, setProject] = useState("");
   const [agent, setAgent] = useState("");
-  const [page, setPage] = useState<Result<"threads.list">>();
+  const [page, setPage] = useState<Result<"threads.list"> & { pages: number }>();
+  const listing = useRef<Set<string> | null>(null);
+  const missingRows = useRef(new Set<string>());
   const [thread, setThread] = useState("");
   const [snapshot, setSnapshot] = useState<Snapshot>();
-  const [checking, setChecking] = useState(false);
+  const [pageFailed, setPageFailed] = useState(false);
   const [path, setPath] = useState("");
   const [preview, setPreview] = useState<FilePreviewContent>();
   const [text, setText] = useState("");
@@ -68,7 +81,50 @@ export function Workspace({
   const [busy, setBusy] = useState(false);
   const [, refresh] = useState(0);
   const active = useRef(false);
-  const seenFailures = useRef(new Set<string>());
+  const stream = useRef<ThreadStream | null>(null);
+  const [past] = useState(() => pastOf(client));
+  useLayoutEffect(() => {
+    const shown = (id: string) => stream.current?.id === id;
+    workspaceEvent.current = (event) => {
+      past.handlePastEvent(event, shown);
+      if (event.event === "thread.event") stream.current?.push(event.data);
+      if (event.event === "app.resync") {
+        void stream.current?.reopen();
+        if (project) void listThreads(project).catch((e) => setError(errorText(e)));
+      }
+      if (event.event === "threads.upserted" && (missingRows.current.size || listing.current?.size)) {
+        let restored = false;
+        for (const { id } of event.data.threads) {
+          listing.current?.delete(id);
+          if (missingRows.current.delete(id)) restored = true;
+        }
+        if (restored) void listThreads(project).catch((e) => setError(errorText(e)));
+      }
+      if (event.event === "threads.removed") {
+        const removed = new Set(event.data.threadIds);
+        for (const id of removed) listing.current?.add(id);
+        for (const row of page?.threads ?? []) if (removed.has(row.id)) missingRows.current.add(row.id);
+        setPage((list) => {
+          if (!list) return list;
+          const threads = list.threads.filter((row) => !removed.has(row.id));
+          return threads.length === list.threads.length ? list : { ...list, threads };
+        });
+        if (thread && removed.has(thread)) {
+          // Supersede any pending open even on hosts that only removed existing subscriptions.
+          void client.rpc("threads.close", { threadId: thread }).catch(() => undefined);
+          stream.current?.close();
+          stream.current = null;
+          setFiles(false);
+          setSnapshot(undefined);
+          setThread("");
+          setError("");
+        }
+      }
+    };
+    return () => { workspaceEvent.current = null; };
+  }, [workspaceEvent, past, thread, project, page]);
+  const before = past.usePast((s) => s[thread]);
+  const history = before?.history;
   const epoch = client.epoch;
   const journal = client.journal();
   const scope = JSON.stringify([client.card(), client.device, project, thread]);
@@ -119,32 +175,72 @@ export function Workspace({
   }, [projectUpdate]);
   useEffect(() => {
     if (!thread) return;
+    setPageFailed(false);
+    const failures = watchFailures(seeFailure);
     const live = new ThreadStream(
       thread,
-      () => client.rpc("threads.open", { threadId: thread, limit: 40, deferTerminalOutput: true, deferImages: true }),
-      (result, pending) => {
+      () => {
+        // Both can have changed whenever the thread is opened again.
+        void past.checkPast(thread, true);
+        return client.rpc("threads.open", { threadId: thread, limit: 40, deferTerminalOutput: true, deferImages: true });
+      },
+      (result) => {
         if (!valid()) return;
-        setChecking(!!pending);
         setSnapshot(result);
-        if (result) seeFailure(result.thread);
+        failures.show(result?.thread);
       },
       () => setError(t("刷新失败，请重新打开会话。", "Refresh failed. Reopen the conversation.")),
       () => client.rpc("threads.relayActions", { threadId: thread }),
     );
     stream.current = live;
     void live.reopen();
+    // What loads above keeps its distance from the end, so the reader stays where they are.
+    const unwatch = past.usePast.subscribe((now, was) => {
+      const el = scroller.current;
+      if (el && now[thread]?.history !== was[thread]?.history) prependOffset.current = el.scrollHeight - el.scrollTop;
+    });
     return () => {
+      unwatch();
+      failures.stop();
       live.close();
       stream.current = null;
     };
   }, [thread]);
 
-  /** Nothing has to remind of a failure once the conversation is open. */
-  function seeFailure({ id, unseenFailureId: failureId }: Snapshot["thread"]) {
-    if (!failureId || seenFailures.current.has(failureId)) return;
-    seenFailures.current.add(failureId);
-    void client.rpc("threads.acknowledgeFailure", { threadId: id, failureId }).catch(() => undefined);
-    setPage((list) => list && { ...list, threads: list.threads.map((s) => (s.id === id ? { ...s, unseenFailureId: null } : s)) });
+  /** Nothing has to remind of a failure any more. */
+  function seeFailure(threadId: string, failureId: string) {
+    void client.rpc("threads.acknowledgeFailure", { threadId, failureId }).catch(() => undefined);
+    setPage((list) => list && { ...list, threads: list.threads.map((s) => (s.id === threadId ? { ...s, unseenFailureId: null } : s)) });
+  }
+
+  async function listThreads(projectPath: string, after?: string) {
+    if (after && listing.current) return;
+    // Only remember removals from this project, plus those that overtake its pending read.
+    const removed = listing.current = new Set<string>();
+    const current = () => valid() && listing.current === removed;
+    try {
+      const next = await readThreadPages(
+        (cursor) => client.rpc("threads.list", { projectPath, limit: 40, cursor: cursor ?? after }),
+        after || projectPath !== project ? 1 : page?.pages ?? 1,
+        current,
+      );
+      if (!next || !current()) return;
+      const rows = next.threads.filter((row) => {
+        if (!removed.has(row.id)) {
+          missingRows.current.delete(row.id);
+          return true;
+        }
+        missingRows.current.add(row.id);
+        return false;
+      });
+      setPage((list) => after && list
+        ? { ...next, pages: list.pages + 1, threads: [...list.threads, ...rows] }
+        : { ...next, threads: rows });
+    } catch (error) {
+      if (current()) throw error;
+    } finally {
+      if (current()) listing.current = null;
+    }
   }
 
   async function select(path: string, id = "") {
@@ -160,13 +256,19 @@ export function Workspace({
     setPath("");
     setAgent("");
     if (path !== project) {
+      listing.current = null;
+      missingRows.current.clear();
       setPage(undefined);
-      if (path) setPage(await client.rpc("threads.list", { projectPath: path, limit: 40 }));
+      if (path) await listThreads(path);
     }
   }
 
   async function deliver(attempt: Attempt, recoverOnly = false) {
-    const id = await client.deliver(attempt, recoverOnly);
+    const id = await client.deliver(attempt, recoverOnly).catch((e: unknown) => {
+      // The conversation may have gone on in another thread since this one was opened.
+      if (thread) void past.checkPast(thread);
+      throw e;
+    });
     if (!valid()) return;
     const first = attempt.params.content[0];
     const original = first?.type === "text" ? first.text : undefined;
@@ -176,7 +278,7 @@ export function Workspace({
     }
     if (attempt.method === "threads.start" && scope === attempt.scope) {
       await select(attempt.project, id);
-      if (valid()) setPage(await client.rpc("threads.list", { projectPath: attempt.project, limit: 40 }));
+      if (valid()) await listThreads(attempt.project);
     } else if (thread === id) {
       await stream.current?.refreshActions();
     }
@@ -209,7 +311,8 @@ export function Workspace({
   const running = turnRunning(snapshot?.thread.status, snapshot?.pendingRequests);
   // Its parent's session passes messages on to such a child while it works.
   const guided = guidedChild(snapshot?.thread);
-  const takesInput = guided || !!snapshot?.thread.resumable;
+  const successor = before && before.active !== thread ? before.active : undefined;
+  const takesInput = !successor && (guided || !!snapshot?.thread.resumable);
   const canSteer = guided || (running && steerableThread(snapshot?.thread) && !!activeAgent?.capabilities.midTurnInput);
   useLayoutEffect(() => {
     const el = scroller.current;
@@ -217,7 +320,11 @@ export function Workspace({
       el.scrollTop = el.scrollHeight - prependOffset.current;
     } else if (el && atBottom.current) el.scrollTop = el.scrollHeight;
     prependOffset.current = undefined;
-  }, [snapshot]);
+  }, [snapshot, history]);
+  // The open thread can hold earlier segments as well. Those show in their own place.
+  const begins = history?.first ?? 0;
+  const items = snapshot?.items.filter((item) => item.ordinal >= begins);
+  const lacksOwn = !!snapshot?.hasMore && (snapshot.items[0]?.ordinal ?? Infinity) > begins;
   function navigate(path: string, id = "") {
     if (id && id === thread) return;
     void run(() => select(path, id));
@@ -299,16 +406,7 @@ export function Workspace({
       {page?.nextCursor && (
         <button
           className="ghost"
-          onClick={() =>
-            void run(async () => {
-              const next = await client.rpc("threads.list", {
-                projectPath: project,
-                cursor: page.nextCursor!,
-                limit: 40,
-              });
-              setPage({ ...next, threads: [...page.threads, ...next.threads] });
-            })
-          }
+          onClick={() => void run(() => listThreads(project, page.nextCursor!))}
         >
           {t("加载更多", "Load more")}
         </button>
@@ -457,7 +555,11 @@ export function Workspace({
                       <h2>{t("想做点什么？", "What would you like to do?")}</h2>
                     </div>
                   )}
-                  {snapshot?.hasMore && (
+                  {snapshot && before && (!lacksOwn || !!history?.segments.length) && (
+                    <Earlier key={thread} past={before} snapshot={snapshot} agents={agents} client={client} load={() => void past.loadEarlier(thread)}
+                      message={(item) => <Message item={item} threads={page?.threads} agents={agents} />} />
+                  )}
+                  {lacksOwn && (
                     <button
                       className="ghost"
                       onClick={() =>
@@ -467,32 +569,37 @@ export function Workspace({
                           const live = stream.current;
                           if (!live) return;
                           const snapshotSeq = live.snapshotSeq;
+                          setPageFailed(false);
                           try {
-                            const old = await client.rpc("threads.items", {
+                            const added = await live.loadOlder(() => client.rpc("threads.items", {
                               threadId: thread,
                               before,
                               snapshotSeq,
                               limit: 40,
                               deferTerminalOutput: true,
                               deferImages: true,
-                            });
+                            }));
                             const el = scroller.current;
-                            if (live.prepend(old, snapshotSeq) && el) {
+                            if (added && el) {
                               prependOffset.current = el.scrollHeight - el.scrollTop;
                               atBottom.current = false;
                             }
                           } catch (e) {
-                            if (!(e instanceof Error && e.message === "history_changed")) throw e;
+                            if (stream.current !== live) return;
+                            if (!(e instanceof Error && e.message === "history_changed")) {
+                              setPageFailed(true);
+                              throw e;
+                            }
                             await live.reopen();
                           }
                         })
                       }
                     >
-                      {t("更早的消息", "Earlier messages")}
+                      {pageFailed ? t("重试", "Retry") : t("更早的消息", "Earlier messages")}
                     </button>
                   )}
-                  {snapshot?.items.map((item) => (
-                    <Message key={item.id} item={item} />
+                  {items?.map((item) => (
+                    <Message key={item.id} item={item} threads={page?.threads} agents={agents} />
                   ))}
                   {snapshot?.queue.map((q) => (
                     <p className="queued" key={q.id}>
@@ -527,19 +634,17 @@ export function Workspace({
                     snapshot.pendingActions?.map((a) => (
                       <Decision
                         key={a.actionId}
-                        checking={checking}
                         action={a}
                         host={host + " · " + projectName}
                         respond={(resolution) =>
                           void run(async () => {
-                            await client.rpc("threads.respond", {
+                            await stream.current?.answer(a.actionId, (incarnation) => client.rpc("threads.respond", {
                               threadId: thread,
-                              incarnation: snapshot.incarnation!,
+                              incarnation,
                               actionId: a.actionId,
                               requestId: a.requestId,
                               resolution,
-                            });
-                            await stream.current?.refreshActions();
+                            }));
                           })
                         }
                       />
@@ -548,7 +653,8 @@ export function Workspace({
               </div>
               <div className="dock">
                 <div className="measure">
-                  <div className="composer">
+                  {successor && <Succeeded go={before?.activeMissing ? undefined : () => navigate(project, successor)} />}
+                  {successor && !text && !running ? null : <div className="composer">
                     <textarea
                       readOnly={!!thread && !takesInput}
                       rows={2}
@@ -636,7 +742,7 @@ export function Workspace({
                         <ArrowUp />
                       </button>
                     </div>
-                  </div>
+                  </div>}
                 </div>
               </div>
             </>
@@ -739,16 +845,42 @@ export function Workspace({
   );
 }
 
-function Message({ item }: { item: Item }) {
+const OUTCOMES = {
+  ended: <CircleCheck aria-label={t("已完成", "Finished")} />,
+  stopped: <Ban aria-label={t("已停止", "Stopped")} />,
+  failed: <CircleAlert className="danger" aria-label={t("失败", "Failed")} />,
+};
+
+function Message({ item, threads, agents }: { item: Item; threads: ThreadSummary[] | undefined; agents: Result<"agents.list">["agents"] }) {
   switch (item.type) {
     case "agent_message":
       return <article>{item.text}</article>;
-    case "user_message":
+    case "user_message": {
+      const { from } = item;
+      const handoff = splitHandoff(item.content);
+      const text = (handoff?.content ?? item.content).map((c) => (c.type === "text" ? c.text : t("[附件]", "[Attachment]"))).join("");
+      // As on the main page: how children ended, in place of the words in which the agent reads of it.
+      if (from?.type === "arco") return from.children.map((child, i) => (
+        <p className="trace" key={i}>
+          <CornerDownRight />
+          {calledInNews(text, child.threadId) ?? t("子会话", "Child session")}
+          {OUTCOMES[child.result]}
+          {child.turn && child.turn > 1 ? <small>{t(`第 ${child.turn} 轮`, `Turn ${child.turn}`)}</small> : null}
+        </p>
+      ));
       return (
-        <article className={item.from ? "quiet" : "bubble"}>
-          {item.content.map((c) => (c.type === "text" ? c.text : t("[附件]", "[Attachment]"))).join("")}
-        </article>
+        <>
+          {from && (
+            <p className="trace">
+              <MessageSquare />
+              {threads?.find((s) => s.id === from.threadId)?.title || t("由此启动", "Started by")}
+            </p>
+          )}
+          {handoff && <Quoted quotes={handoff.quotes} agents={agents} />}
+          {text && <article className={from ? "quiet" : "bubble"}>{text}</article>}
+        </>
       );
+    }
     case "tool_call":
       return (
         <p className="trace">
@@ -777,7 +909,7 @@ function Message({ item }: { item: Item }) {
       if (item.requestId.startsWith("arco:suggested-reply:")) return null;
       return item.resolution ? (
         <p className="trace">
-          <Check />
+          {item.resolution.type === "cancelled" ? <Ban aria-label={t("已取消", "Cancelled")} /> : <Check />}
           {item.title}
         </p>
       ) : null;
@@ -818,19 +950,17 @@ function QuestionField({ question, name }: { question: Question; name: string })
 
 function Decision({
   action,
-  checking,
   host,
   respond,
 }: {
   action: RelayPendingAction;
-  checking: boolean;
   host: string;
   respond(r: RequestResolution): void;
 }) {
   const { title, detail, body } = action.request;
   const suggested = action.requestId.startsWith("arco:suggested-reply:") && body.type === "questions";
   return (
-    <section className="decision" inert={checking}>
+    <section className="decision">
       <div className="caption">
         {suggested ? <MessageSquare /> : <ShieldAlert />}
         {suggested ? t("从正文识别 · 可选回复", "Suggested replies") : t("等待确认", "Needs review")}

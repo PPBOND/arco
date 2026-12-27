@@ -25,6 +25,7 @@ import {
   type Result,
   RpcFailure,
   type StatusListener,
+  THREAD_LOOKUP_LIMIT,
   type Transport,
 } from "~/api/protocol";
 import {
@@ -40,6 +41,7 @@ import {
   settings as settingsFixture,
 } from "./fixtures";
 import { mockGitBlame, mockGitCommit, mockGitCommitDiff, mockGitLog } from "./git";
+import { hasUnseenFailure, tellsUser } from "~/lib/sidebarPlaces";
 
 const MOCK_GIT_FILES = [
   { path: "apps/web/src/components/RawLogPanel.tsx", status: "modified", additions: 14, deletions: 3 },
@@ -358,7 +360,7 @@ export class MockTransport implements Transport {
         ? thread.items.findLast((item) => item.type === "agent_message" && item.turnId === turnId) : null;
       const failed = stopReason === "error" ? { error: LIMIT } : null;
       this.updateSummary(thread, { status: failed ? "error" : "idle", unseenFailureId: failed && turnId,
-        ...(failed || thread.summary.parent?.delegated ? { lastTurn: { stopReason, endedAt: Date.now(), ...failed } } : {}),
+        ...(failed || stopReason === "cancelled" || thread.summary.parent?.delegated ? { lastTurn: { stopReason, endedAt: Date.now(), ...failed } } : {}),
         ...(thread.summary.parent?.delegated ? { preview: last?.type === "agent_message" ? last.text.slice(0, 240) : null } : {}) });
       if (stopReason === "end_turn") this.emit({ event: "thread.completed", data: { thread: thread.summary } });
       this.runs.delete(thread.summary.id);
@@ -955,10 +957,13 @@ export class MockTransport implements Transport {
     },
     "threads.active": () => ({
       threads: [...this.threads.values()].map((thread) => thread.summary).filter((thread) =>
-        !thread.parent && (thread.status === "running" || thread.status === "awaiting_input" ||
-          (thread.status === "error" && !!thread.unseenFailureId))),
+        thread.status === "running" || thread.status === "awaiting_input" || (hasUnseenFailure(thread) && tellsUser(thread))),
       nextCursor: null,
     }),
+    "threads.lookup": ({ threadIds }) => {
+      if (threadIds.length > THREAD_LOOKUP_LIMIT) throw new RpcFailure("bad_request", "Too many thread IDs in one lookup");
+      return { threads: threadIds.flatMap((id) => this.threads.get(id)?.summary ?? []), nextCursor: null };
+    },
     "threads.list": (params) => {
       let list = [...this.threads.values()].map((t) => t.summary);
       if (params.projectPath) list = list.filter((t) => t.cwd === params.projectPath);
@@ -1008,6 +1013,9 @@ export class MockTransport implements Transport {
       });
       return { matches };
     },
+    "conversations.activeMember": () => null,
+    "conversations.timeline": () => null,
+    "conversations.targets": () => [],
     "threads.start": (params) => this.startThread(params),
     "threads.send": (params) => {
       const thread = this.thread(params.threadId);
@@ -1352,7 +1360,9 @@ export class MockTransport implements Transport {
     "settings.get": () => this.settings,
     "settings.update": (params) => {
       this.desktopOnly();
+      const before = JSON.stringify(this.settings);
       this.settings = mergePatch(this.settings, params.patch) as typeof this.settings;
+      if (JSON.stringify(this.settings) !== before) this.emit({ event: "settings.changed", data: {} });
       return this.settings;
     },
     "prefs.get": () => ({ prefs: (this.prefs ?? null) as never }),

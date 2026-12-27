@@ -383,6 +383,14 @@ agentOptions.pi = {
   commands: [{ name: "compact", description: "Summarize the conversation", inputHint: null }],
 };
 
+/** Arco adds the choice whether they may give work to other agents. */
+for (const id of ["codex", "claude", "pi"]) {
+  agentOptions[id]!.options.push({
+    id: "arcoChildSessions", name: "Arco child sessions", description: null, category: "other", currentValue: "enabled",
+    choices: [choice("disabled", "Off"), choice("enabled", "Allow")],
+  });
+}
+
 export const projects: Project[] = [
   { path: "D:\\Dev\\Projects\\arco", name: "arco", exists: true, pinned: true, hidden: false, added: false, threadCount: 0, lastActivityAt: null, rootThreadCount: 0, lastRootActivityAt: null },
   { path: "D:\\Dev\\Projects\\atlas-api", name: "atlas-api", exists: true, pinned: false, hidden: false, added: false, threadCount: 0, lastActivityAt: null, rootThreadCount: 0, lastRootActivityAt: null },
@@ -964,6 +972,7 @@ function familyThreads(): MockThread[] {
   const [wording, , , notes] = children;
   const starts = children.map(({ summary }): Parameters<Builder["tool"]>[0] => ({
     kind: "agent", name: "arco_start_child", callId: summary.parent!.callId!, title: summary.title, childThreadIds: [summary.id],
+    input: { title: summary.title, prompt: `${summary.title}. The import saves its place in a new column and goes on from there. Say what you find, and change nothing else.`, effort: "high" },
   }));
   const parent = simpleThread({
     id, agentId: "claude", nativeId: "71d0f2aa-import-resume", title: "Resume an interrupted import", preview: "The wording differs in three places", cwd: ARCO,

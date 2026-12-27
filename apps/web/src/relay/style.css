@@ -706,6 +706,58 @@ details {
 .allow_always {
     color: light-dark(#117152, #63c494);
 }
+.earlier {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+}
+.earlier > span {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 0.84rem;
+}
+.earlier > button {
+    flex: none;
+}
+.tookOver {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    margin: 28px 0;
+    font-size: 0.84rem;
+    color: var(--mute);
+}
+.tookOver::before,
+.tookOver::after {
+    content: "";
+    flex: 1;
+    min-width: 16px;
+    height: 1px;
+    background: var(--line);
+}
+.quoted {
+    margin-bottom: 0;
+}
+.quoted > p {
+    margin: 8px 0;
+}
+.succeeded {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    margin-bottom: 10px;
+    padding: 7px 7px 7px 15px;
+    border-radius: 17px;
+    background: var(--soft);
+    color: var(--mute);
+}
+.succeeded > span {
+    flex: 1;
+}
+.succeeded > button {
+    background: var(--bg);
+}
 .dock {
     padding: 10px clamp(18px, 4vw, 56px) 26px;
 }

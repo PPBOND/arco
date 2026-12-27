@@ -30,8 +30,7 @@ import type { ContentBlock, ThreadSummary } from "~/api/types";
 import { useT } from "~/i18n";
 import { harnessOf } from "~/lib/agents";
 import { basename, tildePath } from "~/lib/format";
-import { ownWorktree } from "~/lib/childSessions";
-import { childInHand } from "~/lib/sidebarPlaces";
+import { ownWorktree, parentSession } from "~/lib/childSessions";
 import { cn, copyText, isMac } from "~/lib/utils";
 import { type OpenThread, actions, hasFullAccess, useFullAccess, useStore } from "~/state/store";
 import { rememberAgentOption, usePrefs } from "~/state/prefs";
@@ -44,6 +43,7 @@ import { isQuickChatFolder, isScratchOrTempPath } from "../sidebar/Sidebar";
 import { Button } from "../ui/button";
 import { Menu, MenuItem, MenuPopup, MenuSeparator, MenuTrigger, Tip } from "../ui/overlay";
 import { WorkingMark } from "../ui/Activity";
+import { childInHand } from "~/lib/sidebarPlaces";
 import { Badge, Spinner } from "../ui/primitives";
 import { RpcFailure } from "~/api/protocol";
 import { RefusedNote } from "./ChildOutcome";
@@ -54,8 +54,9 @@ import { RequestItem } from "./Items";
 import { SignInCard } from "./NewThread";
 import { prepare } from "./OptionPicker";
 import { sourceLabel } from "./sourceLabel";
+import { SucceededNote, useSuccessor } from "./Takeover";
 import { Timeline, isPendingRequest } from "./Timeline";
-import { guidedChild, steerableThread, turnRunning } from "~/lib/turnRunning";
+import { atWork, guidedChild, steerableThread, turnRunning } from "~/lib/turnRunning";
 
 let expandChildrenOnLoad = new URLSearchParams(location.search).get("expand") === "children";
 
@@ -71,6 +72,13 @@ export function ThreadView({ threadId }: { threadId: string }) {
   const [failure, setFailure] = useState<unknown>(null);
   const [attempt, setAttempt] = useState(0);
   const agent = useStore((s) => s.agents.find((a) => a.id === (summary?.agentId ?? threadId.split(":")[0])));
+
+  const successor = useSuccessor(threadId);
+  // Text that is not sent yet stays within reach where the conversation goes on elsewhere.
+  const unsent = useStore((s) => {
+    const draft = s.drafts[threadId];
+    return !!draft && !!(draft.text || draft.attachments.length || draft.reviews.length || draft.replies.length);
+  });
 
   useLayoutEffect(() => {
     let active = true;
@@ -127,7 +135,8 @@ export function ThreadView({ threadId }: { threadId: string }) {
                 {thread ? (
                   <>
                     <DockedRequests thread={thread} />
-                    <div className="shrink-0"><ThreadComposer thread={thread} /></div>
+                    {successor ? <SucceededNote active={successor.activeMissing ? undefined : successor.active} /> : null}
+                    {successor && !unsent && !atWork(summary) ? null : <div className="shrink-0"><ThreadComposer thread={thread} succeeded={!!successor} /></div>}
                   </>
                 ) : null}
               </div>
@@ -240,47 +249,38 @@ function SubSessionsPill({ summary }: { summary: ThreadSummary }) {
   const t = useT();
   const threads = useStore((s) => s.threads);
   const children = useMemo(() => Object.values(threads).filter((thread) => thread.parent?.threadId === summary.id), [threads, summary.id]);
-  const inHand = childInHand(children, summary.id);
   const drawer = useStore((s) => s.rightDrawer);
   const count = Math.max(summary.childCount, children.length);
   if (count === 0) return null;
   const active =
     (drawer?.kind === "children" && drawer.parentId === summary.id) ||
     (drawer?.kind === "child" && children.some((child) => child.id === drawer.threadId));
-  // The child named beside the count has a mark of its own. One here is about others that work.
-  const running = inHand?.status !== "running" &&
-    children.some((child) => child.id !== inHand?.id && (child.status === "running" || child.status === "awaiting_input"));
+  // Each of them is named at the step that started it.
+  const running = children.some((child) => child.status === "running");
+  // The card of a child that needs the user can be far up in the conversation.
+  const first = childInHand(children, summary.id);
+  const urgent = first?.status === "awaiting_input" ? "status.awaiting_input" : first?.unseenFailureId ? "item.failed" : null;
+  const label = [t("thread.subSessions", { n: count }), urgent && t(urgent)].filter(Boolean).join(" · ");
   return (
-    <>
-    {inHand && (
-      <button key={inHand.id} type="button" className="flex max-w-[min(30vw,280px)] min-w-0 cursor-pointer items-center gap-1.5 rounded-xl bg-foreground/[0.045] px-2.5 py-1.5 text-xs text-primary hover:bg-foreground/[0.075]"
-        title={[inHand.title, inHand.lastTurn?.error].filter(Boolean).join(" · ")}
-        onClick={() => actions.navigate({ view: "thread", threadId: inHand.id })}>
-        <AgentIcon agentId={inHand.agentId} className="size-4 shrink-0" />
-        {inHand.status === "running" ? <WorkingMark still className="size-4" /> :
-          inHand.status === "awaiting_input" ? <HandIcon aria-label={t("status.awaiting_input")} className="size-3.5 shrink-0 text-warning-foreground" /> :
-          <CircleAlertIcon aria-label={t("item.failed")} className="size-3.5 shrink-0 text-error" />}
-        <span className="truncate @max-[30rem]/header:hidden">{inHand.title}</span>
-        <SquareArrowOutUpRightIcon className="size-3 shrink-0 @max-[30rem]/header:hidden" />
-      </button>
-    )}
-    <Tip label={t("thread.subSessions", { n: count })}>
+    <Tip label={label}>
       <Button
         size="sm"
         variant="ghost-muted"
         aria-pressed={active}
-        className={cn("h-9 tabular-nums sm:h-8", active && "bg-accent text-foreground")}
+        className={cn("h-9 tabular-nums sm:h-8 @max-[30rem]/header:px-1.5", active && "bg-accent text-foreground")}
+        aria-label={urgent ? label : undefined}
         onClick={() => {
           if (active) actions.closeDrawer();
           else if (count === 1 && children.length === 1) actions.openChildDrawer(children[0]!.id, summary.id);
           else actions.openChildrenDrawer(summary.id);
         }}
       >
-        {running ? <WorkingMark still className="size-5" /> : <CornerDownRightIcon className="size-5" />}
+        {urgent === "status.awaiting_input" ? <HandIcon className="size-5 text-warning-foreground" />
+          : urgent ? <CircleAlertIcon className="size-5 text-error" />
+          : running ? <WorkingMark still className="size-5" /> : <CornerDownRightIcon className="size-5" />}
         {count}
       </Button>
     </Tip>
-    </>
   );
 }
 
@@ -324,11 +324,11 @@ function ChangesPill({ threadId, cwd }: { threadId: string; cwd: string | null }
         variant="ghost-muted"
         aria-label={label}
         aria-pressed={active}
-        className={cn("h-9 tabular-nums sm:h-8", active && "bg-accent text-foreground")}
+        className={cn("h-9 tabular-nums sm:h-8 @max-[30rem]/header:px-1.5", active && "bg-accent text-foreground")}
         onClick={actions.toggleChangesDrawer}
       >
         <GitDiffIcon className="size-5" />
-        <span>{count === 0 ? t("changes.cleanShort") : count}</span>
+        <span className={cn(count === 0 && "@max-[30rem]/header:hidden")}>{count === 0 ? t("changes.cleanShort") : count}</span>
         {additions + deletions > 0 ? (
           <span className="font-mono text-[11px] max-sm:hidden">
             <span className="text-diff-addition-foreground">+{additions}</span> <span className="text-diff-deletion-foreground">−{deletions}</span>
@@ -344,25 +344,34 @@ function OpenMenu({ cwd }: { cwd: string }) {
   return (
     <Menu>
       <Tip label={t("open.menu")}>
-        <MenuTrigger render={<Button size="icon" variant="ghost" aria-label={t("open.menu")} />}>
+        <MenuTrigger render={<Button size="icon" variant="ghost" aria-label={t("open.menu")} className="@max-[30rem]/header:hidden" />}>
           <SquareArrowOutUpRightIcon className="size-5" />
         </MenuTrigger>
       </Tip>
       <MenuPopup align="end" className="w-52">
-        <MenuItem onClick={() => void actions.openExternal(cwd, "editor")}>
-          <CodeIcon />
-          {t("open.editor")}
-        </MenuItem>
-        <MenuItem onClick={() => void actions.openExternal(cwd, "terminal")}>
-          <SquareTerminalIcon />
-          {t("open.terminal")}
-        </MenuItem>
-        <MenuItem onClick={() => void actions.openExternal(cwd, "folder")}>
-          <FolderOpenIcon />
-          {t("open.folder")}
-        </MenuItem>
+        <OpenItems cwd={cwd} />
       </MenuPopup>
     </Menu>
+  );
+}
+
+function OpenItems({ cwd }: { cwd: string }) {
+  const t = useT();
+  return (
+    <>
+      <MenuItem onClick={() => void actions.openExternal(cwd, "editor")}>
+        <CodeIcon />
+        {t("open.editor")}
+      </MenuItem>
+      <MenuItem onClick={() => void actions.openExternal(cwd, "terminal")}>
+        <SquareTerminalIcon />
+        {t("open.terminal")}
+      </MenuItem>
+      <MenuItem onClick={() => void actions.openExternal(cwd, "folder")}>
+        <FolderOpenIcon />
+        {t("open.folder")}
+      </MenuItem>
+    </>
   );
 }
 
@@ -373,7 +382,8 @@ function ThreadHeader({ thread, threadId }: { thread: OpenThread | undefined; th
   const home = useStore((s) => s.app?.homeDir);
   const app = useStore((s) => s.app);
   const projects = useStore((s) => s.projects);
-  const parent = useStore((s) => (summary.parent ? s.threads[summary.parent.threadId] : undefined));
+  const parentId = parentSession(summary);
+  const parent = useStore((s) => (parentId ? s.threads[parentId] : undefined));
   const projectName = useStore((s) => {
     const cwd = summary.cwd?.replace(/[\\/]+$/, "").toLowerCase();
     return cwd ? s.projects.find((project) => project.path.replace(/[\\/]+$/, "").toLowerCase() === cwd)?.name : undefined;
@@ -381,6 +391,10 @@ function ThreadHeader({ thread, threadId }: { thread: OpenThread | undefined; th
   const opens = useFullAccess();
   const worktree = ownWorktree(summary, parent, app?.dataDir);
   const [editing, setEditing] = useState(false);
+  // A narrow header has its secondary actions in the menu. That is drawn outside of the header, where
+  // no container query tells the width.
+  const controls = useRef<HTMLDivElement>(null);
+  const [narrow, setNarrow] = useState(false);
   const cwd = summary.cwd?.trim() ? summary.cwd : null;
   const quickChat = isQuickChatFolder(cwd, projects, app);
   const branch = useStore((s) => (cwd && !quickChat ? s.gitStatus[cwd]?.branch : null));
@@ -441,18 +455,19 @@ function ThreadHeader({ thread, threadId }: { thread: OpenThread | undefined; th
           </button>
         </Tip>
         {projectLabel ? <ChevronRightIcon className="size-4 shrink-0 text-muted-foreground/45 @max-[30rem]/header:hidden" /> : null}
-        {summary.parent ? (
+        {parentId ? (
           <>
             <button
               type="button"
-              onClick={() => actions.navigate({ view: "thread", threadId: summary.parent!.threadId })}
-              className="inline-flex min-w-0 max-w-44 shrink cursor-pointer items-center gap-1 rounded-sm text-sm text-muted-foreground hover:text-foreground"
+              onClick={() => actions.navigate({ view: "thread", threadId: parentId })}
+              className="relative inline-flex min-w-0 max-w-44 shrink cursor-pointer items-center gap-1 rounded-sm text-sm text-muted-foreground hover:text-foreground @max-[30rem]/header:-order-1 @max-[30rem]/header:after:absolute @max-[30rem]/header:after:-inset-2.5"
               title={t("thread.openParent")}
             >
-              {parent ? <AgentIcon agentId={parent.agentId} className="size-4.5 shrink-0" /> : <CornerLeftUpIcon className="size-4.5 shrink-0" />}
-              <span className="truncate">{parent?.title ?? t("thread.parent")}</span>
+              {parent ? <AgentIcon agentId={parent.agentId} className="size-4.5 shrink-0 @max-[30rem]/header:hidden" /> : null}
+              <CornerLeftUpIcon className={cn("size-4.5 shrink-0", parent && "hidden @max-[30rem]/header:block")} />
+              <span className="truncate @max-[30rem]/header:hidden">{parent?.title ?? t("thread.parent")}</span>
             </button>
-            <ChevronRightIcon className="size-4 shrink-0 text-muted-foreground/45" />
+            <ChevronRightIcon className="size-4 shrink-0 text-muted-foreground/45 @max-[30rem]/header:hidden" />
           </>
         ) : null}
         <div className="flex min-w-0 flex-1 items-center gap-1.5">
@@ -460,7 +475,7 @@ function ThreadHeader({ thread, threadId }: { thread: OpenThread | undefined; th
           {summary.pinned && !editing ? <PinIcon className="size-4 shrink-0 text-muted-foreground/70" aria-label={t("thread.pinned")} /> : null}
         </div>
       </div>
-      <div className="flex shrink-0 items-center gap-0.5 sm:gap-1">
+      <div ref={controls} className="flex shrink-0 items-center gap-0.5 sm:gap-1 @max-[30rem]/header:[--narrow:1]">
         {!summary.resumable && !guidedChild(summary) ? (
           <Tip label={t("thread.readOnlyHint", { agent: agent?.name ?? summary.agentId })}>
             <Badge variant="warning">
@@ -469,23 +484,46 @@ function ThreadHeader({ thread, threadId }: { thread: OpenThread | undefined; th
             </Badge>
           </Tip>
         ) : null}
-        {summary.archived ? <Badge variant="secondary">{t("sidebar.archived")}</Badge> : null}
+        {summary.archived ? (
+          <Badge variant="secondary">
+            <ArchiveIcon className="hidden size-4 @max-[30rem]/header:block" />
+            <span className="@max-[30rem]/header:sr-only">{t("sidebar.archived")}</span>
+          </Badge>
+        ) : null}
         {worktree ? <WorktreePill {...worktree} opens={opens} /> : null}
         {summary.childCount > 0 && <SubSessionsPill summary={summary} />}
         <ChangesPill threadId={threadId} cwd={cwd} />
         {cwd ? (
           <Tip label={t("files.open")}>
-            <Button size="icon" variant="ghost" aria-label={t("files.open")} onClick={() => actions.openFilesDrawer(cwd)}>
+            <Button size="icon" variant="ghost" aria-label={t("files.open")} className="@max-[30rem]/header:hidden" onClick={() => actions.openFilesDrawer(cwd)}>
               <FileSearchIcon className="size-5" />
             </Button>
           </Tip>
         ) : null}
         {opens && cwd ? <OpenMenu cwd={cwd} /> : null}
-        <Menu>
+        <Menu onOpenChange={(open) => { if (open) setNarrow(!!getComputedStyle(controls.current!).getPropertyValue("--narrow")); }}>
           <MenuTrigger render={<Button size="icon" variant="ghost" aria-label={t("thread.more")} />}>
             <MoreHorizontalIcon className="size-5" />
           </MenuTrigger>
           <MenuPopup align="end" className="w-64">
+            {narrow && (cwd || summary.childCount > 0) ? (
+              <>
+                {cwd ? (
+                  <MenuItem onClick={() => actions.openFilesDrawer(cwd)}>
+                    <FileSearchIcon />
+                    {t("files.open")}
+                  </MenuItem>
+                ) : null}
+                {opens && cwd ? <OpenItems cwd={cwd} /> : null}
+                {summary.childCount > 0 ? (
+                  <MenuItem onClick={() => actions.openChildrenDrawer(threadId)}>
+                    <CornerDownRightIcon />
+                    {t("drawer.children", { n: summary.childCount })}
+                  </MenuItem>
+                ) : null}
+                <MenuSeparator />
+              </>
+            ) : null}
             <MenuItem onClick={() => setEditing(true)}>
               <PencilIcon />
               {t("thread.rename")}
@@ -573,7 +611,7 @@ function ThreadHeader({ thread, threadId }: { thread: OpenThread | undefined; th
   );
 }
 
-function ThreadComposer({ thread }: { thread: OpenThread }) {
+function ThreadComposer({ thread, succeeded }: { thread: OpenThread; succeeded: boolean }) {
   const t = useT();
   const summary = useStore((s) => s.threads[thread.summary.id] ?? thread.summary);
   const agent = useStore((s) => s.agents.find((a) => a.id === summary.agentId));
@@ -591,8 +629,9 @@ function ThreadComposer({ thread }: { thread: OpenThread }) {
     [sideQuestion, thread.commands, t],
   );
   const guided = guidedChild(summary);
+  const parentId = parentSession(summary);
   // The agent's own child, which only its parent gives work.
-  const ownChild = !summary.resumable && !guided && !summary.live && !!summary.parent && !summary.parent.delegated && harnessOf(summary.agentId) === "codex";
+  const ownChild = !summary.resumable && !guided && !summary.live && !!parentId && !summary.parent?.delegated && harnessOf(summary.agentId) === "codex";
   const needsSignIn = agent && (signIn || agent.auth.state === "required") && agent.auth.methods.length > 0;
   const canLoad = hasFullAccess(app) && agent?.installed && !agent.error && agent.auth.state !== "required" &&
     !needsSignIn && summary.resumable && !summary.live && !running &&
@@ -612,7 +651,7 @@ function ThreadComposer({ thread }: { thread: OpenThread }) {
         </h2>
         <p className="text-sm text-muted-foreground">{t("child.doneHint")}</p>
         <div className="flex flex-wrap gap-2">
-          <Button size="sm" variant="outline" onClick={() => actions.navigate({ view: "thread", threadId: summary.parent!.threadId })}>{t("thread.openParent")}</Button>
+          <Button size="sm" variant="outline" onClick={() => actions.navigate({ view: "thread", threadId: parentId })}>{t("thread.openParent")}</Button>
           {agent?.capabilities.fork.whole ? <Button size="sm" variant="outline" onClick={() => void actions.forkThread(summary.id)}>{t("child.copy")}</Button> : null}
         </div>
       </section>
@@ -624,7 +663,7 @@ function ThreadComposer({ thread }: { thread: OpenThread }) {
       leading={leading}
       options={options}
       changingOption={changing}
-      sendBlocked={changing ? t("common.loading") : null}
+      sendBlocked={succeeded ? t("past.viewOnly") : changing ? t("common.loading") : null}
       commands={commands}
       queue={thread.queue}
       onCancelQueued={(queueId) => void actions.cancelQueued(summary.id, queueId)}
@@ -659,6 +698,7 @@ function ThreadComposer({ thread }: { thread: OpenThread }) {
       midTurnInput={(guided || (steerableThread(summary) && working)) && agent?.capabilities.midTurnInput}
       imageInput={!guided && (agent?.capabilities.imageInput ?? false)}
       wordsOnly={guided}
+      alone={!!summary.parent || !summary.cwd}
       readOnly={!summary.resumable && !guided}
       placeholder={t(guided ? "composer.guideChild" : summary.resumable ? "composer.placeholder" : "composer.readOnly", { agent: agentName })}
       usage={thread.usage}

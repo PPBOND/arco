@@ -37,7 +37,7 @@ import { createContext, memo, useCallback, useContext, useEffect, useMemo, useRe
 import type { AppInfo, Project, ThreadSummary } from "~/api/types";
 import { useT } from "~/i18n";
 import { normalizePathKey as normalize, relativeTime } from "~/lib/format";
-import { childrenBelow } from "~/lib/childSessions";
+import { childrenBelow, parentSession } from "~/lib/childSessions";
 import { type Above, alwaysListed, busyParents, hasUnseenFailure, isCatalogStub, isRunning, liftThreads, shortList } from "~/lib/sidebarPlaces";
 import { cn, copyText, isMac } from "~/lib/utils";
 import { RpcFailure } from "~/api/protocol";
@@ -1350,7 +1350,7 @@ export function SidebarContent() {
 
     const pushThread = (thread: ThreadSummary, prefix: string, context?: string) => {
       const open = thread.childCount > 0 && !!childrenOpen[thread.id];
-      out.push({ kind: "thread", key: `${prefix}:${thread.id}`, thread, context, childrenOpen: open, childWorks: !open && busyIds.has(thread.id), parentId: thread.parent?.threadId });
+      out.push({ kind: "thread", key: `${prefix}:${thread.id}`, thread, context, childrenOpen: open, childWorks: !open && busyIds.has(thread.id), parentId: parentSession(thread) });
       if (!open) return;
       const children = childrenOf.get(thread.id) ?? [];
       const { listed, archived } = childrenBelow(children, above.ids, (child) => filters.showArchived || works(child) || child.id === activeId);

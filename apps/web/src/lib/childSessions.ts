@@ -18,6 +18,12 @@ export const CHILD_TOOL_TITLES: Record<string, MessageKey> = {
   arco_archive_children: "item.archiveChildren",
 };
 
+/** The conversation that a child belongs to, if there is one to open. A step of a workflow has its run
+ *  in that place, which is no conversation. */
+export function parentSession({ id, parent }: Pick<ThreadSummary, "id" | "parent">) {
+  return parent && !parent.threadId.startsWith("workflow:") && parent.threadId !== id ? parent.threadId : undefined;
+}
+
 /** The name that a message of Arco has in quotes before the ID of a child. One that never started
  *  has no other. */
 export function calledInNews(text: string, childId: string) {

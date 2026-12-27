@@ -6,9 +6,35 @@ interface HistoryItem {
   ordinal: number;
 }
 
+// A page may already contain events still in transit. Only the rows it supplied are ahead.
+export const itemPageSeq = new WeakMap<HistoryItem, number>();
+
+/** Changes outside the loaded range can overtake an older page. Keep only their sequence
+ * numbers during the read. On overflow a page older than the discarded changes must retry. */
+export class PageChanges {
+  private readonly missed = new Map<string, number>();
+  private discarded = 0;
+
+  note(id: string, seq: number) {
+    if (this.missed.size >= 512) {
+      this.missed.clear();
+      this.discarded = seq;
+    }
+    this.missed.set(id, seq);
+  }
+
+  stale(items: HistoryItem[], seq?: number) {
+    return this.missed.size > 0 && items.some((item) => {
+      const through = seq ?? itemPageSeq.get(item);
+      return through !== undefined && through < (this.missed.get(item.id) ?? this.discarded);
+    });
+  }
+}
+
 interface Page<T> {
   items: T[];
   hasMore: boolean;
+  seq?: number;
 }
 
 interface Batch<T> {
@@ -58,6 +84,7 @@ export async function readOlderBatch<T extends HistoryItem>({
       next = Math.min(next, item.ordinal);
       if (seen.has(item.id) || isKnown(item.id)) continue;
       seen.add(item.id);
+      if (page.seq !== undefined) itemPageSeq.set(item, page.seq);
       older.push(item);
     }
     if (older.length > 0) {
