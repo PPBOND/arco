@@ -1,0 +1,20 @@
+diff --git a/crates/cpui/src/context.rs b/crates/cpui/src/context.rs
+--- a/crates/cpui/src/context.rs
++++ b/crates/cpui/src/context.rs
+@@ -1810,6 +1810,13 @@
+             // The thumb depends on the area's size. Where an outer scroll moved the area matters
+             // only to a thumb being dragged, which follows the pointer from there.
+-            let resized = (state.viewport, state.extent, state.frame.w, state.frame.h)
+-                != (viewport, extent, n.rect.w, n.rect.h)
+-                || (self.active == Some(id.with("thumb")) && state.frame != n.rect);
++            // Summing virtual rows in a different order can shift the final extent by one ULP.
++            // Keep exact metrics, but don't rebuild again for the same painted pixel.
++            let extent_changed = state.extent != extent
++                && (self.frame_times.passes == 1
++                    || state.extent.to_bits().abs_diff(extent.to_bits()) > 1
++                    || scroll_px(state.extent, scale) != scroll_px(extent, scale));
++            let resized = extent_changed
++                || (state.viewport, state.frame.w, state.frame.h) != (viewport, n.rect.w, n.rect.h)
++                || (self.active == Some(id.with("thumb"))
++                    && (state.frame != n.rect || state.extent != extent));
+             // What was built for an overflow that is gone, as its bar, goes with another pass.

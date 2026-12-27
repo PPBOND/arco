@@ -1,0 +1,58 @@
+diff --git a/crates/cpui/src/context/damage.rs b/crates/cpui/src/context/damage.rs
+index 1b63045..dc8b709 100644
+--- a/crates/cpui/src/context/damage.rs
++++ b/crates/cpui/src/context/damage.rs
+@@ -486,8 +486,20 @@ impl Context {
+     fn paint(&self, i: usize) -> Paint {
+         let node = &self.tree.nodes[i];
+         let style = &node.style;
+-        // Shadows and focus rings draw outside; 2 more pixels cover text antialiasing.
+-        let ink = self.reach(i, 2.0);
++        // Layout-only boxes draw nothing. Keep clipping boxes, since paint_range uses their
++        // bounds to decide whether to visit their children.
++        let ink = if matches!(self.elements[i], Content::Box)
++            && !style.clip
++            && style.background.is_none_or(|c| c.a == 0.0)
++            && style.gradient.is_none()
++            && style.border.is_none()
++            && style.ring.is_none()
++            && style.shadow.is_none()
++        {
++            Rect::new(0.0, 0.0, 0.0, 0.0)
++        } else {
++            self.reach(i, 2.0)
++        };
+         let mut h = FxHasher(0);
+         for v in [node.rect.w, node.rect.h].into_iter().chain(style.radius.to_array()) {
+             v.to_bits().hash(&mut h);
+diff --git a/crates/cpui/tests/integration/partial.rs b/crates/cpui/tests/integration/partial.rs
+index 0d7ccf5..f8a99fe 100644
+--- a/crates/cpui/tests/integration/partial.rs
++++ b/crates/cpui/tests/integration/partial.rs
+@@ -39,6 +39,26 @@ fn rebuilding_a_bitmap_from_reused_pixels_repaints_it() {
+     assert_eq!(pixel(&target), 0xff00ff);
+ }
+ 
++#[test]
++fn moving_a_layout_box_damages_its_painted_child_only() {
++    struct Page(u32);
++    impl App for Page {
++        fn ui(&mut self, ui: &mut Ui<'_>) {
++            ui.column().fill().pt(self.0).children(|ui| {
++                ui.row().size(20, 10).bg(Color::hex(0x2563eb));
++            });
++        }
++    }
++    let mut ctx = Context::new(Theme::light());
++    let mut kept = Offscreen::new(400., 300., 1.25).unwrap();
++    let mut fresh = Offscreen::new(400., 300., 1.25).unwrap();
++    ctx.frame(&mut kept, &mut Page(0));
++    let out = ctx.frame(&mut kept, &mut Page(32));
++    Context::new(Theme::light()).frame(&mut fresh, &mut Page(32));
++    assert!(out.damaged > 0. && out.damaged < 2000.);
++    assert!(kept.snapshot().pixels == fresh.snapshot().pixels);
++}
++
+ #[derive(Default)]
+ struct Scene {
+     count: u32,

@@ -1,0 +1,163 @@
+diff --git a/crates/cpui-render/src/draw/canvas/tests.rs b/crates/cpui-render/src/draw/canvas/tests.rs
+index 1003d94..47a82eb 100644
+--- a/crates/cpui-render/src/draw/canvas/tests.rs
++++ b/crates/cpui-render/src/draw/canvas/tests.rs
+@@ -245,6 +245,7 @@ fn per_corner_radii_and_shadow() {
+         0x8000_0000,
+         ALL,
+         None,
++        None,
+     );
+     // Darkest at the center, fading outward, nothing beyond `blur`.
+     let at = |x: usize| px[10 * 20 + x] & 0xff;
+@@ -270,6 +271,7 @@ fn skipping_what_an_opaque_card_covers_changes_nothing_you_can_see() {
+             0x8000_0000,
+             ALL,
+             skip,
++            None,
+         );
+         c.rounded_rect(
+             IRect::new(7, 5, 26, 28),
+@@ -559,7 +561,7 @@ fn shadows_blend_their_flat_parts_as_each_pixel_would() {
+         let shadow = |px: &mut [u32], clip: IRect| {
+             let mut c = canvas(px, w, h);
+             c.alpha = alpha;
+-            c.shadow(area, [radius; 4], blur, 0x8012_3456, clip, covered);
++            c.shadow(area, [radius; 4], blur, 0x8012_3456, clip, covered, None);
+         };
+         // In columns narrower than a span worth batching, each pixel blends on its own.
+         let mut want = vec![0xff20_4060u32; w * h];
+diff --git a/crates/cpui-render/src/region.rs b/crates/cpui-render/src/region.rs
+index 2220d9f..1fbfe56 100644
+--- a/crates/cpui-render/src/region.rs
++++ b/crates/cpui-render/src/region.rs
+@@ -1,6 +1,6 @@
+ //! The damaged region: up to three rectangles in physical pixels, without allocating.
+ //!
+-//! Overlapping rectangles merge, and extra ones join where area grows least. Nothing is lost, but
++//! Overlapping rectangles merge or trim, and extra ones join where area grows least. Nothing is lost, but
+ //! the region may exceed the true union.
+ 
+ use crate::draw::canvas::IRect;
+@@ -33,7 +33,25 @@ impl Region {
+         let mut merged = rect;
+         let overlaps = |a: IRect, b: IRect| !a.intersect(b).is_empty();
+         while let Some(i) = (0..self.count).find(|&i| overlaps(self.rects[i], merged)) {
+-            merged = self.rects[i].union(merged);
++            let old = self.rects[i];
++            let joined = old.union(merged);
++            if joined == old {
++                return;
++            }
++            // A fixed rail crossing the strip exposed by a scroll can cover the entire view
++            // when merged. Keep a second paint pass only for substantial savings.
++            if area(joined) - area(old) - area(merged) > 64 * 1024 {
++                let overlap = old.intersect(merged);
++                if let Some(rest) = trim_end(merged, overlap) {
++                    merged = rest;
++                    continue;
++                }
++                if let Some(rest) = trim_end(old, overlap) {
++                    self.rects[i] = rest;
++                    continue;
++                }
++            }
++            merged = joined;
+             self.remove(i);
+         }
+         if self.count < MAX {
+@@ -70,6 +88,39 @@ impl Region {
+     }
+ }
+ 
++/// Removing the overlap leaves one rectangle only when it covers a complete end.
++fn trim_end(r: IRect, overlap: IRect) -> Option<IRect> {
++    if (r.x0, r.x1) == (overlap.x0, overlap.x1) {
++        if r.y0 == overlap.y0 {
++            return Some(IRect {
++                y0: overlap.y1,
++                ..r
++            });
++        }
++        if r.y1 == overlap.y1 {
++            return Some(IRect {
++                y1: overlap.y0,
++                ..r
++            });
++        }
++    }
++    if (r.y0, r.y1) == (overlap.y0, overlap.y1) {
++        if r.x0 == overlap.x0 {
++            return Some(IRect {
++                x0: overlap.x1,
++                ..r
++            });
++        }
++        if r.x1 == overlap.x1 {
++            return Some(IRect {
++                x1: overlap.x0,
++                ..r
++            });
++        }
++    }
++    None
++}
++
+ fn area(r: IRect) -> i64 {
+     r.pixels() as i64
+ }
+diff --git a/crates/cpui-render/src/region/tests.rs b/crates/cpui-render/src/region/tests.rs
+index e2454ea..adba54f 100644
+--- a/crates/cpui-render/src/region/tests.rs
++++ b/crates/cpui-render/src/region/tests.rs
+@@ -45,3 +45,50 @@ fn contained_rects_do_not_take_a_slot() {
+     region.add(r(0, 0, 0, 5));
+     assert_eq!(region.iter().count(), 1);
+ }
++
++#[test]
++fn scroll_strips_and_fixed_rails_keep_only_their_union() {
++    for strip in [r(0, 0, 1200, 75), r(0, 725, 1200, 75)] {
++        let left = r(0, 0, 2, 800);
++        let right = r(1170, 0, 30, 800);
++        for order in [[strip, left, right], [right, left, strip]] {
++            let mut region = Region::EMPTY;
++            for rect in order {
++                region.add(rect);
++            }
++            assert_eq!(region.area(), 1200 * 75 + (800 - 75) * 32);
++            for rect in order {
++                let covered: i64 = region.iter().map(|a| area(a.intersect(rect))).sum();
++                assert_eq!(covered, area(rect));
++            }
++            for (i, rect) in region.iter().enumerate() {
++                assert!(region.iter().skip(i + 1).all(|a| a.intersect(*rect).is_empty()));
++            }
++        }
++    }
++}
++
++#[test]
++fn crossing_damage_and_overflow_still_cover_every_changed_pixel_once() {
++    let mut region = Region::EMPTY;
++    let rects = [
++        r(0, 0, 10, 900),
++        r(0, 0, 1100, 40),
++        r(1000, 600, 50, 50),
++        r(0, 650, 1050, 10),
++        r(580, 0, 35, 900),
++    ];
++    for rect in rects {
++        region.add(rect);
++    }
++    assert!(region.iter().count() <= MAX);
++    for rect in rects {
++        let covered: i64 = region.iter().map(|a| area(a.intersect(rect))).sum();
++        assert_eq!(covered, area(rect));
++    }
++    region.add(r(0, 0, 1200, 900));
++    assert_eq!(
++        region.iter().copied().collect::<Vec<_>>(),
++        [r(0, 0, 1200, 900)]
++    );
++}

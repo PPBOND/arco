@@ -3,7 +3,7 @@
 Arco uses [CPUI v0.3.0](https://github.com/DEEIX-AI/cpui/releases/tag/v0.3.0), commit
 `6987c46fff839ce23111bcb3754d167e0b4d6978`. Prepare it with
 `node apps/windows-cpui/prepare-sdk.mjs`. The patched Git tree is
-`083af3e674b733be20205b0789fff13712e643aa`.
+`2000cdaff44e8d45d573ca39acb244c7d20c5380`.
 
 1. `upstream-0.3.patch` applies [anchored overlays and scroll limits](https://github.com/DEEIX-AI/cpui/commit/638eed7) and [unchanged Windows frames](https://github.com/DEEIX-AI/cpui/commit/6139787) from upstream, excluding changelog changes. The release already contains [allocation and icon optimizations](https://github.com/DEEIX-AI/cpui/commit/2f02506) and [DPI handling](https://github.com/DEEIX-AI/cpui/commit/28ac22a).
 2. `arco-0.3.patch` carries Arco's document selection, rich text, native window and taskbar behavior, GIF and audio support, controls, wheel onset and diagnostics. Windows application wakes use the frame clock. The watchdog falls back to a timer after repeated near-instant compositor ticks. Occlusion, minimization and visibility are tracked separately.
@@ -16,6 +16,13 @@ Arco uses [CPUI v0.3.0](https://github.com/DEEIX-AI/cpui/releases/tag/v0.3.0), c
 8. `format-0.3.patch` aligns the patched code with the workspace rustfmt check.
 9. `overlay-bounds-0.3.patch` lets a native child stay visible under unrelated menus while yielding to overlapping panels and modal dialogs.
 10. `selection-menu-0.3.patch` enables Copy for selected document blocks and uses compact, labelled rows with built-in icons in the text menu.
+11. `scroll-damage-0.3.patch` keeps the strip exposed by a scroll separate from narrow rails when combining them would repaint a large unchanged area. The renderer still draws each damaged pixel at most once. It also updates the shadow tests for the patched canvas API.
+12. `rich-layout-0.3.patch` reuses measured widths and line geometry across adjacent layout passes while resolving links, colors, selection and bitmap content on every pass. Oversized paragraphs and duplicate widget keys skip reuse.
+13. `layout-damage-0.3.patch` omits unpainted layout boxes from damage calculations. Clipping boxes keep their bounds so partial redraws can still reach their children.
+14. `covered-scroll-0.3.patch` skips copies covered by the final redraw region and keeps adjacent plain boxes and canvases from extending into a scrolling viewport. Adding or removing a control preserves the unchanged trailing nodes.
+15. `scroll-extent-0.3.patch` avoids another layout pass when remeasuring a virtual list changes its extent by one floating-point step within the same pixel. Scroll offsets and thumb drags keep their exact values.
+16. `width-0.3.patch` lets a virtual list estimate the width of new rows from its column. Measured widths take precedence and the layout checks each estimate before painting.
+17. `scroll-text-0.3.patch` caches repeated scrolling labels within a renderer, clips their ink to the current damage and avoids registering unrelated context menu targets. Editors and parallel blending keep their existing text path.
 
 The remaining 0.1.4 patches are historical inputs for earlier Arco checkouts.
 The 0.3.0 preparation script preserves a recognized 0.1.4 checkout for rollback.

@@ -1,0 +1,65 @@
+diff --git a/crates/cpui/src/context.rs b/crates/cpui/src/context.rs
+--- a/crates/cpui/src/context.rs
++++ b/crates/cpui/src/context.rs
+@@ -455,3 +455,3 @@
+     /// Containers whose available width was queried this frame.
+-    pub(crate) measured: Vec<(Id, u32)>,
++    pub(crate) measured: Vec<(Id, u32, f32)>,
+     /// Containers that build only the rows near their visible part: id, node, and the range of
+@@ -1670,9 +1670,8 @@
+         // Rebuild if a container's available width differs from the one used.
+-        let window = self.tree.nodes.first().map_or(0.0, |root| root.rect.w);
+-        for &(id, node) in &self.measured {
++        for &(id, node, known) in &self.measured {
+             let n = &self.tree.nodes[node as usize];
+             let inner = (n.rect.w - n.style.padding.left - n.style.padding.right).max(0.0);
+-            let known = self.widths.insert(id, (inner, frame)).map_or(window, |(w, _)| w);
++            self.widths.insert(id, (inner, frame));
+             self.relayout |= (known - inner).abs() > 0.5;
+         }
+         self.widths.retain(|_, &mut (_, seen)| seen == frame);
+diff --git a/crates/cpui/src/ui.rs b/crates/cpui/src/ui.rs
+--- a/crates/cpui/src/ui.rs
++++ b/crates/cpui/src/ui.rs
+@@ -265,3 +265,4 @@
+     pub(crate) renderer: &'a Renderer,
++    width_estimate: f32,
+     parent: Id,
+     counts: [u32; KINDS],
+@@ -328,4 +329,5 @@
+             ctx,
+             renderer,
++            width_estimate: renderer.logical_size().0,
+             parent: Id::ROOT,
+             counts: [0; KINDS],
+@@ -1294,4 +1296,16 @@
++    /// Estimates the inner width for newly visible containers, for example in a virtual list.
++    /// A previous measurement wins. Layout still checks the width in the same frame.
++    pub fn with_width_estimate<R>(&mut self, width: f32, f: impl FnOnce(&mut Self) -> R) -> R {
++        let outer = self.width_estimate;
++        if width.is_finite() {
++            self.width_estimate = width.max(0.0);
++        }
++        let result = f(self);
++        self.width_estimate = outer;
++        result
++    }
++
+     /// Returns the content width of the current container, to choose a layout by available space.
+     ///
+-    /// A new width rebuilds within the frame. Before the first layout, the window width.
++    /// A new width rebuilds within the frame. The first estimate defaults to the window width.
+     ///
+@@ -1313,8 +1327,8 @@
+         let (id, node) = (self.parent, self.ctx.tree.current());
+-        let window = self.renderer.logical_size().0;
+         if node == NONE {
+-            return window;
++            return self.renderer.logical_size().0;
+         }
+-        self.ctx.measured.push((id, node));
+-        self.ctx.widths.get(&id).map_or(window, |&(width, _)| width)
++        let width = self.ctx.widths.get(&id).map_or(self.width_estimate, |&(width, _)| width);
++        self.ctx.measured.push((id, node, width));
++        width
+     }

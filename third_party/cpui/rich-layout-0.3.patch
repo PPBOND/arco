@@ -1,0 +1,372 @@
+diff --git a/crates/cpui/src/context/labels.rs b/crates/cpui/src/context/labels.rs
+index 9b0cacc..90e15a0 100644
+--- a/crates/cpui/src/context/labels.rs
++++ b/crates/cpui/src/context/labels.rs
+@@ -6,6 +6,9 @@ use std::ops::Range;
+ use cpui_render::Font;
+ 
+ use crate::id::{Id, IdMap};
++use crate::rich::{Piece, Run, RunKind, RunWidths};
++use crate::style::Align;
++use crate::wrap::Measure;
+ 
+ /// Wrapped labels by font and text: labels that read the same share one.
+ #[derive(Default)]
+@@ -14,10 +17,47 @@ pub(crate) struct Labels {
+     revision: u64,
+     pass: u64,
+     kept: IdMap<Id, Label>,
++    pub(super) rich: IdMap<Id, RichLabel>,
+     /// Lines of a label that is not kept.
+     scratch: Vec<Range<usize>>,
+ }
+ 
++// Only geometry survives a pass. Links, bitmaps, interaction and ink stay in the current runs.
++#[derive(Default)]
++pub(super) struct RichLabel {
++    seen: u64,
++    pub(super) reusable: bool,
++    text: String,
++    face: Option<(Font, bool)>,
++    spans: Vec<Span>,
++    widths: (f32, f32),
++    pub(super) at: Option<(f32, Option<u32>, Align)>,
++    pub(super) lines: Vec<(u32, u32)>,
++    pub(super) pieces: Vec<Piece>,
++    pub(super) ellipsis: Option<f32>,
++}
++
++#[derive(PartialEq)]
++struct Span {
++    len: u32,
++    kind: RunKind,
++    font: Font,
++    pad: f32,
++    image: Option<f32>,
++}
++
++impl Span {
++    fn of(run: &Run) -> Self {
++        Self {
++            len: run.text.1 - run.text.0,
++            kind: run.kind,
++            font: run.look.font,
++            pad: run.look.pad,
++            image: run.image.as_ref().map(|image| image.1),
++        }
++    }
++}
++
+ struct Label {
+     font: Font,
+     text: String,
+@@ -44,8 +84,10 @@ impl Labels {
+     pub(crate) fn begin(&mut self, revision: u64, pass: u64) {
+         if revision != self.revision {
+             (self.revision, self.kept) = (revision, IdMap::default());
++            self.rich.clear();
+         }
+         let last = self.pass;
++        self.rich.retain(|_, label| label.seen == last);
+         self.kept.retain(|_, label| {
+             label.lines.retain(|lines| lines.seen == last);
+             label.seen == last
+@@ -53,6 +95,50 @@ impl Labels {
+         self.pass = pass;
+     }
+ 
++    pub(crate) fn rich_widths(
++        &mut self,
++        id: Id,
++        text: &str,
++        mut widths: RunWidths<'_>,
++        wrap: bool,
++    ) -> (f32, f32) {
++        let label = self.rich.entry(id).or_default();
++        // A repeated key is ambiguous. Avoid retaining a second copy of oversized paragraphs.
++        label.reusable =
++            label.seen != self.pass && text.len() <= 64 * 1024 && widths.runs.len() <= 1024;
++        label.seen = self.pass;
++        let face = (widths.font, wrap);
++        let spans = widths.runs.iter().map(Span::of);
++        if label.reusable
++            && label.face == Some(face)
++            && label.text == text
++            && label.spans.len() == widths.runs.len()
++            && label.spans.iter().zip(spans.clone()).all(|(a, b)| *a == b)
++        {
++            return label.widths;
++        }
++        let measured = if wrap {
++            let (w, min) = crate::wrap::measure(text, widths);
++            (w.ceil(), min.ceil())
++        } else {
++            let w = widths.width(text, 0..text.len());
++            (
++                w.ceil(),
++                widths.fonts.measure(widths.font, crate::wrap::ELLIPSIS),
++            )
++        };
++        if label.reusable {
++            label.face = Some(face);
++            label.text.clear();
++            label.text.push_str(text);
++            label.spans.clear();
++            label.spans.extend(spans);
++            label.at = None;
++            label.widths = measured;
++        }
++        measured
++    }
++
+     /// The widths of `text` in `font`, from `measure` when not kept.
+     pub(crate) fn widths(
+         &mut self,
+diff --git a/crates/cpui/src/context/text.rs b/crates/cpui/src/context/text.rs
+index cf5647a..ebf3326 100644
+--- a/crates/cpui/src/context/text.rs
++++ b/crates/cpui/src/context/text.rs
+@@ -8,7 +8,7 @@ use crate::edit::Cursor;
+ use crate::element::Content;
+ use crate::id::Id;
+ use crate::input::{Key, KeySet};
+-use crate::rich::{Laid, Line, RunWidths};
++use crate::rich::{Laid, Line, Piece, RunWidths};
+ use crate::wrap::LineBox;
+ 
+ /// A command of the edit menu of a text input or selectable text, which touch or a right click
+@@ -103,12 +103,12 @@ impl Context {
+     /// pieces of each line.
+     fn wrap_rich(&mut self, renderer: &Renderer, i: usize) {
+         let Content::Rich {
++            id,
+             text,
+             font,
+             wrap,
+             line_clamp,
+             runs,
+-            metrics,
+             align,
+             ..
+         } = &self.elements[i]
+@@ -116,7 +116,7 @@ impl Context {
+             return;
+         };
+         let (range, face, wrap, runs, align) = (text.clone(), *font, *wrap, runs.clone(), *align);
+-        let (clamp, metrics) = (*line_clamp, *metrics);
++        let clamp = *line_clamp;
+         let node = &self.tree.nodes[i];
+         let width = node.rect.w - node.style.padding.left - node.style.padding.right;
+         let fonts = renderer.font_system();
+@@ -129,6 +129,23 @@ impl Context {
+             font: face,
+         };
+         let first_line = self.lines.len();
++        let first_piece = self.pieces.len();
++        let at = (width, clamp, align);
++        let cached = self.labels.rich.get_mut(id).filter(|label| label.reusable);
++        if let Some(label) = &cached
++            && label.at == Some(at)
++        {
++            // Other virtual rows can enter or leave before this one.
++            self.lines
++                .extend(label.lines.iter().map(|&(a, b)| (range.start + a, range.start + b)));
++            self.pieces.extend(label.pieces.iter().map(|p| Piece {
++                text: (range.start + p.text.0, range.start + p.text.1),
++                run: runs.start + p.run,
++                ..*p
++            }));
++            let ellipsis = label.ellipsis;
++            return self.finish_rich(i, first_line, first_piece, ellipsis);
++        }
+         let room = || fonts.measure(face, crate::wrap::ELLIPSIS);
+         let lines = &mut self.lines;
+         let mut push = |r: std::ops::Range<usize>| {
+@@ -157,7 +174,6 @@ impl Context {
+             first_run: runs.start,
+             font: face,
+         };
+-        let first_piece = self.pieces.len();
+         let mut paragraphs = crate::wrap::Paragraphs::new(s);
+         let mut ellipsis_at = None;
+         for row in first_line..self.lines.len() {
+@@ -182,18 +198,48 @@ impl Context {
+             self.pieces[from..].iter_mut().for_each(|p| p.x += shift);
+             ellipsis_at = end.map(|x| x + shift).or(ellipsis_at);
+         }
+-        let count = self.lines.len() - first_line;
+-        if wrap {
+-            self.tree.nodes[i].content.1 = metrics.height(count);
+-        }
++        if let Some(label) = cached
++            && self.lines.len() - first_line <= 4096
++            && self.pieces.len() - first_piece <= 4096
++        {
++            label.lines.clear();
++            label.lines.extend(
++                self.lines[first_line..]
++                    .iter()
++                    .map(|&(a, b)| (a - range.start, b - range.start)),
++            );
++            label.pieces.clear();
++            label.pieces.extend(self.pieces[first_piece..].iter().map(|p| Piece {
++                text: (p.text.0 - range.start, p.text.1 - range.start),
++                run: p.run - runs.start,
++                ..*p
++            }));
++            label.at = Some(at);
++            label.ellipsis = ellipsis_at;
++        }
++        self.finish_rich(i, first_line, first_piece, ellipsis_at);
++    }
++
++    fn finish_rich(
++        &mut self,
++        i: usize,
++        first_line: usize,
++        first_piece: usize,
++        ellipsis_at: Option<f32>,
++    ) {
+         let (all_lines, all_pieces) = (self.lines.len() as u32, self.pieces.len() as u32);
+         if let Content::Rich {
++            wrap,
++            metrics,
+             lines,
+             pieces,
+             ellipsis,
+             ..
+         } = &mut self.elements[i]
+         {
++            if *wrap {
++                self.tree.nodes[i].content.1 = metrics.height(self.lines.len() - first_line);
++            }
+             *lines = first_line as u32..all_lines;
+             *pieces = first_piece as u32..all_pieces;
+             *ellipsis = ellipsis_at;
+diff --git a/crates/cpui/src/element.rs b/crates/cpui/src/element.rs
+index 8b4c4db..34da930 100644
+--- a/crates/cpui/src/element.rs
++++ b/crates/cpui/src/element.rs
+@@ -33,6 +33,7 @@ pub(crate) enum Content {
+     },
+     /// A paragraph of styled runs (see [`crate::rich`]).
+     Rich {
++        id: crate::id::Id,
+         baseline: f32,
+         text: Range<u32>,
+         /// The paragraph's font, for its line metrics and the ellipsis.
+diff --git a/crates/cpui/src/ui/rich_text.rs b/crates/cpui/src/ui/rich_text.rs
+index ba15a3e..e41d6d3 100644
+--- a/crates/cpui/src/ui/rich_text.rs
++++ b/crates/cpui/src/ui/rich_text.rs
+@@ -14,7 +14,7 @@ use crate::input::{CursorIcon, KeySet};
+ use crate::rich::{Look, Run, RunKind, RunWidths};
+ use crate::style::{Align, Length, Sizing, Style};
+ use crate::theme::Theme;
+-use crate::wrap::{LineBox, Measure};
++use crate::wrap::LineBox;
+ 
+ /// A paragraph of runs in different styles, made by [`Ui::rich_text`] and set up through
+ /// [`Element`].
+@@ -992,7 +992,7 @@ impl<K> Widget for RichText<K> {
+         let fonts = ui.renderer.font_system();
+         let face = Font::new(self.font.kind.unwrap_or(FontKind::Ui), self.size);
+         let s = &ctx.strings[self.text.start as usize..self.text.end as usize];
+-        let mut widths = RunWidths {
++        let widths = RunWidths {
+             fonts,
+             runs: &ctx.runs[runs],
+             base: self.text.start,
+@@ -1017,17 +1017,12 @@ impl<K> Widget for RichText<K> {
+         metrics.advance = metrics.advance.max(metrics.line);
+         let baseline = initial_baseline + above;
+         // Minimum width: the widest unbreakable part when wrapping, the ellipsis when truncating.
+-        let (content, min) = if self.wrap {
+-            let (w, min) = crate::wrap::measure(s, widths);
+-            (w.ceil(), min.ceil())
+-        } else {
+-            let w = widths.width(s, 0..s.len());
+-            (w.ceil(), fonts.measure(face, crate::wrap::ELLIPSIS))
+-        };
++        let (content, min) = ctx.labels.rich_widths(self.id, s, widths, self.wrap);
+         let style = Style::default().w(self.width);
+         let node = ctx.tree.wrap_leaf(style, (content, metrics.line), min);
+         ctx.tree.set_baseline(node, baseline);
+         ctx.elements.push(Content::Rich {
++            id: self.id,
+             text: self.text.clone(),
+             font: face,
+             color: self.color,
+diff --git a/crates/cpui/tests/integration/rich_text.rs b/crates/cpui/tests/integration/rich_text.rs
+index 1d09a94..35cc8a3 100644
+--- a/crates/cpui/tests/integration/rich_text.rs
++++ b/crates/cpui/tests/integration/rich_text.rs
+@@ -128,6 +128,68 @@ fn runs_wrap_as_the_same_plain_text_does() {
+     }
+ }
+ 
++#[test]
++fn retained_rich_layout_matches_fresh_after_rebasing_and_reflow() {
++    use cpui::{Align, Context, Offscreen};
++
++    struct Paragraph(usize);
++    impl App for Paragraph {
++        fn ui(&mut self, ui: &mut Ui<'_>) {
++            let step = self.0;
++            if step > 0 {
++                ui.rich_text::<()>(|t| {
++                    t.text("Earlier ");
++                    t.bold("row");
++                });
++            }
++            ui.key("moving paragraph", |ui| {
++                let text = if step < 2 {
++                    "wide 文本"
++                } else {
++                    "thin 段落"
++                };
++                let cut = if step < 3 { 2 } else { 4 };
++                let align = if step < 6 { Align::Start } else { Align::End };
++                let label = ui
++                    .rich_text(|t| {
++                        if step == 10 {
++                            for _ in 0..1025 {
++                                t.text("x");
++                            }
++                        }
++                        t.text(&text[..cut]);
++                        t.bold(&text[cut..]).text_size(if step < 4 { 14 } else { 20 });
++                        t.link(" read more", 1);
++                        t.code("let x");
++                        t.text(" שלום\nsecond line with tabs\tand more text");
++                    })
++                    .w(if step < 5 { 125 } else { 100 })
++                    .text_align(align)
++                    .selectable();
++                if step < 8 {
++                    label.line_clamp(if step < 7 { 5 } else { 2 });
++                } else {
++                    label.truncate();
++                }
++            });
++        }
++    }
++
++    let mut kept = Context::new(Theme::light());
++    let mut out = Offscreen::new(280., 240., 1.25).unwrap();
++    let mut fresh = Offscreen::new(280., 240., 1.25).unwrap();
++    for step in 0..=11 {
++        let mut page = Paragraph(step);
++        out.invalidate();
++        kept.frame(&mut out, &mut page);
++        Context::new(Theme::light()).frame(&mut fresh, &mut page);
++        assert!(
++            out.snapshot().pixels == fresh.snapshot().pixels,
++            "step {step}"
++        );
++    }
++}
++
+ /// Tags with spaces in them near the ends of lines.
+ struct Tags;
+ 

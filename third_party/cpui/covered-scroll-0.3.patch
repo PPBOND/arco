@@ -1,0 +1,166 @@
+diff --git a/crates/cpui-render/src/renderer.rs b/crates/cpui-render/src/renderer.rs
+index e6a0631..739b306 100644
+--- a/crates/cpui-render/src/renderer.rs
++++ b/crates/cpui-render/src/renderer.rs
+@@ -377,7 +377,16 @@ fn plan(
+             by = (by.0 + dx, by.1 + dy);
+         }
+     }
+-    if by.0.unsigned_abs() >= rect.width() as u32 || by.1.unsigned_abs() >= rect.height() as u32 {
++    // Combining a scroll strip with fixed controls can cover the entire viewport.
++    // In that case a copy would be overwritten, even when the damage has several pieces.
++    let covered = || {
++        region.area() >= rect.pixels() as i64
++            && region.iter().map(|r| r.intersect(rect).pixels()).sum::<usize>() == rect.pixels()
++    };
++    if by.0.unsigned_abs() >= rect.width() as u32
++        || by.1.unsigned_abs() >= rect.height() as u32
++        || covered()
++    {
+         region.add(rect);
+         return Some((region, None));
+     }
+diff --git a/crates/cpui-render/src/renderer/tests.rs b/crates/cpui-render/src/renderer/tests.rs
+index da174a0..5605052 100644
+--- a/crates/cpui-render/src/renderer/tests.rs
++++ b/crates/cpui-render/src/renderer/tests.rs
+@@ -1087,6 +1087,16 @@ fn moves_missed_by_a_buffer_add_up_to_one() {
+     ];
+     let plan = |damage, moved, age| plan(damage, moved, Some(age), false, all, &history).unwrap();
+ 
++    // A strip and an adjacent invalidation cover every destination row.
++    let mut covered = strip(40, 340);
++    covered.add(IRect::new(0, 380, 200, 20));
++    let (region, moved) = plan(covered, Some((list, (0, -20))), 1);
++    assert_eq!(moved, None);
++    assert_eq!(region.iter().copied().collect::<Vec<_>>(), [list]);
++    // Equal total area can include pixels outside the list.
++    let (_, moved) = plan(strip(20, 360), Some((list, (0, 20))), 1);
++    assert_eq!(moved, Some((list, (0, 20))));
++
+     // Three frames old: one move by 45 rows, and the 45 rows they brought into view.
+     let (region, moved) = plan(strip(390, 10), Some((list, (0, -10))), 3);
+     assert_eq!(moved, Some((list, (0, -45))));
+diff --git a/crates/cpui/src/context/damage.rs b/crates/cpui/src/context/damage.rs
+index dc8b709..3263e05 100644
+--- a/crates/cpui/src/context/damage.rs
++++ b/crates/cpui/src/context/damage.rs
+@@ -63,6 +63,21 @@ struct Moved {
+     by_px: (i32, i32),
+ }
+ 
++// Inserting or removing a control can shift the indices of everything after it.
++// Compare only the part before the unchanged suffix, including the inserted nodes.
++fn changed<'a>(now: &'a [Paint], before: &'a [Paint]) -> (&'a [Paint], &'a [Paint]) {
++    if now.len() == before.len() {
++        return (now, before);
++    }
++    let same = now
++        .iter()
++        .rev()
++        .zip(before.iter().rev())
++        .take_while(|(a, b)| a.hash == b.hash)
++        .count();
++    (&now[..now.len() - same], &before[..before.len() - same])
++}
++
+ impl Context {
+     /// Declares areas needing no background fill: large opaque canvases and base rects.
+     pub(super) fn declare_hints(&mut self, renderer: &mut Renderer) {
+@@ -209,9 +224,9 @@ impl Context {
+         }
+ 
+         let mut area = 0.0;
+-        let n = self.paints.len().max(self.painted.len());
+-        for i in 0..n {
+-            let (now, before) = (self.paints.get(i), self.painted.get(i));
++        let (current, previous) = changed(&self.paints, &self.painted);
++        for i in 0..current.len().max(previous.len()) {
++            let (now, before) = (current.get(i), previous.get(i));
+             if let (Some(a), Some(b)) = (now, before)
+                 && a.hash == b.hash
+             {
+@@ -362,10 +377,9 @@ impl Context {
+             let a = (i < now.start).then(|| &self.paints[i]);
+             outside(a, (i < before.start).then(|| &self.painted[i]));
+         }
+-        let tails = (self.paints.len() - now.end, self.painted.len() - before.end);
+-        for k in 0..tails.0.max(tails.1) {
+-            let a = (k < tails.0).then(|| &self.paints[now.end + k]);
+-            outside(a, (k < tails.1).then(|| &self.painted[before.end + k]));
++        let (current, previous) = changed(&self.paints[now.end..], &self.painted[before.end..]);
++        for k in 0..current.len().max(previous.len()) {
++            outside(current.get(k), previous.get(k));
+         }
+ 
+         // The copy also moved the old pixels of stationary controls drawn over the
+@@ -486,19 +500,19 @@ impl Context {
+     fn paint(&self, i: usize) -> Paint {
+         let node = &self.tree.nodes[i];
+         let style = &node.style;
+-        // Layout-only boxes draw nothing. Keep clipping boxes, since paint_range uses their
+-        // bounds to decide whether to visit their children.
+-        let ink = if matches!(self.elements[i], Content::Box)
+-            && !style.clip
+-            && style.background.is_none_or(|c| c.a == 0.0)
+-            && style.gradient.is_none()
+-            && style.border.is_none()
+-            && style.ring.is_none()
+-            && style.shadow.is_none()
+-        {
+-            Rect::new(0.0, 0.0, 0.0, 0.0)
+-        } else {
+-            self.reach(i, 2.0)
++        // Plain boxes and canvases stay within their bounds. Extra padding here would
++        // turn adjacent controls into full-height overlays when the viewport scrolls.
++        let plain =
++            !style.clip && style.border.is_none() && style.ring.is_none() && style.shadow.is_none();
++        let empty =
++            plain && style.background.is_none_or(|c| c.a == 0.0) && style.gradient.is_none();
++        let ink = match &self.elements[i] {
++            Content::Box if empty => Rect::new(0.0, 0.0, 0.0, 0.0),
++            Content::Drawing { cmds, .. } if empty && cmds.is_empty() => {
++                Rect::new(0.0, 0.0, 0.0, 0.0)
++            }
++            Content::Box | Content::Drawing { .. } if plain => self.reach(i, 0.0),
++            _ => self.reach(i, 2.0),
+         };
+         let mut h = FxHasher(0);
+         for v in [node.rect.w, node.rect.h].into_iter().chain(style.radius.to_array()) {
+diff --git a/crates/cpui/tests/integration/partial.rs b/crates/cpui/tests/integration/partial.rs
+index f8a99fe..2f8d854 100644
+--- a/crates/cpui/tests/integration/partial.rs
++++ b/crates/cpui/tests/integration/partial.rs
+@@ -39,6 +39,32 @@ fn rebuilding_a_bitmap_from_reused_pixels_repaints_it() {
+     assert_eq!(pixel(&target), 0xff00ff);
+ }
+ 
++#[test]
++fn an_inserted_control_does_not_invalidate_unchanged_siblings() {
++    struct Page(bool);
++    impl App for Page {
++        fn ui(&mut self, ui: &mut Ui<'_>) {
++            ui.column().fill().children(|ui| {
++                if self.0 {
++                    ui.row().absolute().top(4).left(10).size(24, 16).bg(Color::hex(0xff0000));
++                }
++                ui.row().h(36).w_fill();
++                ui.column().fill().bg(Color::hex(0x2563eb));
++            });
++        }
++    }
++    let mut ctx = Context::new(Theme::light());
++    let mut kept = Offscreen::new(400., 300., 1.25).unwrap();
++    ctx.frame(&mut kept, &mut Page(false));
++    for shown in [true, false] {
++        let out = ctx.frame(&mut kept, &mut Page(shown));
++        let mut fresh = Offscreen::new(400., 300., 1.25).unwrap();
++        Context::new(Theme::light()).frame(&mut fresh, &mut Page(shown));
++        assert!(out.damaged > 0. && out.damaged < 2000.);
++        assert!(kept.snapshot().pixels == fresh.snapshot().pixels);
++    }
++}
++
+ #[test]
+ fn moving_a_layout_box_damages_its_painted_child_only() {
+     struct Page(u32);

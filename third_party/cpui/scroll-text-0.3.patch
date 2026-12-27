@@ -1,0 +1,348 @@
+diff --git a/crates/cpui-render/src/draw/canvas.rs b/crates/cpui-render/src/draw/canvas.rs
+index ca2904d56a11dd05c388b215fe26677b4f050e03..0f165c8bd8f76e7b918badefaf51f8b19eba08c7 100644
+--- a/crates/cpui-render/src/draw/canvas.rs
++++ b/crates/cpui-render/src/draw/canvas.rs
+@@ -500,6 +500,7 @@ const SHADOW_SPAN: i32 = if cfg!(target_arch = "aarch64") {
+ /// Buffers owned by the renderer, so drawing stops allocating once they have grown.
+ #[derive(Default)]
+ pub(crate) struct Scratch {
++    pub(crate) text: crate::draw::frame::ScrollText,
+     /// Polygon vertices in physical pixels.
+     pub(crate) points: Vec<(f32, f32)>,
+     /// Coverage of one polygon row.
+diff --git a/crates/cpui-render/src/draw/frame.rs b/crates/cpui-render/src/draw/frame.rs
+index 0b50404d1b1c8a0029b7dc44b4e9e29c562e1f77..57d201166967cce23029abb0d7391037cf2dea72 100644
+--- a/crates/cpui-render/src/draw/frame.rs
++++ b/crates/cpui-render/src/draw/frame.rs
+@@ -24,6 +24,9 @@ use crate::{Color, FillRule, Font, FontKind, Path, Rect, StrokeStyle, TextAntial
+
+ mod cells;
+ mod effects;
++mod scroll_text;
++
++pub(crate) use scroll_text::ScrollText;
+
+ pub use effects::Capture;
+
+@@ -1723,6 +1726,10 @@ impl Frame<'_> {
+             _ => color.argb(),
+         };
+         let Some(pending) = self.pending.as_deref_mut() else {
++            if let Some(record) = &mut self.scratch.text.recording {
++                let unshifted = area.translate((-self.shift.0, -self.shift.1));
++                record.push(unshifted, format, color, &glyph.data);
++            }
+             self.canvas.glyph(format, area, &glyph.data, color, clip);
+             return;
+         };
+diff --git a/crates/cpui-render/src/draw/frame/scroll_text.rs b/crates/cpui-render/src/draw/frame/scroll_text.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..aa15c7b4b78247b83ffa7515f848ec3385ebeff5
+--- /dev/null
++++ b/crates/cpui-render/src/draw/frame/scroll_text.rs
+@@ -0,0 +1,202 @@
++//! Reuse the ink of repeated labels when a scroll exposes only part of a line.
++use super::{Direction, Font, Frame, GlyphFormat, IRect, Rect, TextAntialias};
++use crate::{Color, cache::FxHasher};
++use std::hash::{Hash, Hasher};
++use std::sync::Arc;
++
++const SLOTS: usize = 1024;
++const BUDGET: usize = 4 * 1024 * 1024;
++
++#[derive(PartialEq)]
++struct Key {
++    font: Font,
++    revision: u64,
++    direction: Direction,
++    scale: f32,
++    dark: bool,
++    hinting: bool,
++    antialias: TextAntialias,
++    origin: (f32, f32),
++    right: f32,
++    color: Color,
++    opacity: f32,
++}
++
++struct Ink {
++    area: IRect,
++    format: GlyphFormat,
++    color: u32,
++    data: Arc<[u8]>,
++}
++
++#[derive(Default)]
++pub(super) struct Recording {
++    glyphs: Vec<Ink>,
++    bytes: usize,
++}
++
++impl Recording {
++    pub(super) fn push(&mut self, area: IRect, format: GlyphFormat, color: u32, data: &Arc<[u8]>) {
++        // Charge shared bitmaps in full so evicting the glyph cache can't exceed our budget.
++        self.bytes = self.bytes.saturating_add(data.len());
++        if self.bytes <= BUDGET {
++            self.glyphs.push(Ink {
++                area,
++                format,
++                color,
++                data: data.clone(),
++            });
++        }
++    }
++}
++
++struct Line {
++    key: Key,
++    text: Box<str>,
++    end: f32,
++    bounds: IRect,
++    ink: Recording,
++}
++
++#[derive(Default)]
++struct Slot {
++    candidate: u64,
++    line: Option<Box<Line>>,
++    seen: u64,
++}
++
++#[derive(Default)]
++pub(crate) struct ScrollText {
++    slots: Vec<Slot>,
++    bytes: usize,
++    frame: u64,
++    pub(super) recording: Option<Recording>,
++}
++
++impl ScrollText {
++    pub(crate) fn begin_frame(&mut self) {
++        if self.slots.is_empty() {
++            return;
++        }
++        self.frame = self.frame.wrapping_add(1);
++        // Sweep one stripe per frame so leaving a long document doesn't drop it all at once.
++        let stripe = SLOTS / 32;
++        let start = (self.frame as usize % 32) * stripe;
++        for slot in &mut self.slots[start..start + stripe] {
++            if self.frame.wrapping_sub(slot.seen) >= 32 {
++                if let Some(line) = slot.line.take() {
++                    self.bytes -= line.ink.bytes;
++                }
++                slot.candidate = 0;
++            }
++        }
++    }
++
++    fn store(&mut self, index: usize, key: Key, text: &str, end: f32) {
++        let mut ink = self.recording.take().unwrap();
++        ink.bytes = ink.bytes.saturating_add(
++            size_of::<Line>() + text.len() + ink.glyphs.capacity() * size_of::<Ink>(),
++        );
++        let slot = &mut self.slots[index];
++        if let Some(line) = slot.line.take() {
++            self.bytes -= line.ink.bytes;
++        }
++        if ink.bytes > BUDGET - self.bytes {
++            slot.candidate = 0;
++            return;
++        }
++        let Some(bounds) = ink.glyphs.iter().map(|g| g.area).reduce(IRect::union) else {
++            return;
++        };
++        self.bytes += ink.bytes;
++        slot.line = Some(Box::new(Line {
++            key,
++            text: text.into(),
++            end,
++            bounds,
++            ink,
++        }));
++    }
++}
++
++impl Frame<'_> {
++    /// As `text_line` for labels in scrollable content. Input fields use the ordinary path.
++    #[doc(hidden)]
++    pub fn scrolling_text(
++        &mut self,
++        font: Font,
++        origin: (f32, f32),
++        text: &str,
++        direction: Direction,
++        color: Color,
++        clip: Rect,
++    ) -> f32 {
++        if self.shift.1 == 0
++            || self.opacity != 1.0
++            || !self.opaque
++            || self.pending.is_some()
++            || !(6..=1024).contains(&text.len())
++            || self.scratch.text.recording.is_some()
++        {
++            return self.text_line(font, origin, text, direction, color, clip);
++        }
++        let mut hash = FxHasher::default();
++        (text, origin.0.to_bits(), origin.1.to_bits()).hash(&mut hash);
++        let signature = hash.finish();
++        let index = (signature ^ (signature >> 32)) as usize % SLOTS;
++        let cache = &mut self.scratch.text;
++        if cache.slots.is_empty() {
++            cache.slots.resize_with(SLOTS, Slot::default);
++        }
++        let slot = &mut cache.slots[index];
++        // A first sighting costs no text copy or glyph references. Hashes only decide admission.
++        if std::mem::replace(&mut slot.candidate, signature) != signature {
++            return self.text_line(font, origin, text, direction, color, clip);
++        }
++        slot.seen = cache.frame;
++        let key = Key {
++            font,
++            revision: self.glyphs.revision,
++            direction,
++            scale: self.scale,
++            dark: self.dark,
++            hinting: self.glyphs.hinting,
++            antialias: self.antialias,
++            origin,
++            // Text drawing stops generating glyphs at the right clip edge.
++            right: clip.right().min(self.limit_rect().right()),
++            color,
++            opacity: self.opacity,
++        };
++        let clip_px = self.clip(clip);
++        let cache = &mut self.scratch.text;
++        if let Some(line) = &cache.slots[index].line
++            && line.key == key
++            && &*line.text == text
++        {
++            let dirty = self.canvas.region.intersect(clip_px);
++            if !line.bounds.translate(self.shift).intersect(dirty).is_empty() {
++                for glyph in &line.ink.glyphs {
++                    let area = glyph.area.translate(self.shift);
++                    if !area.intersect(dirty).is_empty() {
++                        self.canvas.glyph(glyph.format, area, &glyph.data, glyph.color, clip_px);
++                    }
++                }
++            }
++            return line.end;
++        }
++        // A glyph per byte is common in source, roughly one per three bytes in CJK.
++        let capacity = if text.is_ascii() {
++            text.len()
++        } else {
++            text.len().div_ceil(3)
++        };
++        cache.recording = Some(Recording {
++            glyphs: Vec::with_capacity(capacity),
++            bytes: 0,
++        });
++        let end = self.text_line(font, origin, text, direction, color, clip);
++        self.scratch.text.store(index, key, text, end);
++        end
++    }
++}
+diff --git a/crates/cpui-render/src/renderer.rs b/crates/cpui-render/src/renderer.rs
+index 739b30637466c619a00f87193b13db60878699ce..ca96ecf3579b016835532a669815befe3d5760a2 100644
+--- a/crates/cpui-render/src/renderer.rs
++++ b/crates/cpui-render/src/renderer.rs
+@@ -927,6 +927,7 @@ impl Renderer {
+     /// Does nothing until enough time has passed since the last frame.
+     pub fn make_idle_purgeable(&mut self) {
+         self.seam = Vec::new();
++        self.scratch.text = Default::default();
+         if let Target::Window(_, presenter) = &mut self.target {
+             presenter.make_idle_purgeable();
+         }
+@@ -955,6 +956,9 @@ impl Renderer {
+     /// Apple platforms then make the displayed buffer purgeable too. Do not draw while invisible,
+     /// and redraw as soon as it is visible, as the content may be gone. Does nothing offscreen.
+     pub fn set_occluded(&mut self, occluded: bool) {
++        if occluded {
++            self.scratch.text = Default::default();
++        }
+         if let Target::Window(_, presenter) = &mut self.target {
+             self.stale |= presenter.set_occluded(occluded);
+         }
+@@ -1109,6 +1113,7 @@ impl Renderer {
+         let (strokes, gamma, dark) = (&mut self.strokes, &self.gamma, self.dark);
+         let antialias = self.text_antialias;
+         let scratch = &mut self.scratch;
++        scratch.text.begin_frame();
+         scratch.corners.clear();
+         let (scale, transparent) = (self.scale, self.transparent);
+         // A frame that keeps alpha has no background: what is not painted stays clear.
+diff --git a/crates/cpui-render/src/text/glyphs.rs b/crates/cpui-render/src/text/glyphs.rs
+--- a/crates/cpui-render/src/text/glyphs.rs
++++ b/crates/cpui-render/src/text/glyphs.rs
+@@ -709,6 +709,8 @@
+             return false;
+         }
+         self.desktop = settings;
++        // Renderers sharing these fonts may still hold ink rasterized with the old settings.
++        self.revision = next_revision();
+         self.renderings.clear();
+         self.last_rendering = None;
+         true
+diff --git a/crates/cpui/src/lib.rs b/crates/cpui/src/lib.rs
+--- a/crates/cpui/src/lib.rs
++++ b/crates/cpui/src/lib.rs
+@@ -154,9 +154,9 @@
+ pub use clipboard::ClipboardImage;
+ pub use context::{Context, FrameOutput, FrameTimes};
+ pub use cpui_render::{
+-    Color, ColorStop, Corners, Covered, Direction as TextDirection, FillRule, Font, FontError,
+-    FontKind, FontSet, FontSpec, FontStack, FontSystem, FontWeight, FontWeights, Frame,
+-    GenericFamily, GradientShape, LineCap, LineJoin, Metrics, Path, Rect, Snapshot, Stroke,
+-    StrokeStyle, SubpixelOrder, TextAntialias, TextCluster,
++    Color, ColorStop, Corners, Covered, DesktopAntialias, DesktopTextSettings,
++    Direction as TextDirection, FillRule, Font, FontError, FontKind, FontSet, FontSpec, FontStack,
++    FontSystem, FontWeight, FontWeights, Frame, GenericFamily, GradientShape, LineCap, LineJoin,
++    Metrics, Path, Rect, Snapshot, Stroke, StrokeStyle, SubpixelOrder, TextAntialias, TextCluster,
+ };
+ pub use date::{Date, Time};
+diff --git a/crates/cpui/src/paint.rs b/crates/cpui/src/paint.rs
+index c9586eecd2da2d5200d85f97c77c1aad3d705502..afb9ce35211026cc0c4ad4bc23ab3ada648e9a4c 100644
+--- a/crates/cpui/src/paint.rs
++++ b/crates/cpui/src/paint.rs
+@@ -330,7 +330,7 @@ fn paint_node<A: App>(
+                     0.0
+                 };
+                 highlight(frame, (a, s), dir, x + lead, top);
+-                let end = frame.text_line(face, (x + lead, baseline), s, dir, *color, clip);
++                let end = frame.scrolling_text(face, (x + lead, baseline), s, dir, *color, clip);
+                 if ends && !dir.is_rtl() {
+                     frame.text(face, (end, baseline), ell, *color, clip);
+                 }
+diff --git a/crates/cpui/src/rich.rs b/crates/cpui/src/rich.rs
+index 7be4b6c3bb94535f6a0d375ddf8ed10687b617af..a62910076df3c07ef1871338e1e4a64cc36b2957 100644
+--- a/crates/cpui/src/rich.rs
++++ b/crates/cpui/src/rich.rs
+@@ -554,7 +554,7 @@ pub(crate) fn paint(
+                 continue;
+             }
+         }
+-        frame.text_line(look.font, (x, y), s, piece.dir(), look.color, clip);
++        frame.scrolling_text(look.font, (x, y), s, piece.dir(), look.color, clip);
+         let rm = frame.metrics(look.font);
+         let thickness = (look.font.size / 14.0).max(1.0);
+         let scale = frame.scale();
+diff --git a/crates/cpui/src/ui/popup.rs b/crates/cpui/src/ui/popup.rs
+index 5cb987486cd8c8086697d8eed418a119a8fbc0d3..64d0ceb31c93abca3860b41aa9b7721032867384 100644
+--- a/crates/cpui/src/ui/popup.rs
++++ b/crates/cpui/src/ui/popup.rs
+@@ -1404,7 +1404,12 @@ impl<'a> ContextMenu<'_, 'a> {
+     pub fn children<R>(self, f: impl FnOnce(&mut Ui<'a>) -> R) -> Option<R> {
+         let ui = self.ui;
+         let target = self.target;
+-        ui.ctx.context_menu_targets.insert(target.id);
++        // Only the clicked or already open text menu can compete with this one.
++        if ui.ctx.secondary == Some(target.id)
++            || ui.ctx.text_menu.is_some_and(|menu| menu.target == target.id)
++        {
++            ui.ctx.context_menu_targets.insert(target.id);
++        }
+         let frame = ui.ctx.frames;
+         // Text inside that the click was on opens its own edit menu instead.
+         let ctx = &*ui.ctx;
