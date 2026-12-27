@@ -118,7 +118,8 @@ about a child waits until a tool runs, and what a parent or the user writes does
 not wait. Codex refuses a steer with `-32600` once the turn is over, or while it
 only compacts. It does not have the message then, so Arco can send it again. When
 a turn is stopped, Codex forgets what it had accepted and not taken up. The
-adapter reports such messages as `Unread`.
+adapter reports such messages as `Unread`, but none after a turn that ended by
+itself, because Codex can still have those.
 
 **Access.** A parent writes to a child only while the child may do no more than
 the parent. After the user gives the child more, only the user can write to it.
@@ -127,8 +128,11 @@ A Codex child with a worktree of its own gets only that folder as
 `runtimeWorkspaceRoots`. Codex 0.179.0 makes every folder named there writable, so
 with the parent's roots the child could write in the parent's checkout. Checked
 with `thread/start` alone: roots `[own]` answer with `writableRoots: []`, and
-`[parent]` with `writableRoots: [parent]`. The adapter compares the answer with the
-parent's access before it sends the task.
+`[parent]` with `writableRoots: [parent]`. The `environments` of the parent name a
+folder and roots as well, and Codex adds those to the writable ones. So the child
+gets them with its own folder in the place of the parent's, and Codex answers as
+if the list had been left out. The adapter compares the answer with the parent's
+access before it sends the task.
 
 **One program for several.** Conversations of a profile share an app server, so
 the processes that a child left running cannot be told from those of others. For
@@ -140,7 +144,9 @@ only the user can end them.
 version that created it. Early ones have neither `agent` nor `wait`, and those
 before `turn` and `interrupt` read one unread turn after the other. For the early ones,
 a model that only another agent offers selects that agent, and its reply comes
-back with the call. Keep names and arguments of these tools compatible.
+back with the call. Keep names and arguments of these tools compatible. After the
+user has turned child sessions off, a conversation still has the tools, and Arco
+refuses `arco_start_child` and `arco_message_child` there.
 
 A conversation that was created without the tools gets them from Arco's tool
 server. `thread/resume` and `thread/fork` take it as `mcp_servers.arco` in

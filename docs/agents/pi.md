@@ -41,7 +41,7 @@ Pi runs every tool without asking. Arco adds the choice with an [extension](../.
 | Accept edits (`accept-edits`) | Also edits in the conversation's folder, except in `.git` and `.pi` |
 | Never ask (`never`) | Everything, as Pi does by itself. This is the default. |
 
-The level can change during a turn. **Never ask** also lets waiting calls go. **Allow for this session** on an edit moves the level to **Accept edits**, and on another call it remembers that tool and command. If the extension does not load, only **Never ask** is offered. After a switch from another agent Pi may do no more than that agent could.
+The level can change during a turn. **Never ask** also lets waiting calls go. **Allow for this session** on an edit moves the level to **Accept edits**, and on another call it remembers that tool and command. Neither outlives the session. The tools for child sessions run without a question, because Arco decides about them itself. A tool of another server that only has such a name is asked about. If the extension does not load, only **Never ask** is offered. After a switch from another agent Pi may do no more than that agent could.
 
 ## Model services
 

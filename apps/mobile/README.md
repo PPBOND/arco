@@ -103,10 +103,12 @@ AES-GCM and device-only Keychain entries protect saved cards.
 
 A pending encrypted card exists before the first pairing frame. Open that
 card to retry ordinary authentication after losing the final reply. An
-unconfirmed send keeps its exact request in the protected card. **Check
-receipt** always uses `recoverOnly`. If the host lost the receipt, inspect
-history before discarding or making a new send. Forgetting locally destroys
-this device's key and recovery data. Revoke at the host if confirmation was lost.
+unconfirmed send keeps its exact request in the protected card. A confirmed one
+stays there until the app has cleared its draft, even if it was suspended in
+between. **Check receipt** always uses `recoverOnly`. If the host lost the
+receipt, inspect history before discarding or making a new send. Forgetting
+locally destroys this device's key and recovery data. Revoke at the host if
+confirmation was lost.
 
 Run `node apps/mobile/build.mjs bindings` for generated-source inspection.
 A successful host build checks the Rust ABI only. Use the [release matrix](../../docs/design/relay/release_validation.md)

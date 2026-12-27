@@ -56,6 +56,8 @@ with a disposable profile, a fixed CPU affinity and tracing disabled.
 ```powershell
 $env:ARCO_PERF_SIZES = "3000"
 & $testExe perf_open_and_switch --ignored --nocapture --test-threads=1
+& $testExe perf_active_switch perf_file_return --ignored --nocapture --test-threads=1
+& $testExe perf_inactive_items --ignored --nocapture --test-threads=1
 & $testExe perf_open_loaded --ignored --nocapture --test-threads=1
 & $testExe perf_native_ --ignored --nocapture --test-threads=1
 & $testExe perf_scroll_cost --ignored --nocapture --test-threads=1
@@ -80,7 +82,34 @@ the timer. These measure individual operations without transport or display late
 The five-thread test loads 250 items in each thread before rotating back
 through them once. Compare the number of cache hits as well as time to the
 first drawn tail. The long-reply test separates lines, outlines and tables.
-Compare frame time and build time separately from Markdown parsing.
+Compare frame time and build time separately from Markdown parsing. For each
+reply the test records individual scroll frames in `frames_ms`. The matching
+`declared_area` entries count the requested damage before rectangles merge.
+They do not measure the pixels finally copied or redrawn.
+
+For a return to a streaming conversation, `perf_active_switch` delivers a batch
+of 64 text fragments while a second conversation is open. It times delivery in
+microseconds and the switch back to the latest drawn text in milliseconds.
+Count cache hits separately. A miss supplies a synthetic 50-item page immediately.
+
+`perf_inactive_items` reports five batch times in milliseconds after one warm-up.
+Each batch delivers 64 shared 128 KiB item replacements to an inactive thread.
+The timer covers UI dispatch only. Event creation, transport, queueing and the
+subsequent refresh run outside the timer.
+
+On Windows, `perf_file_return` alternates between a Markdown preview and 3,000
+lines of Rust in a 960 × 640 offscreen view. After one warm-up round it reports
+five returns to each file. Compare the synchronous handler, the first frame
+with content and 20 scroll inputs in each direction. Set `ARCO_PREVIEW_STEP`
+to `48` for small steps or `360` for large steps (the default). Each
+`phases_us_and_damage` sample gives build, layout, preparation and drawing in
+microseconds, followed by reported damage area. Damage can overlap across
+passes. `first_us` gives the same four phases for the first frame with content.
+`leaving_settled` describes the file being left. For the incoming file,
+`pending` records whether source preparation was still needed after the reply,
+and `highlighted` and `highlight_us` count rows colored on the UI thread and
+the time spent coloring them before that first frame. File reads and transport
+are excluded, so check slow disks and paired hosts separately.
 
 The send test sends five messages at the end of the conversation. It times
 the `send_draft` call, then the frames after it, after the agent's copy

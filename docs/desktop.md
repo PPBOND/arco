@@ -8,7 +8,7 @@ Follow the [checkout instructions](../CONTRIBUTING.md#prepare-a-checkout) first.
 
 Run with a disposable `ARCO_HOME` for testing. Use the default connection to reproduce ordinary startup. To diagnose transport differences, `CPUI_DIAGNOSTIC_TRANSPORT=websocket` routes the embedded client through the loopback server. Unset it before measuring normal desktop behavior.
 
-To attach to a separately running development core, set `ARCO_DESKTOP_URL` to its full local launch URL, including the `#token=…` fragment printed by `arco serve`. Keep that value private. Clear the variable to restore embedded operation.
+To attach to a separately running development core, set `ARCO_DESKTOP_URL` to its full local launch URL, including the `#token=…` fragment printed by `arco serve`. Keep that value private. Clear the variable to restore embedded operation. The window has no drafts directory in this mode. Unsent drafts stay in memory and end with the window, and quitting does not wait to save them.
 
 ## First message on Windows
 
@@ -90,7 +90,8 @@ The [multi-platform workflow](../.github/workflows/release.yml) has its own buil
 ## Reopening a conversation
 
 Windows remembers the last successfully displayed main conversation in
-`native-drafts-v1/last-thread` under the active Arco home. The background
+`native-drafts-v1/last-thread` under the active Arco home. `places.json` beside it holds
+where the reader of an earlier model's messages was in the open conversations. The background
 writer stores only the full thread ID, including its agent. On the
 first visible launch, Arco requests its newest history page directly.
 An explicit navigation or a new chat takes priority. Deleted conversations

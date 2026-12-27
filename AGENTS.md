@@ -29,7 +29,7 @@ Read the linked guide before changing its layer. Trace one real interaction from
 
 ## Keep the interface responsive
 
-- Use agent capabilities to populate common controls. Respect whether planning and access are independent options or values of one mode. Never silently grant broader access. A failed option change must restore the last confirmed value and leave the conversation usable.
+- Use agent capabilities to populate common controls. Respect whether planning and access are independent options or values of one mode. New conversations and child sessions ask nothing unless the user chose otherwise. Never replace that choice with broader access, except in the cases that [the security policy](SECURITY.md) names. A failed option change must restore the last confirmed value and leave the conversation usable.
 - Open the newest page first. Load older pages on demand and preserve the viewport anchor, selection and draft. Check thread identity and request generation before applying delayed results. Keep errors and retries scoped to the affected operation.
 - Keep blocking I/O, indexing and expensive parsing off the UI thread. Bound queues, caches and worker counts. Check total process-tree threads on constrained machines. Reuse measured layouts and render visible rows. Evaluate the cost of a whole stream or scroll through history. Repeated full scans, sorts or copies per item can make a linear task quadratic.
 - Keep conversation, pending actions and answers prominent. Put tool traces, child sessions and review details one action away. Follow the [layout and interaction checks](docs/DESIGN.md) for narrow windows, scaling and long labels.
