@@ -112,14 +112,18 @@ fn json_filter_never_drops_an_actual_case_folded_match() {
     );
 }
 
-#[test]
-fn late_answer_text_replaces_the_closed_stream_on_all_clients() {
-    let mut state = Timeline::new(new_summary("codex", "test", "Test".into(), None));
-    let mut draft = assistant("a", Some("t1"), "first");
+fn streaming_answer(id: &str, turn: Option<&str>, text: &str) -> ItemDraft {
+    let mut draft = assistant(id, turn, text);
     if let ItemKind::AgentMessage { streaming, .. } = &mut draft.kind {
         *streaming = true;
     }
-    state.item(draft);
+    draft
+}
+
+#[test]
+fn late_answer_text_replaces_the_closed_stream_on_all_clients() {
+    let mut state = Timeline::new(new_summary("codex", "test", "Test".into(), None));
+    state.item(streaming_answer("a", Some("t1"), "first"));
     assert!(matches!(
         state.delta("a".into(), " part".into()),
         Some(ThreadEvent::TextDelta { .. })
@@ -281,7 +285,7 @@ async fn cancelled_or_rejected_live_index_retries_and_shutdown_flushes_the_tail(
     {
         let mut state = thread.state.lock().unwrap();
         state.clear_items();
-        state.load_items(vec![assistant("answer", None, "new")]);
+        state.load_items(vec![streaming_answer("answer", None, "new")]);
         state.index_pending.request_body();
     }
     thread.flush_index(false).unwrap();

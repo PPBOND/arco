@@ -227,12 +227,12 @@ impl Carried {
             if is_same_or_less(&own, &set) {
                 return true;
             }
-            // Arco need not understand settings to keep them where the agent has the same.
-            let kept = own.keys().chain(set.keys()).all(|id| {
-                let before = own.get(id);
-                before == set.get(id) || before.is_some_and(|value| offers(now, id, value))
-            });
-            if kept && self.known_level().is_none() {
+            // New controls cannot turn an existing, still available choice into unknown access.
+            let can_keep = !own.is_empty()
+                && own
+                    .iter()
+                    .all(|(id, before)| set.get(id) == Some(before) || offers(now, id, before));
+            if can_keep && self.known_level().is_none() {
                 return false;
             }
         }
@@ -781,6 +781,13 @@ mod tests {
         let excess = carried.excess("opencode", &modes("yolo"), &modes("yolo"));
         let kept = [("mode".to_owned(), "build".to_owned())];
         assert_eq!(excess.unwrap().change, kept);
+        let mut added = modes("build");
+        added.push(option("approvalPolicy", "never", &["never"]));
+        assert!(
+            carried
+                .excess("opencode", &added, &modes("build"))
+                .is_some()
+        );
         // One that has no such mode any more goes on without questions, and is not refused.
         let carried = Carried::new("claude", Some(vec![option("mode", "new", &["new"])]));
         let now = [option("mode", "default", &["default", "bypassPermissions"])];

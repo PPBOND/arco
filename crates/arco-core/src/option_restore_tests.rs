@@ -317,11 +317,11 @@ impl Agent for OptionAgent {
     }
 }
 
-/// Only an agent that did everything without asking has a counterpart in Goose that does so too.
 #[tokio::test]
-async fn codex_to_goose_asks_unless_codex_had_full_access_and_never_asked() {
+async fn codex_to_goose_distinguishes_unknown_access_from_restricted_access() {
     for (profile, approval, expected) in [
-        ("", "", "approve"),
+        ("", "", "auto"),
+        (":read-only", "on-request", "approve"),
         (":workspace", "never", "approve"),
         (":danger-full-access", "on-request", "approve"),
         (":danger-full-access", "never", "auto"),
@@ -331,9 +331,9 @@ async fn codex_to_goose_asks_unless_codex_had_full_access_and_never_asked() {
 }
 
 #[tokio::test]
-async fn codex_to_dario_takes_the_nearest_mode_that_allows_no_more() {
+async fn codex_to_dario_maps_known_and_unknown_access_for_each_client() {
     for (profile, approval, expected, older) in [
-        ("", "", "default", "default"),
+        ("", "", "bypassPermissions", "default"),
         (":read-only", "never", "plan", "plan"),
         (":read-only", "on-request", "default", "default"),
         (":workspace", "never", "acceptEdits", "default"),
