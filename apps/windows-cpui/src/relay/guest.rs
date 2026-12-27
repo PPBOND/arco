@@ -53,10 +53,7 @@ impl Conversation {
 
     /// One frame of a shown computer, as the window renders the local view.
     pub(super) fn computer_frame(&mut self, ui: &mut Ui<'_>) {
-        self.pump_backend();
-        if let Some(delay) = self.poll_pages(ui.waker()) {
-            ui.request_repaint_after(delay);
-        }
+        self.take_arrivals(ui);
         self.poll_drafts(ui.waker());
         self.sync_notices();
         self.poll_codex_manager(ui);
@@ -72,7 +69,8 @@ impl Conversation {
 
     /// Applies what arrived while the view is not drawn. A hidden view drains at a low rate so
     /// its circuit never stalls and its waits never take a frame from the shown view.
-    pub(super) fn keep_computer_current(&mut self, waker: cpui::Waker, shown: bool) {
+    pub(super) fn keep_computer_current(&mut self, waker: cpui::Waker) {
+        let shown = self.product.host.visible;
         let now = Instant::now();
         let throttled = !shown && self.backend.as_ref().is_some_and(|b| b.ready_to_drain(now));
         self.pump_backend();
@@ -86,7 +84,8 @@ impl Conversation {
         }
         self.expire_sessions();
         self.poll_pages(waker.clone());
-        self.poll_drafts(waker);
+        self.poll_drafts(waker.clone());
+        self.keep_sign_ins(waker);
         self.sync_notices();
         if !self.computer_pending() {
             self.restore_last_thread();
@@ -100,7 +99,7 @@ impl Conversation {
         }
         self.product.host.visible = visible;
         if !visible {
-            self.inline_images.hidden();
+            self.leave_screen();
         } else if let Some(backend) = &mut self.backend {
             backend.resume_foreground();
         }
@@ -264,6 +263,25 @@ impl Guest {
     }
 }
 
+#[test]
+fn a_minimized_window_drains_its_selected_computer_as_a_background_view() {
+    let home = tempfile::tempdir().unwrap();
+    let mut window = Conversation::sample_window(home.path());
+    let mut view =
+        Conversation::sample_computer("card", "Studio", home.path(), Conversation::default());
+    view.backend = Some(Backend::with_updates([crate::backend::Update::Badge(1)]));
+    window.relay.sample_computer(view);
+    window.product.host.visible = false;
+    let before = Instant::now();
+    window.update_computers(cpui::Waker::new(|| {}));
+    let view = window.relay.sample_shown().unwrap();
+    assert!(!view.backend.as_mut().unwrap().begin_drain(before));
+    window.product.host.visible = true;
+    window.update_computers(cpui::Waker::new(|| {}));
+    let view = window.relay.sample_shown().unwrap();
+    assert!(view.backend.as_mut().unwrap().begin_drain(before));
+}
+
 #[cfg(test)]
 impl Conversation {
     pub(crate) fn sample_latency(&self, ms: u64) {
@@ -273,6 +291,14 @@ impl Conversation {
             .computer
             .latency
             .record(Duration::from_millis(ms));
+    }
+
+    /// The window of this PC, which can show the computers that are paired under `home`.
+    pub(crate) fn sample_window(home: &std::path::Path) -> Conversation {
+        let mut view = Self::default();
+        let home = home.to_string_lossy().into_owned();
+        view.relay.computers = Some(Box::new(Computers::new(home)));
+        view
     }
 
     /// A paired computer's view over `view`, with drafts under `home` and no circuit.

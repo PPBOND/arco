@@ -94,11 +94,10 @@ impl Draft {
                 if let Some(turn) = turn {
                     return format!("{path}:{range} · {}", turn.label());
                 }
-                let commit = commit
-                    .as_ref()
-                    .map(|id| format!(" @ {}", id.chars().take(7).collect::<String>()))
-                    .unwrap_or_default();
-                format!("{path}:{range}{commit}")
+                match commit {
+                    Some(id) => format!("{path}:{range} @ {id:.7}"),
+                    None => format!("{path}:{range}"),
+                }
             }
             // A comment on a whole page quotes nothing.
             Self::Web { page, quote, .. } if quote.preview().is_empty() => page.clone(),
@@ -195,7 +194,14 @@ pub(crate) fn describe(note: &ReviewNote) -> String {
     format!("{}{end}{side}", note.start_line)
 }
 pub(crate) fn path(root: &str, path: &str) -> String {
-    if root.is_empty() || path.starts_with(['/', '\\']) || path.as_bytes().get(1) == Some(&b':') {
+    if root.is_empty() || path.starts_with('/') {
+        return path.into();
+    }
+    // Match tool_panel::relative_path on Unix hosts, where ':' and '\' are filename characters.
+    if root.starts_with('/') && !root.starts_with("//") {
+        return format!("{}/{path}", root.trim_end_matches('/'));
+    }
+    if path.starts_with('\\') || path.as_bytes().get(1) == Some(&b':') {
         return path.into();
     }
     let windows = root.as_bytes().get(1) == Some(&b':') || root.starts_with("\\\\");
@@ -361,6 +367,18 @@ mod tests {
             "\\\\server\\repo\\src\\file"
         );
         assert_eq!(path("/repo/", "src/file"), "/repo/src/file");
+    }
+    #[test]
+    fn unix_turn_review_paths_round_trip_literal_backslashes_and_colons() {
+        for (root, original) in [
+            ("/repo", "/repo/a:b.rs"),
+            ("/repo/", r"/repo/\name.rs"),
+            (r"/repo\", r"/repo\/file.rs"),
+            ("/repo", "/elsewhere/file.rs"),
+        ] {
+            let relative = crate::tool_panel::relative_path(original, root);
+            assert_eq!(path(root, &relative), original);
+        }
     }
     #[test]
     fn original_file_drafts_remain_compatible_with_web_comments() {

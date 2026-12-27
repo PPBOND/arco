@@ -126,6 +126,11 @@ fn a_paired_computer_offers_its_own_folders() {
     assert!(!shows(&d, "本地目录"));
     let (id, params) = sent("fs.list");
     assert_eq!(params, json!({"folders": true}));
+    d.app.0.reject_reply(id, "io".into(), "Unavailable".into());
+    frames(&mut d);
+    d.click(Role::Button, "重试");
+    let (id, params) = sent("fs.list");
+    assert_eq!(params, json!({"folders": true}));
     let folder = |path: &str, name: &str| json!({"name": name, "path": path, "isDir": true});
     d.app.0.receive_reply(
         id,
@@ -159,10 +164,15 @@ fn a_paired_computer_offers_its_own_folders() {
     assert!(shows(&d, "找不到这个文件夹"));
 
     d.click(Role::Button, "添加 code");
-    let (_, params) = sent("projects.add");
+    let (id, params) = sent("projects.add");
     assert_eq!(params, json!({"path": "C:\\Users\\me\\code"}));
+    // A malformed response must release the button for a retry.
+    d.app.0.receive_reply(id, Value::Null);
+    frames(&mut d);
+    d.click(Role::Button, "添加 code");
+    let (id, _) = sent("projects.add");
     let refusal = "Choose a folder further inside. A whole drive".to_owned();
-    d.app.0.computer_folders_failed(refusal);
+    d.app.0.reject_reply(id, "bad_request".into(), refusal);
     frames(&mut d);
     assert!(shows(&d, "请选择里面的文件夹"));
 
@@ -190,9 +200,27 @@ fn a_paired_computer_offers_its_own_folders() {
     assert_eq!(d.app.0.product.cwd, path);
     assert_eq!(d.app.0.selected, selected);
 
-    // The home folder and what is around it stay with that computer, so neither can be added.
+    // A cancelled add may finish on the host while a different picker is loading.
     d.click(Role::Button, crate::assets::t("sidebar.addProject"));
     let (id, _) = sent("fs.list");
+    d.app
+        .0
+        .receive_reply(id, json!({"path": "D:\\old", "entries": []}));
+    frames(&mut d);
+    d.click(Role::Button, "添加 old");
+    let (old, _) = sent("projects.add");
+    d.click(Role::Button, "取消");
+    frames(&mut d);
+    d.click(Role::Button, crate::assets::t("sidebar.addProject"));
+    let (id, _) = sent("fs.list");
+    d.app.0.receive_reply(
+        old,
+        json!({"path": "D:\\old", "name": "old", "exists": true, "pinned": false,
+            "hidden": false, "added": true, "threadCount": 0, "lastActivityAt": null}),
+    );
+    frames(&mut d);
+    assert_eq!(d.app.0.product.cwd, path);
+    assert!(d.app.0.choosing_on_host());
     let long = "D:\\work\\customers\\2026\\a very long customer folder name\\backend\\services";
     let entries: Vec<_> = [
         "api",
@@ -237,11 +265,11 @@ fn a_paired_computer_offers_its_own_folders() {
 }
 
 /// Opens the folders of the paired computer in its first frame.
-struct Opened(Conversation, bool);
+struct Opened(Conversation, Option<Purpose>);
 impl cpui::App for Opened {
     fn ui(&mut self, ui: &mut Ui<'_>) {
-        if !std::mem::replace(&mut self.1, true) {
-            self.0.choose_on_host(ui, Purpose::Project);
+        if let Some(purpose) = self.1.take() {
+            self.0.choose_on_host(ui, purpose);
         }
         self.0.render(ui)
     }
@@ -260,7 +288,8 @@ fn the_folder_browser_fits_a_narrow_window() {
     let card = "4b7d2e6a-61a4-4c8e-9f1d-2a5c7e0b3d91";
     let name = "办公室里那台名字很长的工作站";
     let view = Conversation::sample_computer(card, name, home.path(), app);
-    let mut d = crate::test_driver::Driver::with_size(Opened(*view, false), 420., 560.);
+    let mut d =
+        crate::test_driver::Driver::with_size(Opened(*view, Some(Purpose::Project)), 420., 560.);
     let path = "D:\\客户项目\\二零二六年第四季度的一个很长的文件夹名称";
     let long = "一个名字特别长特别长特别长特别长特别长的文件夹用来检查省略号";
     d.app
@@ -279,6 +308,42 @@ fn the_folder_browser_fits_a_narrow_window() {
             bounds.x0 >= 0. && bounds.x1 <= 420. && bounds.y1 <= 560.,
             "{label}: {bounds:?}"
         );
+    }
+}
+
+#[test]
+fn a_missing_directory_row_is_not_a_program_choice() {
+    use crate::backend::Command;
+    use cpui::accesskit::Role;
+    use serde_json::json;
+    let mut app = crate::render_tests::conversation_fixture();
+    let (backend, mut commands) = crate::backend::Backend::recording();
+    app.backend = Some(backend);
+    app.product.connected = true;
+    app.product.ready = true;
+    let program = Purpose::Program("codex".into());
+    let mut d = crate::test_driver::Driver::with_size(Opened(app, Some(program)), 800., 600.);
+    d.app.0.computer_folders(json!({"path": "/srv", "entries": [
+        {"name": "gone", "path": "/srv/gone", "isDir": true},
+    ]}));
+    d.frame();
+    d.frame();
+    d.click(Role::Button, "gone");
+    let id = std::iter::from_fn(|| commands.try_recv().ok())
+        .find_map(|command| match command {
+            Command::Rpc(id, "fs.list", params) if params["path"] == "/srv/gone" => Some(id),
+            _ => None,
+        })
+        .expect("the directory was requested");
+    d.app.0.reject_reply(
+        id,
+        "bad_request".into(),
+        "Expected an existing absolute directory: /srv/gone".into(),
+    );
+    d.frame();
+    assert!(d.app.0.choosing_on_host());
+    while let Ok(command) = commands.try_recv() {
+        assert!(!matches!(command, Command::Rpc(_, "settings.update", _)));
     }
 }
 

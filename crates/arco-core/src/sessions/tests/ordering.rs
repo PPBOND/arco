@@ -260,7 +260,7 @@ async fn queue_on_detached_running_worker_waits_for_its_next_turn() {
         .await
         .unwrap();
     assert!(worker.sent.lock().unwrap().is_empty());
-    assert_eq!(child.snapshot(Some(1)).queue[0].content, content);
+    assert_eq!(*child.snapshot(Some(1)).queue[0].content, content);
     worker.active.store(false, Ordering::Release);
     worker
         .sink

@@ -108,10 +108,16 @@ pub(crate) fn original_cwd(root: &Path, id: &str) -> Result<Option<PathBuf>> {
 pub(crate) fn read(root: &Path, id: &str, cache: &Cache) -> Result<Transcript> {
     arco_agent_api::blocking::check()?;
     let path = locate(root, id)?.ok_or_else(not_found)?;
-    let file = open_optional(&path)
-        .map_err(io_error)?
-        .ok_or_else(not_found)?;
-    let (mut transcript, rest) = main_transcript(&path, &file, cache).map_err(io_error)?;
+    read_file(&path, cache)?.ok_or_else(not_found)
+}
+
+/// Nothing comes back if the file is gone.
+fn read_file(path: &Path, cache: &Cache) -> Result<Option<Transcript>> {
+    arco_agent_api::blocking::check()?;
+    let Some(file) = open_optional(path).map_err(io_error)? else {
+        return Ok(None);
+    };
+    let (mut transcript, rest) = main_transcript(path, &file, cache).map_err(io_error)?;
     let mut events = Vec::new();
     if !rest.is_empty() {
         transcript.row(&rest, None, &mut events);
@@ -156,11 +162,11 @@ pub(crate) fn read(root: &Path, id: &str, cache: &Cache) -> Result<Transcript> {
     arco_agent_api::blocking::check()?;
     transcript.apply(&mut events);
     let usage = transcript.usage.finish();
-    Ok(Transcript {
+    Ok(Some(Transcript {
         items: transcript.items,
         usage,
         ..Transcript::default()
-    })
+    }))
 }
 
 #[derive(Deserialize)]
@@ -224,7 +230,7 @@ pub(crate) struct Cache {
 /// conversation once leaves no parsed state behind. A second read within `HOT` means another
 /// program is still writing that session: its parsed state stays, and each later read parses
 /// only the lines appended since, instead of the whole transcript on every write.
-pub(crate) struct IndexReads {
+pub struct IndexReads {
     cache: Cache,
     recent: Mutex<HashMap<String, Instant>>,
 }
@@ -243,6 +249,16 @@ impl IndexReads {
     const HOT: Duration = Duration::from_secs(10 * 60);
 
     pub(crate) fn read(&self, root: &Path, id: &str) -> Result<Transcript> {
+        self.with_cache(id, |cache| read(root, id, cache))
+    }
+
+    /// Reads a session from the file where a scan of its account found it, which saves the look
+    /// into the folder of every project. Nothing comes back if the file is gone since.
+    pub fn read_file(&self, path: &Path, id: &str) -> Result<Option<Transcript>> {
+        self.with_cache(id, |cache| read_file(path, cache))
+    }
+
+    fn with_cache<T>(&self, id: &str, read: impl FnOnce(&Cache) -> T) -> T {
         let now = Instant::now();
         let hot = {
             let mut recent = self.recent.lock().unwrap_or_else(PoisonError::into_inner);
@@ -258,9 +274,9 @@ impl IndexReads {
                 .is_some_and(|at| now.saturating_duration_since(at) < Self::HOT)
         };
         if hot {
-            read(root, id, &self.cache)
+            read(&self.cache)
         } else {
-            read(root, id, &Cache::disabled())
+            read(&Cache::disabled())
         }
     }
 }

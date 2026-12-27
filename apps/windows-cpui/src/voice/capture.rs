@@ -96,6 +96,9 @@ impl Inbox {
     pub fn level(&self) -> f32 {
         f32::from_bits(self.level.load(Ordering::Relaxed))
     }
+    pub fn is_empty(&self) -> bool {
+        self.segments.is_empty()
+    }
     pub fn next_segment(&mut self) -> Option<String> {
         self.segments.pop().ok()
     }

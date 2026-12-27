@@ -1,21 +1,14 @@
 use super::{Conversation, OptionChange, Value, assets};
 impl Conversation {
     pub(super) fn reply_switch_targets(&mut self, request: u64, value: Value) {
-        let state = &mut self.product.continuity.switch_menu;
-        if state.request == request
-            && state.owner == self.selected
-            && state.generation == self.generation
-        {
-            state.loading = false;
+        if self.accept_switch_request(request) {
+            let state = &mut self.product.continuity.switch_menu;
             match serde_json::from_value(value) {
                 Ok(models) => {
-                    state.targets = models;
+                    state.set_targets(models);
                     if let Some(route) = self.product.continuity.routes.get_mut(&self.selected) {
-                        route.update_access_mode(
-                            &state.targets,
-                            self.product.thread.as_ref(),
-                            &self.product.options,
-                        );
+                        let options = &self.product.options;
+                        crate::chat::carry_settings(&mut route.target, state.targets(), options);
                     }
                 }
                 Err(e) => state.error = e.to_string(),
@@ -24,11 +17,7 @@ impl Conversation {
     }
 
     pub(super) fn reply_prepare_switch(&mut self, request: u64) {
-        let state = &mut self.product.continuity.switch_menu;
-        if state.request == request
-            && state.owner == self.selected
-            && state.generation == self.generation
-        {
+        if self.accept_switch_request(request) {
             self.request_switch_targets(None);
         }
     }
@@ -190,23 +179,20 @@ impl Conversation {
             }
             crate::options::Accepted::Ready => {
                 if was_model
-                    && let Some(option) = self
-                        .product
-                        .options
-                        .iter()
-                        .find(|option| {
-                            option.category == arco_proto::ConfigCategory::Model
-                                && self.product.new_options.selected.contains_key(&option.id)
-                        })
-                        .cloned()
+                    && let Some(option) = self.product.options.iter().find(|option| {
+                        option.category == arco_proto::ConfigCategory::Model
+                            && self.product.new_options.selected.contains_key(&option.id)
+                    })
                 {
                     if self.product.new_parent().is_some() {
                         let key = self.product.new_draft_key.clone();
-                        self.product.new_options.child_model = Some(option.current_value.clone());
-                        self.product.composer.drafts.child_models.insert(
-                            key.clone(),
-                            (self.product.agent.clone(), Some(option.current_value)),
-                        );
+                        let model = option.current_value.clone();
+                        self.product.new_options.child_model = Some(model.clone());
+                        self.product
+                            .composer
+                            .drafts
+                            .child_models
+                            .insert(key.clone(), (self.product.agent.clone(), Some(model)));
                         self.mark_draft(&key);
                         return;
                     }
@@ -214,7 +200,7 @@ impl Conversation {
                         &self.product.prefs,
                         &self.product.agent,
                         &permission_cwd,
-                        &option,
+                        option,
                         &option.current_value,
                         self.product.new_options.default_value(&option.id),
                         &option.current_value,

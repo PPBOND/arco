@@ -78,7 +78,8 @@ impl Conversation {
             {
                 // The host's desktop answers, which can be another computer.
                 let known = self.product.host.autostart;
-                if known.is_none() && self.full_access() && !self.pairing_busy("autostart") {
+                let pending = self.pairing_busy("autostart");
+                if known.is_none() && self.full_access() && !pending {
                     self.fetch("app.launchAtLogin", json!({}), "autostart");
                 }
                 let hint = Some(if self.remote_files() {
@@ -88,7 +89,11 @@ impl Conversation {
                 });
                 if known != Some(None) && self.full_access() {
                     let mut enabled = known.flatten().unwrap_or_default();
-                    let row = ui.column().w_fill().gap(0).disabled(known.is_none());
+                    let row = ui
+                        .column()
+                        .w_fill()
+                        .gap(0)
+                        .disabled(known.is_none() || pending);
                     row.children(|ui| {
                         if switch_row(ui, "settings.launchAtLogin", hint, &mut enabled) {
                             let params = json!({"enabled": enabled});
@@ -405,16 +410,7 @@ impl Conversation {
         };
         self.theme_import = None;
         match result {
-            Some(Ok(theme)) => {
-                let id = theme["id"].clone();
-                let mut themes = self.product.prefs["customThemes"]
-                    .as_array()
-                    .cloned()
-                    .unwrap_or_default();
-                themes.push(theme);
-                self.pref("customThemes", json!(themes));
-                self.pref("themeId", id);
-            }
+            Some(Ok(theme)) => self.save_custom_theme(theme),
             Some(Err(error)) => self.report(error),
             None => {}
         }

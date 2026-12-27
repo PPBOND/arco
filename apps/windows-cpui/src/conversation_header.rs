@@ -5,31 +5,21 @@ impl Conversation {
     /// project's own name when the folder is one, else the folder's last segment.
     pub(super) fn header_place(&self) -> Option<(String, Option<String>)> {
         let thread = self.product.thread.as_ref()?;
-        let cwd = thread
+        let project = thread
             .cwd
             .as_deref()
             .map(str::trim)
-            .filter(|cwd| !cwd.is_empty());
-        let project = cwd.map(|cwd| {
-            let key = sidebar::path_key(cwd);
-            self.project_by_key(&key)
-                .map(|project| project.name.clone())
-                .unwrap_or_else(|| {
-                    let trimmed = cwd.trim_end_matches(['\\', '/']);
-                    trimmed
-                        .rsplit(['\\', '/'])
-                        .next()
-                        .unwrap_or(trimmed)
-                        .to_owned()
-                })
-        });
+            .filter(|cwd| !cwd.is_empty())
+            .map(|cwd| self.folder_name(cwd))
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned);
         Some((thread.agent_id.clone(), project))
     }
 
     /// The conversation that a child belongs to, which says more than the folder it works in.
     pub(super) fn header_parent(&self) -> Option<String> {
-        let parent = self.product.thread.as_ref()?.parent.as_ref()?;
-        let at = *self.product.catalogue.ids.get(&parent.thread_id)?;
+        let parent = crate::child::parent_session(self.product.thread.as_ref()?)?;
+        let at = *self.product.catalogue.ids.get(parent)?;
         Some(single_line(&self.title_owner(self.catalog.get(at)?).title))
     }
 
@@ -37,9 +27,11 @@ impl Conversation {
     pub(super) fn working_since(&mut self) -> Option<Instant> {
         let at_work = work_projection::at_work(self.product.thread.as_ref());
         if !at_work
-            || !self.main_turn_running()
             || !self.product.connected
             || self.open_error.is_some()
+            // A read-only footer has no working line to take the step out of the timeline.
+            || self.read_only_thread().is_some()
+            || !self.main_turn_running()
         {
             self.working_since = None;
             return None;
@@ -126,13 +118,15 @@ impl Conversation {
     }
 
     pub(super) fn history_placeholder(&mut self, ui: &mut Ui<'_>, inset: f32) -> bool {
-        if self.timeline.oldest.is_some() {
+        // What earlier sessions said stays while the one that goes on from them opens.
+        let earlier = self.open_error.is_none() && self.product.continuity.past.len() > 0;
+        if self.timeline.oldest.is_some() || earlier {
             return false;
         }
         if self.opening {
             self.opening_indicator(ui, inset);
             self.composer(ui, inset);
-        } else if let Some(error) = self.open_error.clone() {
+        } else if let Some(error) = self.open_error.as_deref() {
             let mut retry = false;
             ui.column()
                 .fill()
@@ -220,4 +214,45 @@ impl Conversation {
             .icon(&icon)
             .duration(std::time::Duration::from_secs(seconds));
     }
+}
+
+#[test]
+fn a_read_only_running_step_stays_in_the_timeline() {
+    let mut app = crate::render_tests::conversation_fixture();
+    app.product.connected = true;
+    let thread = app.product.thread.as_mut().unwrap();
+    thread.status = arco_proto::ThreadStatus::Running;
+    thread.resumable = false;
+    thread.can_accept_direct_input = Some(false);
+    app.timeline = Default::default();
+    app.timeline.set(arco_proto::Item {
+        id: "thought".into(),
+        ordinal: 1,
+        ts: None,
+        turn_id: None,
+        kind: arco_proto::ItemKind::Reasoning {
+            text: "Inspecting the file".into(),
+            streaming: true,
+        },
+    });
+    app.timeline.projection.set_running(true);
+    for (led, rows) in [(false, 1), (true, 0), (false, 1)] {
+        app.product.thread.as_mut().unwrap().parent_led = led;
+        let working = app.working_since().is_some();
+        app.timeline.projection.set_aside(working);
+        assert_eq!(app.timeline.projection.len(), rows);
+    }
+}
+
+#[test]
+fn a_self_link_does_not_repeat_the_title_as_a_parent() {
+    let mut app = crate::render_tests::conversation_fixture();
+    let thread = app.product.thread.as_mut().unwrap();
+    thread.parent = Some(arco_proto::ThreadParent {
+        thread_id: thread.id.clone(),
+        call_id: None,
+        delegated: false,
+        confidence: arco_proto::LinkConfidence::Exact,
+    });
+    assert!(app.header_parent().is_none());
 }

@@ -85,7 +85,7 @@ impl Core {
             && matches!(phase.as_str(), "confirmed" | "possible" | "settled")
             && let Some(id) = target
         {
-            return Ok(Some(self.thread(&id).await?.snapshot(Some(1)).thread));
+            return Ok(Some(self.thread(&id).await?.header().thread));
         }
         if hash != fingerprint && !legacy_match(intent, &hash)? {
             return Err(bad_request("Receipt belongs to a different intent"));

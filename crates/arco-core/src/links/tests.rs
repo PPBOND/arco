@@ -364,6 +364,17 @@ fn exclude_older_sessions(
 }
 
 #[test]
+fn string_receipts_are_parsed_once_before_deduplication() {
+    let (target, items) = background_launch();
+    let ItemKind::ToolCall(poll) = &items[2].0 else {
+        unreachable!()
+    };
+    let mut ids = Vec::new();
+    output_ids(poll, false, &mut ids);
+    assert_eq!(ids, [target.native_id]);
+}
+
+#[test]
 fn background_receipts_link_the_launch_exactly() {
     let mut parent = child("devin");
     parent.created_at = Some(1);

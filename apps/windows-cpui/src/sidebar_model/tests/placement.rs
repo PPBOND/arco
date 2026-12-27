@@ -78,6 +78,28 @@ fn switching_visible_roots_reuses_rows_without_breaking_paging_or_expiry() {
 }
 
 #[test]
+fn switching_to_a_running_row_releases_the_extra_open_slot() {
+    let mut app = Conversation::default();
+    let mut threads = vec![thread("open", None, 100)];
+    threads.extend((0..PAGE).map(|i| {
+        let mut running = thread(&format!("running-{i}"), None, 90 - i as i64);
+        running.status = ThreadStatus::Running;
+        running
+    }));
+    app.upsert(threads);
+    app.open("open".into());
+    app.rebuild_sidebar();
+    assert!(has(&app.product.sidebar.rows, "open", part::QUICK));
+    assert!(has(&app.product.sidebar.rows, "running-4", part::QUICK));
+
+    app.open("running-0".into());
+    app.rebuild_sidebar();
+    let rows = &app.product.sidebar.rows;
+    assert!(!has(rows, "open", part::QUICK));
+    assert!(matches!(rows.last(), Some(Row::More(_, 1, false, None))));
+}
+
+#[test]
 fn changing_the_selected_thread_invalidates_the_cached_project_classification() {
     let path = "C:/work/.orchestra/run";
     let mut app = Conversation::default();

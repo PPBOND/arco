@@ -109,6 +109,30 @@ impl Session for Live {
         Ok(())
     }
 
+    fn child_turn_id(&self, native_id: &str) -> Option<String> {
+        let child = self.app.state.lock().unwrap().led_child(native_id, self)?;
+        let state = child.state.lock().unwrap();
+        state
+            .active
+            .clone()
+            .filter(|turn| !state.closed && !turn.is_empty())
+    }
+
+    async fn interrupt_child_turn(&self, native_id: &str, turn: &str) -> Result<()> {
+        self.child_thread(native_id).await.ok_or_else(not_a_child)?;
+        // Ownership was checked asynchronously. The child stream can have moved on meanwhile.
+        if self.child_turn_id(native_id).as_deref() != Some(turn) {
+            return Err(bad_request("Stale turn"));
+        }
+        self.app
+            .call(
+                "turn/interrupt",
+                json!({"threadId": native_id, "turnId": turn}),
+            )
+            .await?;
+        Ok(())
+    }
+
     async fn fork_side_chat(
         &self,
         source: arco_agent_api::SideChatSource<'_>,
@@ -182,7 +206,7 @@ impl Session for Live {
 
     async fn steer(&self, turn: &str, content: Vec<ContentBlock>) -> Result<()> {
         arco_agent_api::preparing_prompt();
-        let content = mapping::without_file_hints(content);
+        // Only the wire input drops file hints. Unread refers to the local echo by ID.
         let input = mapping::input(content.clone())?;
         let _operation = self.operations.lock().await;
         arco_agent_api::claim_prompt(self)?;
@@ -197,7 +221,6 @@ impl Session for Live {
 
     async fn send(&self, content: Vec<ContentBlock>) -> Result<()> {
         arco_agent_api::preparing_prompt();
-        let content = mapping::without_file_hints(content);
         let input = mapping::input(content.clone())?;
         let _operation = self.operations.lock().await;
         let active = {
@@ -502,6 +525,7 @@ impl Live {
             }
             self.steer_turn(&turn, content, input).await
         } else {
+            let content = mapping::without_file_hints(content);
             self.start_turn(content, input, json!({}), None, false)
                 .await
         }

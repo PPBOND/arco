@@ -15,13 +15,14 @@ fn keyboard_navigation_keeps_a_long_host_list_visible_under_a_stationary_pointer
     d.frame();
     // Replace the async configuration result with a deterministic long list.
     d.app.0.ssh.picker.epoch += 1;
-    d.app.0.ssh.picker.hosts = (0..25)
+    let hosts = (0..25)
         .map(|index| arco_ssh_terminal::Host {
             alias: format!("host-{index:02}"),
             detail: String::new(),
         })
         .collect();
-    d.app.0.ssh.picker.loaded = true;
+    let epoch = d.app.0.ssh.picker.epoch;
+    d.app.0.ssh.picker_event(Event::Hosts(epoch, hosts));
     d.frame();
     d.ctx.input.pointer = Some(crate::test_driver::center(&d.node(Role::Button, "host-00")));
     d.frame();
@@ -40,6 +41,38 @@ fn keyboard_navigation_keeps_a_long_host_list_visible_under_a_stationary_pointer
     );
     d.key(Key::Enter);
     assert_eq!(d.app.0.ssh.picker.form.as_deref(), Some("host-24"));
+}
+#[test]
+fn late_host_details_keep_the_keyboard_target_and_cached_rows_until_an_edit() {
+    let mut app = Conversation::default();
+    app.ssh.open = true;
+    app.ssh.picker.open = true;
+    app.ssh.picker.focus = true;
+    app.ssh.picker.book.recent = vec!["other".into(), "work-1".into()];
+    let mut d = crate::test_driver::Driver::with_size(Page(app), 1152., 720.);
+    d.frame();
+    d.click_node(&d.last(Role::TextInput));
+    d.type_text("work");
+    assert_eq!(d.app.0.ssh.picker.query, "work");
+    assert_eq!(d.app.0.ssh.host_rows.as_ref().unwrap()[0].target, "work");
+    d.key(Key::Down);
+    let terminals = &mut d.app.0.ssh;
+    assert_eq!(terminals.picker.active, 1);
+    assert_eq!(terminals.host_rows.as_ref().unwrap()[1].target, "work-1");
+    terminals.picker_event(Event::Hosts(
+        terminals.picker.epoch,
+        vec![arco_ssh_terminal::Host {
+            alias: "other".into(),
+            detail: "work-server".into(),
+        }],
+    ));
+    assert_eq!(terminals.picker.active, 2);
+    let cached = terminals.host_rows.as_ref().unwrap().as_ptr();
+    d.frame();
+    let terminals = &d.app.0.ssh;
+    assert_eq!(terminals.host_rows.as_ref().unwrap().as_ptr(), cached);
+    d.key(Key::Enter);
+    assert_eq!(d.app.0.ssh.picker.form.as_deref(), Some("work-1"));
 }
 #[test]
 fn host_navigation_does_not_steal_keys_from_the_main_composer() {
@@ -72,17 +105,11 @@ fn host_navigation_does_not_steal_keys_from_the_main_composer() {
 #[test]
 fn a_collapsed_pane_does_not_reopen_for_a_late_failed_start() {
     let mut app = Conversation::default();
-    app.ssh.pending = Some(7);
-    app.ssh.tabs.push(Tab {
-        id: 7,
-        title: "late".into(),
-        login: Some(Login::Key(None)),
-        ..Default::default()
-    });
+    let id = app.ssh.begin_connection("late").unwrap();
     app.ssh.open = false;
     app.ssh
         .tx
-        .send(Event::Connected(7, Err("late failure".into())))
+        .send(Event::Connected(id, Err("late failure".into())))
         .unwrap();
     app.poll_ssh();
     let mut d = crate::test_driver::Driver::with_size(Page(app), 1152., 720.);
@@ -97,6 +124,53 @@ fn a_collapsed_pane_does_not_reopen_for_a_late_failed_start() {
             .any(|(_, node)| node.role() == Role::Dialog)
     );
 }
+#[test]
+fn failed_or_cancelled_start_returns_to_its_source_unless_the_user_switched() {
+    let mut terminals = Terminals {
+        open: true,
+        tabs: vec![
+            Tab {
+                id: 1,
+                ..Default::default()
+            },
+            Tab {
+                id: 2,
+                ..Default::default()
+            },
+        ],
+        next: 2,
+        ..Default::default()
+    };
+    let cancelled = terminals.begin_connection("new").unwrap();
+    terminals.finish_close(cancelled);
+    assert_eq!(terminals.selected, 0);
+    let id = terminals.begin_connection("new").unwrap();
+    terminals
+        .tx
+        .send(Event::Connected(cancelled, Err("late".into())))
+        .unwrap();
+    terminals.poll();
+    assert_eq!(terminals.pending, Some(id));
+    assert_eq!(terminals.tabs[terminals.selected].id, id);
+    terminals
+        .tx
+        .send(Event::Connected(id, Err("failed".into())))
+        .unwrap();
+    terminals.poll();
+    assert_eq!(terminals.selected, 0);
+    assert!(terminals.picker.open);
+    let id = terminals.begin_connection("retry").unwrap();
+    terminals.selected = 1;
+    terminals.picker.open = false;
+    terminals
+        .tx
+        .send(Event::Connected(id, Err("failed".into())))
+        .unwrap();
+    terminals.poll();
+    assert_eq!(terminals.selected, 1);
+    assert!(!terminals.picker.open);
+}
+
 #[test]
 fn form_escape_leaves_a_higher_modal_in_charge() {
     struct Layered {
@@ -149,6 +223,35 @@ fn form_escape_leaves_a_higher_modal_in_charge() {
     assert!(d.app.app.ssh.picker.open);
 }
 #[test]
+fn forgetting_keeps_the_row_for_retry_and_only_patches_after_success() {
+    let mut terminals = Terminals::default();
+    terminals.picker.epoch = 5;
+    terminals.picker.native_pending = true;
+    terminals
+        .picker
+        .book
+        .remember("host", Login::Password(true));
+    terminals.host_rows = Some(terminals.matching_hosts());
+    terminals.picker_event(Event::Forgotten(4, "host".into(), Ok(())));
+    assert!(terminals.picker.native_pending);
+    assert!(terminals.begin_connection("host").is_none());
+    terminals.picker_event(Event::Forgotten(5, "host".into(), Err("retry".into())));
+    assert!(!terminals.picker.native_pending);
+    assert_eq!(terminals.picker.error, "retry");
+    assert_eq!(terminals.picker.book.recent, ["host"]);
+    assert_eq!(
+        terminals.picker.book.login("host"),
+        Some(&Login::Password(true))
+    );
+    assert!(terminals.preferences.is_empty());
+    terminals.picker.native_pending = true;
+    terminals.picker_event(Event::Forgotten(5, "host".into(), Ok(())));
+    assert!(terminals.picker.book.recent.is_empty());
+    assert!(terminals.picker.book.login("host").is_none());
+    assert!(terminals.host_rows.is_none());
+    assert_eq!(terminals.preferences, terminals.picker.book.patch());
+}
+#[test]
 fn hidden_poll_flushes_preference_updates_without_rendering() {
     let mut app = Conversation::default();
     let (backend, mut commands) = crate::backend::Backend::recording();
@@ -175,7 +278,7 @@ fn hidden_poll_flushes_preference_updates_without_rendering() {
             app.receive_reply(id, serde_json::json!({}));
         }
     }
-    assert_eq!(saved.len(), 2);
+    assert_eq!(saved.len(), 1);
     assert_eq!(saved.last().unwrap()["prefs"]["language"], "zh");
     assert_eq!(
         saved.last().unwrap()["prefs"]["futureSetting"]["keep"],
@@ -258,17 +361,11 @@ fn picker_results_are_epoch_owned_and_a_failed_start_does_not_save_a_login() {
     terminals.picker_event(Event::Identity(4, Some("current key".into())));
     assert_eq!(terminals.identity, "current key");
     assert!(!terminals.picker.native_pending);
-    terminals.tabs.push(Tab {
-        id: 8,
-        title: "missing".into(),
-        login: Some(Login::Key(Some("missing key".into()))),
-        ..Default::default()
-    });
-    terminals.pending = Some(8);
+    let id = terminals.begin_connection("missing").unwrap();
     terminals.open = true;
     terminals
         .tx
-        .send(Event::Connected(8, Err("identity missing".into())))
+        .send(Event::Connected(id, Err("identity missing".into())))
         .unwrap();
     terminals.poll();
     assert!(terminals.tabs.is_empty());

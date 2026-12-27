@@ -290,8 +290,7 @@ fn click_latest(
     (d.ctx.input.pressed, d.ctx.input.down) = (true, true);
     d.frame();
     d.app.conversation.find_reveal = Some(0);
-    d.app.conversation.restore = Some((0, 0, 0.));
-    d.app.conversation.pinned = Some(((0, 0, 0.), 2));
+    d.app.conversation.restore = Some(crate::reading::Place::item(0, 0, 0.));
     d.app.conversation.loading = true;
     (d.ctx.input.released, d.ctx.input.down) = (true, false);
     d.frame();
@@ -300,7 +299,6 @@ fn click_latest(
         "width={width} zoom={zoom} preview={preview} jump={jump:?}"
     );
     assert_eq!(d.app.conversation.restore, None);
-    assert_eq!(d.app.conversation.pinned, None);
     assert!(
         !d.app
             .conversation

@@ -101,47 +101,12 @@ fn held_draft_retains_interleaved_blocks_and_exact_whitespace() {
 }
 
 #[test]
-fn stale_takeover_requests_a_preview_without_reusing_consent() {
-    for message in [
-        "Review refreshed context before sending",
-        arco_agent_api::TARGET_ACCESS_CHANGED,
-    ] {
-        assert_refreshed_preview(message);
-    }
-}
-
-fn assert_refreshed_preview(message: &str) {
-    let mut app = Conversation::default();
-    let mut request = pending("chat");
-    if let Pending::Sent { method, params, .. } = &mut request {
-        *method = "conversations.submit";
-        *params = json!({
-            "threadId":"chat", "clientMessageId":"old", "approval":"expired",
-            "allowAccessChange":true, "allowTransfer":true, "handoff":"old text",
-            "content":[{"type":"text","text":"  draft  "}]
-        })
-        .into();
-    }
-    app.product.pending.insert(7, request);
-    app.product.pending_sends.insert("chat".into());
-    app.reject_reply(7, "busy".into(), message.into());
-    assert!(!app.product.pending_sends.contains("chat"));
-    let Pending::RoutePreview(thread, body, _) = &app.product.pending[&app.product.next] else {
-        panic!("expected a fresh preview");
-    };
-    assert_eq!(thread, "chat");
-    assert_eq!(
-        body,
-        &json!({"threadId":"chat","content":[{"type":"text","text":"  draft  "}]})
-    );
-}
-
-#[test]
 fn stale_recovered_and_rejected_sends_do_not_move_the_reader() {
     for case in ["other", "reopened", "recovery", "rejected"] {
         let mut app = Conversation::default();
         app.selected = "a".into();
-        app.bookmarks.insert("a".into(), (17, 0, -5.));
+        app.bookmarks
+            .insert("a".into(), crate::reading::Place::item(17, 0, -5.));
         let mut request = pending(if case == "other" { "b" } else { "a" });
         if case == "reopened" {
             app.generation += 1;
@@ -158,7 +123,7 @@ fn stale_recovered_and_rejected_sends_do_not_move_the_reader() {
             app.receive_reply(7, json!({}));
         }
         assert_eq!(app.follow_sent, None, "{case}");
-        assert_eq!(app.bookmarks["a"].0, 17);
+        assert_eq!(app.bookmarks["a"].ordinal(), Some(17));
     }
 }
 
@@ -381,6 +346,99 @@ fn a_new_conversation_shows_whether_children_are_allowed_now() {
     app.receive_reply(app.product.next, settings);
     assert_eq!(shown(&app), "disabled");
     assert!(!app.product.new_options.loading());
+}
+
+/// Every client hears of every change, so this window hears of its own ones too.
+#[test]
+fn changed_settings_are_read_once_no_change_of_this_window_is_on_its_way() {
+    let changed = |app: &mut Conversation| {
+        let event = arco_proto::rpc::ServerEvent::SettingsChanged {};
+        app.update_model(crate::backend::Update::event(event));
+    };
+    let reads = |app: &Conversation| -> Vec<u64> {
+        let pending = app.product.pending.iter();
+        let mut reads: Vec<_> = pending
+            .filter(|(_, pending)| matches!(pending, Pending::Data("settings", ..)))
+            .map(|(id, _)| *id)
+            .collect();
+        reads.sort_unstable();
+        reads
+    };
+    let mut app = Conversation::default();
+    changed(&mut app);
+    assert!(reads(&app).is_empty(), "nobody answers now");
+    app.product.connected = true;
+    changed(&mut app);
+    // An answer that is on its way can be from before the next change.
+    changed(&mut app);
+    let [old, new] = reads(&app)[..] else {
+        panic!("{:?}", reads(&app))
+    };
+    app.receive_reply(new, json!({"port": 2}));
+    app.receive_reply(old, json!({"port": 1}));
+    assert_eq!(app.product.settings["port"], 2);
+
+    // What the user switched stays so until the core has answered, whatever the answer is.
+    for refused in [false, true] {
+        app.setting("closeToTray", json!(true));
+        app.setting("childSessions", json!(false));
+        let writes = [app.product.next - 1, app.product.next];
+        changed(&mut app);
+        assert!(reads(&app).is_empty());
+        assert_eq!(app.product.settings["closeToTray"], true);
+        for write in writes {
+            assert!(reads(&app).is_empty(), "another local save is pending");
+            if refused {
+                app.reject_reply(write, "busy".into(), "busy".into());
+            } else {
+                app.receive_reply(write, json!({}));
+            }
+        }
+        let [read] = reads(&app)[..] else {
+            panic!("expected one read after both saves");
+        };
+        app.receive_reply(read, json!({"port": 3, "closeToTray": false}));
+        assert_eq!(app.product.settings["closeToTray"], false);
+        app.product.pending.clear();
+    }
+}
+
+#[test]
+#[ignore = "cached draft model selection without rendering or an agent process"]
+fn perf_cached_model_switch() {
+    for count in [3, 256] {
+        let mut app = Conversation::default();
+        app.product.agent = "codex".into();
+        app.product.agents = vec![agent("codex")];
+        let choices: Vec<_> = (0..count)
+            .map(|i| json!({"value":i.to_string(),"name":format!("Model {i}")}))
+            .collect();
+        let result = |model: &str| {
+            json!({"options":[
+            {"id":"model","name":"Model","category":"model","currentValue":model,"choices":choices}
+        ],"commands":[]})
+        };
+        let last = (count - 1).to_string();
+        app.load_options(false);
+        app.receive_reply(app.product.next, result("0"));
+        app.change_option("model", &last);
+        app.receive_reply(app.product.next, result(&last));
+        let requests = app.product.next;
+        let mut samples = Vec::new();
+        for i in 0..220 {
+            let selected = if i % 2 == 0 { "0" } else { &last };
+            let start = std::time::Instant::now();
+            app.change_option("model", selected);
+            let elapsed = start.elapsed();
+            assert_eq!(app.product.options[0].current_value, selected);
+            assert!(!app.product.new_options.fetching());
+            if i >= 20 {
+                samples.push(elapsed.as_nanos());
+            }
+        }
+        assert_eq!(app.product.next, requests);
+        println!("MODEL {count} {samples:?}");
+    }
 }
 
 #[test]

@@ -32,7 +32,12 @@ fn name() -> String {
 
 impl Activation {
     pub fn new(sender: mpsc::Sender<crate::shell::Event>, waker: Waker) -> anyhow::Result<Self> {
-        Self::with_name(&name(), sender, waker)
+        // Every instance needs sign-out broadcasts. Only the primary answers name lookups.
+        if crate::desktop_state::side_by_side_tag().is_some() {
+            Self::with_name("", sender, waker)
+        } else {
+            Self::with_name(&name(), sender, waker)
+        }
     }
     fn with_name(
         name: &str,
@@ -52,8 +57,7 @@ impl Activation {
             if RegisterClassW(&class) == 0 && windows::Win32::Foundation::GetLastError().0 != 1410 {
                 return Err(windows::core::Error::from_thread().into());
             }
-            // A hidden top-level window receives sign-out broadcasts and is visible to
-            // the installer. It also handles activation while Arco is in the tray.
+            // A message-only window would miss sign-out broadcasts while Arco is in the tray.
             let window = CreateWindowExW(
                 WINDOW_EX_STYLE::default(),
                 CLASS,
@@ -103,6 +107,11 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wp: WPARAM, lp: 
         if message == WM_NCCREATE {
             let creation = &*(lp.0 as *const CREATESTRUCTW);
             SetWindowLongPtrW(window, GWLP_USERDATA, creation.lpCreateParams as isize);
+        }
+        // A general close request may hide the main window or be cancelled. Only the owner
+        // can destroy the control window, or subsequent launches cannot find this instance.
+        if message == WM_CLOSE {
+            return LRESULT(0);
         }
         if message == SHOW {
             send(window, crate::shell::Event::Show);
@@ -169,6 +178,8 @@ mod tests {
             activation.window
         );
         assert!(!Activation::signal_name(&format!("{name}-other")));
+        unsafe { SendMessageW(activation.window, WM_CLOSE, None, None) };
+        assert!(receiver.try_recv().is_err());
         assert!(Activation::signal_name(&name));
         let mut message = MSG::default();
         unsafe {
@@ -211,6 +222,23 @@ mod tests {
         drop(activation);
         assert!(!Activation::signal_name(&name));
     }
+
+    #[test]
+    fn side_by_side_instance_receives_sign_out_without_claiming_the_primary_name() {
+        // The native test executable has a distinct stem, just like a side-by-side build.
+        assert!(crate::desktop_state::side_by_side_tag().is_some());
+        let (sender, receiver) = mpsc::channel();
+        let activation = Activation::new(sender, Waker::new(|| {})).unwrap();
+        unsafe {
+            assert_eq!(GetWindowTextLengthW(activation.window), 0);
+            SendMessageW(activation.window, WM_ENDSESSION, Some(WPARAM(1)), None);
+        }
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(crate::shell::Event::EndSession)
+        ));
+    }
+
     #[test]
     fn installer_addresses_the_arco_control_window() {
         let hooks = include_str!("../installer/hooks.nsh");

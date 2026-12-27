@@ -15,6 +15,7 @@ use std::{
 use tokio::sync::oneshot;
 
 mod opening;
+mod overlap;
 mod scroll_input;
 pub(crate) use opening::Opening;
 use opening::PageWork;
@@ -43,7 +44,11 @@ fn available_cpus() -> usize {
 const QUEUED: usize = 2;
 const APPLY_TIME: Duration = Duration::from_millis(4);
 const APPLY_PAUSE: Duration = Duration::from_millis(8);
-pub(crate) const PENDING_EVENTS: usize = 512;
+/// How many buffered items are prepared in one job. What is prepared stays in memory until it
+/// applies, a frame's share at a time.
+const REPLAY_ITEMS: usize = 32;
+// Every piece of text is an event of its own here, and a slow computer takes a while to answer.
+pub(crate) const PENDING_EVENTS: usize = 4096;
 pub(crate) const PENDING_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -391,9 +396,13 @@ struct Batch {
     result: oneshot::Receiver<PreparedPage>,
     ready: Option<VecDeque<Chunk>>,
     replay: VecDeque<(u64, ThreadEvent, usize)>,
-    replay_seq: Option<u64>,
-    replay_bytes: usize,
+    /// The number and the byte charge of each event that is being prepared or waits to apply.
+    replaying: VecDeque<(u64, usize)>,
     staged: Option<timeline::Timeline>,
+    /// Publish the backwards cursor only when the whole page has reached the timeline.
+    cursor: Option<(Option<u64>, bool)>,
+    /// The newest item before a page is read again, and the revision of the content then.
+    known: Option<(Option<u64>, u64)>,
 }
 impl Drop for Batch {
     fn drop(&mut self) {
@@ -405,20 +414,27 @@ impl Drop for Batch {
 pub(crate) struct History {
     pub(crate) show_loading_at: Option<Instant>,
     lanes: [Option<Batch>; 2],
+    earlier: [overlap::Earlier; 2],
     replaying: Option<Lane>,
     due: Option<Instant>,
     next_lane: usize,
     main_pending_bytes: usize,
     main_resync: bool,
+    /// Why an earlier page did not load. The reader tries again.
+    pub(crate) failed: Option<String>,
 }
 impl History {
-    fn begin(&mut self, lane: Lane, generation: u64, kind: Kind, items: Vec<Item>) {
-        self.install(lane, generation, kind, PageWork::new(items));
+    pub(crate) fn earlier(&mut self, lane: Lane) -> &mut overlap::Earlier {
+        &mut self.earlier[lane.index()]
     }
 
-    fn install(&mut self, lane: Lane, generation: u64, kind: Kind, work: PageWork) {
-        self.cancel(lane);
-        self.lanes[lane.index()] = Some(Batch {
+    fn begin(&mut self, lane: Lane, generation: u64, kind: Kind, items: Vec<Item>) -> &mut Batch {
+        self.install(lane, generation, kind, PageWork::new(items))
+    }
+
+    fn install(&mut self, lane: Lane, generation: u64, kind: Kind, work: PageWork) -> &mut Batch {
+        self.due = None;
+        self.lanes[lane.index()].insert(Batch {
             generation,
             kind,
             cancelled: work.cancelled,
@@ -426,14 +442,15 @@ impl History {
             waiting: work.waiting,
             ready: work.empty.then(VecDeque::new),
             replay: VecDeque::new(),
-            replay_seq: None,
-            replay_bytes: 0,
+            replaying: VecDeque::new(),
             staged: None,
-        });
-        self.due = None;
+            cursor: None,
+            known: None,
+        })
     }
     pub(crate) fn cancel(&mut self, lane: Lane) {
         self.lanes[lane.index()] = None;
+        self.earlier[lane.index()].reset();
     }
     pub(crate) fn active(&self, lane: Lane) -> bool {
         self.lanes[lane.index()].is_some()
@@ -468,23 +485,9 @@ impl History {
     }
 }
 
-/// The row above a partly loaded history: a spinner while the previous page loads, otherwise
-/// blank, as scrolling up into it loads that page.
-pub(crate) fn older_row(ui: &mut cpui::Ui<'_>, loading: bool) {
-    ui.row()
-        .w_fill()
-        .h(32)
-        .justify_center()
-        .items_center()
-        .children(|ui| {
-            if loading {
-                crate::activity::loading(ui, 14.);
-            }
-        });
-}
-
-/// Older history starts loading this far (or one screen, if taller) before the reader reaches
-/// it, as in the original timeline.
+/// Older history starts loading this many screens before the reader reaches it, and at least this
+/// far. Someone who scrolls fast is at the top before a page has come over a shorter way.
+const SCREENS: f32 = 3.;
 const AUTO_LOAD: f32 = 600.;
 /// How long upward input counts as intent to read further back: a wheel's glide outlasts it.
 const INTENT: Duration = Duration::from_millis(320);
@@ -559,7 +562,8 @@ impl Upward {
             .offset
             .replace(offset)
             .is_some_and(|previous| offset < previous - 0.5);
-        up && offset <= viewport.max(AUTO_LOAD) && self.until.is_some_and(|until| now <= until)
+        up && offset <= (viewport * SCREENS).max(AUTO_LOAD)
+            && self.until.is_some_and(|until| now <= until)
     }
 }
 

@@ -1,5 +1,4 @@
 use super::*;
-use crate::ssh_hosts::Row;
 #[derive(Default)]
 struct HostActions {
     choose: Option<(String, bool)>,
@@ -17,7 +16,10 @@ impl Terminals {
             ..HostActions::default()
         };
         self.picker.pointer = ui.pointer();
-        let mut found = self.matching_hosts();
+        let mut found = self
+            .host_rows
+            .take()
+            .unwrap_or_else(|| self.matching_hosts());
         let card_height = self.host_height(found.len(), window_height);
         ui.column()
             .w_fill()
@@ -49,15 +51,18 @@ impl Terminals {
                 });
                 self.open_config_row(ui);
             });
+        self.host_rows = Some(found);
+        if self.picker.native_pending {
+            return;
+        }
         if let Some(target) = actions.forget {
             self.forget(ui, target);
-        }
-        if let Some((target, edit)) = actions.choose {
+        } else if let Some((target, edit)) = actions.choose {
             self.choose(ui, target, edit);
         }
     }
 
-    fn matching_hosts(&self) -> Vec<Row> {
+    pub(super) fn matching_hosts(&self) -> Vec<Row> {
         rows(
             &self.picker.query,
             &self.picker.hosts,
@@ -97,8 +102,16 @@ impl Terminals {
             if ui.take_key(Key::Up) {
                 self.picker.active = (self.picker.active + found.len() - 1) % found.len();
             }
-            if ui.input().shift && ui.take_key(Key::Delete) && found[self.picker.active].removable {
-                return Some(found[self.picker.active].target.clone());
+            // Windows maps Shift+Delete to Cut. Ctrl+X must still edit the query.
+            if ui
+                .input()
+                .shortcuts
+                .contains(&cpui::Shortcut::new(Key::Delete).shift())
+            {
+                ui.take_key(Key::Cut);
+                ui.take_key(Key::Delete);
+                let row = &found[self.picker.active];
+                return (self.picker.loaded && row.removable).then(|| row.target.clone());
             }
         }
         None
@@ -115,7 +128,6 @@ impl Terminals {
             .children(|ui| {
                 let icon = assets::icon(ui, "square-terminal", false);
                 ui.image(&icon).size(16, 16);
-                let old = self.picker.query.clone();
                 let input = ui
                     .text_input(&mut self.picker.query)
                     .unframed()
@@ -127,15 +139,13 @@ impl Terminals {
                 if std::mem::take(&mut self.picker.focus) {
                     ui.focus(&input);
                 }
-                changed = old != self.picker.query;
+                changed = input.changed();
                 submitted = input.submitted();
-                ui.text(if busy {
-                    assets::t("ssh.connecting")
+                if busy {
+                    crate::activity::loading(ui, 14.);
                 } else {
-                    "Esc"
-                })
-                .text_sm()
-                .muted();
+                    ui.text("Esc").text_sm().muted();
+                }
             });
         (submitted, changed)
     }
@@ -176,16 +186,19 @@ impl Terminals {
                         actions.choose = Some((row.target.clone(), ui.input().shift));
                     }
                     if !row.typed && selected {
-                        Self::host_buttons(ui, row, actions);
+                        self.host_buttons(ui, row, actions);
                     }
                 });
         });
     }
-    fn host_buttons(ui: &mut Ui<'_>, row: &Row, actions: &mut HostActions) {
+    fn host_buttons(&self, ui: &mut Ui<'_>, row: &Row, actions: &mut HostActions) {
         if header_button(ui, "pencil", assets::t("ssh.changeLogin")) {
             actions.choose = Some((row.target.clone(), true));
         }
-        if row.removable && header_button(ui, "trash-2", assets::t("ssh.removeHost")) {
+        if self.picker.loaded
+            && row.removable
+            && header_button(ui, "trash-2", assets::t("ssh.removeHost"))
+        {
             actions.forget = Some(row.target.clone());
         }
     }
@@ -336,4 +349,34 @@ impl Terminals {
             });
         }
     }
+}
+
+#[test]
+fn shift_delete_forgets_the_active_host_but_ctrl_x_only_cuts_text() {
+    struct Keys(Terminals, Option<String>);
+    impl cpui::App for Keys {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            let found = self.0.matching_hosts();
+            if let Some(target) = self.0.host_keys(ui, &found, false) {
+                self.1 = Some(target);
+                assert!(!ui.input().keys.contains(&Key::Cut));
+            }
+            self.0.query_field(ui, false);
+        }
+    }
+    let mut terminals = Terminals::default();
+    terminals.picker.book.recent.push("work".into());
+    terminals.picker.focus = true;
+    let mut d = crate::test_driver::Driver::new(Keys(terminals, None));
+    let remove = cpui::Shortcut::new(Key::Delete).shift();
+    d.ctx.input.push_shortcut(remove);
+    d.frame();
+    assert!(d.app.1.is_none());
+    d.app.0.picker.loaded = true;
+    d.ctx.input.push_shortcut(cpui::Shortcut::new('x').ctrl());
+    d.frame();
+    assert!(d.app.1.is_none());
+    d.ctx.input.push_shortcut(remove);
+    d.frame();
+    assert_eq!(d.app.1.as_deref(), Some("work"));
 }

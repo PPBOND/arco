@@ -115,6 +115,32 @@ fn main_enter_and_send_button_route_native_btw_only_through_side_chat() {
 }
 
 #[test]
+fn enter_after_focus_moves_to_the_context_button_keeps_the_side_draft() {
+    let (mut app, mut wire) = fixture("en", false);
+    app.0.open_side_chat();
+    let mut d = Driver::with_size(app, 1440., 900.);
+    d.click(Role::MultilineTextInput, assets::t("side.placeholder"));
+    d.type_text("Unsent");
+    let labels = words(&d.app.0.product.prefs);
+    // A pointer press transfers focus before the editor handles Enter in the same frame.
+    d.ctx.input.pointer = Some(crate::test_driver::center(
+        &d.node(Role::Button, labels.live),
+    ));
+    d.ctx.input.pressed = true;
+    d.ctx.input.down = true;
+    d.key(cpui::Key::Enter);
+    let panel = d.app.0.product.side_questions.panel.as_ref().unwrap();
+    assert!(!panel.following);
+    assert_eq!(panel.draft, "Unsent");
+    assert!(panel.entries.is_empty());
+    assert!(
+        rpcs(&mut wire)
+            .iter()
+            .all(|(_, m, _)| *m != "threads.sideChat")
+    );
+}
+
+#[test]
 fn enter_on_exact_btw_opens_the_panel_without_creating_a_side_turn() {
     let (app, mut wire) = fixture("en", false);
     let mut driver = Driver::with_size(app, 1440., 900.);
@@ -173,10 +199,11 @@ fn side_composer_cannot_send_while_a_model_switch_awaits_confirmation() {
     let target = serde_json::from_value(json!({"agentId":"claude","optionId":"model",
             "model":"opus","label":"Opus","account":"Work","version":"fixture"}))
     .unwrap();
-    app.0.product.continuity.routes.insert(
-        parent.clone(),
-        crate::completions::Selection::new(target, 0, String::new()),
-    );
+    app.0
+        .product
+        .continuity
+        .routes
+        .insert(parent.clone(), crate::completions::Selection::new(target));
     let mut driver = Driver::with_size(app, 1440., 900.);
     driver.click(Role::MultilineTextInput, assets::t("side.placeholder"));
     driver.type_text("Wait for the current selection");

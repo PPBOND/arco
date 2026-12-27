@@ -17,18 +17,22 @@ pub(super) struct Draft {
 
 impl Conversation {
     /// Harnesses that are here and can run several agents.
-    fn addable(&self) -> Vec<(String, &'static str)> {
+    fn addable(&self) -> impl Iterator<Item = (&str, &'static str)> {
         let agents = self.product.agents.iter();
         agents
             .filter(|agent| {
                 agent.installed && arco_proto::ACCOUNT_HARNESSES.contains(&agent.id.as_str())
             })
-            .filter_map(|agent| Some((agent.id.clone(), harness_name(&agent.id)?)))
-            .collect()
+            .filter_map(|agent| Some((agent.id.as_str(), harness_name(&agent.id)?)))
     }
 
-    pub(in crate::settings) fn can_add_agent(&self) -> bool {
-        !self.settings_read_only() && self.product.connected && !self.addable().is_empty()
+    pub(in crate::settings) fn addable_harness(&self, requested: Option<&str>) -> Option<&str> {
+        if self.settings_read_only() || !self.product.connected {
+            return None;
+        }
+        self.addable()
+            .map(|(id, _)| id)
+            .find(|id| requested.is_none_or(|wanted| wanted == *id))
     }
 
     pub(in crate::settings) fn begin_adding_agent(
@@ -36,14 +40,11 @@ impl Conversation {
         ui: &mut Ui<'_>,
         harness: Option<&str>,
     ) {
-        let addable = self.addable();
-        let harness = harness
-            .filter(|id| addable.iter().any(|(known, _)| known == id))
-            .map(str::to_owned)
-            .or_else(|| addable.into_iter().next().map(|(id, _)| id));
-        let Some(harness) = harness else { return };
+        let Some(harness) = self.addable_harness(harness) else {
+            return;
+        };
         self.product.accounts.adding = Some(Draft {
-            harness,
+            harness: harness.to_owned(),
             ..Draft::default()
         });
         self.fetch("agents.accountFolders", json!({}), "account-folders");
@@ -68,22 +69,15 @@ impl Conversation {
         if !ui.is_dialog_open(DIALOG) {
             return;
         }
-        let addable = self.addable();
-        let folders: Vec<_> = self
-            .product
-            .accounts
-            .folders
-            .iter()
-            .filter(|folder| folder.harness == draft.harness)
-            .cloned()
-            .collect();
+        let addable: Vec<_> = self.addable().collect();
         let (mut cancel, mut add, mut pick) = (false, false, false);
         ui.dialog(DIALOG)
             .title(assets::t("agents.add"))
             .w(DIALOG_WIDTH)
             .children(|ui| {
                 ui.text(assets::t("agents.addHint")).muted().w_fill();
-                if addable.len() > 1 {
+                let available = addable.iter().any(|(id, _)| *id == draft.harness);
+                if addable.len() > 1 || !available && !addable.is_empty() {
                     choose_harness(ui, &mut draft, &addable);
                 }
                 ui.column().w_fill().gap(6).children(|ui| {
@@ -101,13 +95,15 @@ impl Conversation {
                         .text_size(13.)
                         .font_medium()
                         .line_height(20);
-                    pick = choose_folder(ui, &mut draft, &folders);
+                    pick = choose_folder(ui, &mut draft, &self.product.accounts.folders);
                 });
                 let named = draft.name.trim().chars().count() <= NAME_CHARS;
                 dialog_footer(ui, |ui| {
                     cancel = ui.button(assets::t("common.cancel")).ghost().clicked();
                     let button = ui.button(assets::t("composer.add")).primary();
-                    add = button.disabled(!named).clicked();
+                    let ready =
+                        named && available && self.product.connected && !self.settings_read_only();
+                    add = button.disabled(!ready).clicked();
                 });
             });
         #[cfg(windows)]
@@ -135,7 +131,7 @@ impl Conversation {
     }
 }
 
-fn choose_harness(ui: &mut Ui<'_>, draft: &mut Draft, addable: &[(String, &'static str)]) {
+fn choose_harness(ui: &mut Ui<'_>, draft: &mut Draft, addable: &[(&str, &'static str)]) {
     let before = draft.harness.clone();
     ui.column().w_fill().gap(6).children(|ui| {
         ui.text(assets::t("harness.title"))
@@ -148,8 +144,8 @@ fn choose_harness(ui: &mut Ui<'_>, draft: &mut Draft, addable: &[(String, &'stat
                 .w_fill()
                 .aria_label(assets::t("harness.title"))
                 .children(|group| {
-                    for (id, name) in addable {
-                        group.item(id.clone(), *name);
+                    for &(id, name) in addable {
+                        group.item(id.to_owned(), name);
                     }
                 });
         });
@@ -168,18 +164,22 @@ fn choose_folder(ui: &mut Ui<'_>, draft: &mut Draft, folders: &[AccountFolder]) 
     if option(ui, draft.folder.is_none(), new, hint) {
         draft.folder = None;
     }
-    for folder in folders {
+    let mut listed = false;
+    for folder in folders
+        .iter()
+        .filter(|folder| folder.harness == draft.harness)
+    {
+        listed |= draft.picked.as_ref() == Some(&folder.folder);
         let chosen = draft.folder.as_ref() == Some(&folder.folder);
         if option(ui, chosen, &folder.name, &folder.folder) {
             draft.folder = Some(folder.folder.clone());
         }
     }
-    let listed = |path: &String| folders.iter().any(|folder| folder.folder == *path);
-    if let Some(path) = draft.picked.clone().filter(|path| !listed(path)) {
-        let name = std::path::Path::new(&path).file_name();
+    if let Some(path) = draft.picked.as_ref().filter(|_| !listed) {
+        let name = std::path::Path::new(path).file_name();
         let name = name.map_or_else(|| path.clone(), |name| name.to_string_lossy().into_owned());
-        if option(ui, draft.folder.as_ref() == Some(&path), &name, &path) {
-            draft.folder = Some(path);
+        if option(ui, draft.folder.as_ref() == Some(path), &name, path) {
+            draft.folder = Some(path.clone());
         }
     }
     let theme = control_theme(ui);

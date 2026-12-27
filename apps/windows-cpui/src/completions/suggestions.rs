@@ -3,15 +3,23 @@ use crate::application::SuggestionsRequest;
 #[path = "suggestions/choices.rs"]
 mod choices;
 #[path = "suggestions/popup.rs"]
-mod popup;
+pub(super) mod popup;
 struct Suggestions<'a> {
     input: &'a Response,
     owner: &'a Owner,
     trigger: &'a Trigger,
     agent_name: &'a str,
     zh: bool,
-    model_query: bool,
     can_target: bool,
+}
+
+/// What the user did in the menu.
+#[derive(Default)]
+struct Shown {
+    picked: Option<usize>,
+    closed: bool,
+    load_commands: bool,
+    allow_calls: bool,
 }
 
 impl Conversation {
@@ -30,15 +38,28 @@ impl Conversation {
         };
         let mut state = std::mem::take(state);
         if input.pasted() {
-            state.pasted = Some(trigger.clone());
+            state.pasted = true;
             state.dirty = true;
         }
-        let model_query = !trigger.command
-            && state.pasted.as_ref() != Some(&trigger)
-            && !owner.cwd.is_empty()
-            && state.context.outside_code(&text[..trigger.start]);
-        let (can_target, use_native) =
-            self.fetch_completions(ui, &mut state, &owner, &trigger, model_query);
+        // Pasted text and code can have an @ that calls nobody.
+        let calls = if !trigger.command
+            && !state.pasted
+            && state.context.outside_code(&text[..trigger.start])
+        {
+            self.calls()
+        } else {
+            Calls::Never
+        };
+        if state.calls != calls {
+            state.calls = calls;
+            state.dirty = true;
+        }
+        if trigger.call.is_some() {
+            self.call_ui(ui, &mut state, &owner, trigger, input);
+            self.product.completions = state;
+            return;
+        }
+        let (can_target, use_native) = self.fetch_completions(ui, &mut state, &owner, &trigger);
         let zh = assets::language(&self.product.prefs).starts_with("zh");
         let agent_name = self
             .product
@@ -53,21 +74,24 @@ impl Conversation {
             owner: &owner,
             zh,
             agent_name,
-            model_query,
             can_target,
         };
         if state.dirty {
             self.rebuild_choices(&mut state, &menu, use_native);
         }
-        let (picked, open, load_commands) = menu.show(ui, &mut state);
-        if load_commands {
+        let shown = menu.show(ui, &mut state);
+        if shown.load_commands {
             self.load_completion_commands(ui, &mut state, &owner, can_target, input);
         }
-        if !open {
+        if shown.allow_calls {
+            self.change_option(arco_proto::CHILD_SESSIONS_OPTION, "enabled");
+            ui.focus(input);
+        }
+        if shown.closed {
             state.dismissed = Some(trigger.clone());
         }
-        if let Some(at) = picked {
-            self.accept_completion(ui, &mut state, &owner, trigger, (input, text), at);
+        if let Some(at) = shown.picked {
+            self.accept_completion(ui, &mut state, &owner, trigger, input, at);
         }
 
         self.product.completions = state;
@@ -85,7 +109,10 @@ impl Conversation {
         {
             ui.text_selection(input)
                 .filter(|s| s.caret == s.anchor)
-                .and_then(|selection| trigger(text, selection.caret))
+                .and_then(|selection| {
+                    let at = selection.caret;
+                    trigger(text, at).or_else(|| self.call_before(text, at))
+                })
         } else {
             None
         }
@@ -97,16 +124,7 @@ impl Conversation {
         state: &mut State,
         owner: &Owner,
         trigger: &Trigger,
-        model_query: bool,
     ) -> (bool, bool) {
-        if model_query && state.epoch_models != Some(state.epoch) {
-            state.epoch_models = Some(state.epoch);
-            self.rpc(
-                "conversations.targets",
-                json!({"cwd":owner.cwd}),
-                crate::application::Pending::Suggestions(SuggestionsRequest::Models(state.epoch)),
-            );
-        }
         let agy = arco_proto::harness_of(&owner.agent) == "antigravity";
         let can_target = (!agy || trigger.command)
             && self
@@ -124,6 +142,7 @@ impl Conversation {
             && !owner.agent.is_empty()
         {
             state.fetching_commands = true;
+            state.error_commands.clear();
             let mut params = json!({"agentId":owner.agent,"cwd":owner.cwd});
             if let Some(route) = changing {
                 params["selected"] = json!({(route.target.option_id.clone()):route.target.model});
@@ -222,55 +241,25 @@ impl Conversation {
         state: &mut State,
         owner: &Owner,
         trigger: Trigger,
-        (input, text): (&Response, &str),
+        input: &Response,
         at: usize,
     ) {
         let Some(choice) = state.choices.get(at) else {
             return;
         };
-        if let Entry::Load(id) = &choice.kind {
-            self.rpc(
-                "agents.options",
-                json!({"agentId":id,"cwd":owner.cwd,"prepare":true}),
-                crate::application::Pending::Suggestions(SuggestionsRequest::LoadTargets(
-                    state.epoch,
-                )),
-            );
-            ui.focus(input);
-        } else {
-            if let Entry::Model(target) = &choice.kind {
-                if self.selected.is_empty() && self.product.agent != target.agent_id {
-                    self.select_new_agent(target.agent_id.clone());
-                }
-                let mut selection = Selection::new(
-                    target.clone(),
-                    trigger.start,
-                    text[trigger.start..trigger.end].to_owned(),
-                );
-                selection.update_access_mode(
-                    state.models.as_deref().unwrap_or_default(),
-                    self.product.thread.as_ref(),
-                    &self.product.options,
-                );
-                self.product
-                    .continuity
-                    .routes
-                    .insert(owner.thread.clone(), selection);
-            }
-            ui.replace_text(input, trigger.start..trigger.end, &choice.insert);
-            ui.focus(input);
-            if let Entry::File(path) = &choice.kind {
-                self.product
-                    .composer
-                    .mentioned
-                    .entry(owner.thread.clone())
-                    .or_default()
-                    .insert(path.clone());
-            }
-            self.mark_draft(&owner.thread);
-            state.dismissed = Some(trigger);
-            state.trigger = None;
+        ui.replace_text(input, trigger.start..trigger.end, &choice.insert);
+        ui.focus(input);
+        if let Entry::File(path) = &choice.kind {
+            self.product
+                .composer
+                .mentioned
+                .entry(owner.thread.clone())
+                .or_default()
+                .insert(path.clone());
         }
+        self.mark_draft(&owner.thread);
+        state.dismissed = Some(trigger);
+        state.trigger = None;
     }
 }
 
@@ -300,7 +289,8 @@ impl State {
             if next.is_none() {
                 self.context = MentionContext::default();
             }
-            if self.trigger.as_ref().map(|t| t.command) != next.as_ref().map(|t| t.command) {
+            let kind = |t: &Trigger| (t.command, t.call.is_some());
+            if self.trigger.as_ref().map(kind) != next.as_ref().map(kind) {
                 self.tab = 0;
                 if self.commands.is_some()
                     && self
@@ -310,8 +300,17 @@ impl State {
                     self.commands = None;
                 }
             }
+            fn agent(trigger: &Trigger) -> Option<(usize, &str)> {
+                Some((trigger.start, &trigger.call.as_ref()?.agent))
+            }
+            let call = next.as_ref().and_then(|trigger| trigger.call.as_ref());
+            let same = call.is_some()
+                && next.as_ref().and_then(agent) == self.trigger.as_ref().and_then(agent);
+            self.panel.turn(call, same);
             self.trigger = next;
             self.dismissed = None;
+            self.pasted = false;
+            self.file_error.clear();
             self.active = 0;
             self.dirty = true;
             self.reveal = true;
@@ -321,7 +320,7 @@ impl State {
             self.file_due = self
                 .trigger
                 .as_ref()
-                .filter(|t| !t.command && !owner.cwd.is_empty())
+                .filter(|t| !t.command && t.call.is_none() && !owner.cwd.is_empty())
                 .map(|_| Instant::now() + Duration::from_millis(45));
         }
 

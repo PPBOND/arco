@@ -69,17 +69,31 @@ fn styled(r: &Run) -> bool {
 
 // Keep the single-span text renderer available for ordinary multi-line answers.
 pub(super) fn compact(runs: &mut Vec<Run>) {
-    if runs.len() < 2 || runs.iter().any(styled) {
-        return;
+    if let Some(run) = plain_run(runs) {
+        runs.clear();
+        runs.push(run);
     }
-    let mut text = String::with_capacity(runs.iter().map(|r| r.text.len()).sum());
-    for run in runs.drain(..) {
+}
+
+fn plain_run(runs: &[Run]) -> Option<Run> {
+    if runs.len() < 2 {
+        return None;
+    }
+    let mut bytes = 0;
+    for run in runs {
+        if styled(run) {
+            return None;
+        }
+        bytes += run.text.len();
+    }
+    let mut text = String::with_capacity(bytes);
+    for run in runs {
         text.push_str(&run.text);
     }
-    runs.push(Run {
+    Some(Run {
         text,
         ..Default::default()
-    });
+    })
 }
 
 fn cells(line: Vec<Run>) -> Vec<Vec<Run>> {
@@ -156,45 +170,25 @@ pub(super) fn paragraph<I>(
         compact(runs);
         return;
     }
-    let mut chunk = Vec::new();
-    let mut lines = 0;
     let mut joined = false;
     let mut table: Option<(usize, usize)> = None;
-    let mut source = std::mem::take(runs).into_iter().peekable();
-    while source.peek().is_some() {
-        let (mut line, newline) = take_line(&mut source);
-        let label = line.first().and_then(record).filter(|_| tags >= 2);
-        if label.is_none() {
+    let mut source = std::mem::take(runs).into_iter();
+    while let Some(first) = source.as_slice().first() {
+        let label = if tags >= 2 { record(first) } else { None };
+        let chunk = take_row(&mut source, tags >= 2, label.is_some());
+        if let Some(label) = label {
+            joined = false;
+            emit_record(chunk, label, size, out, structure, tables, &mut table);
+        } else {
             table = None;
-            chunk.append(&mut line);
-            lines += 1;
-            if lines < LINES_PER_ROW
-                && source
-                    .peek()
-                    .is_some_and(|r| tags < 2 || record(r).is_none())
-            {
-                if let Some(r) = newline {
-                    chunk.push(r);
-                }
-                continue;
-            }
-            compact(&mut chunk);
-            emit(std::mem::take(&mut chunk), size, out, structure, joined);
-            lines = 0;
+            emit(chunk, size, out, structure, joined);
             joined = true;
-            continue;
         }
-        joined = false;
-        emit_record(
-            line,
-            label.unwrap(),
-            size,
-            out,
-            structure,
-            tables,
-            &mut table,
-        );
     }
+}
+
+fn line_break(r: &Run) -> bool {
+    r.text == "\n" && !r.code && !r.math && r.link.is_none()
 }
 
 fn paragraph_shape(runs: &[Run]) -> (usize, usize) {
@@ -205,23 +199,38 @@ fn paragraph_shape(runs: &[Run]) -> (usize, usize) {
         if at_start && record(r).is_some() {
             tags += 1;
         }
-        at_start = r.text == "\n" && !r.code && !r.math && r.link.is_none();
+        at_start = line_break(r);
         breaks += usize::from(at_start);
     }
     (breaks, tags)
 }
 
-fn take_line(source: &mut impl Iterator<Item = Run>) -> (Vec<Run>, Option<Run>) {
-    let mut line = Vec::new();
-    let mut newline = None;
-    for r in source {
-        if r.text == "\n" && !r.code && !r.math && r.link.is_none() {
-            newline = Some(r);
-            break;
+fn take_row(source: &mut std::vec::IntoIter<Run>, records: bool, labeled: bool) -> Vec<Run> {
+    let runs = source.as_slice();
+    let mut lines = 0;
+    let mut end = runs.len();
+    for (at, run) in runs.iter().enumerate() {
+        if line_break(run) {
+            lines += 1;
+            if labeled
+                || lines == LINES_PER_ROW
+                || at + 1 == runs.len()
+                || records && record(&runs[at + 1]).is_some()
+            {
+                end = at;
+                break;
+            }
         }
-        line.push(r);
     }
-    (line, newline)
+    // Build plain rows straight from the slice so each keeps just one Run slot.
+    if !labeled && let Some(run) = plain_run(&runs[..end]) {
+        source.nth(end);
+        vec![run]
+    } else {
+        let row = source.by_ref().take(end).collect();
+        source.next();
+        row
+    }
 }
 
 fn emit_record<I>(
@@ -289,23 +298,43 @@ mod tests {
 
     #[test]
     fn soft_newlines_survive_in_prose_without_expanding_every_line_into_a_widget() {
-        for n in [2, 8, 9, 17, 1024] {
+        for n in [2usize, 8, 9, 17, 1024] {
             let original = (1..=n)
                 .map(|i| format!("任务 {i}，Trace 与缓存"))
                 .collect::<Vec<_>>()
                 .join("\n");
             let blocks = markdown(&original);
-            assert_eq!(blocks.len(), (n as usize).div_ceil(LINES_PER_ROW));
+            assert_eq!(blocks.len(), n.div_ceil(LINES_PER_ROW));
             assert_eq!(
                 blocks.iter().map(text).collect::<Vec<_>>().join("\n"),
                 original
             );
+            if n > LINES_PER_ROW {
+                let Block::Paragraph(crate::document::ParagraphRuns::Inline(runs, _), _) =
+                    blocks[0].content()
+                else {
+                    panic!("Expected a short plain row");
+                };
+                assert_eq!(runs.capacity(), 1);
+            }
             for b in blocks.iter().skip(1) {
                 assert_eq!(b.markup().unwrap().before, Some(0.));
             }
         }
         let ordinary = markdown("第一行\r\n第二行  \r\n第三行");
         assert_eq!(text(&ordinary[0]), "第一行\n第二行\n第三行");
+    }
+
+    #[test]
+    fn styled_rows_stop_before_records_and_keep_their_line_breaks() {
+        let source = "001 h1 Title\n**bold**\nplain\n002 p Last\n`code`\nafter";
+        let blocks = markdown(source);
+        assert_eq!(
+            blocks.iter().map(text).collect::<Vec<_>>(),
+            ["001 h1 Title", "bold\nplain", "002 p Last", "code\nafter"]
+        );
+        assert!(matches!(blocks[1].content(), Block::Paragraph(runs, _) if runs[0].bold));
+        assert!(matches!(blocks[3].content(), Block::Paragraph(runs, _) if runs[0].code));
     }
 
     #[test]

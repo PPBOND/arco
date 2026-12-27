@@ -120,6 +120,7 @@ impl Conversation {
             browser.generation = self.generation;
             if let Some(tab) = browser.tabs.get_mut(browser.active) {
                 tab.grant = None;
+                tab.picking = None;
                 tab.comment.take();
             }
         }

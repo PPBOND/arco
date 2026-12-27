@@ -72,7 +72,7 @@ impl Conversation {
         let id = json!({"agentId": agent});
         match action {
             Action::SignIn(method) => {
-                self.product.accounts.sign_ins.remove(agent);
+                self.product.accounts.sign_in_changed(agent.into(), None);
                 let params = json!({"agentId": agent, "methodId": method});
                 self.action("agents.authenticate", params);
             }
@@ -89,13 +89,13 @@ impl Conversation {
                 self.product.dialogs.confirm = Some(("agents.signOut", params, question));
             }
             Action::Cancel => {
-                self.product.accounts.sign_ins.remove(agent);
+                self.product.accounts.sign_in_changed(agent.into(), None);
                 self.action("agents.cancelSignIn", id);
             }
             Action::Open(url) => self.open_link(&url),
             Action::Copy(text) => ui.copy_text(text),
             Action::Code(code) => {
-                self.product.accounts.code.clear();
+                self.product.accounts.codes.remove(agent);
                 let params = json!({"agentId": agent, "code": code});
                 self.action("agents.sendSignInCode", params);
             }
@@ -116,7 +116,7 @@ impl Conversation {
             "agents.account"
         };
         sub_title(ui, assets::t(title), !takes_services(&agent.id));
-        let mut code = std::mem::take(&mut self.product.accounts.code);
+        let mut codes = std::mem::take(&mut self.product.accounts.codes);
         let mut action = None;
         let elsewhere = self.remote_files();
         group(ui, |ui| {
@@ -133,7 +133,7 @@ impl Conversation {
                 }
                 Some(stage) => {
                     ui.column().w_fill().px(16).py(14).children(|ui| {
-                        action = under_way(ui, agent, &stage, &mut code, elsewhere);
+                        action = under_way(ui, agent, &stage, &mut codes, elsewhere);
                     });
                     return;
                 }
@@ -158,7 +158,7 @@ impl Conversation {
                 who(ui, agent, true)
             };
         });
-        self.product.accounts.code = code;
+        self.product.accounts.codes = codes;
         if let Some(action) = action {
             self.account_action(ui, &agent.id, action);
         }
@@ -168,12 +168,12 @@ impl Conversation {
     pub(crate) fn sign_in_card(&mut self, ui: &mut Ui<'_>, agent: &AgentInfo) {
         let read_only = self.settings_read_only();
         let elsewhere = self.remote_files();
-        let mut code = std::mem::take(&mut self.product.accounts.code);
+        let mut codes = std::mem::take(&mut self.product.accounts.codes);
         let mut action = None;
         let mut more = false;
         match self.sign_in_stage(&agent.id) {
-            Some(stage @ (Stage::Starting | Stage::Running(_))) => {
-                action = under_way(ui, agent, &stage, &mut code, elsewhere);
+            Some(stage @ (Stage::Starting | Stage::Running(_))) if !read_only => {
+                action = under_way(ui, agent, &stage, &mut codes, elsewhere);
             }
             stage => {
                 let services = takes_services(&agent.id);
@@ -224,7 +224,7 @@ impl Conversation {
                 }
             }
         }
-        self.product.accounts.code = code;
+        self.product.accounts.codes = codes;
         if let Some(action) = action {
             self.account_action(ui, &agent.id, action);
         }
@@ -238,7 +238,7 @@ fn under_way(
     ui: &mut Ui<'_>,
     agent: &AgentInfo,
     stage: &Stage<'_>,
-    code: &mut String,
+    codes: &mut BTreeMap<String, String>,
     elsewhere: bool,
 ) -> Option<Action> {
     let mut action = None;
@@ -292,19 +292,21 @@ fn under_way(
             });
         }
         if sign_in.takes_code {
-            ui.row().w_fill().gap(8).items_center().children(|ui| {
-                let field = ui
-                    .text_input(code)
-                    .w_fill()
-                    .placeholder(assets::t("signin.pasteCode"))
-                    .aria_label(assets::t("signin.pasteCode"))
-                    .response();
-                let entered = field.focused() && ui.take_key(cpui::Key::Enter);
-                let ready = !code.trim().is_empty();
-                let send = ui.button(assets::t("signin.submit")).primary();
-                if (send.disabled(!ready).clicked() || entered) && ready {
-                    action = Some(Action::Code(code.trim().to_owned()));
-                }
+            let code = codes.entry(agent.id.clone()).or_default();
+            ui.key(&agent.id, |ui| {
+                ui.row().w_fill().gap(8).items_center().children(|ui| {
+                    let field = ui
+                        .text_input(code)
+                        .w_fill()
+                        .placeholder(assets::t("signin.pasteCode"))
+                        .aria_label(assets::t("signin.pasteCode"))
+                        .response();
+                    let ready = !code.trim().is_empty();
+                    let send = ui.button(assets::t("signin.submit")).primary();
+                    if (send.disabled(!ready).clicked() || field.submitted()) && ready {
+                        action = Some(Action::Code(code.trim().to_owned()));
+                    }
+                });
             });
         }
     });

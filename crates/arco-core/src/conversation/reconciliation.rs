@@ -319,10 +319,20 @@ pub(crate) fn proven_rejection(code: ErrorCode) -> bool {
 }
 
 pub(super) fn ensure_idle(s: &ThreadOpenResult) -> Result<()> {
-    if !s.thread.resumable
-        || !s.queue.is_empty()
+    check_idle(&s.thread, !s.queue.is_empty())
+}
+
+pub(super) fn idle_summary(owner: &crate::sessions::Thread) -> Result<arco_proto::ThreadSummary> {
+    let header = owner.header();
+    check_idle(&header.thread, header.queued)?;
+    Ok(header.thread)
+}
+
+fn check_idle(thread: &arco_proto::ThreadSummary, queued: bool) -> Result<()> {
+    if !thread.resumable
+        || queued
         || matches!(
-            s.thread.status,
+            thread.status,
             ThreadStatus::Running | ThreadStatus::AwaitingInput
         )
     {

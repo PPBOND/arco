@@ -52,11 +52,9 @@ pub(crate) struct Notices {
     blocked: Option<u64>,
     badge: Option<u32>,
     chimes: [Option<std::time::Instant>; 3],
-    /// The failures that the core was told the user has seen.
-    seen_failures: HashSet<String>,
-    /// The failures that the user was alerted to. One shows again when Arco takes back a message of
-    /// its own that the agent did not want yet.
-    alerted: HashSet<String>,
+    /// Only the latest failure of each session can return after a rejected automatic send.
+    seen_failures: HashMap<String, String>,
+    alerted: HashMap<String, String>,
 }
 impl Notices {
     pub(crate) fn configure(&mut self, settings: &Value) {
@@ -69,6 +67,15 @@ impl Notices {
         self.seen_failures.clear();
     }
     pub(crate) fn observe(&mut self, thread: &ThreadSummary, prefs: &Value) {
+        // The core ignores an acknowledgement that arrives during a tentative turn.
+        if thread.status != ThreadStatus::Error || thread.unseen_failure_id.is_none() {
+            self.seen_failures.remove(&thread.id);
+        }
+        if thread.status == ThreadStatus::Idle
+            || thread.status == ThreadStatus::Error && thread.unseen_failure_id.is_none()
+        {
+            self.alerted.remove(&thread.id);
+        }
         let pending =
             crate::child::tells_user(thread) && thread.status == ThreadStatus::AwaitingInput;
         if pending {
@@ -96,6 +103,8 @@ impl Notices {
     pub(crate) fn remove(&mut self, id: &str) {
         self.pending.remove(id);
         self.completed.remove(id);
+        self.seen_failures.remove(id);
+        self.alerted.remove(id);
     }
     /// A thread that the user started waits for an answer.
     pub(crate) fn waiting(&self) -> bool {
@@ -160,7 +169,7 @@ impl Notices {
     pub(crate) fn reject(&mut self, revision: u64) {
         if self.inflight == Some(revision) {
             self.inflight = None;
-            self.blocked = Some(self.revision);
+            self.blocked = Some(revision);
         }
     }
     fn enabled(&self, kind: Kind, visible: bool) -> bool {
@@ -216,20 +225,34 @@ impl crate::Conversation {
             ));
         }
     }
-    fn thread_read(&self, id: &str) -> bool {
+    /// The workflow page replaces the conversations, but its step dialog shows a child.
+    fn shown_sessions(&self) -> impl Iterator<Item = (&str, Option<&ThreadSummary>)> {
         #[cfg(windows)]
         let shown = !self.remote_active();
         #[cfg(not(windows))]
         let shown = true;
-        self.product.host.visible
+        let reading = self.product.host.visible
             && shown
             && self.product.notices.focused
-            && self.product.settings_page.is_none()
-            && (self.on_screen(id) || self.in_panel(id))
+            && self.product.settings_page.is_none();
+        let workflow = self.workflows_open();
+        let open = self
+            .open_sessions()
+            .filter(move |(id, _)| reading && !workflow && self.on_screen(id));
+        let panel = reading && (!workflow || self.product.workflows.popup.is_some());
+        let children = std::iter::once(&self.child)
+            .chain(self.split.others().map(|pane| &pane.child))
+            .filter(move |child| {
+                panel && !child.id.is_empty() && (workflow || !self.on_screen(&child.id))
+            })
+            .map(move |child| {
+                let at = self.product.catalogue.ids.get(&child.id);
+                (child.id.as_str(), at.and_then(|&i| self.catalog.get(i)))
+            });
+        open.chain(children)
     }
-    /// Whether the panel beside a conversation shows this child.
-    fn in_panel(&self, id: &str) -> bool {
-        self.child.id == id || self.split.others().any(|pane| pane.child.id == id)
+    fn thread_read(&self, id: &str) -> bool {
+        self.shown_sessions().any(|(shown, _)| shown == id)
     }
     fn alert(&mut self, thread: &ThreadSummary, kind: Kind) {
         if !self
@@ -286,8 +309,12 @@ impl crate::Conversation {
             self.alert(thread, Kind::Input);
         } else if thread.status == ThreadStatus::Error
             && let Some(failure) = &thread.unseen_failure_id
-            && self.product.notices.alerted.insert(failure.clone())
+            && self.product.notices.alerted.get(&thread.id) != Some(failure)
         {
+            self.product
+                .notices
+                .alerted
+                .insert(thread.id.clone(), failure.clone());
             self.alert(thread, Kind::Error);
         }
     }
@@ -362,46 +389,57 @@ impl crate::Conversation {
             self.set_unread(&id, next.get(&id) == Some(&Value::Bool(true)));
         }
     }
-    /// The user looks at the open conversation, so nothing has to remind of its failure any more.
-    /// The same goes for the child that the panel beside it shows.
-    fn see_failure(&mut self) {
-        let open = self.product.thread.as_ref();
-        let open = open.filter(|thread| thread.id == self.selected);
-        let beside = self.product.catalogue.ids.get(&self.child.id);
-        let beside = beside.and_then(|at| self.catalog.get(*at));
-        for failure in [open, beside].map(|thread| thread.and_then(unseen_failure)) {
-            let known = &self.product.notices.seen_failures;
-            if let Some(failure) = failure.filter(|(_, id)| !known.contains(id)) {
-                self.acknowledge_failure(failure);
-            }
-        }
-    }
-    /// The user writes on below the line about a child that failed, and has seen it by then.
-    pub(crate) fn see_failed_child(&mut self) {
-        if let Some(failure) = self.child_in_hand().and_then(unseen_failure) {
+    /// The user writes on below the cards of the children that failed, and has seen them by then.
+    pub(crate) fn see_failed_children(&mut self) {
+        let catalogue = &self.product.catalogue;
+        let children = catalogue
+            .delegated
+            .get(&self.selected)
+            .into_iter()
+            .flatten();
+        let children = children.filter_map(|id| self.catalog.get(*catalogue.ids.get(id)?));
+        let failures: Vec<_> = children.filter_map(unseen_failure).collect();
+        for failure in failures {
             self.acknowledge_failure(failure);
         }
     }
     fn acknowledge_failure(&mut self, (thread, failure): (String, String)) {
         if self.product.connected {
             let params = serde_json::json!({"threadId":thread,"failureId":failure});
-            self.product.notices.seen_failures.insert(failure);
+            self.product.notices.seen_failures.insert(thread, failure);
             self.fetch("threads.acknowledgeFailure", params, "ignore");
         }
     }
     /// The user looks at what is on the screen, so nothing has to remind of it any more.
     fn see_open(&mut self) {
-        self.each_pane(|view| {
-            if !view.selected.is_empty() && view.thread_read(&view.selected) {
-                view.clear_unread(&view.selected.clone());
-                view.clear_unread(&view.child.id.clone());
-                view.see_failure();
+        // Most frames have nothing to clear. Borrow the pane state until an edit is needed.
+        let mut unread = Vec::new();
+        let mut failures = Vec::new();
+        for (id, thread) in self.shown_sessions() {
+            if self.product.prefs["unreadCompleted"][id] == true {
+                unread.push(id.to_owned());
             }
-        });
+            if self.product.connected
+                && let Some(thread) = thread.filter(|t| t.id == id)
+                && let Some(key) = &thread.unseen_failure_id
+                && self.product.notices.seen_failures.get(id) != Some(key)
+                && let Some(failure) = unseen_failure(thread)
+            {
+                failures.push(failure);
+            }
+        }
+        for id in unread {
+            self.clear_unread(&id);
+        }
+        for failure in failures {
+            self.acknowledge_failure(failure);
+        }
     }
     pub(crate) fn sync_notices(&mut self) {
         #[cfg(windows)]
         self.product.notices.focus(crate::shell::focused());
+        #[cfg(not(windows))]
+        self.product.notices.focus(self.product.focused);
         self.see_open();
         let count = self.product.notices.count();
         #[cfg(windows)]
@@ -424,6 +462,9 @@ impl crate::Conversation {
 
 /// A session that failed while nobody looked, and which failure that is.
 fn unseen_failure(thread: &ThreadSummary) -> Option<(String, String)> {
+    if thread.status != ThreadStatus::Error {
+        return None;
+    }
     let failure = thread.unseen_failure_id.clone()?;
     Some((thread.id.clone(), failure))
 }
@@ -502,6 +543,18 @@ mod tests {
         assert!(model.edits.is_empty());
     }
     #[test]
+    fn a_rejected_write_does_not_block_an_edit_made_while_it_was_in_flight() {
+        let mut model = Notices::default();
+        model.edit("a", true);
+        let first = model.begin_write().unwrap();
+        model.edit("a", false);
+        model.reject(first);
+        let next = model.begin_write().unwrap();
+        assert!(next > first);
+        model.reject(next);
+        assert_eq!(model.begin_write(), None);
+    }
+    #[test]
     fn history_and_idle_transitions_do_not_infer_a_live_completion() {
         let mut app = crate::Conversation::default();
         app.product.ready = true;
@@ -559,6 +612,40 @@ mod tests {
         app.product.host.visible = false;
         app.notice_completion(thread("a", "idle"));
         assert_eq!(app.product.prefs["unreadCompleted"]["a"], true);
+    }
+    #[cfg(not(windows))]
+    #[test]
+    fn cpui_focus_clears_the_visible_thread_on_unix() {
+        let mut app = crate::Conversation::default();
+        app.product.host.visible = true;
+        app.selected = "a".into();
+        app.set_unread("a", true);
+        app.sync_notices();
+        assert_eq!(app.product.prefs["unreadCompleted"]["a"], true);
+        app.product.focused = true;
+        app.sync_notices();
+        assert_ne!(app.product.prefs["unreadCompleted"]["a"], true);
+        app.product.focused = false;
+        app.sync_notices();
+        assert!(!app.thread_read("a"));
+    }
+
+    #[test]
+    fn workflow_reads_the_step_dialog_but_not_the_conversation_behind_it() {
+        let mut app = crate::Conversation::default();
+        app.product.catalogue.loaded = true;
+        app.product.host.visible = true;
+        app.product.notices.focus(true);
+        app.selected = "behind".into();
+        app.open_workflows(crate::workflows::Page::Run("run".into()));
+        app.notice_completion(thread("behind", "idle"));
+        assert_eq!(app.product.pending.len(), 1);
+        app.product.workflows.popup = Some(Box::default());
+        app.child.id = "step".into();
+        app.set_unread("step", true);
+        app.see_open();
+        assert_eq!(app.product.prefs["unreadCompleted"], json!({"behind":true}));
+        assert!(app.thread_read("step"));
     }
     #[test]
     fn archived_child_and_catalog_stub_completions_do_not_mark_unread() {
@@ -692,8 +779,12 @@ mod tests {
         for (failed, alerts) in [(&failed, 1), (&failed, 1), (&later, 2)] {
             app.upsert(vec![thread("a", "running")]);
             app.notice_transition(failed);
+            app.upsert(vec![failed.clone()]);
             assert_eq!(app.product.pending.len(), alerts);
+            assert_eq!(app.product.notices.alerted.len(), 1);
         }
+        app.remove_threads(vec!["a".into()]);
+        assert!(app.product.notices.alerted.is_empty());
     }
 
     #[test]
@@ -739,6 +830,8 @@ mod tests {
         let (backend, mut commands) = crate::backend::Backend::recording();
         app.backend = Some(backend);
         app.product.connected = true;
+        app.product.host.visible = true;
+        app.product.notices.focus(true);
         app.selected = "open".into();
         app.child.id = "beside".into();
         let failed = ["open", "beside", "elsewhere"].map(|id| {
@@ -747,8 +840,8 @@ mod tests {
             failed
         });
         app.upsert(failed.to_vec());
-        let mut seen = || {
-            app.see_failure();
+        let mut seen = |app: &mut crate::Conversation| {
+            app.see_open();
             let mut seen = Vec::new();
             while let Ok(command) = commands.try_recv() {
                 if let crate::Command::Rpc(_, "threads.acknowledgeFailure", params) = command {
@@ -757,8 +850,13 @@ mod tests {
             }
             seen
         };
-        assert_eq!(seen(), ["open failed", "beside failed"]);
-        assert!(seen().is_empty(), "the core is told once");
+        assert_eq!(seen(&mut app), ["open failed", "beside failed"]);
+        assert!(seen(&mut app).is_empty(), "the core is told once");
+        app.upsert(vec![thread("open", "running")]);
+        app.upsert(vec![failed[0].clone()]);
+        assert_eq!(seen(&mut app), ["open failed"], "the failure came back");
+        app.upsert(vec![thread("open", "idle"), thread("beside", "error")]);
+        assert!(app.product.notices.seen_failures.is_empty());
     }
 
     #[test]

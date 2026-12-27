@@ -23,12 +23,11 @@ const H: f32 = 600.;
 fn fixture(view: &str, wrap: bool) -> Conversation {
     // Line 140 is far wider than the view, so that without wrapping the content scrolls
     // across; it stays out of view until scrolled to.
-    let line = |n: usize| {
-        if n == 140 {
-            "x".repeat(400)
-        } else {
-            format!("line {n}")
-        }
+    let line = |n: usize| match n {
+        140 => "x".repeat(400),
+        7 if view == "markdown" => "Body **text** and `code`.".into(),
+        7 => "let item_7 = compute(7);".into(),
+        _ => format!("line {n}"),
     };
     let mut app = Conversation::default();
     app.product.prefs["themeId"] = json!("default");
@@ -43,7 +42,7 @@ fn fixture(view: &str, wrap: bool) -> Conversation {
     } else {
         let (path, language) = match view {
             "markdown" => ("notes.md", Some("markdown".to_owned())),
-            _ => ("notes.txt", None),
+            _ => ("notes.rs", Some("rust".to_owned())),
         };
         let separator = if view == "markdown" { "\n\n" } else { "\n" };
         let text = (1..=150).map(line).collect::<Vec<_>>().join(separator);
@@ -62,6 +61,83 @@ fn fixture(view: &str, wrap: bool) -> Conversation {
     }
     app
 }
+
+#[test]
+fn preview_scroll_matches_full_redraw_in_both_directions() {
+    use crate::test_driver::Driver;
+    use std::time::{Duration, Instant};
+
+    for view in ["source", "markdown", "diff"] {
+        for dark in [false, true] {
+            let make = || {
+                let wrap = view == "markdown" || !dark;
+                let mut app = fixture(view, wrap);
+                let side = if view == "diff" { "new" } else { "source" };
+                if view == "diff" {
+                    let added = &mut app.workspace.patch.rows[6];
+                    added.kind = arco_proto::rpc::GitReviewRowKind::Added;
+                    added.old_line = None;
+                } else {
+                    app.workspace.file["review"] = json!({"snapshot":"file","lastLine":300});
+                }
+                app.workspace
+                    .note_marks
+                    .rebuild(&json!({"snapshot":"file","notes":[
+                        {"snapshot":"file","side":side,"startLine":5,"endLine":7}
+                    ]}));
+                app.workspace.selection = Some((side.into(), 9, 11));
+                let mut d = Driver::with_size(Page(app, dark, view), W, H);
+                d.ctx.set_system_text_scale(if dark { 1.25 } else { 1. });
+                d.ctx.input.pointer = Some((W / 2., H / 2.));
+                if !wrap {
+                    d.ctx.input.scroll_x = 24.;
+                }
+                d.frame();
+                d.frame();
+                d
+            };
+            let (mut retained, mut full) = (make(), make());
+            let anchor = |d: &Driver<Page>| {
+                let mut nodes = d.nodes().into_iter();
+                let row = nodes
+                    .find(|(_, n)| n.label() == Some("line 10") || n.value() == Some("line 10"));
+                row.expect(view).1.bounds().unwrap().y0
+            };
+            let mut expected = anchor(&retained);
+            let mut clock = Instant::now();
+            let mut partial = [false; 2];
+            let steps = [48., 48., 48., -48., -48., -48., 0.];
+            for (step, dy) in steps.into_iter().enumerate() {
+                clock += Duration::from_millis(16);
+                for d in [&mut retained, &mut full] {
+                    d.ctx.input.time = Some(clock);
+                    d.ctx.input.scroll = dy;
+                    if step == 2 {
+                        d.app.0.workspace.selection = None;
+                    }
+                }
+                full.r.invalidate();
+                let damage = retained.frame().damaged;
+                full.frame();
+                expected -= f64::from(dy);
+                assert!(
+                    (anchor(&retained) - expected).abs() < 0.5,
+                    "{view} step={step}"
+                );
+                let a = retained.r.snapshot();
+                let b = full.r.snapshot();
+                assert_eq!(a.pixels.len(), b.pixels.len());
+                let mismatch = a.pixels.iter().zip(&b.pixels).position(|(a, b)| a != b);
+                assert_eq!(mismatch, None, "{view} dark={dark} step={step}");
+                if dy != 0. && damage > 0. && damage < W * H {
+                    partial[usize::from(dy < 0.)] = true;
+                }
+            }
+            assert_eq!(partial, [true, true], "{view} dark={dark}");
+        }
+    }
+}
+
 fn near(pixel: u32, color: cpui::Color) -> bool {
     let channels = [(pixel >> 16) & 255, (pixel >> 8) & 255, pixel & 255];
     channels

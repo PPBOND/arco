@@ -2,7 +2,7 @@ use crate::{
     assets,
     document::{Indent, MarkerKind, Markup},
 };
-use cpui::{Align, Font, Ui};
+use cpui::{Font, Ui};
 
 /// A block inside lists and quotes. A bullet is a small muted dot, a hollow ring when nested, and
 /// a number sits muted and right-aligned before the text. A task has a box, and its text goes
@@ -69,22 +69,64 @@ pub(crate) fn markup_with_line<R>(
 /// A quote's bar, and where its text starts.
 const BAR: f32 = 3.;
 const QUOTE: f32 = 16.;
+const NUMBER_GAP: f32 = 0.6667;
+
+fn ordered_width(fonts: &cpui::FontSystem, em: f32, item: u64, outer: bool) -> f32 {
+    let width = em * 1.8667;
+    if item < 10 {
+        return width;
+    }
+    // Continuation rows have the item number but no marker. Give them the same gutter.
+    let font = Font::new(assets::chat_style().1, em).tabular_nums();
+    let digits = (item.ilog10() + 1) as f32;
+    let number = fonts.measure(font, "0") * digits + fonts.measure(font, ".");
+    // Only outer numbers can hang in the page margin.
+    let margin = if outer { 16. } else { 0. };
+    width.max(number.ceil() + em * NUMBER_GAP - margin)
+}
 
 fn indent_markers(ui: &mut Ui<'_>, layout: &Markup, size: f32, line: f32, available: f32) -> f32 {
     // Keep a readable text column even inside deeply quoted lists.
     let theme = ui.theme();
-    let budget = (available - 6. * size).max(0.);
+    let em = theme.text_size(size);
+    // CPUI scales text and line_height, but absolute offsets and minimum heights are logical px.
+    let height = line * theme.text_scale;
+    let budget = (available - 6. * em).max(0.);
+    let fonts = ui.font_system().clone();
+    let mut levels = layout.path.iter().enumerate().map(|(index, entry)| {
+        let width = match *entry {
+            Indent::Quote { .. } => QUOTE,
+            Indent::List {
+                ordered: true,
+                item,
+                ..
+            } => ordered_width(&fonts, em, item, index == 0),
+            Indent::List { .. } => em * 1.7333,
+        };
+        (index, entry, width)
+    });
+    // Reserve the innermost list even when its body starts with a quote (`1. > …`).
+    // Use the path so continuation rows without a marker keep the same indent.
+    let last = levels.rfind(|(_, entry, _)| matches!(entry, Indent::List { .. }));
+    let quote_start = last.map_or(0, |(index, ..)| index + 1);
+    let last = last.filter(|&(_, _, width)| width <= budget.max(available / 2.));
+    let mut room = budget - last.map_or(0., |(_, _, width)| width);
+    let outer = levels.take_while(|&(_, _, width)| {
+        room -= width;
+        room >= 0.
+    });
     let bar = if theme.is_dark() { 0.7 } else { 0.42 };
     let bar = theme.background.mix(theme.accent, bar);
     let mut indent = 0.;
     let mut markers = layout.markers.iter().peekable();
-    for (index, entry) in layout.path.iter().enumerate() {
+    let quotes = (quote_start..layout.path.len()).map(|index| (index, &layout.path[index], QUOTE));
+    for (index, entry, width) in outer.chain(last).chain(quotes) {
+        if index >= quote_start && indent + width > budget {
+            break;
+        }
+        indent += width;
         match entry {
             Indent::Quote { .. } => {
-                if indent + QUOTE > budget {
-                    break;
-                }
-                indent += QUOTE;
                 ui.column()
                     .w(BAR)
                     .mt(if index < layout.continuing {
@@ -96,17 +138,16 @@ fn indent_markers(ui: &mut Ui<'_>, layout: &Markup, size: f32, line: f32, availa
                     .children(|_| {});
                 ui.column().w(QUOTE - BAR).children(|_| {});
             }
-            Indent::List { ordered, .. } => {
-                let width = size * if *ordered { 1.8667 } else { 1.7333 };
-                if indent + width > budget {
-                    break;
-                }
-                indent += width;
-                let marker = markers.next_if(|marker| marker.path == index);
+            Indent::List { .. } => {
+                let marker = if index + 1 == quote_start {
+                    layout.markers.last().filter(|marker| marker.path == index)
+                } else {
+                    markers.next_if(|marker| marker.path == index)
+                };
                 ui.column()
                     .w(width)
                     .min_h(if marker.is_some() {
-                        line + layout.inner_before
+                        height + layout.inner_before
                     } else {
                         0.
                     })
@@ -123,16 +164,17 @@ fn indent_markers(ui: &mut Ui<'_>, layout: &Markup, size: f32, line: f32, availa
 
 /// A list item's marker in a column as wide as the item's indent, `top` down.
 fn list_marker(ui: &mut Ui<'_>, kind: MarkerKind, size: f32, line: f32, top: f32) {
-    let (_, font) = assets::chat_style();
     let theme = ui.theme();
-    let value = match kind {
+    let em = theme.text_size(size);
+    let middle = top + line * theme.text_scale / 2.;
+    match kind {
         MarkerKind::Bullet(nested) => {
             // A 5-pixel dot centred on the first line, about half an em from the edge.
             let dot = ui
                 .row()
                 .absolute()
-                .left(size * 0.5333 - 2.5)
-                .top(top + (line - 5.) / 2.)
+                .left(em * 0.5333 - 2.5)
+                .top(middle - 2.5)
                 .w(5)
                 .h(5)
                 .rounded(2.5);
@@ -141,31 +183,23 @@ fn list_marker(ui: &mut Ui<'_>, kind: MarkerKind, size: f32, line: f32, top: f32
                 false => dot.bg(theme.foreground.alpha(0.42)),
             }
             .children(|_| {});
-            return;
         }
-        MarkerKind::Task(done) => return task_box(ui, done, size, top + line / 2.),
-        MarkerKind::Ordered(number) => format!("{number}."),
-    };
-    let marker_font = Font::new(font, size * theme.text_scale).tabular_nums();
-    let measured = ui.font_system().measure(marker_font, &value).ceil() + 2.;
-    // The text ends 1.2 em into the indent, leaving two thirds of an em before the item.
-    let width = size * 1.8667;
-    ui.row()
-        .absolute()
-        .right(width - size * 1.2)
-        .top(top)
-        .w(measured)
-        .h(line)
-        .children(|ui| {
-            ui.text(value)
-                .w_fill()
-                .font(font)
-                .text_size(size)
-                .line_height(line)
-                .text_color(theme.muted_foreground)
-                .text_align(Align::End)
-                .tabular_nums(true);
-        });
+        MarkerKind::Task(done) => task_box(ui, done, em, middle),
+        MarkerKind::Ordered(number) => {
+            ui.row()
+                .absolute()
+                .right(em * NUMBER_GAP)
+                .top(top)
+                .children(|ui| {
+                    ui.text(format_args!("{number}."))
+                        .font(assets::chat_style().1)
+                        .text_size(size)
+                        .line_height(line)
+                        .text_color(theme.muted_foreground)
+                        .tabular_nums(true);
+                });
+        }
+    }
 }
 
 /// A task's box around `middle`, open or filled with a check.

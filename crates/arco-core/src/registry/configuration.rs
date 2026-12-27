@@ -6,7 +6,8 @@ pub(super) fn built_ins(
     data: &std::path::Path,
 ) -> Vec<Arc<dyn Agent>> {
     #[allow(unused_mut)]
-    let mut agents: Vec<Arc<dyn Agent>> = Vec::new();
+    let mut agents: Vec<Arc<dyn Agent>> =
+        Vec::with_capacity(folders.0.len() + usize::from(cfg!(feature = "pi")));
     #[cfg(feature = "claude")]
     for (id, folders) in folders.of("claude") {
         agents.push(claude_agent(settings, id, folders, data));
@@ -23,7 +24,7 @@ pub(super) fn built_ins(
         add_custom_acp(&mut agents, settings);
     }
     #[cfg(not(any(feature = "claude", feature = "codex", feature = "pi", feature = "acp")))]
-    let _ = (settings, folders);
+    let _ = settings;
     #[cfg(not(any(feature = "claude", feature = "codex", feature = "pi")))]
     let _ = data;
     agents
@@ -47,6 +48,7 @@ impl Folders {
         Self(all)
     }
 
+    #[cfg(any(feature = "claude", feature = "codex", feature = "antigravity-store"))]
     fn of(&self, harness: &str) -> impl Iterator<Item = (&str, &[PathBuf])> {
         self.0
             .iter()
@@ -70,19 +72,19 @@ impl Folders {
     }
 }
 
+/// The arguments and variables that the MCP servers of an agent need.
 #[cfg(any(feature = "codex", feature = "claude"))]
-fn managed_servers<'a>(settings: &'a Settings, id: &str) -> &'a [arco_proto::rpc::McpServer] {
+fn managed_servers(
+    settings: &Settings,
+    id: &str,
+    data: &std::path::Path,
+) -> (Vec<String>, Vec<(std::ffi::OsString, std::ffi::OsString)>) {
     let servers = settings.agents.get(id);
-    servers
+    let servers = servers
         .and_then(|c| c.mcp_servers.as_deref())
         .filter(|servers| crate::mcp::validate(servers).is_ok())
-        .unwrap_or_default()
-}
-
-#[cfg(any(feature = "codex", feature = "claude"))]
-fn managed_args(settings: &Settings, id: &str) -> Vec<String> {
-    let claude = crate::history::is_claude(id);
-    crate::mcp::launch_args(managed_servers(settings, id), claude)
+        .unwrap_or_default();
+    crate::mcp::launch(servers, crate::history::is_claude(id), data)
 }
 
 /// The program of an agent as Arco starts it, for a command of its own.
@@ -168,12 +170,9 @@ fn claude_agent(
     let spec = claude_binary(settings, id).map(|path| {
         let mut spec = launch_spec(path, config);
         if !batch(&spec.program) {
-            spec.args.extend(
-                managed_args(settings, id)
-                    .into_iter()
-                    .map(std::ffi::OsString::from),
-            );
-            let keys = crate::mcp::launch_env(managed_servers(settings, id), data);
+            let (args, keys) = managed_servers(settings, id, data);
+            spec.args
+                .extend(args.into_iter().map(std::ffi::OsString::from));
             spec.env.extend(keys);
         }
         if id == "claude" {
@@ -261,16 +260,16 @@ fn codex_agent(
 ) -> Arc<dyn Agent> {
     let config = settings.agents.get(id);
     let program = chosen_program(settings, id);
+    let (servers, keys) = managed_servers(settings, id, data);
     let mut agent = arco_agent_codex::CodexAgent::from_config(program, |path| {
         let mut spec = launch_spec(path, config);
-        let keys = crate::mcp::launch_env(managed_servers(settings, id), data);
         spec.env.extend(keys);
         if id == "codex" {
             pin_displaced_folder(&mut spec, "CODEX_HOME", folders);
         }
         spec
     })
-    .with_managed_mcp(managed_args(settings, id));
+    .with_managed_mcp(servers);
     let Some(own) = folders.first() else {
         return Arc::new(agent);
     };

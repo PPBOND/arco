@@ -149,27 +149,19 @@ impl ContextText {
     }
 }
 
-pub(crate) fn file_snapshot(content: &FilePreviewContent) -> Option<FileReview> {
-    let FilePreviewContent::Text {
-        text, truncated, ..
-    } = content
-    else {
-        return None;
-    };
+pub(super) fn file_snapshot(text: &str, truncated: bool) -> FileReview {
     let mut last_line = text.lines().count();
-    if *truncated && !text.ends_with('\n') {
+    if truncated && !text.ends_with('\n') {
         last_line = last_line.saturating_sub(1);
     } else if !truncated && text.is_empty() {
         last_line = 1;
     }
-    Some(FileReview {
-        snapshot: fingerprint(&[
-            if *truncated { b"prefix" } else { b"text" },
-            text.as_bytes(),
-        ]),
+    FileReview {
+        snapshot: fingerprint(&[if truncated { b"prefix" } else { b"text" }, text.as_bytes()]),
         last_line: last_line as u32,
         notes: Vec::new(),
-    })
+        text_omitted: false,
+    }
 }
 
 pub(crate) fn fingerprint(parts: &[&[u8]]) -> String {
@@ -326,49 +318,49 @@ fn context_gaps(rows: &[GitReviewRow], truncated: bool) -> Vec<GitReviewGap> {
     gaps
 }
 
-fn patch_rows(patch: &str, truncated: &mut bool) -> Vec<GitReviewRow> {
+fn patch_rows(patch: &str, truncated: &mut bool, keep: bool) -> Vec<GitReviewRow> {
     let mut rows = Vec::new();
+    let mut count = 0;
     let mut cursor = None;
     for line in patch.lines() {
-        if rows.len() == ROW_LIMIT {
+        if count == ROW_LIMIT {
             *truncated = true;
             break;
         }
+        let mut push = |kind, text: &str, old, new| {
+            count += 1;
+            if keep {
+                rows.push(row(kind, text, old, new));
+            }
+        };
         if let Some(range) = hunk(line) {
             cursor = Some(range);
-            rows.push(row(Kind::Hunk, line, None, None));
+            push(Kind::Hunk, line, None, None);
         } else if line == "\\ No newline at end of file" {
-            rows.push(row(Kind::Meta, line, None, None));
+            push(Kind::Meta, line, None, None);
         } else if let Some(((old, old_end), (new, new_end))) = cursor.as_mut() {
-            let entry = match line.as_bytes().first() {
+            match line.as_bytes().first() {
                 Some(b' ') if old < old_end && new < new_end => {
-                    let entry = row(Kind::Context, &line[1..], Some(*old), Some(*new));
+                    push(Kind::Context, &line[1..], Some(*old), Some(*new));
                     *old += 1;
                     *new += 1;
-                    entry
                 }
                 Some(b'-') if old < old_end => {
-                    let entry = row(Kind::Removed, &line[1..], Some(*old), None);
+                    push(Kind::Removed, &line[1..], Some(*old), None);
                     *old += 1;
-                    entry
                 }
                 Some(b'+') if new < new_end => {
-                    let entry = row(Kind::Added, &line[1..], None, Some(*new));
+                    push(Kind::Added, &line[1..], None, Some(*new));
                     *new += 1;
-                    entry
                 }
-                _ => {
-                    cursor = None;
-                    continue;
-                }
-            };
-            rows.push(entry);
+                _ => cursor = None,
+            }
         } else if line.starts_with("rename from ")
             || line.starts_with("rename to ")
             || line.starts_with("old mode ")
             || line.starts_with("new mode ")
         {
-            rows.push(row(Kind::Meta, line, None, None));
+            push(Kind::Meta, line, None, None);
         }
     }
     rows

@@ -62,7 +62,7 @@ impl Conversation {
             Pending::Workspace(request) => self.dispatch_workspace(id, request, value),
             Pending::Workflow(request) => self.workflow_reply(request, value),
             Pending::Settings(request) => self.dispatch_settings(request, value),
-            Pending::Suggestions(request) => self.dispatch_suggestions(request, value),
+            Pending::Suggestions(request) => self.dispatch_suggestions(id, request, value),
             Pending::Catalogue(request) => self.dispatch_catalogue(request, value),
             Pending::RecoveredBody(id) => self.reply_restore_body(id, value),
             Pending::ReservationStatus(id, generation) => {
@@ -72,7 +72,7 @@ impl Conversation {
                 self.reply_apply_health(id, generation, value)
             }
             Pending::Bindings(ids) => self.reply_apply_bindings(ids, value),
-            Pending::Past(id, generation) => self.reply_apply_past(id, generation, value),
+            Pending::Past(id, ticket) => self.reply_apply_past(&id, ticket, value),
             Pending::RestoreLast(saved) => self.reply_restore_target(saved, value),
             Pending::ActiveMember(id, generation) => {
                 self.reply_active_member(id, generation, value)
@@ -84,9 +84,9 @@ impl Conversation {
                 thread,
                 params,
                 step @ (super::PreviewStep::Options | super::PreviewStep::Targets),
-            ) => self.continue_model_refresh(thread, params, step, value),
-            Pending::RoutePreview(thread, params, _) => {
-                self.reply_apply_preview(thread, params, value)
+            ) => self.models_refreshed(thread, params, step, value),
+            Pending::RoutePreview(thread, intent, super::PreviewStep::Preview) => {
+                self.switch_prepared(thread, intent, value)
             }
             Pending::SideQuestion { chat, entry } => self.side_reply(chat, entry, Ok(value)),
             Pending::History { epoch, dry_run } => self.history_receipt(epoch, dry_run, Ok(value)),
@@ -128,7 +128,10 @@ impl Conversation {
                     .finish(key, serde_json::from_value(payload).ok());
             }
             Pending::Data(key, generation, revision) => {
-                self.reply_data(key, generation, revision, value)
+                if key != "options" || self.finish_option_read(id) {
+                    self.reply_data(key, generation, revision, value);
+                }
+                self.reread_settings();
             }
             #[cfg(windows)]
             Pending::Asset(job) => self.asset_json_reply(job, value),
@@ -149,7 +152,7 @@ impl Conversation {
                 selection,
             } => {
                 self.stage_review(stage, &value);
-                self.workspace_note_reply(generation, text, selection, value);
+                self.workspace_note_reply(id, generation, text, selection, value);
             }
             WorkspaceRequest::Worktrees(path) => self.reply_apply_worktrees(path, id, value),
             WorkspaceRequest::GitBranches(cwd) => self.git_branches_reply(id, cwd, Ok(value)),
@@ -157,7 +160,7 @@ impl Conversation {
                 cwd,
                 base,
                 generation,
-            } => self.worktree_created(cwd, base, generation, Ok(value)),
+            } => self.worktree_created(id, cwd, base, generation, Ok(value)),
             WorkspaceRequest::Context {
                 generation,
                 snapshot,
@@ -195,21 +198,15 @@ impl Conversation {
         }
     }
 
-    fn dispatch_suggestions(&mut self, request: SuggestionsRequest, value: Value) {
+    fn dispatch_suggestions(&mut self, id: u64, request: SuggestionsRequest, value: Value) {
         match request {
-            SuggestionsRequest::Preload(request) => self.receive_preload(request, value),
-            SuggestionsRequest::MenuModels(generation, agent) => {
-                self.apply_menu_models(generation, agent, value)
+            SuggestionsRequest::Preload(request) => self.receive_preload(id, request, value),
+            SuggestionsRequest::MenuModels(read) => {
+                self.reply_prepare_switch(id);
+                self.apply_menu_models(id, *read, value);
             }
-            SuggestionsRequest::SwitchTargets(request) => self.reply_switch_targets(request, value),
-            SuggestionsRequest::PrepareSwitch(request) => self.reply_prepare_switch(request),
+            SuggestionsRequest::SwitchTargets => self.reply_switch_targets(id, value),
             SuggestionsRequest::SlashCatalog(epoch) => self.reply_slash_catalog(epoch, value),
-            SuggestionsRequest::LoadTargets(epoch) => {
-                if self.product.completions.epoch == epoch {
-                    self.product.completions.epoch_models = None;
-                    self.product.completions.dirty = true;
-                }
-            }
             SuggestionsRequest::ConversationPage(id, generation) => {
                 if self.selected == id
                     && self.generation == generation
@@ -219,13 +216,11 @@ impl Conversation {
                     data["page"] = value;
                 }
             }
-            SuggestionsRequest::Models(epoch) => {
-                let state = &mut self.product.completions;
-                if state.epoch == epoch {
-                    state.models = serde_json::from_value(value).ok();
-                    state.dirty = true;
-                }
-            }
+            SuggestionsRequest::Offer {
+                epoch,
+                agent,
+                model,
+            } => self.offer_reply(epoch, &agent, model.as_deref(), Ok(value)),
             SuggestionsRequest::Completion {
                 epoch,
                 request,
@@ -251,6 +246,9 @@ impl Conversation {
             } => self.receive_unread(requested, remaining, started, epoch, value),
             CatalogueRequest::Active { started, request } => {
                 self.reply_active_threads(started, request, value)
+            }
+            CatalogueRequest::Working { requested, started } => {
+                self.receive_working(requested, started, value)
             }
             CatalogueRequest::Page {
                 scope,

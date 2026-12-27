@@ -127,8 +127,17 @@ impl Thread {
             state.queue_stopped = false;
             state.queue_rests = false;
             state.queue_held = false;
+            // The user goes on here, as if they had written.
+            state.guidance.stopped = false;
+            state.inbox.attended();
         }
-        self.drain_queue(&self.core()).await;
+        self.save_family();
+        let sent = self.drain_queue(&self.core()).await;
+        self.check_inbox();
+        // That message has left the queue, so the queue alone would look as if it had arrived.
+        if let Some(error) = sent.err().filter(|e| e.code == ErrorCode::DeliveryUnknown) {
+            return Err(error);
+        }
         if self.queue_blocked() {
             return Err(AgentError::new(
                 ErrorCode::Busy,

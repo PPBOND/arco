@@ -1,6 +1,6 @@
 use super::{
     Arc, BTreeMap, Connection, OptionalExtension, Result, Section, ThreadOpenResult, ThreadSummary,
-    anchor, bad_request, digest, extract, internal, params,
+    anchor, digest, extract, internal, params,
 };
 
 // Snapshot identity is independent of the current account's display label.
@@ -26,6 +26,9 @@ pub(super) fn same_source(db: &Connection, id: &str, scope: &str) -> Result<bool
         .map_err(internal)
 }
 
+/// `scoped_history` reads no more than this either.
+const LONGEST_PROJECTION: usize = 1024 * 1024;
+
 pub(super) fn prepare_history(
     snapshot: &ThreadOpenResult,
     account: Option<&str>,
@@ -46,15 +49,19 @@ pub(super) fn prepare_history(
         left = room;
         saved.push(row);
     }
-    notes.sort();
-    notes.dedup();
     let scope = source_scope(&snapshot.thread, account)?;
-    let rev = digest((&scope, snapshot.seq, &saved, &notes))?;
-    let body = serde_json::to_vec(&(snapshot.seq, rev, saved, notes)).map_err(internal)?;
-    if body.len() > 1024 * 1024 {
-        return Err(bad_request("History projection too large"));
+    loop {
+        notes.sort();
+        notes.dedup();
+        let rev = digest((&scope, snapshot.seq, &saved, &notes))?;
+        let body = serde_json::to_vec(&(snapshot.seq, rev, &saved, &notes)).map_err(internal)?;
+        if body.len() <= LONGEST_PROJECTION || saved.is_empty() {
+            return Ok(Some(Arc::new(RetainedProjection { scope, body })));
+        }
+        // Escaped text can be several times as long. The oldest rows are the last.
+        saved.truncate(saved.len() / 2);
+        notes.push("Extraction window".into());
     }
-    Ok(Some(Arc::new(RetainedProjection { scope, body })))
 }
 
 pub(super) fn save_history(
@@ -115,10 +122,14 @@ pub(super) fn approved_anchors(
     sections: &[Section],
     text: &str,
 ) -> Result<Vec<String>> {
+    if text.is_empty() {
+        return Ok(Vec::new());
+    }
     // A repeated quote cannot prove which occurrence survived an edit.
+    let rendered: Vec<_> = sections.iter().map(render_section).collect();
     let mut counts = BTreeMap::new();
-    for s in sections {
-        *counts.entry(render_section(s)).or_insert(0usize) += 1;
+    for line in &rendered {
+        *counts.entry(line.as_str()).or_insert(0usize) += 1;
     }
     let mut quoted = BTreeMap::new();
     for line in text.split_inclusive('\n') {
@@ -126,11 +137,9 @@ pub(super) fn approved_anchors(
     }
     sections
         .iter()
-        .filter(|s| {
-            let rendered = render_section(s);
-            quoted.get(rendered.as_str()).copied().unwrap_or_default() == counts[&rendered]
-        })
-        .map(|s| match &s.excerpt_key {
+        .zip(&rendered)
+        .filter(|(_, line)| quoted.get(line.as_str()) == counts.get(line.as_str()))
+        .map(|(s, _)| match &s.excerpt_key {
             Some(key) => Ok(key.clone()),
             None => anchor(snapshot, s),
         })
@@ -138,10 +147,9 @@ pub(super) fn approved_anchors(
 }
 
 pub(super) fn render_section(s: &Section) -> String {
-    format!(
-        "{}\n",
-        serde_json::to_string(&[&s.source, &s.kind, &s.text]).expect("string array")
-    )
+    let mut line = serde_json::to_string(&[&s.source, &s.kind, &s.text]).expect("string array");
+    line.push('\n');
+    line
 }
 #[cfg(test)]
 pub(super) fn handoff(

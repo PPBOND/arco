@@ -64,6 +64,12 @@ enum Incoming {
     Desktop(DesktopFrame),
 }
 
+enum Outgoing {
+    Text(String),
+    #[cfg(windows)]
+    Packet(Vec<u8>),
+}
+
 enum Received {
     Reply(Reply),
     Event(Arc<ServerEvent>),
@@ -271,30 +277,27 @@ impl Socket {
         }
     }
 
-    async fn send(&mut self, message: Message) -> Result<()> {
-        match self {
+    async fn send(&mut self, message: Outgoing) -> Result<()> {
+        match (self, message) {
             #[cfg(windows)]
-            Self::Ssh(link) => match message {
-                Message::Text(text) => link.send(&text).await,
-                _ => bail!("Unsupported SSH frame"),
-            },
+            (Self::Ssh(link), Outgoing::Text(text)) => link.send(&text).await,
             #[cfg(windows)]
-            Self::Relay(connection) => match message {
-                Message::Binary(bytes) => connection.send_bytes(&bytes).await,
-                _ => bail!("Unsupported relay frame"),
-            },
-            Self::Web(socket) => socket.send(message).await.map_err(Into::into),
-            Self::Desktop(socket) => {
-                let Message::Text(text) = message else {
-                    bail!("Unsupported desktop transport frame")
-                };
-                socket
-                    .send(text.to_string())
-                    .await
-                    .map_err(anyhow::Error::msg)
+            (Self::Relay(connection), Outgoing::Packet(bytes)) => {
+                connection.send_bytes(&bytes).await
+            }
+            (Self::Web(socket), Outgoing::Text(text)) => socket
+                .send(Message::Text(text.into()))
+                .await
+                .map_err(Into::into),
+            (Self::Desktop(socket), Outgoing::Text(text)) => {
+                socket.send(text).await.map_err(anyhow::Error::msg)
             }
             #[cfg(test)]
-            Self::Channel { outgoing, .. } => outgoing.send(message).map_err(Into::into),
+            (Self::Channel { outgoing, .. }, Outgoing::Text(text)) => outgoing
+                .send(Message::Text(text.into()))
+                .map_err(Into::into),
+            #[cfg(windows)]
+            _ => bail!("Unsupported transport frame"),
         }
     }
 }
@@ -340,6 +343,8 @@ pub enum Command {
     Catalog(Value),
     More(Value),
     Open(u64, String),
+    /// Reads a conversation again with a longer page, which reaches what is loaded of it.
+    Reopen(u64, String),
     Earlier(u64, String, u64, u64),
     Rpc(u64, &'static str, Value),
     Submission(u64, &'static str, Arc<Value>),
@@ -627,6 +632,14 @@ impl Backend {
         self.resume.take();
     }
 
+    /// Ends the connection of a view the user closed, without waiting for its thread. Nobody reads
+    /// what still arrives.
+    #[cfg(windows)]
+    pub(crate) fn abandon(&mut self) {
+        self.request_shutdown();
+        self.rx.close();
+    }
+
     pub(crate) fn shutdown_finished(&self) -> bool {
         self.worker.as_ref().is_none_or(JoinHandle::is_finished)
     }
@@ -641,15 +654,15 @@ impl Backend {
             return false;
         }
         self.deferred_until = None;
-        self.scheduled.store(true, Ordering::Release);
         true
     }
     pub(crate) fn next_update(&self) -> Option<Update> {
         if let Ok(update) = self.rx.try_recv() {
             return Some(update);
         }
-        // Rearm before checking again so a concurrent post is either consumed or wakes the app.
-        self.scheduled.store(false, Ordering::Release);
+        // Acquire a post that saw us scheduled before checking the lock-free readable hint.
+        // A later post sees false and wakes the app itself.
+        self.scheduled.swap(false, Ordering::AcqRel);
         let update = self.rx.try_recv().ok();
         if update.is_some() {
             self.scheduled.store(true, Ordering::Release);
@@ -750,6 +763,8 @@ struct Client<'a> {
     mailbox: &'a Mailbox,
     next: u64,
     desired: std::collections::BTreeSet<String>,
+    // The core supersedes opens by thread, even across a pane and a child panel.
+    waiting_opens: Vec<(u64, Command)>,
     /// Set on a relay circuit, whose host takes approvals and Stop only with guard values.
     relay: Option<Box<relay_guards::Relay>>,
     /// Takes the large reads of a paired computer whose host offers a circuit for them.
@@ -766,6 +781,7 @@ impl<'a> Client<'a> {
             mailbox,
             next: 0,
             desired: Default::default(),
+            waiting_opens: Vec::new(),
             relay: None,
             content: None,
             returned: None,
@@ -775,7 +791,7 @@ impl<'a> Client<'a> {
 
 fn open_target(command: &Command) -> Option<&str> {
     match command {
-        Command::Open(_, thread) => Some(thread),
+        Command::Open(_, thread) | Command::Reopen(_, thread) => Some(thread),
         Command::Rpc(_, "threads.open", params) => params["threadId"].as_str(),
         _ => None,
     }

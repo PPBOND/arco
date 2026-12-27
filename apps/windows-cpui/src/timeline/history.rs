@@ -4,6 +4,13 @@ use super::{
 };
 
 impl Timeline {
+    /// A rebuilt timeline can reach the same tool count while the old rows are
+    /// still visible. Scope the cache key to this tool map's RandomState.
+    pub(crate) fn tool_summary_key(&self) -> u64 {
+        use std::hash::BuildHasher;
+        self.tools.hasher().hash_one(self.tool_revision)
+    }
+
     pub fn set(&mut self, item: Item) {
         self.forget(&item.id);
         self.final_messages.remove(&item.id);
@@ -137,6 +144,7 @@ impl Timeline {
     }
 
     pub(crate) fn set_history(&mut self, item: Item, prepared: Prepared) {
+        self.forget(&item.id);
         self.final_messages.remove(&item.id);
         self.set_inner(item, Some(prepared));
     }
@@ -170,6 +178,9 @@ impl Timeline {
         self.index_message(&item);
         let previous = self.ids.insert(item.id.clone(), ordinal);
         debug_assert!(previous.is_none_or(|old| old == ordinal));
+        if previous.is_some() {
+            self.remove_replaced_step(&item);
+        }
         let (start, end) = self.row_range(ordinal);
         self.update_user_folds(&item, prepared.as_mut(), start, end);
         self.update_message_actions(&mut item, prepared.as_ref());
@@ -191,6 +202,25 @@ impl Timeline {
             return;
         }
         self.replace_rows(item, prepared, tool_summary, metadata, (start, end));
+    }
+
+    // Deltas are routed by ID. A replacement of another kind must retire the old recipient.
+    fn remove_replaced_step(&mut self, item: &Item) {
+        let rows = if !matches!(item.kind, ItemKind::ToolCall(_))
+            && self.tools.remove(&item.id).is_some()
+        {
+            self.tool_revision += 1;
+            &mut self.tool_rows
+        } else if !matches!(item.kind, ItemKind::Reasoning { .. })
+            && self.thoughts.remove(&item.id).is_some()
+        {
+            &mut self.thought_rows
+        } else {
+            return;
+        };
+        if let Ok(at) = rows.binary_search_by(|(ordinal, _)| ordinal.cmp(&item.ordinal)) {
+            rows.remove(at);
+        }
     }
 
     fn row_range(&self, ordinal: u64) -> (usize, usize) {
@@ -221,24 +251,27 @@ impl Timeline {
         (start, end): (usize, usize),
     ) {
         let ordinal = item.ordinal;
-        let selected = selected_rows(&self.selection, &self.rows, start, end);
-        let mut selection = self.selection.take();
-        let suffix = self.rows.split_off(end);
+        let selected = selected_rows(
+            &self.selection,
+            ordinal,
+            (start..end).map(|at| &self.rows[at]),
+        );
+        let suffix = (end < self.rows.len()).then(|| self.rows.split_off(end));
         self.rows.truncate(start);
-        // The suffix is unchanged by insertion, including the initial streaming delta.
-        let trailing = suffix.len();
-        self.insert_item_rows(item, prepared, tool_summary, suffix);
-        let end = self.rows.len() - trailing;
-        if let Some(selected) = selected {
-            remap_selection(&mut selection, &selected, &self.rows, start, end);
+        self.insert_item_rows(item, prepared, tool_summary);
+        let end = self.rows.len();
+        if let Some(suffix) = suffix {
+            self.rows.append(suffix);
         }
-        self.selection = selection;
+        if let Some(selected) = selected {
+            remap_selection(&mut self.selection, selected, &self.rows, start, end);
+        }
         self.projection.set(ordinal, metadata, end - start);
     }
 
     fn update_message_actions(&mut self, item: &mut Item, prepared: Option<&Prepared>) {
-        self.rail.set(item);
         if !matches!(item.kind, ItemKind::UserMessage { .. }) {
+            self.rail.set(item, &[]);
             self.actions
                 .set_prepared(item, prepared.map(|p| p.blocks.as_slice()));
         }
@@ -321,7 +354,6 @@ impl Timeline {
         item: Item,
         prepared: Option<Prepared>,
         tool_summary: Option<crate::tool_diff::Summary>,
-        suffix: imbl::Vector<Row>,
     ) {
         let ordinal = item.ordinal;
         match item.kind {
@@ -371,10 +403,9 @@ impl Timeline {
             ItemKind::AgentMessage {
                 text,
                 streaming: true,
-            } => return self.insert_stream(ordinal, item.id, text, prepared, suffix),
+            } => self.insert_stream(ordinal, item.id, &text, prepared),
             _ => self.insert_blocks(item, prepared, false),
         }
-        self.rows.append(suffix);
     }
     fn insert_thought(
         &mut self,
@@ -456,38 +487,24 @@ impl Timeline {
             block,
         });
     }
-    fn insert_stream(
-        &mut self,
-        ordinal: u64,
-        id: String,
-        text: String,
-        prepared: Option<Prepared>,
-        suffix: imbl::Vector<Row>,
-    ) {
-        if let Some(Prepared {
+    fn insert_stream(&mut self, ordinal: u64, id: String, text: &str, prepared: Option<Prepared>) {
+        let stream = if let Some(Prepared {
             blocks,
             stream: Some(stream),
             ..
         }) = prepared
         {
-            self.streaming.insert(id, stream);
             self.rows
                 .extend(blocks.into_iter().enumerate().map(|(part, block)| Row {
                     ordinal,
                     part,
                     block: crate::document::localize(block),
                 }));
-            self.rows.append(suffix);
+            stream
         } else {
-            self.streaming.insert(id.clone(), Stream::default());
-            self.rows.push_back(Row {
-                ordinal,
-                part: 0,
-                block: Block::Live(String::new()),
-            });
-            self.rows.append(suffix);
-            self.stream_delta(&id, &text);
-        }
+            Stream::start(&mut self.rows, ordinal, text)
+        };
+        self.streaming.insert(id, stream);
     }
     fn insert_blocks(&mut self, item: Item, prepared: Option<Prepared>, prepend: bool) {
         let ordinal = item.ordinal;
@@ -496,6 +513,7 @@ impl Timeline {
             let parts = prepared
                 .map(|p| p.blocks)
                 .unwrap_or_else(|| crate::document::prepare_history_user(content, from.as_ref()));
+            self.rail.set(&item, &parts);
             let owner = std::sync::Arc::new(item);
             self.actions.set_user(owner.clone());
             let blocks = parts
@@ -565,14 +583,58 @@ impl Timeline {
         }
     }
 
+    pub(crate) fn take_code_open(&mut self) -> super::CodeOpen {
+        std::mem::take(&mut self.code_open)
+    }
+
+    /// Has the next text that is set show the same code open as another one did.
+    pub(crate) fn keep_code_open(&mut self, open: super::CodeOpen) {
+        self.code_open = open;
+    }
+
+    /// The same in the body of a thought, which has rows of its own behind the one here.
+    /// Returns whether the item is a thought.
+    fn toggle_thought_code(&mut self, ordinal: u64, part: usize) -> bool {
+        let Ok(at) = self
+            .thought_rows
+            .binary_search_by(|(other, _)| other.cmp(&ordinal))
+        else {
+            return false;
+        };
+        let thought = self.thoughts.get_mut(&self.thought_rows[at].1);
+        let Some(content) = thought.and_then(|thought| thought.content.as_mut()) else {
+            return true;
+        };
+        // A selection names the rows of the body by the thought's ordinal.
+        let old = selected_rows(&self.selection, ordinal, content.rows.iter());
+        content.toggle_code(0, part);
+        if let Some(old) = old {
+            remap_selection(
+                &mut self.selection,
+                old,
+                &content.rows,
+                0,
+                content.rows.len(),
+            );
+        }
+        true
+    }
+
     /// Opens or folds the long code block whose control is the item's row `part`; only that
     /// item's rows are rebuilt.
     pub(crate) fn toggle_code(&mut self, ordinal: u64, part: usize) {
+        if self.toggle_thought_code(ordinal, part) {
+            return;
+        }
         let (start, end) = (self.bound(ordinal, false), self.bound(ordinal, true));
         if start + part >= end {
             return;
         }
-        let selected = selected_rows(&self.selection, &self.rows, start, end);
+        let selected = selected_rows(
+            &self.selection,
+            ordinal,
+            (start..end).map(|at| &self.rows[at]),
+        );
         let suffix = self.rows.split_off(end);
         self.user_folds.invalidate(ordinal, 0);
         let mut blocks: Vec<Block> = self
@@ -599,7 +661,7 @@ impl Timeline {
             }));
         self.rows.append(suffix);
         if let Some(old) = selected {
-            remap_selection(&mut self.selection, &old, &self.rows, start, start + rows);
+            remap_selection(&mut self.selection, old, &self.rows, start, start + rows);
         }
         self.projection.rows_changed(ordinal, rows);
     }

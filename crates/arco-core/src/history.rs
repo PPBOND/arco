@@ -31,6 +31,8 @@ use crate::{
 
 mod native;
 pub(crate) use native::ReadCache;
+#[cfg(all(test, feature = "codex"))]
+pub(crate) use native::codex::tests::bytes_read;
 #[cfg(feature = "codex")]
 pub(crate) mod tail;
 #[cfg(feature = "codex")]

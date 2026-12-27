@@ -1,8 +1,54 @@
 //! One server that answers over HTTP and one that is a program.
 use super::*;
 
+#[test]
+fn program_variables_share_one_key_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = ServiceKeys::in_folder(dir.path());
+    let server = McpServer {
+        name: "Docs".into(),
+        env_vars: vec!["FIRST".into(), "SECOND".into()],
+        ..Default::default()
+    };
+    let save = |key| {
+        file.change(|keys| {
+            for name in &server.env_vars {
+                keys.set("mcp/docs", name, Some(key))?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    };
+    save("before");
+    let read = program_values(dir.path(), &server);
+    assert_eq!(read("FIRST").unwrap(), "before");
+    save("after");
+    assert_eq!(read("SECOND").unwrap(), "before");
+    let next = program_values(dir.path(), &server);
+    assert_eq!(next("SECOND").unwrap(), "after");
+}
+
 #[tokio::test]
 async fn mcp_http_lists_paginated_tools_and_closes_session() {
+    let tools = paginated_tools(json!({"tools":[{"name":"retain"}]})).await;
+    let tools: Vec<_> = tools
+        .iter()
+        .map(|tool| (&*tool.name, &*tool.detail))
+        .collect();
+    assert_eq!(tools, [("recall", "Finds memories"), ("retain", "")]);
+}
+
+#[tokio::test]
+async fn mcp_http_stops_at_the_tool_limit_on_a_page_boundary() {
+    let page: Vec<_> = (1..512)
+        .map(|i| json!({"name":format!("tool{i}")}))
+        .collect();
+    let tools = paginated_tools(json!({"tools":page,"nextCursor":"unused"})).await;
+    assert_eq!(tools.len(), 512);
+    assert_eq!(tools[511].name, "tool511");
+}
+
+async fn paginated_tools(second_page: Value) -> Vec<Tool> {
     use std::{
         io::{BufRead, BufReader, Read, Write},
         net::TcpListener,
@@ -10,6 +56,7 @@ async fn mcp_http_lists_paginated_tools_and_closes_session() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}/mcp", listener.local_addr().unwrap());
     let worker = std::thread::spawn(move || {
+        let second = json!({"jsonrpc":"2.0","id":3,"result":second_page}).to_string();
         for n in 0..5 {
             let (mut stream, _) = listener.accept().unwrap();
             let mut reader = BufReader::new(&stream);
@@ -51,10 +98,7 @@ async fn mcp_http_lists_paginated_tools_and_closes_session() {
                 ),
                 3 => {
                     assert!(body.contains("two"));
-                    (
-                        "application/json",
-                        r#"{"jsonrpc":"2.0","id":3,"result":{"tools":[{"name":"retain"}]}}"#,
-                    )
+                    ("application/json", second.as_str())
                 }
                 _ => ("application/json", ""),
             };
@@ -68,14 +112,9 @@ async fn mcp_http_lists_paginated_tools_and_closes_session() {
     };
     let result = check(&server, Path::new("")).await;
     assert_eq!(result.failure, None);
-    let tools: Vec<_> = result
-        .tools
-        .iter()
-        .map(|tool| (&*tool.name, &*tool.detail))
-        .collect();
-    assert_eq!(tools, [("recall", "Finds memories"), ("retain", "")]);
     assert!(!result.cleanup_failed);
     worker.join().unwrap();
+    result.tools
 }
 
 #[cfg(windows)]

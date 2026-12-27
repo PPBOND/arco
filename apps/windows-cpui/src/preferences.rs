@@ -9,13 +9,14 @@ use serde_json::{Map, Value};
 #[derive(Default)]
 pub(crate) struct Store {
     dirty: Map<String, Value>,
-    during_read: Map<String, Value>,
+    acked_during_read: Map<String, Value>,
     reading: bool,
     epoch: u64,
     next: u64,
     writing: Option<u64>,
     unread: Option<u64>,
     unread_ack: Option<u64>,
+    blocked: bool,
     error: String,
 }
 
@@ -30,13 +31,14 @@ impl Store {
         self.epoch = self.epoch.wrapping_add(1);
         self.writing = None;
         self.reading = false;
-        self.during_read.clear();
+        self.acked_during_read.clear();
+        self.blocked = false;
         self.unread = None;
         self.unread_ack = None;
     }
     pub(crate) fn begin_read(&mut self) {
         self.reading = true;
-        self.during_read = self.dirty.clone();
+        self.acked_during_read.clear();
     }
     fn owns(&self, write: &Write) -> bool {
         write.epoch == self.epoch && self.writing == Some(write.serial)
@@ -46,7 +48,7 @@ impl Conversation {
     pub(crate) fn preferences_read_failed(&mut self) {
         let store = &mut self.product.pref_store;
         store.reading = false;
-        store.during_read.clear();
+        store.acked_during_read.clear();
         if let Some(revision) = store.unread_ack.take() {
             self.product.notices.acknowledge(revision);
         }
@@ -59,9 +61,16 @@ impl Conversation {
         }
         let store = &mut self.product.pref_store;
         for (key, value) in patch {
-            if store.reading && key != "unreadCompleted" {
-                store.during_read.insert(key.clone(), value.clone());
+            // The local window persists shared edits.
+            #[cfg(windows)]
+            if self
+                .guest
+                .as_ref()
+                .is_some_and(|guest| guest.edited.contains_key(&key))
+            {
+                continue;
             }
+            store.blocked = false;
             store.dirty.insert(key, value);
         }
     }
@@ -71,7 +80,18 @@ impl Conversation {
             || !self.product.connected
             || store.reading
             || store.writing.is_some()
-            || store.dirty.is_empty()
+            || store.blocked
+            || (store.dirty.is_empty() && store.unread.is_none())
+        {
+            return;
+        }
+        // An earlier write can finish while the divider is still being dragged.
+        if store.unread.is_none()
+            && !self.product.resize_prefs.is_empty()
+            && store
+                .dirty
+                .keys()
+                .all(|key| self.product.resize_prefs.contains_key(key))
         {
             return;
         }
@@ -81,7 +101,7 @@ impl Conversation {
             epoch: store.epoch,
             serial: store.next,
             values: store.dirty.clone(),
-            unread: store.unread.take(),
+            unread: self.product.notices.begin_write().or(store.unread.take()),
         };
         #[allow(unused_mut)]
         let mut prefs = self.product.prefs.clone();
@@ -95,6 +115,14 @@ impl Conversation {
             Pending::Settings(SettingsRequest::Preferences(write)),
         );
     }
+    /// Retry a rejected snapshot without resetting reads or notification state on a live link.
+    pub(crate) fn retry_rejected_preferences(&mut self) -> bool {
+        if !std::mem::take(&mut self.product.pref_store.blocked) {
+            return false;
+        }
+        self.flush_prefs();
+        self.product.pref_store.writing.is_some()
+    }
     pub(crate) fn flush_pane_prefs(&mut self) {
         if !self.product.resize_prefs.is_empty() {
             self.product.resize_prefs.clear();
@@ -102,20 +130,19 @@ impl Conversation {
         }
     }
     pub(crate) fn queue_unread(&mut self, revision: u64) {
+        self.product.pref_store.blocked = false;
         self.product.pref_store.unread = Some(revision);
-        self.queue_prefs(Map::from_iter([(
-            "unreadCompleted".into(),
-            self.product.prefs["unreadCompleted"].clone(),
-        )]));
         self.flush_prefs();
     }
     pub(crate) fn receive_preferences(&mut self, raw: Value) {
-        let mut prefs = raw.as_object().cloned().unwrap_or_default();
+        let mut prefs = match raw {
+            Value::Object(prefs) => prefs,
+            _ => Map::new(),
+        };
         let store = &mut self.product.pref_store;
-        for (key, value) in store.dirty.iter().chain(&store.during_read) {
-            if key != "unreadCompleted" {
-                prefs.insert(key.clone(), value.clone());
-            }
+        prefs.append(&mut store.acked_during_read);
+        for (key, value) in &store.dirty {
+            prefs.insert(key.clone(), value.clone());
         }
         self.product.prefs = Value::Object(prefs);
         #[cfg(windows)]
@@ -127,14 +154,7 @@ impl Conversation {
         self.product
             .notices
             .merge_unconfirmed(&mut self.product.prefs);
-        if store.dirty.contains_key("unreadCompleted") {
-            store.dirty.insert(
-                "unreadCompleted".into(),
-                self.product.prefs["unreadCompleted"].clone(),
-            );
-        }
         store.reading = false;
-        store.during_read.clear();
         if let Some(revision) = store.unread_ack.take() {
             self.product.notices.acknowledge(revision);
         }
@@ -150,6 +170,10 @@ impl Conversation {
         store
             .dirty
             .retain(|key, value| write.values.get(key) != Some(value));
+        if store.reading {
+            // Only the write already in flight can finish before this read.
+            store.acked_during_read = write.values;
+        }
         if let Some(revision) = write.unread {
             if store.reading {
                 store.unread_ack = Some(revision);
@@ -169,21 +193,22 @@ impl Conversation {
             return;
         }
         store.writing = None;
-        if let Some(revision) = write.unread {
+        // Release the notice ticket, but acknowledge its edits if a later replacement succeeds.
+        store.unread = store.unread.or(write.unread);
+        if let Some(revision) = store.unread {
             self.product.notices.reject(revision);
         }
-        if let Some(revision) = store.unread.take() {
-            self.product.notices.reject(revision);
-        }
+        // A paired view calls flush_prefs on every frame, even without a new edit.
+        store.blocked = true;
         store.error = format!("Could not save preferences: {message}");
         self.status = store.error.clone();
-        // Retain edits for the next user edit or reconnect, without a retry loop.
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(windows)]
     use crate::assets;
     use crate::backend::{Backend, Command};
     use tokio::sync::mpsc::UnboundedReceiver;
@@ -277,6 +302,54 @@ mod tests {
         assert_eq!(stored["remoteField"], 7);
     }
     #[test]
+    fn newer_edit_wins_over_ack_during_read() {
+        let (mut app, mut commands) = app();
+        app.pref("language", json!("zh"));
+        let (write, _) = next_write(&mut commands);
+        app.fetch("prefs.get", json!({}), "prefs");
+        let read = app.product.next;
+        app.pref("language", json!("ja"));
+        app.receive_reply(write, json!({}));
+        app.receive_reply(read, json!({"prefs":{"language":"en","remote":7}}));
+        let (_, prefs) = next_write(&mut commands);
+        assert_eq!(prefs, json!({"language":"ja","remote":7}));
+    }
+
+    #[test]
+    fn write_ack_waits_for_resize_end() {
+        let (mut app, mut commands) = app();
+        app.pref("language", json!("zh"));
+        let (write, _) = next_write(&mut commands);
+        app.pane_pref("sidebarWidth", json!(260));
+        app.receive_reply(write, json!({}));
+        assert!(commands.try_recv().is_err());
+        app.pane_pref("sidebarWidth", json!(310));
+        app.flush_pane_prefs();
+        let (_, prefs) = next_write(&mut commands);
+        assert_eq!(prefs["sidebarWidth"], 310);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn guest_keeps_shared_edits_local() {
+        let (app, mut commands) = app();
+        let home = tempfile::tempdir().unwrap();
+        let mut guest = Conversation::sample_computer("card", "Studio", home.path(), app);
+        guest.pref("theme", json!("dark"));
+        assert!(commands.try_recv().is_err());
+        guest.apply_pref_patch(Map::from_iter([
+            ("composerShowLimits".into(), json!(true)),
+            ("usageDisplay".into(), json!("used")),
+        ]));
+        let (_, prefs) = next_write(&mut commands);
+        assert_eq!(prefs["usageDisplay"], "used");
+        assert!(prefs.get("theme").is_none() && prefs.get("composerShowLimits").is_none());
+        let edited = &guest.guest.as_ref().unwrap().edited;
+        assert_eq!(edited["theme"], "dark");
+        assert_eq!(edited["composerShowLimits"], true);
+    }
+
+    #[test]
     fn reconnect_and_old_ack_keep_unconfirmed_new_values() {
         let (mut app, mut commands) = app();
         app.pref("language", json!("zh"));
@@ -299,6 +372,9 @@ mod tests {
         app.pref("language", json!("zh"));
         let (write, _) = next_write(&mut commands);
         app.reject_reply(write, "delivery_unknown".into(), "closed".into());
+        // The local window flushes on every frame while a paired computer is shown.
+        app.flush_prefs();
+        app.flush_prefs();
         assert!(commands.try_recv().is_err());
         assert_eq!(app.product.pref_store.dirty["language"], "zh");
         app.pref("uiZoom", json!(1.25));
@@ -337,7 +413,10 @@ mod tests {
         app.sync_notices();
         assert!(app.product.pref_store.unread.is_some());
         app.reject_reply(ordinary, "internal".into(), "write failed".into());
-        assert!(app.product.pref_store.unread.is_none());
+        app.sync_notices();
+        while let Ok(command) = commands.try_recv() {
+            assert!(!matches!(command, Command::Rpc(_, "prefs.set", _)));
+        }
         app.clear_unread("b");
         app.sync_notices();
         let (write, snapshot) = next_write(&mut commands);
@@ -349,6 +428,22 @@ mod tests {
         while let Ok(command) = commands.try_recv() {
             assert!(!matches!(command, Command::Rpc(_, "prefs.set", _)));
         }
+    }
+    #[test]
+    fn later_write_confirms_rejected_unread_edits() {
+        let (mut app, mut commands) = app();
+        app.product.prefs["unreadCompleted"] = json!({"a":true});
+        app.clear_unread("a");
+        app.sync_notices();
+        let (write, _) = next_write(&mut commands);
+        app.reject_reply(write, "internal".into(), "write failed".into());
+        app.pref("language", json!("zh"));
+        let (retry, prefs) = next_write(&mut commands);
+        assert_ne!(prefs["unreadCompleted"]["a"], true);
+        app.receive_reply(retry, json!({}));
+        // A new completion on the host must survive the next read.
+        app.receive_preferences(json!({"unreadCompleted":{"a":true}}));
+        assert_eq!(app.product.prefs["unreadCompleted"]["a"], true);
     }
     #[test]
     fn a_failed_read_releases_deferred_unread_ack_and_flushes_ready_edits() {

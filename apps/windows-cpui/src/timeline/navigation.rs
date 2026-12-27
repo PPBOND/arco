@@ -9,10 +9,14 @@ impl Timeline {
     // Called only on an outgoing timeline. A failed trim discards the entry.
     pub(crate) fn retain_tail(&mut self, count: usize) -> Option<u64> {
         self.settle();
-        if !self.can_retain_tail() {
+        if self.has_pending_final() {
             return None;
         }
         let (first, turn) = self.projection.retain_tail(count)?;
+        // A stream, a running step or an open request must not vanish with the prefix.
+        if self.unsettled.first().is_some_and(|at| *at < first) {
+            return None;
+        }
         self.ids.retain(|_, at| *at >= first);
         if self.ids.len() != count || self.oldest.is_none_or(|at| at >= first) {
             return None;
@@ -51,6 +55,50 @@ impl Timeline {
     }
     pub(crate) fn item_count(&self) -> usize {
         self.ids.len()
+    }
+    /// The page starts at `first`. Earlier entries are pending requests merged into the snapshot.
+    pub(crate) fn joins<T>(
+        &self,
+        first: u64,
+        has_more: bool,
+        items: &[T],
+        key: impl Fn(&T) -> (u64, &str),
+    ) -> bool {
+        let Some(oldest) = self.oldest else {
+            return false;
+        };
+        if self.provisional || (!has_more && first > oldest) {
+            return false;
+        }
+        let (older, page) = items.split_at(items.partition_point(|item| key(item).0 < first));
+        // A request outside the tail can have been answered while disconnected.
+        for id in self.requests.keys() {
+            let Some(at) = self.ordinal(id) else {
+                return false;
+            };
+            if at < first
+                && !older
+                    .binary_search_by_key(&at, |item| key(item).0)
+                    .is_ok_and(|i| key(&older[i]).1 == id)
+            {
+                return false;
+            }
+        }
+        let (mut newest, mut here) = (0, 0);
+        for &at in self.ids.values() {
+            newest = newest.max(at);
+            here += usize::from(at >= first);
+        }
+        let mut overlap = 0;
+        for (at, id) in page.iter().map(key) {
+            // A rebuilt transcript can move an ID from the retained prefix into the new tail.
+            match self.ids.get(id) {
+                Some(&previous) if previous == at => overlap += 1,
+                None if at > newest => {}
+                _ => return false,
+            }
+        }
+        here == overlap && first <= newest.saturating_add(1)
     }
     pub(crate) fn newest_ordinal(&self) -> Option<u64> {
         self.rows.back().map(|row| row.ordinal)
@@ -209,12 +257,33 @@ impl Timeline {
     pub(crate) fn has_stream(&self, id: &str) -> bool {
         self.streaming.contains_key(id)
     }
+    /// Whether `id` is an answer that is still being written at the very end.
+    pub(crate) fn streams_last(&self, id: &str) -> bool {
+        self.streaming.get(id).is_some_and(|stream| {
+            !self.final_messages.contains_key(id) && Some(stream.ordinal) == self.newest_ordinal()
+        })
+    }
     #[cfg(test)]
     pub(crate) fn parsed_bytes(&self) -> usize {
         self.streaming.values().map(|s| s.parsed_bytes).sum()
     }
     pub fn ordinal(&self, id: &str) -> Option<u64> {
         self.ids.get(id).copied()
+    }
+    /// A live replacement can be preparing before its first row has an ordinal.
+    pub(crate) fn has_item(&self, id: &str) -> bool {
+        self.ids.contains_key(id) || self.final_messages.contains_key(id)
+    }
+    pub(crate) fn accepts_earlier(&self, item: &arco_proto::Item) -> bool {
+        // Open includes pending requests even when their rows are on a much older page.
+        !self.has_item(&item.id)
+            || matches!(&item.kind, ItemKind::Request(resolved)
+                if resolved.resolution.is_some()
+                && self.requests.get(&item.id).is_some_and(|pending|
+                    pending.request_id == resolved.request_id))
+    }
+    pub(crate) fn has_history(&self) -> bool {
+        self.oldest.is_some() || self.has_pending_final()
     }
     pub fn selection_text(&self, range: cpui::SelectionRange) -> String {
         let mut text = String::new();
@@ -253,7 +322,8 @@ impl Timeline {
                 range.start.order[0] == row.ordinal || range.end.order[0] == row.ordinal,
                 &mut scratch,
                 |cell, value| {
-                    if Self::copy_cell(row, cell, &range, value, &mut previous, &mut text) {
+                    let at = (row.ordinal, row.part, &row.block);
+                    if Self::copy_cell(at, cell, &range, value, &mut previous, &mut text) {
                         return;
                     }
                     previous = Some((row.ordinal, row.part));
@@ -264,14 +334,14 @@ impl Timeline {
     }
 
     fn copy_cell(
-        row: &crate::timeline::Row,
+        (row, part, block): (u64, usize, &Block),
         cell: usize,
         range: &cpui::SelectionRange,
         value: &str,
         previous: &mut Option<(u64, usize)>,
         text: &mut String,
     ) -> bool {
-        let order = [row.ordinal, row.part as u64, cell as u64];
+        let order = [row, part as u64, cell as u64];
         if order < range.start.order || order > range.end.order {
             return true;
         }
@@ -292,31 +362,43 @@ impl Timeline {
         } else {
             value.len()
         };
-        if let Some((ordinal, part)) = *previous {
-            if (ordinal, part) == (row.ordinal, row.part) {
-                text.push(if matches!(row.block.content(), Block::Answered(_)) {
+        if let Some(before) = *previous {
+            if before == (row, part) {
+                text.push(if matches!(block.content(), Block::Answered(_)) {
                     '\n'
                 } else {
                     '\t'
                 });
-            } else if ordinal != row.ordinal
-                || !row
-                    .block
-                    .markup()
-                    .is_some_and(|layout| layout.join_previous)
+            } else if before.0 != row || !block.markup().is_some_and(|layout| layout.join_previous)
             {
                 text.push('\n');
             }
         }
         if a == 0
             && b == value.len()
-            && let Block::User(source) = row.block.content()
+            && let Block::User(source) = block.content()
         {
             text.push_str(source);
         } else {
             text.push_str(&value[a.min(b)..b]);
         }
         false
+    }
+    /// The same for an answer outside of a timeline, whose blocks are the parts of the row 0.
+    pub(crate) fn selected_blocks(blocks: &[Block], range: cpui::SelectionRange) -> String {
+        let (mut text, mut scratch) = (String::new(), String::new());
+        let mut previous = None;
+        let first = range.start.order[1] as usize;
+        let end = (range.end.order[1] as usize).saturating_add(1);
+        for (part, block) in blocks.iter().enumerate().take(end).skip(first) {
+            visit_cells(block, false, &mut scratch, |cell, value| {
+                let at = (0, part, block);
+                if !Self::copy_cell(at, cell, &range, value, &mut previous, &mut text) {
+                    previous = Some((0, part));
+                }
+            });
+        }
+        text
     }
     pub fn position(&self, ordinal: u64, part: usize) -> usize {
         self.bound(ordinal, false)
@@ -407,7 +489,9 @@ impl Timeline {
             Block::Paragraph(runs, _) => count_runs(runs),
             Block::Highlighted(runs) => count_runs(runs),
             Block::Table(cells, _) => cells.iter().map(|runs| count_runs(runs)).sum(),
-            Block::User(text) | Block::Live(text) => count(text),
+            Block::User(text) | Block::Live(text) | Block::Formula(text) | Block::Diagram(text) => {
+                count(text)
+            }
             Block::Answered(rows) => rows
                 .iter()
                 .map(|r| count(&r.question) + count(&r.answer))

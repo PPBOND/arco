@@ -2,6 +2,7 @@ use crate::{application::ToolLoad, assets, inline_images::Opening, tool_log::Too
 use arco_proto::{ThreadSummary, ToolContent, ToolKind, ToolStatus};
 use cpui::Ui;
 use std::{collections::HashMap, rc::Rc};
+mod cards;
 mod children;
 mod pictures;
 mod tool_header;
@@ -78,6 +79,7 @@ pub(crate) fn body(
 pub(crate) struct Tools<'a> {
     pub tools: &'a mut HashMap<String, Tool>,
     pub rows: &'a imbl::Vector<(u64, String)>,
+    pub summary_revision: u64,
     pub disclosures: &'a mut HashMap<String, Disclosure>,
     pub loads: &'a mut HashMap<String, ToolLoad>,
     pub requests: &'a mut Vec<(String, u64, u64)>,
@@ -170,7 +172,32 @@ impl Tools<'_> {
                 *self.open_file = result.open_file;
             }
         }
-        let links = children::Links {
+        if tool.call.child_thread_ids.is_empty() {
+            return picture;
+        }
+        let tool = &self.tools[id];
+        let links = self.links(ordinal, projection);
+        let mut chosen = None;
+        if step {
+            // In a card of steps its line starts where the others do.
+            let inset = crate::work_header::STEP_INSET;
+            let row = ui.column().w_fill().px(inset);
+            row.children(|ui| links.show(ui, tool, running, &mut chosen));
+        } else {
+            links.show(ui, tool, running, &mut chosen);
+        }
+        if chosen.is_some() {
+            *self.chosen = chosen;
+        }
+        picture
+    }
+
+    fn links<'b>(
+        &'b self,
+        ordinal: u64,
+        projection: &'b crate::work_projection::Projection,
+    ) -> children::Links<'b> {
+        children::Links {
             parent: self.selected,
             settled: self.unobserved_before.is_some_and(|end| ordinal <= end),
             projection,
@@ -178,22 +205,6 @@ impl Tools<'_> {
             catalog_ids: self.catalog_ids,
             agents: self.agents,
             active_child: self.active_child,
-            chosen: self.chosen,
-        };
-        if step {
-            // In a card of steps its line starts where the others do.
-            let inset = crate::work_header::STEP_INSET;
-            let row = ui.column().w_fill().px(inset);
-            row.children(|ui| Self::show_children(ui, tool, running, links));
-        } else {
-            Self::show_children(ui, tool, running, links);
-        }
-        picture
-    }
-
-    fn show_children(ui: &mut Ui<'_>, tool: &Tool, running: bool, mut links: children::Links<'_>) {
-        if !tool.call.child_thread_ids.is_empty() {
-            links.show(ui, tool, running);
         }
     }
 }
@@ -297,11 +308,19 @@ pub(crate) fn group(
     expanded: bool,
     live: bool,
     stats: crate::work_projection::Totals,
+    revision: u64,
     single: impl Fn(usize) -> Option<String>,
 ) -> bool {
-    // Keep the spoken description and the visible words together. CPUI drops
-    // this row-local cache when the row scrolls out of the virtual window.
-    let key = ("work-summary", assets::current_language(), live, stats);
+    // A file or command can change without changing its count. Count-only rows
+    // stay cached even when tools elsewhere in the conversation change.
+    let named = stats.read == 1 || stats.edits == 1 || stats.commands == 1;
+    let key = (
+        "work-summary",
+        assets::current_language(),
+        live,
+        stats,
+        named.then_some(revision),
+    );
     let summary = ui.local(key, || Rc::new(Summary::new(live, stats, single)));
     crate::work_header::Header {
         hint: None,

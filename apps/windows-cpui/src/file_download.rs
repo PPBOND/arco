@@ -8,6 +8,7 @@ use std::{io::Write, path::PathBuf, sync::mpsc};
 
 const SAVE: &str = "remote-save";
 const PROGRESS: &str = "remote-download";
+const MAX_CHUNK_BYTES: u64 = 1024 * 1024;
 
 pub(crate) struct Download {
     key: uuid::Uuid,
@@ -72,6 +73,10 @@ mod tests {
                 assert!(matches!(rx.try_recv(), Ok(Ok(Value::Null))));
                 tx.send(Ok(Progress::Saved)).unwrap();
                 driver.app.0.advance_download(None);
+                assert_eq!(driver.app.0.saved_download.as_deref(), Some("output.zip"));
+                assert_ne!(driver.app.0.status, "output.zip");
+                driver.frame();
+                assert!(driver.app.0.saved_download.is_none());
             } else {
                 driver.key(cpui::Key::Escape);
                 assert!(matches!(
@@ -81,6 +86,35 @@ mod tests {
             }
             assert!(driver.app.0.download.is_none());
         }
+    }
+
+    #[test]
+    fn download_limits_decoded_chunks_and_writes_only_the_short_tail() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("output.zip");
+        let limit = MAX_CHUNK_BYTES as usize;
+        let mut data = vec![0x55; limit + 1];
+        data[limit] = 0xaa;
+        let chunk = |offset: usize, bytes: &[u8]| {
+            Ok(serde_json::json!({
+                "snapshot": "same", "offset": offset, "sizeBytes": data.len(),
+                "base64": STANDARD.encode(bytes)
+            }))
+        };
+
+        // A full chunk and one byte more have the same encoded length.
+        let (tx, rx) = mpsc::channel();
+        tx.send(chunk(0, &data)).unwrap();
+        tx.send(Ok(Value::Null)).unwrap();
+        assert!(receive(&path, rx, |_| true).is_err());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+
+        let (tx, rx) = mpsc::channel();
+        tx.send(chunk(0, &data[..limit])).unwrap();
+        tx.send(chunk(limit, &data[limit..])).unwrap();
+        tx.send(Ok(Value::Null)).unwrap();
+        receive(&path, rx, |_| true).unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), data);
     }
 
     #[test]
@@ -124,6 +158,7 @@ fn receive(
     )?;
     let mut offset = 0;
     let mut snapshot = None;
+    let mut buffer = Vec::new();
     while let Ok(chunk) = chunks.recv() {
         let part: WorkspaceDownloadResult =
             serde_json::from_value(chunk.map_err(anyhow::Error::msg)?)?;
@@ -136,15 +171,21 @@ fn receive(
             version.0 == part.snapshot && version.1 == part.size_bytes,
             "Remote file changed during download"
         );
-        let bytes = STANDARD.decode(part.base64)?;
+        // Limit decoded bytes per workspace.downloadFile, including the last padded quartet.
+        if offset == 0 {
+            buffer.resize(part.size_bytes.min(MAX_CHUNK_BYTES) as usize, 0);
+        }
+        let len = STANDARD
+            .decode_slice(part.base64, &mut buffer)
+            .map_err(|e| anyhow::anyhow!("Invalid download chunk: {e}"))?;
         offset = offset
-            .checked_add(bytes.len() as u64)
+            .checked_add(len as u64)
             .ok_or_else(|| anyhow::anyhow!("Invalid download length"))?;
         anyhow::ensure!(
-            offset <= part.size_bytes && (!bytes.is_empty() || offset == part.size_bytes),
+            offset <= part.size_bytes && (len != 0 || offset == part.size_bytes),
             "Invalid download length"
         );
-        temp.write_all(&bytes)?;
+        temp.write_all(&buffer[..len])?;
         if offset == part.size_bytes {
             temp.as_file().sync_all()?;
             // The receiver is gone if the user cancelled while the last chunk was written.
@@ -214,6 +255,9 @@ impl Conversation {
     }
 
     pub(crate) fn download_ui(&mut self, ui: &mut Ui<'_>) {
+        if let Some(path) = self.saved_download.take() {
+            ui.toast(&path).success();
+        }
         let Some(mut download) = self.download.take() else {
             return;
         };
@@ -334,7 +378,11 @@ impl Conversation {
                 return;
             }
         }
-        self.report(result.unwrap_or_else(|error| error));
+        match result {
+            // A hidden computer has no toast surface until its next frame.
+            Ok(path) => self.saved_download = Some(path),
+            Err(error) => self.report(error),
+        }
     }
 
     #[cfg(windows)]

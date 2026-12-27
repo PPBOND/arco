@@ -101,6 +101,10 @@ pub enum ServerEvent {
     },
     #[serde(rename = "harnesses.updated")]
     HarnessesUpdated { harnesses: Vec<HarnessInfo> },
+    /// The settings changed, whichever client did it. It says no more, because they hold the values
+    /// of environment variables, and `settings.get` has them.
+    #[serde(rename = "settings.changed")]
+    SettingsChanged {},
     #[serde(rename = "projects.updated")]
     ProjectsUpdated { projects: Vec<Project> },
     /// Background history indexing progress for one agent.
@@ -172,8 +176,8 @@ pub struct HelloParams {
     #[ts(optional)]
     pub content_only: Option<bool>,
     /// The client passes over events it does not know, so the host may send it newer ones. Without
-    /// this a relay leaves out `agents.signIn` and `harnesses.updated`, on which older clients give
-    /// up the connection.
+    /// this a relay leaves out `agents.signIn`, `harnesses.updated` and `settings.changed`, on which
+    /// older clients give up the connection.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub new_events: Option<bool>,
@@ -709,3 +713,6 @@ pub use settings::*;
 #[path = "rpc/workflows.rs"]
 mod workflows;
 pub use workflows::*;
+#[path = "rpc/usage.rs"]
+mod usage;
+pub use usage::*;

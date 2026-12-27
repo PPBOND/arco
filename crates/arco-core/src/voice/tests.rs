@@ -36,6 +36,21 @@ fn voice_presets_select_and_validate_model_ids() {
 }
 
 #[test]
+fn finds_native_library_after_matching_directory() {
+    use std::env::consts::{DLL_PREFIX, DLL_SUFFIX};
+
+    let root = tempfile::tempdir().unwrap();
+    let bin = root.path().join("runtime/bin");
+    let lib = root.path().join("runtime/lib");
+    asset_file(&bin, &executable("sherpa-onnx-offline"));
+    let name = format!("{DLL_PREFIX}sherpa-onnx-c-api{DLL_SUFFIX}");
+    fs::create_dir(bin.join(&name)).unwrap();
+    let expected = asset_file(&lib, &name.to_ascii_uppercase());
+    let runtime = find_runtime(root.path()).unwrap();
+    assert_eq!(native::find_c_api_lib(&runtime), Some(expected));
+}
+
+#[test]
 fn discovers_model_assets_and_constructs_native_arguments() {
     let root = tempfile::tempdir().unwrap();
     let root = root.path();
@@ -93,6 +108,13 @@ fn discovers_model_assets_and_constructs_native_arguments() {
         transcription_args(&files, &VoiceSettings::default(), None).len(),
         6
     );
+
+    // The 48-word limit applies after filtering and before deduplication.
+    settings.terms = vec!["spoken = Arco".into(); 47];
+    settings
+        .terms
+        .extend(["drop =", "Kiro", "overflow"].map(String::from));
+    assert_eq!(model_hotwords(&files, &settings), "Arco,Kiro");
 }
 
 fn configure_qwen(root: &Path, settings: &mut arco_proto::rpc::VoiceSettings) -> PathBuf {
@@ -354,6 +376,23 @@ fn only_reads_the_punctuation_result_line() {
     );
     log.push(entry(RawDirection::Received, "unexpected extra output"));
     assert_eq!(parse_punctuation_output(&log), None);
+}
+
+#[tokio::test]
+async fn unknown_model_uninstall_preserves_install_error() {
+    let root = tempfile::tempdir().unwrap();
+    let manager = VoiceManager::default();
+    let settings = VoiceSettings::default();
+    *manager.last_error.lock().unwrap() = Some("Download interrupted".into());
+    let error = manager
+        .uninstall(root.path(), &settings, Some("unknown"))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::BadRequest);
+    assert_eq!(
+        manager.status(root.path(), &settings).error.as_deref(),
+        Some("Download interrupted")
+    );
 }
 
 #[tokio::test]

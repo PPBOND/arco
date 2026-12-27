@@ -92,38 +92,31 @@ impl Conversation {
 
     fn name_row(&mut self, ui: &mut Ui<'_>, agent: &AgentInfo) {
         let key = format!("agent:{}:name", agent.id);
-        let saved = agent.name.clone();
-        let mut name = self
-            .product
-            .dialogs
-            .fields
-            .remove(&key)
-            .unwrap_or_else(|| saved.clone());
+        let mut name = self.setting_text(key, agent.name.clone());
         let mut save = false;
         row(ui, "custom.name", None, |ui| {
             ui.row().gap(8).items_center().children(|ui| {
                 let field = ui
-                    .text_input(&mut name)
+                    .text_input(&mut name.text)
                     .small()
                     .w(200)
                     .aria_label(assets::t("custom.name"))
                     .response();
-                let changed = name.trim() != saved;
-                let entered = field.focused() && changed && ui.take_key(cpui::Key::Enter);
-                if changed {
+                if name.text.trim() != agent.name {
                     let button = ui.button(assets::t("common.save")).primary().small();
-                    save = button.clicked() || entered;
+                    save = button.clicked() || field.submitted();
                 }
             });
         });
         if save {
             // Without a name of its own the agent has its harness's again.
-            let name = name.trim();
-            let name = (!name.is_empty()).then(|| name.to_owned());
-            self.save_agent_config(&agent.id, json!({"name": name}));
-        } else {
-            self.product.dialogs.fields.insert(key, name);
+            name.text = name.text.trim().to_owned();
+            if name.text.is_empty() {
+                return self.save_agent_config(&agent.id, json!({"name": null}));
+            }
+            self.save_agent_config(&agent.id, json!({"name": name.text}));
         }
+        self.keep_setting_text(name);
     }
 
     fn remove_group(&mut self, ui: &mut Ui<'_>, agent: &AgentInfo) {

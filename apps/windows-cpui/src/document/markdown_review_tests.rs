@@ -158,6 +158,30 @@ fn long_settled_code_folds_to_its_first_lines_and_reopens_with_identical_lines_i
 }
 
 #[test]
+fn crlf_code_keeps_one_row_per_line_in_preview_history_and_chat() {
+    for count in [CODE_FOLD, CODE_FOLD + 1] {
+        let lf = format!("> ```text\n{}> ```\n", "> 内容\n".repeat(count));
+        let crlf = lf.replace('\n', "\r\n");
+        let rows = |blocks: &[Block]| blocks.iter().map(signature).collect::<Vec<_>>();
+        let expected = rows(&markdown(&lf));
+        assert_eq!(expected.len(), count + 2);
+        let (preview, ranges) = markdown_with_ranges(&crlf);
+        assert_eq!(rows(&preview), expected);
+        assert_eq!(ranges, vec![(1, count as u32 + 2); count + 2]);
+        assert_eq!(rows(&markdown_stream(&crlf).0), expected);
+        let mut chat = markdown(&crlf);
+        fold_code(&mut chat, |_| false);
+        let history: Vec<_> = history_markdown(&crlf).into_iter().map(localize).collect();
+        assert_eq!(rows(&chat), rows(&history));
+        if count == CODE_FOLD {
+            assert_eq!(rows(&chat), expected);
+        } else {
+            assert!(matches!(chat[CODE_SHOWN + 1].content(), Block::CodeFold(9)));
+        }
+    }
+}
+
+#[test]
 fn many_fences_keep_source_order_and_stable_indices_after_folding() {
     let mut blocks: Vec<Block> = vec![Block::Rule];
     let mut expected = Vec::new();
@@ -525,6 +549,7 @@ fn only_a_closed_mermaid_fence_in_a_settled_answer_becomes_one_diagram() {
     // diagram, a reviewed document and the streaming projection.
     for text in [
         format!("```mermaid\n{flow}"),
+        format!("```mermaid\n{flow}    ```\n"),
         format!("```rust\n{flow}```\n"),
         "```mermaid\n```\n".to_owned(),
     ] {

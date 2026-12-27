@@ -54,11 +54,11 @@ impl Thread {
         {
             self.state.lock().unwrap().managed = true;
             return self
-                .steer_once(seq, expected, session, turn, content, false)
+                .steer_once(seq, expected, session, turn, content.into(), false)
                 .await;
         }
         let agent = self.state.lock().unwrap().summary.agent_id.clone();
-        let steer = self.steer_current(core, &agent, session, turn, content);
+        let steer = self.steer_current(core, &agent, session, turn, content.into());
         arco_agent_api::SUBMISSION_TRACE
             .scope(Default::default(), steer)
             .await
@@ -208,19 +208,19 @@ impl Thread {
             }
             if matches!(mode, Some(ThreadSendMode::Steer)) {
                 let session = self.attach(None).await?;
-                let turn = session
-                    .steerable_turn()
-                    .ok_or_else(crate::conversation::busy)?;
                 // Managed routing must keep its normal admission and receipt path.
-                if !managed && !bound {
-                    self.steer_current(&core, &summary.agent_id, session, turn, content)
+                if !managed
+                    && !bound
+                    && let Some(turn) = session.steerable_turn()
+                {
+                    self.steer_current(&core, &summary.agent_id, session, turn, content.into())
                         .await?;
                     self.state.lock().unwrap().record_send(attempt);
                     return Ok(true);
                 }
             }
         }
-        {
+        let mode = {
             let state = self.state.lock().unwrap();
             if !state.summary.resumable {
                 return Err(AgentError::new(
@@ -228,15 +228,13 @@ impl Thread {
                     "This thread does not accept direct input",
                 ));
             }
-            if matches!(mode, Some(ThreadSendMode::Steer))
-                && (state.session.is_none() || !state.active())
-            {
-                return Err(AgentError::new(
-                    ErrorCode::Busy,
-                    "No attached running turn to steer",
-                ));
+            // A turn that is over takes nothing more, so this begins the next one.
+            let runs = state.session.is_some() && state.active();
+            match mode {
+                Some(ThreadSendMode::Steer) if !runs => Some(ThreadSendMode::Queue),
+                mode => mode,
             }
-        }
+        };
         if managed {
             return self.send_managed(&core, content, attempt).await;
         }
@@ -276,7 +274,7 @@ impl Thread {
             && let Some((session, turn)) = self.steer_target(&content)
         {
             let result = self
-                .steer_once(seq, expected, session, turn, content, false)
+                .steer_once(seq, expected, session, turn, content.into(), false)
                 .await;
             if result.is_ok() {
                 self.state.lock().unwrap().record_send(attempt);
@@ -347,7 +345,7 @@ impl Thread {
             state.managed = true;
         }
         let session = self.attach(None).await?;
-        self.send_now(core, session, content, true).await?;
+        self.send_now(core, session, content.into(), true).await?;
         self.state.lock().unwrap().record_send(attempt);
         Ok(true)
     }
@@ -515,7 +513,7 @@ impl Thread {
         if self.state.lock().unwrap().active() || session.has_active_turn() {
             return Err(crate::conversation::busy());
         }
-        self.send_next_turn(&core, session, content).await?;
+        self.send_next_turn(&core, session, content.into()).await?;
         self.state.lock().unwrap().record_send(attempt);
         Ok(true)
     }
@@ -523,12 +521,12 @@ impl Thread {
     pub(super) async fn dispatch_content(
         self: &Arc<Self>,
         content: Vec<ContentBlock>,
-        mode: Option<ThreadSendMode>,
+        mut mode: Option<ThreadSendMode>,
         attempt: Option<(String, String)>,
     ) -> Result<bool> {
         let core = self.core();
         let agent_id = self.state.lock().unwrap().summary.agent_id.clone();
-        let steer = !matches!(mode, Some(ThreadSendMode::Queue))
+        let mut steer = !matches!(mode, Some(ThreadSendMode::Queue))
             && core
                 .agent_info(&agent_id)
                 .await?
@@ -537,14 +535,23 @@ impl Thread {
         if matches!(mode, Some(ThreadSendMode::Steer)) && crate::history::is_codex(&agent_id) {
             let managed = self.state.lock().unwrap().managed;
             if !managed {
-                let (session, turn) = self
-                    .steer_target(&content)
-                    .filter(|_| steer)
-                    .ok_or_else(crate::conversation::busy)?;
-                self.steer_current(&core, &agent_id, session, turn, content)
-                    .await?;
-                self.state.lock().unwrap().record_send(attempt);
-                return Ok(true);
+                if let Some((session, turn)) = self.steer_target(&content).filter(|_| steer) {
+                    self.steer_current(&core, &agent_id, session, turn, content.into())
+                        .await?;
+                    self.state.lock().unwrap().record_send(attempt);
+                    return Ok(true);
+                }
+                // The user stopped that turn, or it has just ended. This is the next message then,
+                // which waits until the agent has stopped.
+                let over = {
+                    let state = self.state.lock().unwrap();
+                    state.guidance.stopped || !state.active()
+                };
+                if !over {
+                    return Err(crate::conversation::busy());
+                }
+                mode = Some(ThreadSendMode::Queue);
+                steer = false;
             }
         }
         let resume_queue = {
@@ -589,14 +596,16 @@ impl Thread {
                 .unwrap()
                 .enqueue(&core, content, attempt)?;
             if !self.state.lock().unwrap().managed {
-                self.drain_queue(&core).await;
+                // This message is in the queue. What goes out now can be an earlier one, whose
+                // failure the timeline shows.
+                let _ = self.drain_queue(&core).await;
             }
             return Ok(true);
         }
         if queue_only {
-            self.send_next_turn(&core, session, content).await?;
+            self.send_next_turn(&core, session, content.into()).await?;
         } else {
-            self.send_now(&core, session, content, false).await?;
+            self.send_now(&core, session, content.into(), false).await?;
         }
         self.state.lock().unwrap().record_send(attempt);
         Ok(true)
@@ -624,26 +633,43 @@ impl Thread {
         expected: arco_agent_api::WriteTarget,
         session: Arc<dyn Session>,
         turn: String,
-        content: Vec<ContentBlock>,
+        content: Arc<Vec<ContentBlock>>,
         queued: bool,
     ) -> Result<()> {
         let core = self.core();
         let trace = Arc::new(arco_agent_api::SubmissionTrace::default());
         let agent = expected.agent.clone();
         let _ = trace.target.set(expected);
-        let result = arco_agent_api::SUBMISSION_TRACE
-            .scope(trace, async {
-                self.verify_destination(&core, session.as_ref())?;
-                core.submit_once(&core.registry(), &agent, || session.steer(&turn, content))
-                    .await
+        let send = arco_agent_api::SUBMISSION_TRACE.scope(trace, async {
+            self.verify_destination(&core, session.as_ref())?;
+            core.submit_once(&core.registry(), &agent, || {
+                session.steer(&turn, Arc::unwrap_or_clone(content))
             })
-            .await;
-        if core
-            .settle_steer(seq, turn, result.as_ref().err().map(|e| e.code), queued)
             .await
-            .is_err()
-        {
+        });
+        let mut pending = None;
+        let result = if agent == "pi" {
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            let result = arco_agent_api::SUBMISSION_REPLY.scope(tx, send).await;
+            // Pi keeps the sender only when the prompt outlives its acceptance deadline.
+            if result.is_ok() && (!rx.is_closed() || !rx.is_empty()) {
+                pending = Some(rx);
+                Err(AgentError::new(
+                    ErrorCode::DeliveryUnknown,
+                    "Pi has not confirmed the message. Check Usage before retrying.",
+                ))
+            } else {
+                result
+            }
+        } else {
+            send.await
+        };
+        let failure = result.as_ref().err().map(|e| e.code);
+        if core.settle_steer(seq, turn, failure, queued).await.is_err() {
             core.home.log("Steer receipt requires reconciliation");
+        }
+        if let Some(rx) = pending {
+            core.track_steer(seq, rx);
         }
         result
     }
@@ -652,7 +678,7 @@ impl Thread {
         &self,
         core: &Core,
         session: Arc<dyn Session>,
-        content: Vec<ContentBlock>,
+        content: Arc<Vec<ContentBlock>>,
         takeover: bool,
     ) -> Result<()> {
         self.verify_destination(core, session.as_ref())?;
@@ -663,7 +689,7 @@ impl Thread {
         &self,
         core: &Core,
         session: Arc<dyn Session>,
-        content: Vec<ContentBlock>,
+        content: Arc<Vec<ContentBlock>>,
     ) -> Result<()> {
         let codex = crate::history::is_codex(&self.state.lock().unwrap().summary.agent_id);
         let send = self.send_now(core, session, content, false);
@@ -681,15 +707,17 @@ impl Thread {
         agent: &str,
         session: Arc<dyn Session>,
         turn: String,
-        content: Vec<ContentBlock>,
+        content: Arc<Vec<ContentBlock>>,
     ) -> Result<()> {
         self.verify_destination(core, session.as_ref())?;
-        core.submit_once(&core.registry(), agent, || session.steer(&turn, content))
-            .await
+        core.submit_once(&core.registry(), agent, || {
+            session.steer(&turn, Arc::unwrap_or_clone(content))
+        })
+        .await
     }
 
     fn verify_destination(&self, core: &Core, session: &dyn Session) -> Result<()> {
-        arco_agent_api::verify_reviewed_access(session)?;
+        arco_agent_api::check_access(session)?;
         if let Ok(Some(expected)) =
             arco_agent_api::SUBMISSION_TRACE.try_with(|t| t.target.get().cloned())
         {
@@ -715,21 +743,30 @@ impl Thread {
         takeover: bool,
         core: &Core,
         session: Arc<dyn Session>,
-        content: Vec<ContentBlock>,
+        content: Arc<Vec<ContentBlock>>,
     ) -> Result<()> {
         let from_arco = arco_agent_api::ARCO_MESSAGE.try_with(|_| ()).is_ok();
-        let (generation, was_active, before, agent_id, managed, suggested_reply) = {
+        let (generation, was_active, stopped, before, agent_id, managed, suggested_reply) = {
             let mut state = self.state.lock().unwrap();
             state.last_activity = Instant::now();
             let was_active = state.active();
+            let stopped = state.queue_stopped;
             let last_turn = state.summary.last_turn.clone();
             let unseen = state.summary.unseen_failure_id.clone();
             let before = (state.status, last_turn, unseen);
-            if (takeover && state.has_work()) || (state.managed && was_active) {
+            if (takeover && state.has_work())
+                || (state.managed && was_active)
+                || (state.queue_stopped && state.queue_held)
+            {
                 return Err(crate::conversation::busy());
             }
             if !was_active {
                 state.relay.start();
+                state.count_turns();
+                state.inbox.turn_begins();
+                state.guidance.stopped = false;
+                state.guidance.workflow = Default::default();
+                state.queue_stopped = false;
             }
             state.status = ThreadStatus::Running;
             state.update_status();
@@ -737,6 +774,7 @@ impl Thread {
             (
                 state.generation,
                 was_active,
+                stopped,
                 before,
                 state.summary.agent_id.clone(),
                 state.managed,
@@ -745,15 +783,21 @@ impl Thread {
         };
         // Nobody looks whether a message of Arco arrived, so it goes out once and no more.
         let result = if managed || from_arco {
-            core.submit_once(&core.registry(), &agent_id, || session.send(content))
-                .await
+            core.submit_once(&core.registry(), &agent_id, || {
+                session.send(Arc::unwrap_or_clone(content))
+            })
+            .await
         } else {
-            core.user_agent_call(&agent_id, || session.send(content.clone()))
+            core.user_agent_call(&agent_id, || session.send(content.to_vec()))
                 .await
         };
         if let Err(error) = result {
             let agent_id = {
                 let mut state = self.state.lock().unwrap();
+                // A failed new turn cannot release guidance returned during or after the send.
+                if stopped && !was_active && generation == state.generation {
+                    state.hold_stopped_queue(core);
+                }
                 if from_arco && error.code == ErrorCode::Busy {
                     // Something else came first. The message waits for that and is not lost.
                     let works = was_active || session.has_active_turn();

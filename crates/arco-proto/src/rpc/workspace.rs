@@ -109,6 +109,9 @@ pub struct WorkspaceFileParams {
     /// The longest side in pixels that an image is shown at. A larger one is scaled down on the
     /// host, so that a thumbnail does not carry the whole picture.
     pub edge: Option<u32>,
+    // For workspace.readFile only, the snapshot of a text preview the caller still holds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub known_snapshot: Option<String>,
 }
 
 /// `workspace.imageSizes`: how large the pictures that a reply names are, so that a client can keep
@@ -231,6 +234,10 @@ pub struct FileReview {
     pub snapshot: String,
     pub last_line: u32,
     pub notes: Vec<ReviewNote>,
+    // On a knownSnapshot match, use the cached text in place of the empty content.text.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(as = "Option<bool>", optional)]
+    pub text_omitted: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -271,6 +278,9 @@ pub struct ReviewSaveParams {
     pub text: String,
     /// Full id of the commit whose changes the note is on; `snapshot` must be the same id.
     pub commit: Option<String>,
+    // The resolvedPath shown by the source preview when this draft was started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_path: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]

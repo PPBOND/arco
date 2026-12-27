@@ -11,7 +11,6 @@ struct CheckedTransfer {
     receipt: ReceiptContext,
     end: u64,
     expected: WriteTarget,
-    reviewed: Vec<String>,
 }
 struct Operation {
     receipt: String,
@@ -70,22 +69,20 @@ impl Core {
         } = transfer;
         let (handoff_bytes, hash) = self.attach_handoff(&mut intent, text, &source, image_input)?;
         let context = if let Some(dest) = destination {
-            occupancy(&dest.snapshot(Some(1)))
+            let header = dest.header();
+            super::super::model_budget::last_occupancy(
+                &header.thread.agent_id,
+                header.last_turn.as_ref(),
+            )
         } else if cross {
             Some(0)
         } else {
             occupancy(&current)
         };
-        let reviewed = if cross {
-            route.reviewed_access.clone()
-        } else {
-            access(&source.options)
-        };
         let expected = WriteTarget {
             agent: intent.target.agent_id.clone(),
             account: intent.target.account.clone(),
             model: intent.target.model.clone(),
-            access: Some(reviewed.clone()),
         };
         let receipt = ReceiptContext::new(&route, &intent, next, current.thread.model);
         Ok(CheckedTransfer {
@@ -99,7 +96,6 @@ impl Core {
             receipt,
             end,
             expected,
-            reviewed,
         })
     }
 
@@ -119,13 +115,12 @@ impl Core {
             receipt,
             end,
             expected,
-            reviewed,
         } = checked;
         let serialized_guard = serde_json::to_string(&expected).map_err(internal)?;
         let launch_cwd = source.thread.cwd.clone();
         let cost = reserve(context.unwrap_or_default(), blocks(&intent.content))?;
         let destination = route.destination.clone();
-        let inherited = route.inherited.clone();
+        let carried = route.carried.clone();
         let original_account = self.target_account(&source.thread.agent_id).flatten();
         let (draft, body_hash) = encode_submission(&mut intent).await?;
         let operation = Operation {
@@ -155,8 +150,7 @@ impl Core {
                 intent,
                 destination,
                 expected,
-                reviewed,
-                inherited,
+                carried,
                 launch_cwd,
                 writer_wait,
                 admission,
@@ -239,10 +233,7 @@ fn transfer_boundaries(
         .last()
         .map_or(0, |i| i.ordinal.saturating_add(1));
     let next = if let Some(dest) = destination {
-        dest.snapshot(Some(1))
-            .items
-            .last()
-            .map_or(0, |i| i.ordinal.saturating_add(1))
+        dest.header().next_ordinal
     } else if cross {
         0
     } else {
@@ -389,12 +380,13 @@ impl Operation {
             tx.execute("INSERT INTO awaiting VALUES(?,?,?)", params![seq, id, next])
                 .map_err(internal)?;
         }
-        for anchor in anchors {
-            tx.execute(
-                "INSERT OR IGNORE INTO pending_anchor VALUES(?,?)",
-                params![seq, anchor],
-            )
-            .map_err(internal)?;
+        if !anchors.is_empty() {
+            let mut insert = tx
+                .prepare("INSERT OR IGNORE INTO pending_anchor VALUES(?,?)")
+                .map_err(internal)?;
+            for anchor in anchors {
+                insert.execute(params![seq, anchor]).map_err(internal)?;
+            }
         }
         Ok(())
     }

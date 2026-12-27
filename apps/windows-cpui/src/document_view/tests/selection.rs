@@ -134,6 +134,72 @@ fn unwrapped_answer_code_scrolls_from_short_rows_and_keeps_adjacent_fences_indep
 }
 
 #[test]
+fn task_and_number_markers_follow_system_text_scale() {
+    let source = "> Introduction\n>\n> - [x] 完成\n\n1. Numbered";
+    let mut d = render(fixture(source, 18., false), 480., 1.25, 1.);
+    for scale in [1.5, 1.] {
+        d.ctx.set_system_text_scale(scale);
+        for _ in 0..3 {
+            d.frame();
+        }
+        let task = bounds(&d, "完成");
+        let check = d.node(Role::Image, "☑").bounds().unwrap();
+        near((check.y0 + check.y1) / 2., (task.y0 + task.y1) / 2.);
+        let body = bounds(&d, "Numbered");
+        let marker = bounds(&d, "1.");
+        near(marker.y0, body.y0);
+        near(marker.height(), body.height());
+        near(
+            body.x0 - marker.x1,
+            f64::from(d.ctx.theme().text_size(18.) * NUMBER_GAP),
+        );
+    }
+}
+
+#[test]
+fn wide_numbers_clear_the_quote_bar_and_align_continuation_rows() {
+    let source = "123456789. Outer\n\n> Quote\n>\n> 100. Inner\n>\n>      Continuation";
+    let d = render(fixture(source, 15.5, false), 320., 1.25, 1.);
+    let outer = bounds(&d, "123456789.");
+    assert!(outer.x0 >= 0.);
+    near(outer.height(), bounds(&d, "Outer").height());
+    let quoted = bounds(&d, "Quote");
+    let inner = bounds(&d, "100.");
+    assert!(inner.x0 >= quoted.x0 - 1.);
+    near(bounds(&d, "Inner").x0, bounds(&d, "Continuation").x0);
+}
+
+#[test]
+fn narrow_quotes_keep_the_task_marker_and_its_continuation_aligned() {
+    let source = "> > > > > > - [x] Done\n> > > > > >\n> > > > > >   More";
+    let mut d = render(fixture(source, 18., false), 240., 1., 1.);
+    for scale in [1., 1.5] {
+        d.ctx.set_system_text_scale(scale);
+        for _ in 0..3 {
+            d.frame();
+        }
+        let done = bounds(&d, "Done");
+        let check = d.node(Role::Image, "☑").bounds().unwrap();
+        assert!(check.x1 < done.x0);
+        near(done.x0, bounds(&d, "More").x0);
+        let right = 240. - crate::conversation_view::ROW_PAD;
+        assert!(done.x0 + f64::from(6. * d.ctx.theme().text_size(18.)) <= f64::from(right) + 1.);
+    }
+}
+
+#[test]
+fn quoted_list_body_keeps_its_number_when_outer_quotes_fill_the_indent() {
+    let source = "> > > > > > 1. > One\n> > > > > >    >\n> > > > > >    > Two";
+    for (width, inner_quote) in [(240., 0.), (400., 16.)] {
+        let d = render(fixture(source, 18., false), width, 1., 1.);
+        let marker = bounds(&d, "1.");
+        let one = bounds(&d, "One");
+        near(one.x0 - marker.x1, 18. * 0.6667 + inner_quote);
+        near(one.x0, bounds(&d, "Two").x0);
+    }
+}
+
+#[test]
 fn list_markers_quotes_and_paragraph_rhythm_keep_real_geometry_and_cross_block_copy() {
     const SOURCE: &str = "Reference paragraph\n\n100. First ordered body\n101. Second ordered body\n     - Nested bullet body\n       - Deep bullet body\n\nBetween lists\n\n111. Third ordered body\n\n> First quote paragraph\n>\n> Second quote paragraph\n>\n> 1. Quoted list body\n";
     for (width, dpi, zoom, size, dark) in [

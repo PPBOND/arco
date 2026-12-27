@@ -53,6 +53,11 @@ impl Session for AcpSession {
         turn.map(|t| t.id.clone())
     }
 
+    /// `agy` answers the prompt before with its next step, and only that says that it has this one.
+    fn confirms_at_once(&self) -> bool {
+        !self.connection.dialect.steers_by_turn()
+    }
+
     async fn steer(&self, turn: &str, content: Vec<ContentBlock>) -> Result<()> {
         if self.connection.dialect.steers_by_turn() {
             self.steer_agy(turn, content).await

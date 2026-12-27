@@ -225,6 +225,8 @@ enum Step {
     Restart(String),
     /// The user gave up this sign-in.
     Cancel(String),
+    /// Why an agent did not get another account, for a user who left the page.
+    Failed(String),
 }
 
 #[derive(Default)]
@@ -321,12 +323,16 @@ impl Conversation {
         if ask {
             self.fetch("agents.mcpKeys", json!({}), "mcp-keys");
         }
+        if !steps.is_empty() {
+            ui.request_repaint();
+        }
+        self.take_mcp_steps(steps);
+    }
+
+    fn take_mcp_steps(&mut self, steps: Vec<Step>) {
         for step in steps {
             match step {
-                Step::Open(page) => {
-                    self.open_settings(page);
-                    ui.request_repaint();
-                }
+                Step::Open(page) => self.open_settings(page),
                 Step::Link(link) => self.open_link(&link),
                 Step::SignIn(page) => self.open_sign_in_page(&page),
                 Step::Save(change) => self.save_mcp(*change),
@@ -337,17 +343,31 @@ impl Conversation {
                 Step::Cancel(id) => {
                     self.fetch("agents.cancelMcpSignIn", json!({"id": id}), "ignore");
                 }
+                Step::Failed(words) if !self.mcp_open() => self.report(words),
+                Step::Failed(_) => {}
             }
         }
     }
 
-    /// Lets go of everything here once its pages are closed.
-    pub(crate) fn release_mcp(&mut self) {
+    fn mcp_open(&self) -> bool {
         let page = self.product.settings_page.as_deref().unwrap_or_default();
-        let open = page.split('/').next() == Some("mcp");
-        if !open && self.product.mcp.as_ref().is_some_and(|mcp| !mcp.saving()) {
-            self.product.mcp = None;
+        page.split('/').next() == Some("mcp")
+    }
+
+    /// Lets go of everything here once its pages are closed. A change and a sign-in go on without
+    /// them, and the agents that use the server still have to see its new account.
+    pub(crate) fn release_mcp(&mut self) {
+        let Some(mut center) = self.product.mcp.take() else {
+            return;
+        };
+        let mut steps = Vec::new();
+        if self.product.connected && center.accounts.changing() {
+            center.accounts.poll(self, &mut steps);
         }
+        if self.mcp_open() || center.saving() || center.accounts.changing() {
+            self.product.mcp = Some(center);
+        }
+        self.take_mcp_steps(steps);
     }
 }
 
@@ -378,55 +398,77 @@ impl Center {
         }
         let revision = product.revisions.get("settings").copied();
         let revision = revision.unwrap_or_default();
-        let agents = || {
-            product.agents.iter().filter(|agent| {
-                let config = &product.settings["agents"][&agent.id];
-                let used = config["mcpServers"]
+        let agents = product.agents.iter().filter(|agent| {
+            if !takes_servers(agent) {
+                return false;
+            }
+            let config = &product.settings["agents"][&agent.id];
+            agent.installed && config["enabled"] != false
+                || config["mcpServers"]
                     .as_array()
-                    .is_some_and(|servers| !servers.is_empty());
-                takes_servers(agent) && (used || agent.installed && config["enabled"] != false)
-            })
-        };
-        let known = self.targets.len() == agents().count()
+                    .is_some_and(|servers| !servers.is_empty())
+        });
+        if self.revision == Some(revision)
             && self
                 .targets
                 .iter()
-                .zip(agents())
-                .all(|(target, agent)| target.id == agent.id && target.name == agent.name);
-        if self.revision != Some(revision) || !known {
-            let settings = Settings::deserialize(&product.settings).unwrap_or_default();
-            // An agent with another folder also has another configuration file.
-            let folders = |settings: &Settings| -> Vec<_> {
-                let agents = settings.agents.iter();
-                agents
-                    .map(|(id, agent)| (id.clone(), agent.env.clone()))
-                    .collect()
-            };
-            self.look |= folders(&settings) != folders(&self.settings);
-            self.revision = Some(revision);
-            self.settings = settings;
-            self.rebuild(agents().cloned().collect());
-            self.look |= self.targets.iter().any(|target| target.native.is_none());
+                .map(|target| (&target.id, &target.name))
+                .eq(agents.clone().map(|agent| (&agent.id, &agent.name)))
+        {
+            return;
         }
-    }
 
-    fn rebuild(&mut self, agents: Vec<AgentInfo>) {
+        let settings = Settings::deserialize(&product.settings).unwrap_or_default();
+        // An agent with another folder also has another configuration file.
+        fn folders(
+            settings: &Settings,
+        ) -> impl Iterator<Item = (&String, &BTreeMap<String, String>)> {
+            settings
+                .agents
+                .iter()
+                .filter_map(|(id, agent)| (!agent.env.is_empty()).then_some((id, &agent.env)))
+        }
+        let moved = !folders(&settings).eq(folders(&self.settings));
+        if moved {
+            self.scan_again();
+        }
+        // Removing the last server can also take a disabled agent off the target list.
+        if self.targets.iter().any(|target| {
+            let config = settings.agents.get(&target.id);
+            let next = config.and_then(|c| c.mcp_servers.as_ref());
+            target.servers.len() > next.map_or(0, Vec::len)
+        }) {
+            self.keys_asked = false;
+        }
+        self.revision = Some(revision);
+        self.settings = settings;
         let mut before = std::mem::take(&mut self.targets);
         for agent in agents {
-            let config = self.settings.agents.get(&agent.id);
-            let servers = config.and_then(|config| config.mcp_servers.clone());
+            let config = self.settings.agents.get_mut(&agent.id);
+            let servers = config
+                .and_then(|c| c.mcp_servers.take())
+                .unwrap_or_default();
             let known = before.iter_mut().find(|target| target.id == agent.id);
             let (path, native) = known
                 .map(|target| (std::mem::take(&mut target.path), target.native.take()))
                 .unwrap_or_default();
+            self.look |= native.is_none();
             self.targets.push(Target {
-                id: agent.id,
-                name: agent.name,
-                servers: servers.unwrap_or_default(),
+                id: agent.id.clone(),
+                name: agent.name.clone(),
+                servers,
                 path,
                 native,
             });
         }
+        self.accounts.sync(&self.targets, moved);
+        self.page.looked = false;
+        self.rebuild();
+        self.checks
+            .retain(|check| self.servers.iter().any(|s| same(&s.server, &check.server)));
+    }
+
+    fn rebuild(&mut self) {
         let bundled = |listing: &Listing| {
             let connector = self.connector.as_ref();
             connector.is_none_or(|connector| connector.name != listing.id)
@@ -456,32 +498,42 @@ impl Center {
             }
             None => {}
         }
-        self.checks.retain_mut(|check| check.poll(app));
-        self.accounts.poll(app, steps);
-        if self.market.registry.poll() {
-            self.market.stale();
-        }
         if self.idle
             && let Some(server) = self.wanted.take()
         {
             self.check_connection(&server);
         }
+        self.checks.retain_mut(|check| check.poll(app));
+        self.accounts.poll(app, steps);
+        if self.market.registry.poll() {
+            self.market.stale();
+        }
     }
 
     /// Takes over what the host found in its own files and programs.
-    fn read(&mut self, host: McpHostResult) {
+    fn read(&mut self, mut host: McpHostResult) {
         for target in &mut self.targets {
-            let found = host.agents.iter().find(|agent| agent.agent_id == target.id);
-            target.path = found.map(|agent| agent.path.clone()).unwrap_or_default();
-            // An agent that is new to the host has no file yet.
-            let names = found.map_or(Some(Vec::new()), |agent| agent.names.clone());
-            target.native = Some(names.ok_or("The file cannot be read"));
+            let found = host
+                .agents
+                .iter_mut()
+                .find(|agent| agent.agent_id == target.id);
+            if let Some(agent) = found {
+                target.path = std::mem::take(&mut agent.path);
+                target.native = Some(agent.names.take().ok_or("The file cannot be read"));
+            } else {
+                // An agent that is new to the host has no file yet.
+                target.path.clear();
+                target.native = Some(Ok(Vec::new()));
+            }
         }
         self.runners = Some(host.runners);
         self.variables = host.variables;
+        if let Some(old) = self.connector.take() {
+            self.listings.retain(|listing| listing.id != old.name);
+        }
         self.connector = host.connector;
         // The list of servers to add can have one more, and fewer can lack a key.
-        self.revision = None;
+        self.rebuild();
     }
 
     fn scan_again(&mut self) {

@@ -40,7 +40,7 @@ impl MenuView<'_> {
             zh,
             direct,
             agents,
-            can_restore,
+            can_cancel,
             ..
         } = *self;
         if !direct
@@ -74,18 +74,18 @@ impl MenuView<'_> {
                 .w_fill();
             }
         });
-        if can_restore {
-            action.restore = restore_mention(ui, zh);
+        if can_cancel {
+            action.cancel = cancel_switch(ui, zh);
         }
     }
 
-    fn agent_row(&self, ui: &mut Ui<'_>, state: &mut SwitchMenu, agent: &SwitchAgent) {
+    fn agent_row(&self, ui: &mut Ui<'_>, state: &mut SwitchMenu, agent: &AgentInfo) {
         let Self {
             direct, current, ..
         } = *self;
-        let (id, name, _, auth) = agent;
+        let AgentInfo { id, name, auth, .. } = agent;
         let detail = self.agent_detail(state, agent);
-        if *auth == arco_proto::AuthState::Required {
+        if auth.state == arco_proto::AuthState::Required {
             let icon = assets::icon_color_at(ui, id, true, ui.theme().muted_foreground, 16.);
             ui.menu_item(name)
                 .icon(&icon)
@@ -102,24 +102,22 @@ impl MenuView<'_> {
                 state.search.clear();
                 state.error.clear();
                 if state.prepared_for.as_ref().is_some_and(|p| p != id) {
-                    state.request += 1;
-                    state.loading = false;
-                    state.prepared_for = None;
+                    state.cancel_request();
                 }
             }
         }
     }
 
-    fn agent_detail(&self, state: &SwitchMenu, agent: &SwitchAgent) -> String {
+    fn agent_detail(&self, state: &SwitchMenu, agent: &AgentInfo) -> String {
         let Self {
             zh,
             current,
             draft_target,
             ..
         } = *self;
-        let (id, _, account, _) = agent;
+        let id = &agent.id;
         let tr = |cn: &'static str, en: &'static str| if zh { cn } else { en };
-        let mut detail = account.clone().unwrap_or_default();
+        let mut detail = agent.auth.account.clone().unwrap_or_default();
         if id != current
             && !state.loading
             && !state.targets.iter().any(|t| t.target.agent_id == *id)
@@ -156,37 +154,34 @@ impl MenuView<'_> {
         action: &mut MenuAction,
     ) -> bool {
         let Self {
-            look, agents, zh, ..
+            look,
+            agents,
+            width,
+            zh,
+            ..
         } = *self;
-        let Some((_, name, account, auth)) = agents.iter().find(|a| a.0 == page) else {
+        let Some(AgentInfo { name, auth, .. }) = agents.iter().find(|a| a.id == page) else {
             state.page = Some(String::new());
             return false;
         };
-        let models: Vec<_> = state
-            .targets
-            .iter()
-            .filter(|m| m.target.agent_id == page)
-            .collect();
+        state.list.open(&state.targets, page);
+        let models = state.list.models();
         let profile = models
             .first()
-            .and_then(|m| m.target.account.as_deref())
-            .or(account.as_deref());
+            .and_then(|m| state.targets[m.at].target.account.as_deref())
+            .or(auth.account.as_deref());
         let mark = assets::icon_color_at(ui, page, true, look.strong, 16.);
-        if self.heading(ui, name, profile) {
+        if picker_title(ui, look, width, (name, profile)) {
             state.page = Some(String::new());
             state.search.clear();
             if state.loading || !state.error.is_empty() {
-                state.request += 1;
-                state.loading = false;
-                state.prepared_for = None;
+                state.cancel_request();
             }
             state.error.clear();
-        }
-        ui.separator();
-        if state.page.as_deref() != Some(page) {
             return false;
         }
-        if *auth == arco_proto::AuthState::Required {
+        ui.separator();
+        if auth.state == arco_proto::AuthState::Required {
             let lacks = crate::settings::agents::services::lacks(page);
             ui.text(lacks).text_sm().muted();
             return false;
@@ -194,15 +189,16 @@ impl MenuView<'_> {
         let tried = state.prepared_for.as_deref() == Some(page);
         // A cached Dario catalogue is already scoped to this workspace and
         // adapter version. Preparing again can create a fresh native session.
-        let cached = page == "dario" && models.iter().any(|row| row.access_mode.is_some());
+        let mut rows = models.iter().map(|m| &state.targets[m.at]);
+        let cached = page == "dario" && rows.any(|row| row.access_mode.is_some());
         if state.error.is_empty() && !state.loading && !tried && !cached {
             action.prepare = Some(page.to_owned());
         }
         if !models.is_empty() {
-            self.models(ui, &mut state.search, &mark, models, action);
+            self.models(ui, state, &mark, action);
         } else if state.error.is_empty() {
             if state.loading || !tried {
-                self.loading(ui, &mark);
+                picker_loading(ui, look, width, &mark);
             } else if retry_empty(ui, zh) {
                 action.prepare = Some(page.to_owned());
             }
@@ -210,134 +206,42 @@ impl MenuView<'_> {
         true
     }
 
-    fn heading(&self, ui: &mut Ui<'_>, name: &str, profile: Option<&str>) -> bool {
-        let Self { look, zh, .. } = *self;
-        let tr = |cn: &'static str, en: &'static str| if zh { cn } else { en };
-        let mut clicked = false;
-        let back = assets::icon_color_at(ui, "arrow-left", false, look.secondary, 14.);
-        let close = assets::icon_color_at(ui, "x", false, look.secondary, 14.);
-        ui.row()
-            .w_fill()
-            .items_center()
-            .px(3)
-            .py(3)
-            .gap(7)
-            .children(|ui| {
-                let previous = tr("返回智能体", "Back to agents");
-                if ui
-                    .button(previous)
-                    .ghost()
-                    .small()
-                    .icon(&back)
-                    .icon_size(14.)
-                    .icon_only()
-                    .tooltip(previous)
-                    .clicked()
-                {
-                    clicked = true;
-                }
-                ui.text(name).font_medium().text_size(14.).truncate();
-                self.profile_badge(ui, profile);
-                ui.spacer();
-                let done = tr("关闭模型菜单", "Close model menu");
-                if ui
-                    .button(done)
-                    .small()
-                    .ghost()
-                    .icon(&close)
-                    .icon_size(14.)
-                    .icon_only()
-                    .tooltip(done)
-                    .clicked()
-                {
-                    ui.close_popover();
-                }
-            });
-        clicked
-    }
-    fn profile_badge(&self, ui: &mut Ui<'_>, profile: Option<&str>) {
-        let Self { look, width, .. } = *self;
-        if let Some(profile) = profile.filter(|a| !a.is_empty() && width > 300.) {
-            ui.row()
-                .max_w((width * 0.36).floor())
-                .rounded(10)
-                .bg(look.strong.alpha(0.055))
-                .px(8)
-                .py(3)
-                .children(|ui| {
-                    ui.text(profile).text_size(11.).muted().truncate();
-                });
-        }
-    }
-
-    fn loading(&self, ui: &mut Ui<'_>, mark: &cpui::Bitmap) {
-        let Self {
-            look, width, zh, ..
-        } = *self;
-        let tr = |cn: &'static str, en: &'static str| if zh { cn } else { en };
-        ui.column().w_fill().p(10).gap(10).children(|ui| {
-            ui.row().w_fill().items_center().gap(8).children(|ui| {
-                ui.image(mark).size(16, 16);
-                ui.text(tr("正在获取可用模型…", "Looking up available models…"))
-                    .text_sm()
-                    .muted();
-            });
-            for percent in [0.42, 0.6, 0.5] {
-                ui.row()
-                    .w_fill()
-                    .h(22)
-                    .items_center()
-                    .gap(10)
-                    .children(|ui| {
-                        ui.column()
-                            .w(16)
-                            .h(16)
-                            .rounded(8)
-                            .bg(look.bar_off)
-                            .children(|_| {});
-                        ui.column()
-                            .w(width * percent)
-                            .h(9)
-                            .rounded(4)
-                            .bg(look.bar_off)
-                            .children(|_| {});
-                    });
-            }
-        });
-    }
-
     fn models(
         &self,
         ui: &mut Ui<'_>,
-        search: &mut String,
+        state: &mut SwitchMenu,
         mark: &cpui::Bitmap,
-        models: Vec<&ModelTarget>,
         action: &mut MenuAction,
     ) {
         let Self {
             width, look, zh, ..
         } = *self;
         let tr = |cn: &'static str, en: &'static str| if zh { cn } else { en };
-        model_filter(ui, search, models.len());
-        let query = search.trim().to_lowercase();
+        let SwitchMenu {
+            search,
+            targets,
+            list,
+            ..
+        } = state;
+        model_filter(ui, search, list.models().len());
+        list.search(search);
+        let (targets, list) = (&*targets, &*list);
+        let rows = || list.models().iter().map(move |m| &targets[m.at]);
         let look = PickerLook {
             row: width - 26.,
             compact: true,
-            meters: width >= 330.
-                && models
-                    .iter()
-                    .any(|m| model_rating(&m.target.model, &m.target.label).is_some()),
+            meters: width >= 330. && list.rated,
             ..*look
         };
         picker_head(ui, &look, assets::t("composer.model"));
-        let mut shown = 0;
         let selected = self
             .draft_target
-            .and_then(|t| models.iter().find(|m| m.target.same_model(t)))
-            .or_else(|| models.iter().find(|m| m.active));
+            .and_then(|t| rows().find(|m| m.target.same_model(t)))
+            .or_else(|| rows().find(|m| m.active));
         let mut caption = selected.and_then(|m| m.description.as_deref());
         ui.scroll().w_fill().max_h(260).gap(0).children(|ui| {
-            for row in &models {
+            for entry in list.found() {
+                let row = &targets[entry.at];
                 let model = &row.target;
                 let detail = row.description.as_deref().unwrap_or_else(|| {
                     if model.model.eq_ignore_ascii_case(&model.label) {
@@ -346,14 +250,7 @@ impl MenuView<'_> {
                         &model.model
                     }
                 });
-                if !query.is_empty()
-                    && !model.label.to_lowercase().contains(&query)
-                    && !model.model.to_lowercase().contains(&query)
-                    && !detail.to_lowercase().contains(&query)
-                {
-                    continue;
-                }
-                let response = self.model_row(ui, model, detail, mark, &look);
+                let response = self.model_row(ui, (model, &entry.choice), detail, mark, &look);
                 if response.lit {
                     caption = Some(if detail.is_empty() {
                         &model.label
@@ -369,8 +266,7 @@ impl MenuView<'_> {
                             .clone(),
                     );
                     if row.settings.is_none()
-                        && (model.agent_id == "dario"
-                            || models.iter().any(|m| m.settings.is_some()))
+                        && (model.agent_id == "dario" || rows().any(|m| m.settings.is_some()))
                     {
                         if model.agent_id != "dario" {
                             action.prepare = Some(model.agent_id.clone());
@@ -379,9 +275,8 @@ impl MenuView<'_> {
                         ui.close_popover();
                     }
                 }
-                shown += 1;
             }
-            if shown == 0 {
+            if list.found().next().is_none() {
                 ui.text(assets::t("find.noResults")).text_sm().muted();
             }
         });
@@ -403,15 +298,16 @@ impl MenuView<'_> {
         if let Some(row) = selected
             && let Some(settings) = &row.settings
         {
-            let mut target = self
+            let target = self
                 .draft_target
                 .filter(|t| t.same_model(&row.target))
-                .unwrap_or(&row.target)
-                .clone();
-            let mut options = settings.clone();
-            for option in &mut options {
-                if let Some(value) = target.inference.get(&option.id) {
-                    option.current_value.clone_from(value);
+                .unwrap_or(&row.target);
+            // Copied only where the user has chosen something else.
+            let mut options = std::borrow::Cow::Borrowed(settings.as_slice());
+            for (at, option) in settings.iter().enumerate() {
+                let value = target.inference.get(&option.id);
+                if let Some(value) = value.filter(|value| **value != option.current_value) {
+                    options.to_mut()[at].current_value.clone_from(value);
                 }
             }
             let mut parts = super::super::composer_style::chip(&options);
@@ -426,6 +322,7 @@ impl MenuView<'_> {
             if let Some((id, value)) =
                 super::super::model::ModelMenu::settings(&parts, ui, &look, &options)
             {
+                let mut target = target.clone();
                 target.inference.insert(id, value);
                 action.picked = Some(target);
             }
@@ -442,7 +339,7 @@ impl MenuView<'_> {
     fn model_row(
         &self,
         ui: &mut Ui<'_>,
-        model: &Target,
+        (model, choice): (&Target, &arco_proto::ConfigChoice),
         detail: &str,
         mark: &cpui::Bitmap,
         look: &PickerLook,
@@ -457,15 +354,8 @@ impl MenuView<'_> {
             || current == model.agent_id && native_model == Some(model.model.as_str()),
             |t| t.same_model(model),
         );
-        let choice = arco_proto::ConfigChoice {
-            value: model.model.clone(),
-            name: model.label.clone(),
-            description: None,
-            group: None,
-            danger: false,
-        };
         ui.key((&model.agent_id, &model.option_id, &model.model), |ui| {
-            picker_row(ui, look, mark, &choice, PickerEntry::Model(detail), checked)
+            picker_row(ui, look, mark, choice, PickerEntry::Model(detail), checked)
         })
     }
 }
@@ -497,12 +387,13 @@ fn retry_empty(ui: &mut Ui<'_>, zh: bool) -> bool {
     });
     retry
 }
-fn restore_mention(ui: &mut Ui<'_>, zh: bool) -> bool {
-    let tr = |cn: &'static str, en: &'static str| if zh { cn } else { en };
+/// Back to the model that the conversation has.
+fn cancel_switch(ui: &mut Ui<'_>, zh: bool) -> bool {
+    let label = if zh { "取消切换" } else { "Cancel switch" };
     ui.separator();
     let undo = assets::icon_color_at(ui, "undo-2", false, ui.theme().muted_foreground, 14.);
     if ui
-        .button(tr("撤销 @ 选择", "Restore @ mention"))
+        .button(label)
         .icon(&undo)
         .icon_size(14.)
         .small()

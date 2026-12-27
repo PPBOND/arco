@@ -23,10 +23,13 @@ impl Timeline {
         }
     }
 
-    /// Notes how a turn ended if it failed, or if this is a child session, whose parent shows it.
+    /// Notes how a turn ended: in a child session always, because its parent shows it, and in any
+    /// other conversation if it failed or was stopped. Whoever was away meanwhile only sees that it
+    /// is idle now, and would take a turn that was stopped for one that is done.
     pub(super) fn note_end(&mut self, stop_reason: StopReason) {
         let parent = self.summary.parent.as_ref();
-        let shown = stop_reason == StopReason::Error || parent.is_some_and(|p| p.delegated);
+        let shown = matches!(stop_reason, StopReason::Error | StopReason::Cancelled)
+            || parent.is_some_and(|p| p.delegated);
         self.summary.last_turn = shown.then(|| LastTurn {
             stop_reason,
             ended_at: now(),
@@ -66,25 +69,10 @@ impl Timeline {
         parent.is_some_and(|parent| parent.delegated && parent.call_id.is_some())
     }
 
-    /// Whether the user began the newest turn of a child and not its parent. A message that joined it
-    /// later does not count. A turn that the agent began by itself goes on with the one before.
+    /// Whether the user began the newest turn of a child and not its parent.
     fn begun_by_user(&self) -> bool {
         let ended = |item: &Item| matches!(item.kind, ItemKind::TurnEnd { .. });
-        let mut turns = self.items.rsplit(ended).peekable();
-        while let Some(turn) = turns.next() {
-            if turns.peek().is_none() {
-                break;
-            }
-            let users = turn.iter().find_map(|item| match &item.kind {
-                ItemKind::UserMessage { from, .. } => Some(from.is_none()),
-                _ => None,
-            });
-            if let Some(users) = users {
-                return users;
-            }
-        }
-        // The first turn is the parent's, though an agent may not show what it was started with.
-        false
+        super::child_reports::led_by_user(self.items.rsplit(ended))
     }
 
     /// Whether a turn runs that this session would cut off by ending.

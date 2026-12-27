@@ -1,9 +1,13 @@
-use crate::{PaintAction, assets, inline_images::Images, math::Math, timeline::Timeline};
+use crate::{
+    PaintAction, assets, document::Block, inline_images::Images, math::Math, timeline::Timeline,
+};
 use arco_proto::{Item, ItemKind};
 use cpui::{SelectionPoint, SelectionRange, Ui};
 
 const TAIL_UNITS: usize = 4096;
 const BODY_ID: &str = "reasoning-body";
+/// How large the words of a thought are.
+pub(crate) const TEXT_SIZE: f32 = 13.;
 
 /// Where a thought shows: as what the agent does now, or as a step of an open group.
 #[derive(Clone, Copy, Default)]
@@ -15,6 +19,7 @@ pub(crate) struct Place {
 pub(crate) struct Thought {
     pub content: Option<Box<Timeline>>,
     source: String,
+    /// First non-whitespace byte of the body, excluding the title shown in the header.
     first_text: Option<usize>,
     consumed: usize,
     pub expanded: bool,
@@ -26,6 +31,10 @@ pub(crate) struct Thought {
     tail: String,
     viewport: f32,
     disclosure_epoch: u64,
+    /// The row of the body whose code was just opened or folded. The timeline takes it.
+    pub(crate) fold: Option<usize>,
+    /// The code that was open in a body that is not parsed again yet.
+    code_open: crate::timeline::CodeOpen,
 }
 fn suffix(text: &str) -> &str {
     let mut units = 0;
@@ -112,12 +121,14 @@ fn title(text: &str) -> Option<(String, usize)> {
     let name = bare
         .strip_prefix("**")
         .and_then(|name| name.strip_suffix("**"))
+        .filter(|name| !name.contains("**"))
         .or_else(|| {
-            bare.strip_prefix('#')
-                .map(|name| name.trim_start_matches('#'))
+            let name = bare.trim_start_matches('#');
+            let level = bare.len() - name.len();
+            ((1..=6).contains(&level) && name.starts_with([' ', '\t'])).then_some(name)
         })?;
     let name = flat(name);
-    let fits = !name.is_empty() && !name.contains("**") && name.chars().nth(120).is_none();
+    let fits = !name.is_empty() && name.chars().nth(120).is_none();
     let next = (start + line.len() + 1).min(text.len());
     let next = next + text[next..].len() - text[next..].trim_start().len();
     fits.then_some((name, next))
@@ -130,7 +141,7 @@ impl Thought {
 
     /// Whether there is more to read than the name.
     fn can_expand(&self) -> bool {
-        self.first_text.is_some() && self.body() < self.source.len()
+        self.first_text.is_some()
     }
 
     pub(crate) fn cache_text_bytes(&self, limit: usize) -> Option<usize> {
@@ -145,6 +156,11 @@ impl Thought {
         if let Some((title, _)) = &self.title {
             budget.string(title)?;
         }
+        budget.add(
+            self.code_open
+                .capacity()
+                .checked_mul(std::mem::size_of::<(u64, usize)>() + 32)?,
+        )?;
         Some(budget.finish())
     }
     pub fn new(text: String, streaming: bool, ts: Option<i64>) -> Self {
@@ -153,7 +169,11 @@ impl Thought {
         } else {
             String::new()
         };
-        let first_text = text.find(|c: char| !c.is_whitespace());
+        let title = if streaming { None } else { title(&text) };
+        let first_text = match &title {
+            Some((_, next)) => (*next < text.len()).then_some(*next),
+            None => text.find(|c: char| !c.is_whitespace()),
+        };
         let preview = preview(
             if streaming {
                 &tail
@@ -163,12 +183,6 @@ impl Thought {
             streaming,
         );
         let clock = ts.filter(|ts| *ts != 0).map(crate::tool_log::clock);
-        let title = if streaming { None } else { title(&text) };
-        // The row shows the name, then how the body starts.
-        let preview = match &title {
-            Some((_, next)) => flat(prefix(&text[*next..])),
-            None => preview,
-        };
         Self {
             title,
             content: None,
@@ -182,6 +196,8 @@ impl Thought {
             tail,
             viewport: 0.,
             disclosure_epoch: 0,
+            fold: None,
+            code_open: Default::default(),
         }
     }
     pub fn update(&mut self, text: String, streaming: bool, ts: Option<i64>) {
@@ -189,7 +205,26 @@ impl Thought {
         fresh.expanded = self.expanded;
         fresh.disclosure_epoch = self.disclosure_epoch;
         fresh.viewport = self.viewport;
+        fresh.code_open = match &mut self.content {
+            Some(content) => content.take_code_open(),
+            None => std::mem::take(&mut self.code_open),
+        };
         *self = fresh;
+    }
+    fn body_timeline(&self, open: crate::timeline::CodeOpen) -> Timeline {
+        let mut content = Timeline::default();
+        content.keep_code_open(open);
+        content.set(Item {
+            id: BODY_ID.into(),
+            ordinal: 0,
+            ts: None,
+            turn_id: None,
+            kind: ItemKind::AgentMessage {
+                text: self.source[self.body()..].to_owned(),
+                streaming: self.streaming,
+            },
+        });
+        content
     }
     fn parse(&mut self) {
         let start = self.body();
@@ -212,18 +247,8 @@ impl Thought {
             content.delta(BODY_ID, &self.source[self.consumed..]);
             self.consumed = self.source.len();
         } else {
-            let mut content = Timeline::default();
-            content.set(Item {
-                id: BODY_ID.into(),
-                ordinal: 0,
-                ts: None,
-                turn_id: None,
-                kind: ItemKind::AgentMessage {
-                    text: self.source[start..].to_owned(),
-                    streaming: self.streaming,
-                },
-            });
-            self.content = Some(Box::new(content));
+            let open = std::mem::take(&mut self.code_open);
+            self.content = Some(Box::new(self.body_timeline(open)));
             self.consumed = self.source.len();
         }
     }
@@ -280,18 +305,8 @@ impl Thought {
         {
             content.selection_text(range)
         } else {
-            let mut content = Timeline::default();
-            content.set(Item {
-                id: BODY_ID.into(),
-                ordinal: 0,
-                ts: None,
-                turn_id: None,
-                kind: ItemKind::AgentMessage {
-                    text: self.source.clone(),
-                    streaming: self.streaming,
-                },
-            });
-            content.selection_text(range)
+            self.body_timeline(self.code_open.clone())
+                .selection_text(range)
         }
     }
     pub fn show(
@@ -300,7 +315,7 @@ impl Thought {
         math: &mut Math,
         images: &mut Images,
         cwd: &str,
-        (group, ordinal): (&str, u64),
+        (group, ordinal): (crate::timeline_view::Document<'_>, u64),
         place: Place,
     ) -> Option<PaintAction> {
         let scale = ui.theme().text_scale;
@@ -319,6 +334,7 @@ impl Thought {
             (content.rows.len() as f32 * 28. * scale).clamp(28. * scale, limit)
         };
         let mut action = None;
+        let fold = &mut self.fold;
         let inset = if place.step {
             crate::work_header::STEP_INSET
         } else {
@@ -342,7 +358,7 @@ impl Thought {
                         let measured = Self::thought_rows(
                             ui,
                             rows,
-                            (&mut action, math, images),
+                            (&mut action, fold, math, images),
                             cwd,
                             (group, ordinal),
                             height,
@@ -422,21 +438,35 @@ impl Thought {
     fn thought_rows(
         ui: &mut Ui<'_>,
         rows: &imbl::Vector<crate::timeline::Row>,
-        (action, math, images): (&mut Option<PaintAction>, &mut Math, &mut Images),
+        (action, fold, math, images): (
+            &mut Option<PaintAction>,
+            &mut Option<usize>,
+            &mut Math,
+            &mut Images,
+        ),
         cwd: &str,
-        (group, ordinal): (&str, u64),
+        (group, ordinal): (crate::timeline_view::Document<'_>, u64),
         height: f32,
         streaming: bool,
     ) -> f32 {
-        let list = ui
-            .list(rows.len())
-            .estimated_row_height(28)
-            .w(cpui::Sizing::FILL)
-            .h(height);
+        let list = ui.list(rows.len()).estimated_row_height(28).h(height);
         let list = if streaming { list.stick_to_end() } else { list };
-        let list = list.row_key(|i| rows[i].part).show(|ui, i| {
+        // The body has one message, so its parts are the list's default row indices.
+        let list = list.show(|ui, i| {
             let row = &rows[i];
-            let line = crate::CodeLine::before(rows.get(i + 1).map(|next| &next.block));
+            debug_assert_eq!(row.part, i);
+            let line = match row.block.content() {
+                Block::CodeFold(_) => {
+                    if crate::code_fold_row(ui, &row.block, TEXT_SIZE) == Some(true) {
+                        *fold = Some(row.part);
+                    }
+                    return;
+                }
+                Block::Highlighted(_) => {
+                    crate::CodeLine::before(rows.get(i + 1).map(|next| &next.block))
+                }
+                _ => crate::CodeLine::Inside,
+            };
             let next = Self::paint_thought(ui, row, math, images, cwd, (group, ordinal), line);
             if next.is_some() {
                 *action = next;
@@ -450,28 +480,27 @@ impl Thought {
         math: &mut Math,
         images: &mut Images,
         cwd: &str,
-        (group, ordinal): (&str, u64),
+        (group, ordinal): (crate::timeline_view::Document<'_>, u64),
         line: crate::CodeLine,
     ) -> Option<PaintAction> {
-        ui.selection_block(
-            ("conversation", group),
-            [ordinal, row.part as u64, 0],
-            |ui| {
-                let mut action = None;
-                ui.column().w_fill().gap(0).children(|ui| {
-                    action = crate::paint_block_sized(
-                        ui,
-                        &row.block,
-                        math,
-                        images,
-                        cwd,
-                        crate::BlockStyle::Reasoning,
-                        line,
-                    );
-                });
-                action
-            },
-        )
+        ui.selection_block(group, [ordinal, row.part as u64, 0], |ui| {
+            let mut paint = |ui: &mut Ui<'_>| {
+                crate::paint_block_sized(
+                    ui,
+                    &row.block,
+                    math,
+                    images,
+                    cwd,
+                    crate::BlockStyle::Reasoning,
+                    line,
+                )
+            };
+            // Prose and markup already fill the row. A plain table stacks its separator below.
+            match row.block {
+                Block::Paragraph(..) | Block::Live(_) | Block::Markup { .. } => paint(ui),
+                _ => ui.column().w_fill().gap(0).children(paint),
+            }
+        })
     }
 }
 

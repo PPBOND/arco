@@ -269,8 +269,103 @@ pub(super) fn reader_from(path: &Path, from: u64, limit: u64) -> Result<impl Buf
         std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(from)).map_err(internal)?;
         Box::new(file)
     };
+    #[cfg(test)]
+    let reader = tests::Counted(path.to_owned(), reader);
     let reader = arco_agent_api::blocking::Reader(reader.take(limit));
     Ok(BufReader::with_capacity(BLOCK, reader))
+}
+
+/// Where a file holds a line, without the end of it.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct LineAt {
+    pub offset: u64,
+    pub length: u64,
+    /// How many lines stand before it, from where the reading began.
+    pub index: usize,
+}
+
+/// Goes through the lines from a byte of the uncompressed file on. `wants` sees the start of each
+/// one, which tells of most of the long ones that nothing in them counts. Those are never in
+/// memory as a whole. `visit` gets the others. The file can end in half a line.
+pub(super) fn visit_lines(
+    path: &Path,
+    from: u64,
+    mut wants: impl FnMut(u64, &[u8]) -> bool,
+    mut visit: impl FnMut(LineAt, &[u8]) -> Result<()>,
+) -> Result<()> {
+    let mut lines = reader_from(path, from, u64::MAX)?;
+    let mut line = Vec::new();
+    let (mut offset, mut index) = (from, 0);
+    loop {
+        arco_agent_api::blocking::check()?;
+        line.clear();
+        let mut start = (&mut lines).take(HEAD as u64);
+        start.read_until(b'\n', &mut line).map_err(internal)?;
+        if line.is_empty() {
+            return Ok(());
+        }
+        let wanted = wants(offset, &line);
+        let mut read = line.len() as u64;
+        if !line.ends_with(b"\n") {
+            read += if wanted {
+                lines.read_until(b'\n', &mut line).map_err(internal)? as u64
+            } else {
+                skip_line(&mut lines).map_err(internal)?.0
+            };
+        }
+        if wanted {
+            let line = line.strip_suffix(b"\n").unwrap_or(&line);
+            let length = line.len() as u64;
+            let at = LineAt {
+                offset,
+                length,
+                index,
+            };
+            visit(at, line)?;
+        }
+        offset += read;
+        index += 1;
+    }
+}
+
+/// Reads lines again whose places are known, best in the order of the file.
+pub(super) struct Again<'a> {
+    path: &'a Path,
+    open: Option<(u64, Box<dyn BufRead + 'a>)>,
+}
+
+impl<'a> Again<'a> {
+    pub fn new(path: &'a Path) -> Self {
+        Self { path, open: None }
+    }
+
+    pub fn line(&mut self, at: LineAt) -> Result<Vec<u8>> {
+        /// Up to here reading on takes no longer than another look into the file.
+        const NEAR: u64 = 1024 * 1024;
+        // The place of a compressed line is only found by reading all that stands before it.
+        let compressed = self.path.extension().is_some_and(|ext| ext == "zst");
+        let open = self.open.take().filter(|(read, _)| {
+            let gap = at.offset.checked_sub(*read);
+            gap.is_some_and(|gap| compressed || gap <= NEAR)
+        });
+        let (read, mut lines) = match open {
+            Some(open) => open,
+            None => {
+                let lines = reader_from(self.path, at.offset, u64::MAX)?;
+                (at.offset, Box::new(lines) as Box<dyn BufRead + 'a>)
+            }
+        };
+        let mut gap = (&mut lines).take(at.offset - read);
+        std::io::copy(&mut gap, &mut std::io::sink()).map_err(internal)?;
+        let mut line = Vec::new();
+        let mut rest = (&mut lines).take(at.length);
+        rest.read_to_end(&mut line).map_err(internal)?;
+        if line.len() as u64 != at.length {
+            return Err(internal("The history file has changed"));
+        }
+        self.open = Some((at.offset + at.length, lines));
+        Ok(line)
+    }
 }
 
 pub(super) fn valid_rollout(path: &Path, id: &str) -> bool {
@@ -437,21 +532,25 @@ impl StoreCache {
             } else {
                 read_span(conn, store.parent(), span, Payload::All)?
             };
-            let rest = self.lineage.rest(conn, span)?;
-            for (_, item) in &mut items {
-                if let Some(later) = rest.changed.get(&item.id) {
-                    item.kind = later.kind.clone();
+            let rest = self.lineage.whole_rest(conn, span)?;
+            if !rest.changed.is_empty() {
+                for (_, item) in &mut items {
+                    if let Some(later) = rest.changed.get(&item.id) {
+                        item.kind = later.kind.clone();
+                    }
                 }
             }
-            let more = rest.items.iter();
-            let more = more.filter(|(_, item)| !for_index || is_indexed(&item.kind));
-            items.extend(more.cloned());
+            let more = rest.items.into_iter();
+            items.extend(more.filter(|(_, item)| !for_index || is_indexed(&item.kind)));
             let range = (span.first, span.end);
             items.extend(turn_ends(conn, span, range, &spans[at + 1..])?);
             items.sort_by_key(|(line, _)| *line);
-            let (places, items): (Vec<_>, Vec<_>) = items.into_iter().unzip();
-            lines.extend(places);
-            transcript.items.extend(items);
+            lines.reserve(items.len());
+            transcript.items.reserve(items.len());
+            for (line, item) in items {
+                lines.push(line);
+                transcript.items.push(item);
+            }
         }
         // Files of whole items hold no more than this. A conversation can have only begun.
         let all = spans.iter().all(|span| span.whole_items);
@@ -463,7 +562,7 @@ impl StoreCache {
 
 /// Codex compresses a file that it is done with. An old store does not say whether all of it had
 /// been prepared by then.
-fn tells_all(conn: &Connection, spans: &[Span]) -> Result<bool> {
+pub(super) fn tells_all(conn: &Connection, spans: &[Span]) -> Result<bool> {
     for span in spans {
         let compressed = span.path.as_ref();
         let compressed = compressed.is_some_and(|path| path.extension() == Some("zst".as_ref()));
@@ -522,6 +621,7 @@ pub(super) fn read_page(
     let _moment = conn.unchecked_transaction().map_err(internal)?;
     if !tells_all(conn, spans)? {
         let page = ThreadItemsResult {
+            seq: None,
             items: Vec::new(),
             has_more: false,
         };
@@ -537,8 +637,8 @@ pub(super) fn read_page(
         let room = limit + 1 - found.len();
         let rest = lineage.rest(conn, span)?;
         prepared_all &= rest.is_empty();
-        let later = rest.items.iter().rev().filter(|(line, _)| *line < end);
-        let mut part: Vec<_> = later.take(room).cloned().collect();
+        let later = rest.items.partition_point(|item| item.line < end);
+        let mut part = rest.items(&rest.items[later.saturating_sub(room)..later])?;
         for (_, item) in &mut part {
             if defer && let ItemKind::ToolCall(tool) = &mut item.kind {
                 crate::transcript::page::defer_output(tool);
@@ -559,8 +659,11 @@ pub(super) fn read_page(
         {
             arco_agent_api::blocking::check()?;
             if let Some(mut item) = starts.item(row, defer)? {
-                if let Some(later) = rest.changed.get(&item.id) {
-                    item.kind = later.kind.clone();
+                if let Some(later) = rest.later(&item.id)? {
+                    item.kind = later.kind;
+                    if defer && let ItemKind::ToolCall(tool) = &mut item.kind {
+                        crate::transcript::page::defer_output(tool);
+                    }
                 }
                 let line = row.get(4).map_err(internal)?;
                 part.push((line, item));
@@ -589,7 +692,14 @@ pub(super) fn read_page(
             kind: draft.kind,
         });
     }
-    Ok((ThreadItemsResult { items, has_more }, prepared_all))
+    Ok((
+        ThreadItemsResult {
+            items,
+            has_more,
+            seq: None,
+        },
+        prepared_all,
+    ))
 }
 
 /// A page of a conversation in one file.

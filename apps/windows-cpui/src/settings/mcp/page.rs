@@ -26,7 +26,8 @@ pub(super) struct Page {
     pub editor: Option<Editor>,
     /// Where to go once a change is made.
     pub leave_to: Option<String>,
-    looked: bool,
+    /// The active agents of this page have been checked against the current settings.
+    pub looked: bool,
 }
 
 /// A row for an agent.
@@ -233,7 +234,6 @@ impl Center {
             change.keys.push(Keys {
                 server: entry.server.name.clone(),
                 values: entry.values.clone(),
-                last: false,
             });
         }
         steps.push(Step::Save(Box::new(change)));
@@ -252,9 +252,10 @@ impl Center {
         let signs_in = self.signs_in(&config, listing.as_ref());
         if signs_in && on && !std::mem::replace(&mut self.page.looked, true) {
             for used in uses.iter().filter(|used| used.on) {
-                let agent = self.targets[used.target].id.clone();
-                if self.accounts.get(&config, &agent).is_none() {
-                    self.account(ui, &config, &agent, Act::Look);
+                let agent = &self.targets[used.target].id;
+                if self.accounts.get(&config, agent).is_none() {
+                    self.accounts.start(&config, agent, Act::Look);
+                    ui.request_repaint();
                 }
             }
         }
@@ -329,7 +330,7 @@ impl Center {
     }
 
     /// Whether the server is one that an agent signs in to.
-    fn signs_in(&self, server: &McpServer, listing: Option<&Listing>) -> bool {
+    pub(super) fn signs_in(&self, server: &McpServer, listing: Option<&Listing>) -> bool {
         if server.url.is_empty() || !server.bearer_env.is_empty() {
             return false;
         }
@@ -339,11 +340,6 @@ impl Center {
         );
         let known = self.accounts.of(server).next().is_some();
         refused || known || listing.is_some_and(|listing| listing.sign_in)
-    }
-
-    fn account(&mut self, ui: &mut Ui<'_>, server: &McpServer, agent: &str, act: Act) {
-        self.accounts.start(server, agent, act);
-        ui.request_repaint();
     }
 
     // -- The parts of a page --------------------------------------------------------------------
@@ -413,7 +409,7 @@ impl Center {
         }
         if let (Some((agent, act)), Some((server, _))) = (act, installed) {
             match act {
-                Some(act) => self.account(ui, server, &agent, act),
+                Some(act) => self.accounts.start(server, &agent, act),
                 None => {
                     let ended = self.accounts.cancel(server, &agent);
                     steps.extend(ended.map(Step::Cancel));
@@ -494,7 +490,6 @@ impl Center {
                 keys: vec![Keys {
                     server: name.to_owned(),
                     values: [(variable, value)].into(),
-                    last: false,
                 }],
                 check,
                 ..Change::default()
@@ -761,7 +756,7 @@ impl Center {
         }
     }
 
-    /// The server gone from every agent that has it, and its keys with the last of its name.
+    /// The core forgets keys with the last server of that name. A later delete could hit a new one.
     fn removed(&self, at: usize) -> Change {
         let gone = &self.servers[at];
         let without = |(at, _): &(usize, bool)| {
@@ -770,24 +765,11 @@ impl Center {
             servers.retain(|server| !same(server, &gone.server));
             (target.id.clone(), servers)
         };
-        let name = gone.server.name.to_ascii_lowercase();
-        let namesakes = self.servers.iter();
-        let namesakes = namesakes.filter(|server| server.server.name.eq_ignore_ascii_case(&name));
-        let stored = self.stored.get(&name).filter(|_| namesakes.count() == 1);
-        let keys = stored.map(|names| Keys {
-            server: gone.server.name.clone(),
-            values: names
-                .iter()
-                .map(|name| (name.clone(), String::new()))
-                .collect(),
-            last: true,
-        });
         Change {
             from: self.page.route.clone(),
             servers: gone.uses.iter().map(without).collect(),
-            keys: keys.into_iter().collect(),
             open: Some("mcp".into()),
-            check: None,
+            ..Change::default()
         }
     }
 
@@ -913,12 +895,12 @@ impl Center {
         let keys = (!entry.values.is_empty()).then(|| Keys {
             server: entry.server.name.clone(),
             values: entry.values.clone(),
-            last: false,
         });
         Change {
             from: self.page.route.clone(),
             servers: old.uses.iter().map(changed).collect(),
             keys: keys.into_iter().collect(),
+            given: Vec::new(),
             open: Some(old.route(&self.targets)),
             check: Some(entry.server.clone()),
         }

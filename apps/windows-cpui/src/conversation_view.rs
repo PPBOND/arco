@@ -1,5 +1,5 @@
 use super::*;
-use crate::instance::ScopedKey;
+use crate::{continuity::Above, instance::ScopedKey};
 
 #[path = "conversation_view/header.rs"]
 mod header;
@@ -29,39 +29,39 @@ struct FrameActions {
 
 struct Viewport {
     trim: usize,
-    history_rows: usize,
-    more: usize,
+    /// How many rows of earlier sessions stand above the open one.
+    past: usize,
+    /// What stands above the first message of the open session, and above the first of those.
+    line: Option<Above>,
+    past_line: Option<Above>,
+    /// The open session has more before what is loaded.
     native_more: bool,
     items: usize,
-    history_busy: bool,
+    busy: bool,
+    working: bool,
     inset: f32,
 }
 
-/// How tall the line about a child is, and the gap below it.
-const CHILD_LINE: f32 = 36.;
-const CHILD_GAP: f32 = 6.;
-
-/// The line about a child leaves its room when it goes, so that the text above does not jump while
-/// somebody reads the end of it. New text and the reader's own scrolling take the room.
-fn keep_child_room(ui: &mut Ui<'_>, list: &cpui::Response, line: bool) {
-    let Some(now) = ui.scroll_metrics(list) else {
-        return;
-    };
-    let height = CHILD_LINE * ui.theme().text_scale + CHILD_GAP;
-    let below = now.max_offset() - now.offset;
-    let last = || (0_f32, now.extent);
-    let room = ui.local_mut("child-room", last, |(room, extent)| {
-        let grown = (now.extent - *extent).max(0.);
-        *room = if line {
-            height
+impl Viewport {
+    fn line(&self, row: usize) -> Option<&Above> {
+        if row == self.past {
+            self.line.as_ref()
         } else {
-            (*room - grown - below).max(0.)
-        };
-        *extent = now.extent;
-        *room
-    });
-    if !line && room > 0. {
-        ui.column().h(room).children(|_| {});
+            self.past_line.as_ref().filter(|_| row == 0)
+        }
+    }
+
+    /// The space above the message and the model heading that shares it.
+    fn lead<'a>(
+        &self,
+        past: &'a crate::continuity::Past,
+        row: usize,
+        scale: f32,
+    ) -> (f32, Option<&'a crate::continuity::Speaker>) {
+        let speaker = self.past.checked_sub(row + 1).and_then(|i| past.heading(i));
+        let line = self.line(row).map_or(0., |_| Above::HEIGHT);
+        let height = line + if speaker.is_some() { rows::NAME } else { 0. };
+        (scale * height, speaker)
     }
 }
 
@@ -87,9 +87,13 @@ impl Conversation {
 
     /// The conversation in the view, in the place of one pane.
     pub(crate) fn conversation_alone(&mut self, ui: &mut Ui<'_>, right: f32) {
+        // Without a connection it is read again anyway, once there is one.
+        if self.product.connected && std::mem::take(&mut self.behind) {
+            self.reopen();
+        }
         // The pane owns its width. A new thread resets focus and scroll state
         // but must not fall back to the whole window for its first layout.
-        let (width, drawn) = (ui.available_width(), self.generation);
+        let (width, drawn) = (ui.available_width(), self.view);
         crate::instance::within_pane(self.pane_scope(), || {
             ui.scoped_key(("primary-conversation", drawn), |ui| {
                 self.show_again(ui);
@@ -101,7 +105,7 @@ impl Conversation {
         });
         // Something in it started a new conversation. From the next frame on the message box has
         // another key, and has to ask for the keyboard again.
-        if self.generation != drawn && self.product.new_thread_open {
+        if self.view != drawn && self.product.new_thread_open {
             self.product.composer.request_focus = true;
             ui.request_repaint();
         }
@@ -140,36 +144,40 @@ impl Conversation {
             return;
         }
         self.find_bar(ui);
-        if self.history_placeholder(ui, inset) {
-            return;
-        }
         // The rows below count what shows now.
-        if self.timeline.reveal(std::time::Instant::now()) {
+        if self.timeline.reveal_frame(ui.elapsed()) {
             ui.request_repaint_after(crate::timeline::reveal::STEP);
         }
-        self.update_find_reveal();
+        if self.product.connected
+            && let Some(wait) = self.poll_past()
+        {
+            ui.request_repaint_after(wait);
+        }
         let viewport = self.timeline_viewport(Self::rows_inset(inset));
+        // An empty active session can still have earlier sessions to load or retry.
+        if (self.opening || self.open_error.is_some() || viewport.line.is_none())
+            && self.history_placeholder(ui, inset)
+        {
+            return;
+        }
         let mut actions = FrameActions::default();
-        let response = ui.key(self.generation, |ui| {
+        let response = ui.key(self.view, |ui| {
             // Wide rows must not increase the pane width used to center the next frame.
             ui.row().fill().overflow_hidden().children(|ui| {
-                let (list, previous) = self.conversation_rows(ui, &viewport, &mut actions);
+                let now = |spot| self.row_of(&viewport, spot).map(|(_, spot)| spot);
+                let mut leads = crate::reading::Leads::begin(ui, now);
+                // Newly visible rows usually fill the same column as their neighbors.
+                let body = width - 2. * (viewport.inset + ROW_PAD);
+                let (list, asked) = ui.with_width_estimate(body, |ui| {
+                    self.conversation_rows(ui, &viewport, &mut leads, &mut actions)
+                });
                 crate::inline_images::hold_view(ui, &list, viewport.items, &actions.grown);
-                self.update_scroll(ui, &list, &viewport, previous);
+                self.update_scroll(ui, &list, &viewport, leads, asked);
                 list
             })
         });
         self.selection_actions(ui, &response);
         self.run_frame_actions(ui, actions);
-        if let Some(range) = ui.take_selection_copy(("conversation", &self.selected)) {
-            ui.copy_text(self.timeline.selection_text(range));
-        }
-        let child = self.child_in_hand().map(|child| child.id.clone());
-        if let Some(id) = &child {
-            // Another child can take the line over while the pointer is down on it.
-            ui.key(id, |ui| self.child_report(ui, inset, id));
-        }
-        keep_child_room(ui, &response, child.is_some());
         if let Some(thread) = &self.product.thread
             && crate::child::refused(thread)
         {
@@ -182,82 +190,10 @@ impl Conversation {
         self.composer(ui, inset);
     }
 
-    /// The line above the message box about a child session that works or needs the user.
-    fn child_report(&mut self, ui: &mut Ui<'_>, inset: f32, id: &str) {
-        // The child is what runs when the conversation itself does not.
-        let still = self.working_since().is_some();
-        let at = self.product.catalogue.ids.get(id);
-        let Some(child) = at.and_then(|at| self.catalog.get(*at)) else {
-            return;
-        };
-        let outcome = crate::child::Outcome::of(child.status);
-        let theme = ui.theme();
-        let (mut clicked, mut stop) = (false, false);
-        let line = ui.row().w_fill().px(inset).pb(CHILD_GAP).gap(4);
-        let line = line.items_center();
-        line.children(|ui| {
-            let mut state = None;
-            let row = ui.action_row(&child.title, None, |ui, row| {
-                // The state and the arrow stay beside a long name.
-                let name = (ui.available_width() - 200. * theme.text_scale).max(96.);
-                ui.row()
-                    .w_fill()
-                    .items_center()
-                    .rounded(10)
-                    .px(12)
-                    .min_h(CHILD_LINE * theme.text_scale)
-                    .gap(8)
-                    .bg(theme
-                        .foreground
-                        .alpha(if row.hovered() { 0.075 } else { 0.045 }))
-                    .children(|ui| {
-                        let icon = assets::icon_color_at(
-                            ui,
-                            &child.agent_id,
-                            true,
-                            theme.muted_foreground,
-                            16.,
-                        );
-                        ui.image(&icon).size(16, 16);
-                        ui.row().max_w(name).children(|ui| {
-                            ui.text(&child.title)
-                                .text_color(crate::work_header::token("infoForeground"))
-                                .font_medium()
-                                .truncate()
-                                .text_size(13.);
-                        });
-                        state = outcome.and_then(|outcome| {
-                            let why = crate::child::failure(Some(child));
-                            crate::child::draw_outcome(ui, outcome, None, why, still)
-                        });
-                        ui.text(state.unwrap_or_default())
-                            .muted()
-                            .w_fill()
-                            .truncate()
-                            .text_size(12.);
-                        ui.text("↗").muted();
-                    });
-            });
-            if let Some(state) = state {
-                ui.aria_description(&row, state);
-            }
-            clicked = row.clicked();
-            stop = crate::child::stoppable(child) && crate::child::stop_button(ui);
-        });
-        if clicked {
-            self.open_from(ui, id.to_owned());
-        } else if stop {
-            self.stop_child(id);
-        }
-    }
-
     fn update_find_reveal(&mut self) {
-        let working = self.working_since().is_some();
-        let projection = &mut self.timeline.projection;
-        projection.set_running(work_projection::at_work(self.product.thread.as_ref()));
-        projection.set_aside(working);
         if let Some(ordinal) = self.find_reveal {
             if self.timeline.projection.contains(ordinal) {
+                self.resolve_find_part(ordinal);
                 self.timeline.projection.expand(ordinal);
                 self.timeline.user_folds.reveal(ordinal);
             } else if !self.has_more && !self.opening {
@@ -274,15 +210,22 @@ impl Conversation {
     }
 
     fn timeline_viewport(&mut self, inset: f32) -> Viewport {
-        let history_busy =
-            self.opening || self.loading || self.history.active(history_load::Lane::Main);
+        let working = self.working_since().is_some();
+        let projection = &mut self.timeline.projection;
+        projection.set_running(work_projection::at_work(self.product.thread.as_ref()));
+        projection.set_aside(working);
+        self.update_find_reveal();
+        let busy = self.opening || self.loading || self.history.active(history_load::Lane::Main);
         let projection = &self.timeline.projection;
         let past = &self.product.continuity.past;
         // On return to an older member its native prefix already occurs
         // in the logical segments. Keep its live suffix in the normal renderer.
         let first = past.first;
-        let trim = if first == 0 {
+        let trim = if first == 0 || self.timeline.oldest.is_some_and(|oldest| oldest >= first) {
             0
+        } else if projection.is_user(first) {
+            // A user message starts at its indexed row, never inside a folded work group.
+            projection.position(first, 0)
         } else {
             let mut left = 0;
             let mut right = projection.len();
@@ -297,20 +240,34 @@ impl Conversation {
             left
         };
         let native_more = self.has_more && trim == 0 && (first == 0 || !projection.contains(first));
-        let history_rows = if native_more {
+        // Something in between is not loaded then. Only a reader who comes back to an earlier
+        // session sees it all the same.
+        let place = self.restore.or(self.bookmarks.get(&self.selected).copied());
+        let there = place.is_some_and(|place| place.is_past());
+        let rows = if native_more && !there {
             0
         } else {
-            past.rows.len() + usize::from(past.next.is_some() || past.failed)
+            past.lines()
         };
-        let more = history_rows + native_more as usize;
-        let items = projection.len() - trim + more;
+        let mut past_line = past.above(self.handed_on());
+        let line = if native_more {
+            Some(match &self.history.failed {
+                Some(reason) => Above::Failed(reason.clone()),
+                None if !busy && projection.len() == 0 => Above::More,
+                None => Above::Older { busy },
+            })
+        } else {
+            past_line.take_if(|_| rows == 0)
+        };
         Viewport {
             trim,
-            history_rows,
-            more,
+            past: rows,
+            line,
+            past_line,
             native_more,
-            items,
-            history_busy,
+            items: projection.len() - trim + rows,
+            busy,
+            working,
             inset,
         }
     }
@@ -389,5 +346,230 @@ impl Conversation {
                 serde_json::json!({"cwd":cwd,"target":"editor","path":path}),
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{Conversation, assets, render_tests::conversation_fixture, test_driver};
+    use arco_proto::{ContentBlock, Item, ItemKind};
+    use cpui::accesskit::Role;
+    use serde_json::json;
+
+    struct Page(Conversation);
+
+    impl cpui::App for Page {
+        fn ui(&mut self, ui: &mut cpui::Ui<'_>) {
+            assets::set_current(&self.0.product.prefs, ui.theme().is_dark());
+            ui.column().fill().children(|ui| self.0.conversation(ui));
+        }
+    }
+
+    fn driver(app: Conversation) -> test_driver::Driver<Page> {
+        let mut d = test_driver::Driver::with_size(Page(app), 1152., 800.);
+        d.frame();
+        d
+    }
+
+    fn latest_page() -> Conversation {
+        let mut app = conversation_fixture();
+        app.timeline = Default::default();
+        for ordinal in [100, 101] {
+            app.timeline.set(Item {
+                id: format!("message-{ordinal}"),
+                ordinal,
+                ts: None,
+                turn_id: None,
+                kind: ItemKind::user(vec![ContentBlock::Text {
+                    text: format!("Message {ordinal}"),
+                }]),
+            });
+        }
+        app.product.connected = true;
+        app.has_more = true;
+        app.history_before = Some(100);
+        app
+    }
+
+    #[test]
+    fn a_returning_session_trims_only_rows_before_its_active_segment() {
+        let mut app = latest_page();
+        for (first, trim, more) in [
+            (99, 0, true),
+            (100, 0, false),
+            (101, 1, false),
+            (102, 2, false),
+        ] {
+            app.product.continuity.past.first = first;
+            let viewport = app.timeline_viewport(0.);
+            assert_eq!((viewport.trim, viewport.native_more), (trim, more));
+        }
+    }
+
+    #[test]
+    fn paged_find_reveals_the_matching_block_after_a_failed_page_and_retry() {
+        use crate::{backend::Update, reading::Place};
+        for global in [false, true] {
+            let mut app = latest_page();
+            app.snapshot_ready = true;
+            app.product.finder.query = "needle".into();
+            if global {
+                app.search_jump = Some(("older".into(), "unique".into()));
+                app.resolve_search_jump();
+            } else {
+                app.submit_find();
+            }
+            app.receive_reply(
+                app.product.next,
+                json!({"matches":[{"itemId":"older","ordinal":40,"count":2}]}),
+            );
+            if !global {
+                app.step_find(true);
+            }
+            app.earlier();
+            let generation = app.generation;
+            app.update_model(Update::ThreadFailed(
+                generation,
+                "busy".into(),
+                "Busy".into(),
+            ));
+            app.update_find_reveal();
+            assert!(app.history.failed.is_some() && !app.loading);
+            assert_eq!(app.find_reveal, Some(40));
+            app.earlier();
+            let item = Item {
+                id: "older".into(),
+                ordinal: 40,
+                ts: None,
+                turn_id: None,
+                kind: ItemKind::AgentMessage {
+                    text: format!("needle\n\n{}unique needle", "body\n\n".repeat(48)),
+                    streaming: false,
+                },
+            };
+            let page = arco_proto::rpc::ThreadItemsResult {
+                seq: None,
+                items: vec![item],
+                has_more: false,
+            };
+            app.update_model(Update::Earlier(generation, page));
+            app.finish_history_for_test();
+            app.update_find_reveal();
+            assert_eq!(
+                app.restore,
+                Some(Place::item(40, 49, 0.)),
+                "global={global}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_rail_jump_supersedes_a_pending_global_search_lookup() {
+        let mut app = latest_page();
+        app.search_jump = Some(("remote".into(), "needle".into()));
+        app.resolve_search_jump();
+        let pending = app.product.next;
+        let mut d = driver(app);
+        assert!(d.app.0.search_jump.is_some());
+        d.click(Role::Slider, assets::t("thread.rail"));
+        assert!(d.app.0.search_jump.is_none());
+        d.app.0.receive_reply(
+            pending,
+            json!({"matches":[{"ordinal":1,"itemId":"remote","count":1}]}),
+        );
+        assert!(d.app.0.find_reveal.is_none());
+    }
+
+    #[test]
+    fn a_hidden_page_keeps_the_history_retry_available() {
+        let mut app = conversation_fixture();
+        app.timeline = Default::default();
+        app.timeline.set(Item {
+            id: "empty".into(),
+            ordinal: 100,
+            ts: None,
+            turn_id: None,
+            kind: ItemKind::AgentMessage {
+                text: String::new(),
+                streaming: false,
+            },
+        });
+        assert_eq!(app.timeline.projection.len(), 0);
+        app.has_more = true;
+        app.history_before = Some(100);
+        let place = crate::reading::Place::item(50, 0, 0.);
+        app.restore = Some(place);
+        app.product.connected = false;
+        let mut d = driver(app);
+        assert!(!d.app.0.loading, "no history reads while disconnected");
+        d.app.0.product.connected = true;
+        // A successful reopen validates the cursor before the bookmark can page back.
+        d.app.0.snapshot_ready = true;
+        d.frame();
+        assert!(d.app.0.loading);
+        let generation = d.app.0.generation;
+        d.app.0.update_model(crate::backend::Update::ThreadFailed(
+            generation,
+            "busy".into(),
+            "Busy".into(),
+        ));
+        d.frame();
+        d.frame();
+        assert!(!d.app.0.loading);
+        d.click(Role::Button, "重试");
+        assert!(d.app.0.loading && d.app.0.history.failed.is_none());
+        assert_eq!(d.app.0.restore, Some(place));
+    }
+
+    #[test]
+    fn an_empty_active_session_can_retry_and_restore_an_earlier_session() {
+        let mut app = conversation_fixture();
+        app.timeline = Default::default();
+        app.product.connected = true;
+        app.snapshot_ready = true;
+        let place = crate::reading::Place {
+            spot: crate::reading::Spot::Past(1, 0, 0),
+            above: 0.,
+        };
+        app.bookmarks.insert(app.selected.clone(), place);
+        app.request_past();
+        app.reject_reply(app.product.next, "busy".into(), "Busy".into());
+        let mut d = driver(app);
+        d.click(Role::Button, "重试");
+        assert_eq!(d.app.0.restore, Some(place));
+        let retry = d.app.0.product.next;
+        d.app.0.receive_reply(
+            retry,
+            json!({"root":"first","revision":1,"first":0,"next":null,
+                "page":{"threadId":"codex:first","segment":1,"before":null,
+                    "rows":[{"role":"Assistant","text":"Earlier answer"}]}}),
+        );
+        d.frame();
+        d.frame();
+        assert!(d.app.0.restore.is_none());
+        assert!(
+            d.nodes()
+                .iter()
+                .any(|(_, n)| n.value() == Some("Earlier answer"))
+        );
+    }
+
+    #[test]
+    fn returning_the_width_handle_to_its_origin_undoes_the_drag() {
+        let mut d = driver(conversation_fixture());
+        let width = d.app.0.column_target();
+        let grip = d.node(Role::Slider, assets::t("settings.chatWidth"));
+        let (x, y) = test_driver::center(&grip);
+        d.ctx.input.pointer = Some((x, y));
+        (d.ctx.input.pressed, d.ctx.input.down) = (true, true);
+        d.frame();
+        d.ctx.input.pointer = Some((x - 40., y));
+        d.frame();
+        assert_ne!(d.app.0.column_target(), width);
+        d.ctx.input.pointer = Some((x, y));
+        (d.ctx.input.released, d.ctx.input.down) = (true, false);
+        d.frame();
+        assert_eq!(d.app.0.column_target(), width);
+        assert!(d.app.0.product.prefs["chatColumnWidth"].is_null());
     }
 }

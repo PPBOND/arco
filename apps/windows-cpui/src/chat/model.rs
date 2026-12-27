@@ -1,9 +1,9 @@
 use super::ModelCatalog;
 use super::{
-    Conversation, ModelChip, MoreModels, Pending, PickerEntry, PickerLook, Ui, assets, capitalized,
-    chip_model, composer_style, effort_control, flyout_width, model_description, model_rating,
-    more_models, name_parts, picker_foot, picker_head, picker_row, picker_width, switch_row,
-    switch_row_link,
+    Conversation, ModelChip, MoreModels, PickerEntry, PickerLook, Ui, about_model, assets,
+    capitalized, chip_model, composer_style, effort_control, flyout_width, model_description,
+    model_rating, more_models, name_parts, picker_foot, picker_head, picker_row, picker_width,
+    switch_row, switch_row_link,
 };
 #[path = "model/menu.rs"]
 mod menu;
@@ -15,14 +15,12 @@ impl Conversation {
         let (new, agent) = self.selected_agent(selected);
         let switchable = !new && self.product.thread.as_ref().is_some_and(|t| t.resumable);
         if switchable && let Some(selection) = self.product.continuity.routes.get(selected) {
+            let cwd = self.product.thread.as_ref().and_then(|t| t.cwd.as_deref());
+            let menu = &mut self.product.continuity.switch_menu;
             return Some(ModelChip {
                 agent: selection.target.agent_id.clone(),
                 model: selection.target.label.clone(),
-                effort: self
-                    .product
-                    .continuity
-                    .switch_menu
-                    .effort(&selection.target),
+                effort: menu.effort(cwd.unwrap_or_default(), &selection.target),
                 new: false,
                 loading: false,
             });
@@ -119,9 +117,7 @@ impl Conversation {
             loading: if new {
                 self.product.new_options.fetching()
             } else {
-                can_load && self.product.pending.values().any(|pending| matches!(pending,
-                    Pending::Data("options", epoch, revision)
-                    if *epoch == self.generation && self.product.revisions.get("options") == Some(revision)))
+                can_load && self.pending_options().is_some()
             },
         })
     }
@@ -346,50 +342,51 @@ impl Conversation {
             enabled,
             ..
         } = menu;
-        let options = std::mem::take(&mut self.product.options);
+        let options = &self.product.options;
+        let catalog = &mut self.product.model_catalog;
+        let models = parts.model.map(|index| &options[index]);
+        let look = menu.appearance(ui, catalog, models);
+        if enabled && self.product.continuity.switch_menu.page.is_some() {
+            self.switch_menu_ui(ui, direct, &look);
+            return None;
+        }
         let mut search = self
             .product
             .dialogs
             .fields
             .remove("composer-model")
             .unwrap_or_default();
-        let mut catalog = std::mem::take(&mut self.product.model_catalog);
-        let models = parts.model.map(|index| &options[index]);
-        let look = menu.appearance(ui, &catalog, models);
         let mut changed = None;
-        if enabled && self.product.continuity.switch_menu.page.is_some() {
-            self.switch_menu_ui(ui, direct, &look, &options);
-        } else {
-            let mut lit = None;
-            if let Some(option) = models {
-                let mark = assets::icon_color_at(ui, &chip.agent, true, foreground, 16.);
-                let picked = menu.pick(ui, &look, &mark, option, &mut catalog, &mut search);
-                lit = picked.lit;
-                if let Some(at) = picked.chosen {
-                    let value = option.choices[at].value.clone();
-                    changed = Some((option.id.clone(), value));
-                    ui.close_popover();
-                    self.product.composer.request_focus = true;
-                }
+        let mut lit = None;
+        if let Some(option) = models {
+            let mark = assets::icon_color_at(ui, &chip.agent, true, foreground, 16.);
+            let picked = menu.pick(ui, &look, &mark, option, catalog, &mut search);
+            lit = picked.lit;
+            if let Some(at) = picked.chosen {
+                let value = option.choices[at].value.clone();
+                changed = Some((option.id.clone(), value));
+                ui.close_popover();
+                self.product.composer.request_focus = true;
             }
-            if let Some(setting) = ModelMenu::settings(parts, ui, &look, &options) {
-                changed = Some(setting);
-            }
-            self.model_recovery(ui, chip, options.is_empty());
-            menu.caption(ui, &look, models, lit.or(catalog.current));
-            if enabled {
-                self.switch_link(ui);
-            }
+        }
+        if let Some(setting) = ModelMenu::settings(parts, ui, &look, options) {
+            changed = Some(setting);
+        }
+        let caption = ModelMenu::caption(models, lit.or(catalog.current));
+        // Loading reasoning settings reads the selected model from product.options.
+        self.model_recovery(ui, chip);
+        if let Some(caption) = caption {
+            ui.separator();
+            picker_foot(ui, &look, &caption, menu.width);
+        }
+        if enabled {
+            self.switch_link(ui);
         }
         if !search.is_empty() {
             self.product
                 .dialogs
                 .fields
                 .insert("composer-model".into(), search);
-        }
-        if self.product.options.is_empty() {
-            self.product.options = options;
-            self.product.model_catalog = catalog;
         }
         changed
     }
@@ -412,9 +409,9 @@ impl Conversation {
             }
         });
     }
-    fn model_recovery(&mut self, ui: &mut Ui<'_>, chip: &ModelChip, empty: bool) {
+    fn model_recovery(&mut self, ui: &mut Ui<'_>, chip: &ModelChip) {
         if !chip.new
-            && empty
+            && self.product.options.is_empty()
             && ui
                 .menu_item(assets::t("composer.loadOptions"))
                 .disabled(chip.loading)

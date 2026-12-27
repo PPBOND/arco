@@ -46,7 +46,11 @@ impl Conversation {
                     project_mark(ui, alert);
                 }
                 let marks = &self.product.sidebar.marks;
-                let runs = marks.claim(response.rect(), &running.unlisted);
+                let runs = marks.claim(
+                    response.rect(),
+                    &self.product.catalogue.ids,
+                    &running.unlisted,
+                );
                 if self.sidebar_pending("path", path) {
                     saving_mark(ui);
                 } else if runs {
@@ -257,7 +261,7 @@ impl Conversation {
             // Enter opens the row that has the focus, wherever it is.
             let slid = moved && ui.input().released;
             let chose = selected != current && !slid;
-            if toggle {
+            if toggle && !slid {
                 self.toggle_children(&thread.id);
             }
             if response.clicked() && !slid {
@@ -352,8 +356,9 @@ impl Conversation {
                         let own = (saving || thread.status == arco_proto::ThreadStatus::Running)
                             .then_some(&thread.id);
                         let runs = own.into_iter().chain(below.into_iter().flatten());
-                        let moves =
-                            (saving || running) && sidebar.marks.claim(response.rect(), runs);
+                        let index = &self.product.catalogue.ids;
+                        let moves = (saving || running)
+                            && sidebar.marks.claim(response.rect(), index, runs);
                         if saving && moves {
                             saving_mark(ui);
                         } else if let Some(mark) = state.filter(|_| moves || !running) {
@@ -459,7 +464,7 @@ impl Conversation {
         if item(ui, "copy", assets::t("thread.copyId"), true, false) {
             self.copy_session_id(ui, &thread.id);
         }
-        if let Some(parent) = &thread.parent
+        if let Some(parent) = crate::child::parent_session(thread)
             && item(
                 ui,
                 "corner-down-left",
@@ -468,7 +473,7 @@ impl Conversation {
                 false,
             )
         {
-            self.open(parent.thread_id.clone());
+            self.open(parent.to_owned());
         }
         if item(
             ui,

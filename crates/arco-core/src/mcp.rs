@@ -1,5 +1,6 @@
 //! Explicit, per-agent MCP launch options. Never edit an agent's own files.
 use arco_proto::rpc::{McpInvalid as Invalid, McpServer};
+#[cfg(any(feature = "claude", feature = "codex"))]
 use serde_json::{Value, json};
 use std::collections::HashSet;
 
@@ -12,9 +13,13 @@ pub(crate) mod probe;
 #[cfg(all(feature = "claude", feature = "codex"))]
 pub(crate) mod sign_in;
 #[cfg(any(feature = "claude", feature = "codex"))]
+use keys::Given;
+#[cfg(any(feature = "claude", feature = "codex"))]
 pub use keys::{MAX_KEY, variables};
 #[cfg(any(feature = "claude", feature = "codex"))]
-pub(crate) use keys::{check_keys, launch_env, owner, stored_key};
+pub(crate) use keys::{check_clashes, check_keys, gone, launch, left_out, owner};
+#[cfg(all(feature = "claude", feature = "codex"))]
+pub(crate) use keys::{is_kept, stored_key};
 
 pub fn validate(servers: &[McpServer]) -> Result<(), Invalid> {
     let mut names = HashSet::new();
@@ -80,42 +85,42 @@ pub fn validate(servers: &[McpServer]) -> Result<(), Invalid> {
 
 // JSON strings and arrays of strings are valid TOML here because control characters
 // are rejected before rendering. Never concatenate unquoted user values.
-pub(crate) fn launch_args(servers: &[McpServer], claude: bool) -> Vec<String> {
+#[cfg(any(feature = "claude", feature = "codex"))]
+fn launch_args(servers: &[McpServer], claude: bool, given: &Given) -> Vec<String> {
     let mut args = Vec::new();
     let mut map = serde_json::Map::new();
     for s in servers.iter().filter(|s| s.enabled) {
+        let bearer = given.name(s, &s.bearer_env).filter(|name| !name.is_empty());
         if claude {
             let config = if s.url.is_empty() {
                 let env: serde_json::Map<_, _> = s
                     .env_vars
                     .iter()
-                    .map(|k| (k.clone(), json!(format!("${{{k}}}"))))
+                    .filter_map(|k| Some((k.clone(), json!(format!("${{{}}}", given.name(s, k)?)))))
                     .collect();
-                json!({"type":"stdio","command":s.command,"args":s.args,"env":env})
+                let args: Vec<_> = s.args.iter().map(|arg| given.refer(s, arg)).collect();
+                json!({"type":"stdio","command":given.refer(s, &s.command),"args":args,"env":env})
             } else {
-                let mut c = json!({"type":"http","url":s.url});
-                if !s.bearer_env.is_empty() {
-                    c["headers"] = json!({"Authorization":format!("Bearer ${{{}}}",s.bearer_env)});
+                let mut c = json!({"type":"http","url":given.refer(s, &s.url)});
+                if let Some(name) = bearer {
+                    c["headers"] = json!({"Authorization":format!("Bearer ${{{name}}}")});
                 }
                 c
             };
             map.insert(s.name.clone(), config);
         } else {
             let fields = if s.url.is_empty() {
+                let names = s.env_vars.iter().filter_map(|k| given.name(s, k));
                 format!(
                     "command={},args={},env_vars={}",
                     json!(s.command),
                     json!(s.args),
-                    json!(s.env_vars)
+                    json!(names.collect::<Vec<_>>())
                 )
-            } else if s.bearer_env.is_empty() {
-                format!("url={}", json!(s.url))
+            } else if let Some(name) = bearer {
+                format!("url={},bearer_token_env_var={}", json!(s.url), json!(name))
             } else {
-                format!(
-                    "url={},bearer_token_env_var={}",
-                    json!(s.url),
-                    json!(s.bearer_env)
-                )
+                format!("url={}", json!(s.url))
             };
             args.extend(["-c".into(), format!("mcp_servers.{}={{{fields}}}", s.name)]);
         }
@@ -245,11 +250,12 @@ pub(crate) fn native_names(
     Ok(names)
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(feature = "claude", feature = "codex")))]
 mod tests {
     use super::*;
     #[test]
     fn mcp_launch_is_scoped_and_escaped() {
+        let launch_args = |servers: &[McpServer], claude| launch(servers, claude, "".as_ref()).0;
         let mut s = McpServer {
             name: "demo".into(),
             command: "C:\\My App\\x.exe".into(),

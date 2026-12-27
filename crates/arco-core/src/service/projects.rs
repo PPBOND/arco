@@ -28,7 +28,7 @@ impl Core {
             })
         };
         let mut project_visibility = HashMap::new();
-        let mut hits = self.store.search(
+        let hits = self.store.search(
             params.query.trim(),
             page_limit(params.limit, 50, 500),
             &self.overlay_json()?,
@@ -43,15 +43,22 @@ impl Core {
             |thread| {
                 hidden.is_empty()
                     || thread.cwd.as_ref().is_none_or(|cwd| {
-                        *project_visibility
-                            .entry(cwd.clone())
-                            .or_insert_with(|| !hidden.contains(&files::normalize(Path::new(cwd))))
+                        if let Some(&visible) = project_visibility.get(cwd) {
+                            return visible;
+                        }
+                        let visible = !hidden.contains(&files::normalize(Path::new(cwd)));
+                        project_visibility.insert(cwd.clone(), visible);
+                        visible
                     })
             },
         )?;
-        for hit in &mut hits {
-            hit.thread = self.overlay_with_live(hit.thread.clone());
-        }
+        let hits = hits
+            .into_iter()
+            .map(|mut hit| {
+                hit.thread = self.overlay_with_live(hit.thread);
+                hit
+            })
+            .collect();
         Ok(SearchResult { hits })
     }
 

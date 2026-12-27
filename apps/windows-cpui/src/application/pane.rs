@@ -74,6 +74,7 @@ macro_rules! pane {
 pane! {
     thread: Option<ThreadSummary> = thread,
     options: Vec<ConfigOption> = options,
+    option_read: Option<Box<preload::OptionRead>> = option_read,
     options_snapshot_revision: u64 = options_snapshot_revision,
     model_catalog: crate::chat::ModelCatalog = model_catalog,
     commands: Vec<SlashCommand> = commands,

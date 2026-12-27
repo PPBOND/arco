@@ -76,6 +76,26 @@ fn selection_joins_the_current_draft_and_survives_serialization() {
     );
 }
 #[test]
+fn page_comment_stays_in_the_new_child_draft() {
+    let mut d = editor(WebQuote::Text("quote".into()));
+    let app = &mut d.app.0;
+    app.new_child("codex:parent", "C:/fixture".into());
+    let mut form = Editor::new(
+        app,
+        "https://example.org/".into(),
+        WebQuote::Text("quote".into()),
+    );
+    form.text = "only for this child".into();
+    app.web_comment = Some(Box::new(form));
+    d.frame();
+    d.click(Role::Button, assets::t("links.stage"));
+    let app = &d.app.0;
+    let reviews = &app.product.composer.reviews;
+    assert_eq!(reviews[app.draft_owner()][0].text(), "only for this child");
+    assert!(!reviews.contains_key(""));
+}
+
+#[test]
 fn enter_stages_and_escape_dismisses() {
     let mut d = editor(WebQuote::Text(
         "使用浏览器中的文字或图片，快速添加批注到消息框。".into(),

@@ -15,15 +15,11 @@ impl Capture {
     }
 
     pub(super) fn text(self, truncated: &mut bool) -> String {
-        let mut text = String::from_utf8_lossy(&self.data).into_owned();
+        // Finish any UTF-8 character crossing the cap before replacing invalid sequences.
+        let prefix = &self.data[..self.data.len().min(TEXT_LIMIT + 3)];
+        let mut text = String::from_utf8_lossy(prefix).into_owned();
         *truncated |= self.truncated || text.len() > TEXT_LIMIT;
-        if text.len() > TEXT_LIMIT {
-            let mut end = TEXT_LIMIT;
-            while !text.is_char_boundary(end) {
-                end -= 1;
-            }
-            text.truncate(end);
-        }
+        text.truncate(text.floor_char_boundary(TEXT_LIMIT));
         text
     }
 }
@@ -75,7 +71,8 @@ pub(crate) fn work_tree_file(root: &Path, path: &Path) -> Result<PathBuf> {
 /// The `review.snapshot` that `read_file` reports for a text file holding `data`.
 pub(crate) fn text_snapshot(data: &[u8]) -> Option<String> {
     let data = &data[..data.len().min(TEXT_LIMIT + 1)];
-    review::file_snapshot(&text_preview(data, "")).map(|review| review.snapshot)
+    let (text, truncated) = text_preview(data)?;
+    Some(review::file_snapshot(text, truncated).snapshot)
 }
 
 pub(super) fn has_git_component(path: &Path) -> bool {

@@ -1,9 +1,5 @@
 use super::*;
 
-pub fn reviewed_access(options: &[arco_proto::ConfigOption]) -> Vec<String> {
-    owned_access(options.to_vec())
-}
-
 pub fn is_access_option(o: &ConfigOption) -> bool {
     o.category == ConfigCategory::Mode
         || ["sandbox", "approval", "permission", "access", "bypass"]
@@ -12,7 +8,9 @@ pub fn is_access_option(o: &ConfigOption) -> bool {
         || o.choices.iter().any(|c| c.danger)
 }
 
-pub(super) fn owned_access(mut options: Vec<arco_proto::ConfigOption>) -> Vec<String> {
+/// The access that these options describe, one line for each of them.
+pub fn reviewed_access(options: &[ConfigOption]) -> Vec<String> {
+    let mut options = options.to_vec();
     normalize_option_danger(&mut options);
     let mut result: Vec<_> = options
         .iter()
@@ -34,23 +32,45 @@ pub(super) fn owned_access(mut options: Vec<arco_proto::ConfigOption>) -> Vec<St
     result
 }
 
-pub const TARGET_ACCESS_CHANGED: &str = "Target permissions changed. Review them again.";
+/// A session can do more without asking than the conversation that goes on in it.
+pub struct Excess {
+    /// The options that let it, for the user.
+    pub what: String,
+    /// What to set instead, by the ID of the option.
+    pub change: Vec<(String, String)>,
+}
 
-pub fn verify_reviewed_access(session: &dyn Session) -> Result<()> {
-    REVIEWED_ACCESS
-        .try_with(|expected| {
-            let actual = owned_access(session.current_options().unwrap_or_default());
-            if &actual == expected {
-                Ok(())
-            } else {
-                let _ = SUBMISSION_TRACE.try_with(|trace| trace.changed_access.set(actual));
-                Err(AgentError::new(
-                    ErrorCode::BadRequest,
-                    TARGET_ACCESS_CHANGED,
-                ))
-            }
-        })
-        .unwrap_or(Ok(()))
+/// How the core compares that. It alone knows what the settings of different agents amount to.
+pub type AccessRule = Arc<dyn Fn(&[ConfigOption]) -> Option<Excess> + Send + Sync>;
+
+/// Begins the reason for a message that was not sent, before the options that are too wide.
+pub const TARGET_ACCESS_WIDER: &str =
+    "Not sent. The selected agent could do more without asking than this conversation may: ";
+
+fn excess(session: &dyn Session) -> Option<Excess> {
+    let rule = SUBMISSION_TRACE.try_with(|trace| trace.access.get().cloned());
+    let rule = rule.ok().flatten()?;
+    let mut options = session.current_options().unwrap_or_default();
+    normalize_option_danger(&mut options);
+    rule(&options)
+}
+
+/// Refuses to write a message of the user where more would be allowed than before the switch.
+pub fn check_access(session: &dyn Session) -> Result<()> {
+    excess(session).map_or(Ok(()), |excess| {
+        let reason = format!("{TARGET_ACCESS_WIDER}{}", excess.what);
+        Err(AgentError::new(ErrorCode::BadRequest, reason))
+    })
+}
+
+/// The same for a session that has just begun. An agent can start with its own defaults whatever it
+/// was given, so it is told once more.
+pub async fn settle_access(session: &dyn Session) -> Result<()> {
+    for (id, value) in excess(session).into_iter().flat_map(|excess| excess.change) {
+        // What counts is what holds afterwards.
+        let _ = session.set_option(&id, &value).await;
+    }
+    check_access(session)
 }
 
 /// Preserve the native ACP values; only Goose uses "auto" for unrestricted tool approvals.

@@ -6,7 +6,8 @@
 //! paints at most one tick per pixel row, however long the thread is.
 
 use crate::assets;
-use arco_proto::{ContentBlock, Item, ItemKind, MessageSource, RequestBody};
+use crate::document::{Block, PreparedBlock};
+use arco_proto::{Item, ItemKind, MessageSource, RequestBody};
 use cpui::{CursorIcon, Key, Sizing, Ui, accesskit::Role};
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::rc::Rc;
@@ -48,7 +49,6 @@ pub(crate) struct Rail {
     dirty: bool,
     /// The tick last jumped to; the latest one otherwise.
     selected: Option<u64>,
-    dragging: bool,
     layer: layer::Layer,
 }
 
@@ -61,21 +61,23 @@ impl Rail {
         };
     }
 
-    pub(crate) fn set(&mut self, item: &Item) {
+    pub(crate) fn set(&mut self, item: &Item, parts: &[PreparedBlock]) {
         let marker = match &item.kind {
             // News is no place that the user wrote at.
             ItemKind::UserMessage {
                 from: Some(MessageSource::Arco { .. }),
                 ..
             } => None,
-            ItemKind::UserMessage { content, .. } => Some(Marker {
+            ItemKind::UserMessage { .. } => Some(Marker {
                 approval: false,
                 turn: item.turn_id.as_deref().map(Rc::from),
+                // Preparation already separated quoted history from the user's own text.
                 label: label(
-                    content
+                    parts
                         .iter()
                         .find_map(|block| match block {
-                            ContentBlock::Text { text } => Some(text.as_str()),
+                            Block::User(text) => Some(text.as_str()),
+                            Block::Answered(rows) => rows.first().map(|row| row.answer.as_str()),
                             _ => None,
                         })
                         .unwrap_or(""),
@@ -223,15 +225,10 @@ impl Rail {
         let mut preview = None;
         let mut rail_height = 0.;
         let response = self.slider(ui, selected, last, wheeling, &mut rail_height, &mut preview);
-        if response.hovered() || self.dragging {
+        if response.hovered() || response.pressed() {
             ui.set_cursor(CursorIcon::ResizeVertical);
         }
-        let mut pick = None;
-        if response.pressed() {
-            self.dragging = true;
-        } else if std::mem::take(&mut self.dragging) {
-            pick = preview;
-        }
+        let mut pick = preview.filter(|_| response.released() && !ui.input().cancel);
         let keyed = [
             (Key::Up, selected.saturating_sub(1)),
             (Key::Down, selected + 1),
@@ -262,7 +259,6 @@ impl Rail {
         rail_height: &mut f32,
         preview: &mut Option<usize>,
     ) -> cpui::Response {
-        let dragging = self.dragging;
         let mut layer = std::mem::take(&mut self.layer);
         let palette = layer::Palette::new(ui);
         let scale = ui.scale_factor();
@@ -288,7 +284,7 @@ impl Rail {
                         let rect = response.rect();
                         let (_, h) = p.size();
                         *rail_height = h;
-                        if (response.hovered() || dragging || response.pressed())
+                        if (response.hovered() || response.pressed() || response.released())
                             && let Some((_, y)) = pointer
                         {
                             *preview = Some(index_at(y - rect.y, h, last));
@@ -411,17 +407,23 @@ fn index_at(y: f32, height: f32, last: usize) -> usize {
 fn label(text: &str) -> String {
     let mut line = String::new();
     let mut count = 0;
-    for word in text.split_whitespace() {
-        if count >= LABEL {
-            break;
+    let mut space = false;
+    for c in text.chars() {
+        if c.is_whitespace() {
+            space = count > 0;
+            continue;
         }
-        if count > 0 {
+        if space {
             line.push(' ');
             count += 1;
+            space = false;
         }
-        for c in word.chars().take(LABEL.saturating_sub(count)) {
+        if count < LABEL {
             line.push(c);
             count += 1;
+        }
+        if count == LABEL {
+            break;
         }
     }
     line
@@ -430,6 +432,8 @@ fn label(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::timeline::Timeline;
+    use arco_proto::ContentBlock;
 
     fn user(ordinal: u64, turn: &str, text: &str) -> Item {
         Item {
@@ -442,11 +446,33 @@ mod tests {
     }
 
     #[test]
+    fn rail_previews_the_new_prompt_after_a_model_switch() {
+        let mut timeline = Timeline::default();
+        let header = arco_proto::conversation::HANDOFF_HEADER;
+        let quoted = format!("{header}[\"codex\",\"user\",\"old\"]\n\n");
+        timeline.set(user(1, "a", &format!("{quoted}new prompt")));
+        let mut item = user(2, "b", &quoted);
+        let ItemKind::UserMessage { content, .. } = &mut item.kind else {
+            unreachable!()
+        };
+        content.push(ContentBlock::Text {
+            text: "next".into(),
+        });
+        let prepared = crate::timeline::prepare_history(&item);
+        timeline.set_history(item, prepared);
+        timeline.set(user(3, "c", &format!("{header}invalid\n\nkeep")));
+        assert_eq!(timeline.rail.markers[&1].label, "new prompt");
+        assert_eq!(timeline.rail.markers[&2].label, "next");
+        assert!(timeline.rail.markers[&3].label.starts_with("Arco handoff"));
+    }
+
+    #[test]
     fn the_current_tick_follows_the_reading_position_until_the_rail_jumps() {
-        let mut rail = Rail::default();
+        let mut timeline = Timeline::default();
         for (ordinal, turn) in [(10, "a"), (20, "b"), (30, "c")] {
-            rail.set(&user(ordinal, turn, turn));
+            timeline.set(user(ordinal, turn, turn));
         }
+        let mut rail = timeline.rail;
         rail.refresh();
         assert_eq!(rail.current(Some(25)), Some(1));
         assert_eq!(rail.current(Some(5)), Some(0));
@@ -459,10 +485,10 @@ mod tests {
 
     #[test]
     fn markers_keep_one_tick_per_turn_and_approvals_in_order_across_older_pages() {
-        let mut rail = Rail::default();
-        rail.set(&user(10, "b", "Second turn"));
-        rail.set(&user(11, "b", "Steering in the same turn"));
-        rail.set(&Item {
+        let mut timeline = Timeline::default();
+        timeline.set(user(10, "b", "Second turn"));
+        timeline.set(user(11, "b", "Steering in the same turn"));
+        timeline.set(Item {
             id: "approval".into(),
             ordinal: 12,
             ts: None,
@@ -478,28 +504,34 @@ mod tests {
                 resolution: None,
             }),
         });
-        assert_eq!(rail.ticks(), &[(10, false), (12, true)]);
+        assert_eq!(timeline.rail.ticks(), &[(10, false), (12, true)]);
         // An older page arrives after the newer items.
-        rail.set(&user(2, "a", "  First \n turn  "));
+        timeline.set(user(2, "a", "  First \n turn  "));
+        let rail = &mut timeline.rail;
         assert_eq!(rail.ticks(), &[(2, false), (10, false), (12, true)]);
         assert_eq!(rail.markers[&2].label, "First turn");
         assert_eq!(rail.markers[&12].label, "Run cargo test");
         assert_eq!(rail.approvals, vec![0, 0, 0, 1]);
         // An item replaced by another kind drops its marker.
-        rail.set(&Item {
+        timeline.set(Item {
             kind: ItemKind::AgentMessage {
                 text: String::new(),
                 streaming: false,
             },
             ..user(10, "b", "")
         });
-        assert_eq!(rail.ticks(), &[(2, false), (11, false), (12, true)]);
+        assert_eq!(
+            timeline.rail.ticks(),
+            &[(2, false), (11, false), (12, true)]
+        );
     }
 
     #[test]
     fn labels_stop_at_the_original_length_and_pointer_positions_clamp_to_ticks() {
         let long = "word ".repeat(10_000);
         assert_eq!(label(&long).chars().count(), LABEL);
+        assert_eq!(label(&"界".repeat(10_000)), "界".repeat(LABEL));
+        assert_eq!(label(" \t初稿\n\u{3000}v2  "), "初稿 v2");
         assert_eq!(index_at(0., 100., 4), 0);
         assert_eq!(index_at(50., 100., 4), 2);
         assert_eq!(index_at(100., 100., 4), 4);

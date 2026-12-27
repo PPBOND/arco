@@ -9,7 +9,7 @@ const KEEP: usize = 40;
 
 #[derive(Default)]
 pub(crate) struct Blame {
-    blocks: BTreeMap<u32, Vec<Option<Rc<GitBlameRange>>>>,
+    blocks: BTreeMap<u32, Vec<Rc<GitBlameRange>>>,
     commits: HashMap<String, GitCommitSummary>,
     snapshot: String,
     pub(crate) epoch: u64,
@@ -57,7 +57,7 @@ impl Blame {
             self.blocks.clear();
             self.commits.clear();
             self.stale = true;
-            self.error = "文件已更改，请重新加载预览和 Blame。".into();
+            self.error = crate::assets::t("git.blameChanged").into();
             return;
         }
         if self.snapshot != result.snapshot {
@@ -65,20 +65,33 @@ impl Blame {
             self.commits.clear();
             self.snapshot = result.snapshot;
         }
-        for block in first..=last {
-            self.blocks.insert(block, vec![None; BLOCK as usize]);
+        // A gap would leave a block marked as loaded with no way to retry its missing lines.
+        let from = first * BLOCK;
+        let to = ((last + 1) * BLOCK).min(result.line_count).max(from);
+        let mut next = from;
+        let valid = result.ranges.iter().all(|range| {
+            let start = range.start_line.saturating_sub(1);
+            let end = start.saturating_add(range.line_count).min(to);
+            let contiguous = range.start_line != 0 && start.max(from) == next && end > next;
+            next = end;
+            contiguous
+        });
+        if !valid || next != to {
+            self.fail("The blame response does not cover the requested lines.".into());
+            return;
         }
+        for block in first..=last {
+            self.blocks.insert(block, Vec::new());
+        }
+        // The core returns ordered runs. Share a run once per block it crosses.
         for range in result.ranges {
-            let start = range.start_line.saturating_sub(1).max(first * BLOCK);
-            let end = range
-                .start_line
-                .saturating_sub(1)
-                .saturating_add(range.line_count)
-                .min((last + 1) * BLOCK);
+            let start = range.start_line - 1;
+            let end = start.saturating_add(range.line_count);
+            let first_block = first.max(start / BLOCK);
+            let after_last = (last + 1).min(end.div_ceil(BLOCK));
             let range = Rc::new(range);
-            for index in start..end {
-                self.blocks.get_mut(&(index / BLOCK)).unwrap()[(index % BLOCK) as usize] =
-                    Some(range.clone());
+            for block in first_block..after_last {
+                self.blocks.get_mut(&block).unwrap().push(range.clone());
             }
         }
         self.trim_blocks(result.commits)
@@ -104,7 +117,6 @@ impl Blame {
             .blocks
             .values()
             .flatten()
-            .flatten()
             .filter_map(|r| r.commit.as_deref())
             .collect();
         self.commits.retain(|id, _| used.contains(id.as_str()));
@@ -115,10 +127,11 @@ impl Blame {
         self.error = error;
     }
     pub(crate) fn line(&self, index: usize) -> Option<&GitBlameRange> {
-        self.blocks
-            .get(&(index as u32 / BLOCK))?
-            .get(index % BLOCK as usize)?
-            .as_deref()
+        let line = u32::try_from(index).ok()?.checked_add(1)?;
+        let ranges = self.blocks.get(&((line - 1) / BLOCK))?;
+        let pos = ranges.partition_point(|range| range.start_line <= line);
+        let range = ranges.get(pos.checked_sub(1)?)?;
+        (line - range.start_line < range.line_count).then_some(range)
     }
     /// When the commit was authored, in seconds since the Unix epoch, once its summary arrived.
     pub(crate) fn author_time(&self, commit: &str) -> Option<i64> {
@@ -131,7 +144,9 @@ impl Blame {
         let location = format!(
             "{}:{}",
             range.source_path.as_deref().unwrap_or(path),
-            range.source_line + (index as u32 + 1 - range.start_line)
+            range
+                .source_line
+                .saturating_add(index as u32 + 1 - range.start_line)
         );
         match range.commit.as_ref().and_then(|id| self.commits.get(id)) {
             Some(commit) => format!(
@@ -159,7 +174,7 @@ const AGE_SHADES: [(u32, f32); 8] = [
 
 /// The age bar's color for a commit authored at `seconds`, seen at `now`, both Unix seconds.
 pub(crate) fn age_shade(seconds: i64, now: i64) -> (u32, f32) {
-    let days = (now - seconds) / 86_400;
+    let days = now.saturating_sub(seconds) / 86_400;
     let level = AGE_DAYS
         .iter()
         .position(|limit| days < *limit)
@@ -183,6 +198,7 @@ mod tests {
         assert_eq!(age_shade(now - 89 * day, now), (0xf66a0a, 0.45));
         assert_eq!(age_shade(now - 90 * day, now), (0x0a60f6, 0.75));
         assert_eq!(age_shade(now - 5_000 * day, now), (0x0a60f6, 0.28));
+        assert_eq!(age_shade(i64::MIN, now), (0x0a60f6, 0.28));
     }
     #[test]
     fn pages_follow_the_viewport_beyond_two_thousand_and_keep_source_offsets() {
@@ -196,6 +212,25 @@ mod tests {
         assert_eq!(b.request(29000, 29030, 30000), Some((28801, 29400)));
     }
     #[test]
+    fn missing_lines_can_retry_and_runs_cross_blocks_without_losing_offsets() {
+        let mut b = Blame::default();
+        b.request(0, 20, 400);
+        b.receive(response(1, 399, "head"), Some("file"));
+        assert!(!b.error.is_empty() && b.blocks.is_empty());
+        b.error.clear();
+        assert_eq!(b.request(0, 20, 400), Some((1, 400)));
+        let mut result = response(1, 199, "head");
+        result.ranges.extend(response(200, 201, "head").ranges);
+        b.receive(result, Some("file"));
+        assert_eq!(b.blocks[&0].len(), 2);
+        assert_eq!(b.blocks[&1].len(), 1);
+        assert_eq!(b.tooltip(198, "new.rs"), "old.rs:239");
+        assert_eq!(b.tooltip(199, "new.rs"), "old.rs:41");
+        assert_eq!(b.tooltip(200, "new.rs"), "old.rs:42");
+        assert_eq!(b.tooltip(399, "new.rs"), "old.rs:241");
+        assert!(b.line(400).is_none());
+    }
+    #[test]
     fn changed_bytes_stop_paging_and_changed_head_replaces_cached_attributions() {
         let mut b = Blame::default();
         b.request(0, 20, 30000);
@@ -207,6 +242,7 @@ mod tests {
         b.request(4000, 4020, 30000);
         b.receive(response(3801, 600, "new"), Some("changed"));
         assert!(b.stale && b.line(2200).is_none());
+        assert_eq!(b.error, crate::assets::t("git.blameChanged"));
         assert!(b.request(0, 20, 30000).is_none());
         b.reset();
         assert!(!b.stale && b.request(0, 20, 30000).is_some());

@@ -18,19 +18,22 @@ impl Conversation {
     /// Asks `workspace.worktrees` about `cwd` again; the answer replaces the cached one, which
     /// stays shown meanwhile and also when the question fails.
     pub(crate) fn request_worktrees(&mut self, cwd: &str) {
+        if self.shutting_down() {
+            return;
+        }
         let key = path_key(cwd);
         if self.product.worktrees.pending.contains_key(&key) {
             return;
         }
+        self.product
+            .worktrees
+            .pending
+            .insert(key, self.product.next + 1);
         self.rpc(
             "workspace.worktrees",
             json!({"cwd":cwd}),
             Pending::Workspace(WorkspaceRequest::Worktrees(cwd.to_owned())),
         );
-        self.product
-            .worktrees
-            .pending
-            .insert(key, self.product.next);
     }
 
     pub(crate) fn finish_worktree_request(&mut self, cwd: &str, id: u64) -> bool {
@@ -79,27 +82,44 @@ impl Conversation {
         self.product.worktrees.draft.new && self.can_create_worktree()
     }
 
+    pub(in crate::chat) fn creating_worktree(&mut self) -> bool {
+        let state = &mut self.product.worktrees.draft;
+        let Some(id) = state.creating else {
+            return false;
+        };
+        // Opening an existing conversation changes the generation without changing the project.
+        if matches!(self.product.pending.get(&id),
+            Some(Pending::Workspace(WorkspaceRequest::CreateWorktree { generation, .. }))
+                if *generation == self.generation)
+        {
+            return true;
+        }
+        state.leave_creation();
+        false
+    }
+
     pub(super) fn request_branches(&mut self, again: bool) {
-        let cwd = self.product.cwd.clone();
+        let cwd = &self.product.cwd;
         let state = &self.product.worktrees.draft;
         let known = state
             .branches
             .as_ref()
-            .is_some_and(|(owner, _)| *owner == cwd);
+            .is_some_and(|(owner, _)| owner == cwd);
         if state
             .branches_pending
             .as_ref()
-            .is_some_and(|(owner, _)| owner == &cwd)
+            .is_some_and(|(owner, _)| owner == cwd)
             || known && !again
         {
             return;
         }
+        // A closing window can reject the request before rpc returns.
+        self.product.worktrees.draft.branches_pending = Some((cwd.clone(), self.product.next + 1));
         self.rpc(
             "workspace.gitBranches",
             json!({"cwd":cwd}),
             Pending::Workspace(WorkspaceRequest::GitBranches(cwd.clone())),
         );
-        self.product.worktrees.draft.branches_pending = Some((cwd, self.product.next));
     }
 
     pub(crate) fn git_branches_reply(
@@ -136,7 +156,8 @@ impl Conversation {
         {
             return Some(created.path.clone());
         }
-        state.creating = true;
+        // The number the request below gets. A closing window refuses it before `rpc` returns.
+        state.creating = Some(self.product.next + 1);
         state.error = None;
         let base = state.base.clone();
         let mut params = json!({"cwd":cwd});
@@ -157,21 +178,29 @@ impl Conversation {
 
     pub(crate) fn worktree_created(
         &mut self,
+        id: u64,
         cwd: String,
         base: Option<String>,
         generation: u64,
         result: Result<Value, String>,
     ) {
-        self.product.worktrees.draft.creating = false;
         let created = result.and_then(|value| {
             serde_json::from_value::<CreateWorktreeResult>(value).map_err(|error| error.to_string())
         });
-        if let Ok(created) = &created {
+        if created.is_ok() {
             // The repository has one more worktree: ask again, so that the switcher lists it and
             // the sidebar groups its conversations under the project. A question asked before it
             // existed may still be on its way, so this one is asked regardless.
             self.product.worktrees.pending.remove(&path_key(&cwd));
             self.request_worktrees(&cwd);
+        }
+        // The page that asked can be closed by now. Its answer then finds another one in the view,
+        // whose own creation and first message go on.
+        if self.product.worktrees.draft.creating != Some(id) {
+            return;
+        }
+        self.product.worktrees.draft.creating = None;
+        if let Ok(created) = &created {
             self.product.worktrees.draft.created = Some(Created {
                 cwd: cwd.clone(),
                 base: base.clone(),

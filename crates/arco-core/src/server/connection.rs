@@ -1,5 +1,5 @@
 use super::*;
-use std::collections::VecDeque;
+use std::collections::{VecDeque, hash_map::Entry};
 
 const MAX_REQUESTS: usize = 32;
 
@@ -8,7 +8,7 @@ mod preferences;
 mod relay_trace;
 
 pub(super) fn supersede_open(
-    pending: &mut HashMap<String, PendingOpen>,
+    pending: &mut HashMap<Arc<str>, PendingOpen>,
     active: &mut HashSet<tokio::task::Id>,
     cancelled: &mut HashSet<tokio::task::Id>,
     thread_id: &str,
@@ -41,9 +41,10 @@ pub(super) async fn dispatch_reply(
             rpc::dispatch(state, client, connection, request).await,
         ));
     }
-    if request.method == "threads.open" && matches!(client, auth::Client::Relay(_)) {
-        let budget = state.auth.relay.memory.device(client.device_key());
-        return relay::encoding::scoped(budget, id, false, async {
+    if request.method == "threads.open"
+        && let auth::Client::Relay(principal) = client
+    {
+        return relay::encoding::scoped(principal.budget.clone(), id, false, async {
             let result = rpc::relay_open(&state.core, connection, request.params).await;
             DesktopReply::Json(JsonReply(rpc::Response::new(id, result)))
         })
@@ -89,6 +90,7 @@ pub(super) async fn authenticated(
     let transport = if client.remote() { "remote" } else { "local" };
     let presence = state.core.presence_join();
     connection.presence = Some(presence.id());
+    let client = Arc::new(client);
     let mut session = SocketSession::new(&state, &client, connection);
     let invalidated = client.invalidated(&state, state.auth.changes());
     tokio::pin!(invalidated);
@@ -115,7 +117,7 @@ pub(super) async fn authenticated(
                 session.outgoing.push_back(frame);
             },
             event = next_event(&mut events) => {
-                if !session.event(event).await {
+                if !session.event(event) {
                     break;
                 }
             },
@@ -144,16 +146,16 @@ async fn next_event(events: &mut Option<broadcast::Receiver<Arc<ServerEvent>>>) 
     }
 }
 
-type CompletedRequest = (u64, DesktopFrame, rpc::Connection, Option<String>);
+type CompletedRequest = (u64, DesktopFrame, rpc::Connection, Option<Arc<str>>);
 struct SocketSession<'a> {
     state: &'a Arc<HttpState>,
-    client: &'a auth::Client,
+    client: &'a Arc<auth::Client>,
     connection: rpc::Connection,
     requests: tokio::task::JoinSet<CompletedRequest>,
     controls: tokio::task::JoinSet<CompletedRequest>,
     active_requests: HashSet<tokio::task::Id>,
     cancelled_reads: HashSet<tokio::task::Id>,
-    pending_opens: HashMap<String, PendingOpen>,
+    pending_opens: HashMap<Arc<str>, PendingOpen>,
     interactive_search: InteractiveSearch,
     preferences: preferences::Lane,
     trace: Option<relay_trace::Trace>,
@@ -217,10 +219,10 @@ fn diagnostic(error: &str) -> String {
 impl<'a> SocketSession<'a> {
     fn new(
         state: &'a Arc<HttpState>,
-        client: &'a auth::Client,
+        client: &'a Arc<auth::Client>,
         connection: rpc::Connection,
     ) -> Self {
-        let trace = if matches!(client, auth::Client::Relay(_)) {
+        let trace = if matches!(client.as_ref(), auth::Client::Relay(_)) {
             connection.presence.and_then(relay_trace::Trace::new)
         } else {
             None
@@ -259,7 +261,7 @@ impl<'a> SocketSession<'a> {
         };
         match message {
             Message::Text(_) | Message::Binary(_) => {
-                let (request, size) = match (&self.client, &message) {
+                let (request, size) = match (self.client.as_ref(), &message) {
                     (auth::Client::Relay(_), Message::Binary(data)) => (
                         arco_relay_client::packet::parse_request(data).ok(),
                         data.len(),
@@ -427,7 +429,7 @@ impl SocketSession<'_> {
                 self.supersede(id);
             }
             let opened = if matches!(method, "threads.open" | "threads.rollback") {
-                thread_id.map(str::to_owned)
+                thread_id.map(Arc::from)
             } else {
                 None
             };
@@ -435,8 +437,9 @@ impl SocketSession<'_> {
         }
     }
 
-    fn spawn(&mut self, mut request: RpcRequest, opened: Option<String>) {
-        let permit = if matches!(self.client, auth::Client::Relay(_)) {
+    fn spawn(&mut self, mut request: RpcRequest, opened: Option<Arc<str>>) {
+        let relay = matches!(self.client.as_ref(), auth::Client::Relay(_));
+        let permit = if relay {
             let Ok(permit) = self.state.auth.relay.work.clone().try_acquire_owned() else {
                 self.outgoing
                     .push_back(DesktopFrame::busy(request.id, "Relay is busy"));
@@ -460,7 +463,7 @@ impl SocketSession<'_> {
                 .prepare_side_chat(std::mem::take(&mut request.params))
         });
         let trace = self.trace;
-        let tasks = if matches!(client, auth::Client::Relay(_))
+        let tasks = if relay
             && matches!(
                 request.method.as_str(),
                 "threads.respond" | "threads.interrupt" | "threads.relayActions"
@@ -488,14 +491,9 @@ impl SocketSession<'_> {
             }
             let reply = if let Some(question) = side_chat {
                 let answer = rpc::answer_side_chat(&state.core, request.id, question);
-                let response = if let auth::Client::Relay(principal) = &client {
-                    relay::encoding::scoped(
-                        state.auth.relay.memory.device(&principal.id),
-                        request.id,
-                        false,
-                        answer,
-                    )
-                    .await
+                let response = if let auth::Client::Relay(principal) = client.as_ref() {
+                    relay::encoding::scoped(principal.budget.clone(), request.id, false, answer)
+                        .await
                 } else {
                     answer.await
                 };
@@ -539,27 +537,23 @@ impl SocketSession<'_> {
             return;
         }
         self.outgoing.push_back(message);
-        if opened.is_none_or(|id| {
-            if !self
-                .pending_opens
-                .get(&id)
-                .is_some_and(|pending| pending.request_id == response_id)
-            {
-                return false;
+        if let Some(id) = opened {
+            let Entry::Occupied(pending) = self.pending_opens.entry(id) else {
+                return;
+            };
+            if pending.get().request_id != response_id {
+                return;
             }
-            self.pending_opens.remove(&id);
-            true
-        }) {
-            self.merge(request_connection);
+            pending.remove();
         }
+        self.merge(request_connection);
     }
 
     fn merge(&mut self, completed: rpc::Connection) {
         match self.connection.merge(completed) {
             Some(events) => {
                 for event in events {
-                    if self.connection.accepts(&event) {
-                        let event = self.connection.event(event);
+                    if let Some(event) = self.connection.event(event) {
                         self.outgoing.push_back(DesktopFrame::Event(event));
                     }
                 }
@@ -568,18 +562,28 @@ impl SocketSession<'_> {
         }
     }
 
-    async fn event(&mut self, event: Event) -> bool {
+    fn event(&mut self, event: Event) -> bool {
         if !self.client.valid(self.state) {
             return false;
         }
-        let frame = match event {
-            Ok(event) if !self.connection.accepts(&event) => return true,
-            Ok(event) if matches!(&*event, ServerEvent::RemoteUpdated { .. }) => {
+        let frame = match event.map(|event| self.connection.event(event)) {
+            Ok(None) => return true,
+            Ok(Some(event)) if matches!(&*event, ServerEvent::RemoteUpdated { .. }) => {
                 DesktopFrame::Event(Arc::new(ServerEvent::RemoteUpdated {
                     status: auth::status(self.state, Some(self.client)),
                 }))
             }
-            Ok(event) => DesktopFrame::Event(self.connection.event(event)),
+            Ok(Some(event)) => {
+                if let ServerEvent::ThreadsRemoved { thread_ids } = &*event {
+                    // Retire the view before replying to a read that could subscribe it again.
+                    self.outgoing.push_back(DesktopFrame::Event(event.clone()));
+                    for id in thread_ids {
+                        self.supersede(id);
+                    }
+                    return true;
+                }
+                DesktopFrame::Event(event)
+            }
             Err(broadcast::error::RecvError::Lagged(_)) if self.connection.hello => {
                 DesktopFrame::resync()
             }

@@ -67,6 +67,7 @@ const FRAMES: usize = (GALAXY.0 / GALAXY.1) as usize;
 
 thread_local! {
     static TURNED: RefCell<Turned> = RefCell::default();
+    static ARC_PATH: RefCell<Path> = const { RefCell::new(Path::new()) };
 }
 
 /// A width in pixels, and whether it is for a dark page.
@@ -80,7 +81,7 @@ type Kind = (usize, bool);
 #[derive(Default)]
 struct Turned {
     sources: [Option<Bitmap>; 2],
-    /// The sidebar's kind, the conversation's and those of the last zoom.
+    /// The sidebar's kind, the conversation's and those of the last zoom, most recent first.
     kinds: Vec<(Kind, Vec<Option<Bitmap>>)>,
 }
 
@@ -95,17 +96,15 @@ impl Turned {
             };
             Bitmap::from_png(picture).expect("bundled picture")
         });
-        let at = match self.kinds.iter().position(|(known, _)| *known == kind) {
-            Some(at) => at,
-            None => {
-                if self.kinds.len() == 4 {
-                    self.kinds.remove(0);
-                }
-                self.kinds.push((kind, vec![None; FRAMES]));
-                self.kinds.len() - 1
+        if let Some(at) = self.kinds.iter().position(|(known, _)| *known == kind) {
+            self.kinds[..=at].rotate_right(1);
+        } else {
+            if self.kinds.len() == 4 {
+                self.kinds.pop();
             }
-        };
-        self.kinds[at].1[frame]
+            self.kinds.insert(0, (kind, vec![None; FRAMES]));
+        }
+        self.kinds[0].1[frame]
             .get_or_insert_with(|| turn(source, side, frame as f32 / FRAMES as f32))
             .clone()
     }
@@ -158,9 +157,12 @@ pub(crate) fn loading_as(ui: &mut Ui<'_>, size: f32, label: &str) {
         .aria_label(label)
         .paint(|p| {
             p.circle((center, center), radius, width, ink.alpha(0.2));
-            let mut arc = Path::new();
-            arc.arc((center, center), radius, from, from + TAU * 0.27);
-            p.stroke_path(&arc, StrokeStyle::new(width).cap(LineCap::Round), ink);
+            // CPUI copies the path on stroke, so the next mark can reuse both buffers.
+            ARC_PATH.with_borrow_mut(|arc| {
+                arc.clear();
+                arc.arc((center, center), radius, from, from + TAU * 0.27);
+                p.stroke_path(arc, StrokeStyle::new(width).cap(LineCap::Round), ink);
+            });
         });
 }
 
@@ -212,5 +214,40 @@ mod tests {
         }
         assert_eq!(turned.kinds.len(), 4);
         assert!(turned.kinds.iter().all(|((side, _), _)| *side != 20));
+    }
+
+    #[test]
+    fn returning_to_the_previous_zoom_reuses_both_marks() {
+        let mut turned = Turned::default();
+        let mut marks = |sides: [usize; 2]| sides.map(|side| turned.frame((side, false), 3));
+        // Sidebar and composer at 110%, 105%, 110%, 115%, then back to 110%.
+        let first = marks([23, 26]);
+        marks([22, 25]);
+        marks([23, 26]);
+        marks([24, 28]);
+        for (before, after) in first.iter().zip(marks([23, 26])) {
+            assert!(std::ptr::eq(before.rgba(), after.rgba()));
+        }
+    }
+
+    #[test]
+    fn loading_arcs_do_not_keep_the_previous_size_or_angle() {
+        struct Spinner(f32);
+        impl cpui::App for Spinner {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                loading_as(ui, self.0, "Loading");
+            }
+        }
+        let mut d = crate::test_driver::Driver::with_size(Spinner(20.), 24., 24.);
+        let start = std::time::Instant::now();
+        let mut draw = |size, ms| {
+            d.app.0 = size;
+            d.ctx.input.time = Some(start + Duration::from_millis(ms));
+            d.frame();
+            d.r.snapshot().pixels.clone()
+        };
+        let first = draw(20., 0);
+        assert_ne!(first, draw(12., ARC.0 / 2));
+        assert_eq!(first, draw(20., ARC.0));
     }
 }

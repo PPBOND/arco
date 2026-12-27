@@ -6,6 +6,8 @@ mod paging;
 mod pi;
 mod projections;
 mod queue;
+#[cfg(all(feature = "claude", feature = "pi"))]
+mod scanned;
 mod stores;
 mod usage;
 mod watch;

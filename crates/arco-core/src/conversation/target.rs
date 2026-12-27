@@ -1,38 +1,37 @@
 use super::{
     AgentError, Arc, ConfigCategory, Core, ErrorCode, Intent, Result, ThreadSetOptionParams,
-    ThreadSummary, bad_request, busy, ensure_idle, proven_rejection,
+    ThreadSummary, bad_request, busy, permissions::Carried, proven_rejection,
+    reconciliation::idle_summary, takeover::check_with,
 };
 use crate::sessions::Thread;
-use arco_agent_api::is_access_option;
+use arco_proto::ConfigOption;
 
 impl Core {
     pub(crate) async fn resume_target(
         self: &Arc<Self>,
         id: &str,
         p: &Intent,
-        inherited: &std::collections::BTreeMap<String, String>,
+        carried: Carried,
     ) -> Result<ThreadSummary> {
         let thread = self.thread(id).await?;
-        let mut snapshot = self.with_current_options(thread.snapshot(Some(1))).await?;
-        ensure_idle(&snapshot)?;
-        if snapshot.thread.live {
-            snapshot.options = thread.confirmed_options();
-            arco_agent_api::normalize_option_danger(&mut snapshot.options);
-        }
-        let mut original = thread.confirmed_route_options(&p.target.option_id).await?;
+        // Only the attached agent can confirm the options needed for rollback.
+        let summary = idle_summary(&thread)?;
+        let native = id == p.thread_id;
+        let mut original = thread
+            .confirmed_route_options(&p.target.option_id, native)
+            .await?;
         arco_agent_api::normalize_option_danger(&mut original);
-        if arco_agent_api::reviewed_access(&original)
-            != arco_agent_api::reviewed_access(&snapshot.options)
-            || (id == p.thread_id
-                && !inherited.iter().all(|(key, value)| {
-                    original
-                        .iter()
-                        .any(|o| is_access_option(o) && &o.id == key && &o.current_value == value)
-                }))
-        {
-            return Err(bad_request(arco_agent_api::TARGET_ACCESS_CHANGED));
-        }
-        ensure_idle(&thread.snapshot(Some(1)))?;
+        let agent = summary.agent_id.clone();
+        let carried = if native {
+            // Another model must not change what the conversation may do.
+            Carried::new(&agent, Some(original.clone()))
+        } else {
+            carried
+        };
+        let usual = self.usual_options(summary.cwd.clone(), &p.target);
+        let rule = carried.clone().rule(agent.clone(), usual.clone());
+        check_with(rule.clone());
+        idle_summary(&thread)?;
         let option = original
             .iter()
             .find(|o| {
@@ -45,10 +44,9 @@ impl Core {
                     {
                         Some(choice) => !choice.danger,
                         None => {
-                            crate::history::is_codex(&snapshot.thread.agent_id)
-                                && snapshot.thread.agent_id == p.target.agent_id
-                                && snapshot
-                                    .thread
+                            crate::history::is_codex(&agent)
+                                && agent == p.target.agent_id
+                                && summary
                                     .cwd
                                     .as_deref()
                                     .is_some_and(|cwd| self.valid_target(cwd, &p.target))
@@ -56,10 +54,10 @@ impl Core {
                     }
             })
             .ok_or_else(|| bad_request("Model no longer available"))?;
-        let change = |value: String| ThreadSetOptionParams {
+        let change = |option: &str, value: &str| ThreadSetOptionParams {
             thread_id: id.into(),
-            option_id: option.id.clone(),
-            value,
+            option_id: option.into(),
+            value: value.into(),
         };
         let setting_error = |error: AgentError| {
             if proven_rejection(error.code) {
@@ -76,10 +74,10 @@ impl Core {
         };
         let saved = self.home.saved_thread_options(id);
         let mut before = Some(original.clone());
-        let model_change = if option.current_value != p.target.model || !snapshot.thread.live {
+        let model_change = if option.current_value != p.target.model || !summary.live {
             Some(
                 thread
-                    .apply_option(change(p.target.model.clone()), Some(&mut before))
+                    .apply_option(change(&option.id, &p.target.model), Some(&mut before))
                     .await,
             )
         } else {
@@ -101,13 +99,11 @@ impl Core {
                 .cloned(),
         );
         let mut touched = model_change.is_some();
-        let rollback = async |options: &[arco_proto::ConfigOption], touched: bool| {
+        let rollback = async |options: &[ConfigOption], touched: bool| {
             // A provider can restore a live value as a side effect, while the temporary
             // choice remains saved for the next attachment.
             let persisted = self.home.restore_saved_thread_options(id, &saved);
-            if touched
-                && (model_applied || before.is_some() || snapshot.thread.live || thread.is_live())
-            {
+            if touched && (model_applied || before.is_some() || summary.live || thread.is_live()) {
                 let (_, previous_access) =
                     prior.as_ref().ok_or_else(|| self.target_restore_failed())?;
                 thread
@@ -150,17 +146,12 @@ impl Core {
         } else {
             original.clone()
         };
-        // Only the core can supply access changes. Picker input remains inference-only.
-        for (key, value) in p.target.inference.iter().chain(inherited) {
-            let allowed = |o: &arco_proto::ConfigOption| {
-                if inherited.contains_key(key) {
-                    is_access_option(o)
-                } else {
-                    super::membership::inference_option(o)
-                }
-            };
+        // The client chooses only how the model works. The core alone decides about the access.
+        for (key, value) in &p.target.inference {
             let Some(current) = options.iter().find(|o| {
-                &o.id == key && allowed(o) && o.choices.iter().any(|c| &c.value == value)
+                &o.id == key
+                    && super::membership::inference_option(o)
+                    && o.choices.iter().any(|c| &c.value == value)
             }) else {
                 rollback(&restore, touched).await?;
                 return Err(bad_request("Model setting no longer available"));
@@ -168,23 +159,13 @@ impl Core {
             if &current.current_value == value {
                 continue;
             }
-            if !inherited.contains_key(key) && !restore.iter().any(|o| &o.id == key) {
+            if !restore.iter().any(|o| &o.id == key) {
                 // Restore model-specific controls before they disappear.
                 restore.insert(0, current.clone());
             }
             touched = true;
-            match thread
-                .apply_option(
-                    ThreadSetOptionParams {
-                        thread_id: id.into(),
-                        option_id: key.clone(),
-                        value: value.clone(),
-                    },
-                    None,
-                )
-                .await
-                .map_err(setting_error)
-            {
+            let applied = thread.apply_option(change(key, value), None).await;
+            match applied.map_err(setting_error) {
                 Ok(applied) => options = applied.options,
                 Err(error) => {
                     rollback(&restore, touched).await?;
@@ -192,19 +173,38 @@ impl Core {
                 }
             }
         }
-        if !options
-            .iter()
-            .any(|o| o.id == option.id && o.current_value == p.target.model)
-            || !p
-                .target
-                .inference
-                .iter()
-                .chain(inherited)
-                .all(|(key, value)| {
-                    options
-                        .iter()
-                        .any(|o| &o.id == key && &o.current_value == value)
-                })
+        let confirmed = |options: &[ConfigOption], id: &str, value: &str| {
+            let mut options = options.iter();
+            options.any(|o| o.id == id && o.current_value == value)
+        };
+        let settings = carried.settings(&agent, &options, &usual);
+        for (key, value) in &settings {
+            if !confirmed(&options, key, value) {
+                touched = true;
+                // An agent can refuse one of them. What counts is what it may do in the end.
+                if let Ok(applied) = thread.apply_option(change(key, value), None).await {
+                    options = applied.options;
+                }
+            }
+        }
+        let live = || {
+            let mut options = thread.confirmed_options();
+            arco_agent_api::normalize_option_danger(&mut options);
+            options
+        };
+        for (key, value) in rule(&live()).into_iter().flat_map(|excess| excess.change) {
+            touched = true;
+            let _ = thread.apply_option(change(&key, &value), None).await;
+        }
+        let options = live();
+        if let Some(excess) = rule(&options) {
+            rollback(&restore, touched).await?;
+            let reason = format!("{}{}", arco_agent_api::TARGET_ACCESS_WIDER, excess.what);
+            return Err(bad_request(reason));
+        }
+        let mut inference = p.target.inference.iter();
+        if !confirmed(&options, &option.id, &p.target.model)
+            || !inference.all(|(key, value)| confirmed(&options, key, value))
         {
             rollback(&restore, touched).await?;
             return Err(busy());
@@ -222,7 +222,7 @@ impl Core {
                 "Receipt already used",
             ));
         }
-        Ok(thread.snapshot(Some(1)).thread)
+        Ok(thread.header().thread)
     }
 
     fn target_restore_failed(&self) -> AgentError {

@@ -167,11 +167,10 @@ fn fill_surfaces(
             mix(Color::hex(0xffffff), 0.6, bg)
         }
     });
-    let on = if luminance(primary) > 0.36 {
-        bg
-    } else {
-        Color::hex(0xffffff)
-    };
+    // Pick readable ink for the accent as it appears over the page.
+    let on = cpui::Theme::light()
+        .with_accent(bg.mix(primary, primary.a))
+        .accent_foreground;
     let muted = mix(fg, if dark { 0.64 } else { 0.62 }, bg);
     for (name, color) in [
         ("background", bg),
@@ -276,6 +275,7 @@ fn read(source: &Value, t3: bool) -> Result<Map<String, Value>, String> {
         }
         let color = color
             .as_str()
+            .map(str::trim)
             .filter(|s| css(s).is_some())
             .ok_or_else(|| format!("Invalid color: {name}"))?;
         result.insert(role.into(), json!(color));
@@ -321,7 +321,16 @@ pub fn import(raw: &str) -> Result<Value, String> {
         return Err("Unsupported theme version".into());
     }
     let t3 = data.get("colors").is_some() || data.get("variants").is_some();
-    let mut result = json!({"id":format!("custom-{}",uuid::Uuid::new_v4().simple()),"name":data["name"].as_str().map(str::to_owned).unwrap_or_else(|| crate::assets::t("native.importedTheme").into()).trim().chars().take(60).collect::<String>(),"overrides":{}});
+    let name = data["name"]
+        .as_str()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| crate::assets::t("native.importedTheme"));
+    let mut result = json!({
+        "id": format!("custom-{}", uuid::Uuid::new_v4().simple()),
+        "name": name.chars().take(60).collect::<String>(),
+        "overrides": {}
+    });
     for mode in ["light", "dark"] {
         let dark = mode == "dark";
         let mut entries = if t3 {
@@ -333,9 +342,10 @@ pub fn import(raw: &str) -> Result<Value, String> {
             };
             let mut own = read(own, true)?;
             if !own.contains_key("background") {
-                let mut base = if data["appearance"]
-                    .as_str()
-                    .is_none_or(|p| p == "both" || p == "system" || p == mode)
+                let mut base = if !own.is_empty()
+                    || data["appearance"]
+                        .as_str()
+                        .is_none_or(|p| p == "both" || p == "system" || p == mode)
                 {
                     read(&data["colors"], true)?
                 } else {
@@ -355,11 +365,7 @@ pub fn import(raw: &str) -> Result<Value, String> {
             }
             own
         };
-        if let Some(overrides) = data["overrides"][mode].as_object() {
-            for (key, value) in read(&Value::Object(overrides.clone()), false)? {
-                entries.insert(key, value);
-            }
-        }
+        entries.extend(read(&data["overrides"][mode], false)?);
         if let Some((seed, overrides)) = seed(entries, dark) {
             result[mode] = seed;
             result["overrides"][mode] = overrides;
@@ -371,18 +377,20 @@ pub fn import(raw: &str) -> Result<Value, String> {
 fn import_appearance(t3: bool, data: Value, mut result: Value) -> Result<Value, String> {
     if t3
         && data["appearance"].is_null()
-        && data["variants"].is_null()
+        && data["variants"]["light"].is_null()
+        && data["variants"]["dark"].is_null()
         && let Some(bg) = result["light"]["background"].as_str().and_then(css)
     {
-        if luminance(bg) < 0.2 {
-            result.as_object_mut().unwrap().remove("light");
-        } else {
-            result.as_object_mut().unwrap().remove("dark");
-        }
+        let unused = if luminance(bg) < 0.2 { "light" } else { "dark" };
+        result.as_object_mut().unwrap().remove(unused);
+        result["overrides"].as_object_mut().unwrap().remove(unused);
     }
     let (light, dark) = (result["light"].is_object(), result["dark"].is_object());
     result["appearance"] = json!(match (light, dark) {
-        (true, true) => "both",
+        (true, true) => match data["appearance"].as_str() {
+            Some(single @ ("light" | "dark")) => single,
+            _ => "both",
+        },
         (true, false) => "light",
         (false, true) => "dark",
         _ => return Err("A theme needs background and foreground colors".into()),
@@ -409,6 +417,62 @@ mod tests {
     }
 
     use super::*;
+    #[test]
+    fn custom_accent_ink_contrasts_with_the_fill_unless_overridden() {
+        let mut theme = json!({
+            "light": {"background": "#fff", "foreground": "#111", "primary": "#fff"},
+            "dark": {"background": "#111", "foreground": "#fff", "primary": "#ffffff10"}
+        });
+        for (dark, ink) in [(false, 0), (true, 255)] {
+            let palette = tokens(&theme, dark).unwrap();
+            assert_eq!(palette["primaryForeground"], json!([ink, ink, ink, 255]));
+            assert_eq!(
+                palette["messageActionForeground"],
+                palette["primaryForeground"]
+            );
+        }
+        theme["overrides"] = json!({"light": {"primaryForeground": "#123456"}});
+        assert_eq!(
+            tokens(&theme, false).unwrap()["primaryForeground"],
+            json!([18, 52, 86, 255])
+        );
+    }
+
+    #[test]
+    fn imports_keep_declared_appearance_and_only_infer_unqualified_t3_colors() {
+        let theme = import(
+            r##"{
+                "appearance":"dark", "light":{"background":"#fff","foreground":"#111"},
+                "dark":{"background":"#111","foreground":"#fff"}
+            }"##,
+        )
+        .unwrap();
+        assert_eq!(theme["appearance"], "dark");
+        assert!(theme["light"].is_object());
+
+        let variant = import(
+            r##"{
+                "appearance":"light", "colors":{"canvas":"#fff","text":"#111"},
+                "variants":{"dark":{"colors":{"accent":"#abc"}}}
+            }"##,
+        )
+        .unwrap();
+        assert_eq!(variant["appearance"], "light");
+        assert_eq!(variant["dark"]["primary"], "#abc");
+
+        let inferred = import(
+            r##"{
+                "name":"  ", "variants":{},
+                "colors":{"canvas":"#111","text":"#fff","textMuted":"#aaa"}
+            }"##,
+        )
+        .unwrap();
+        assert_eq!(inferred["appearance"], "dark");
+        assert_eq!(inferred["name"], crate::assets::t("native.importedTheme"));
+        assert!(inferred["overrides"]["light"].is_null());
+        assert_eq!(inferred["overrides"]["dark"]["mutedForeground"], "#aaa");
+    }
+
     #[test]
     fn imports_both_formats_and_ignores_css() {
         let theme=import(r##"{"version":1,"colors":{"canvas":"#ffffff","text":"#111111","accent":"oklch(0.5 0.1 200)"},"css":"@import url(file:///private)"}"##).unwrap();

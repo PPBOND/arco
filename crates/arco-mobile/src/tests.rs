@@ -26,6 +26,23 @@ impl Vault for Memory {
     }
 }
 
+/// The key store of the phone, which every controller of the app reads.
+pub(crate) struct Shared(pub(crate) Arc<Memory>);
+impl Vault for Shared {
+    fn ids(&self) -> Option<Vec<String>> {
+        self.0.ids()
+    }
+    fn load(&self, id: String) -> Option<Vec<u8>> {
+        self.0.load(id)
+    }
+    fn store(&self, id: String, data: Vec<u8>) -> bool {
+        self.0.store(id, data)
+    }
+    fn remove(&self, id: String) -> bool {
+        self.0.remove(id)
+    }
+}
+
 pub(crate) fn card() -> Card {
     serde_json::from_value(serde_json::json!({
         "schema":1,"id":Uuid::new_v4().to_string(),"name":"sample",
@@ -40,7 +57,18 @@ fn send() -> Attempt {
         id: "test".into(),
         method: "threads.send".into(),
         params: serde_json::json!({"threadId":"t1"}),
+        confirmed: false,
     }
+}
+
+#[tokio::test]
+async fn asking_for_the_next_batch_acknowledges_the_last_one() {
+    let c = Controller::new(Box::<Memory>::default());
+    c.next_batch().await.unwrap();
+    // The app can still go to the background before it has applied this one.
+    assert_eq!(*c.taken.borrow(), 0);
+    assert!(c.try_batch().is_none());
+    assert_eq!(*c.taken.borrow(), 1);
 }
 
 #[test]

@@ -582,7 +582,7 @@ impl AcpAgent {
                 return Err(error);
             }
         }
-        if let Err(error) = arco_agent_api::verify_reviewed_access(session.as_ref()) {
+        if let Err(error) = arco_agent_api::settle_access(session.as_ref()).await {
             session.detach().await;
             return Err(error);
         }

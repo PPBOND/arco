@@ -128,6 +128,36 @@ fn opening_many_tool_parts_is_bounded_and_keeps_late_output() {
     assert!(!views.content.contains_key(&30));
 }
 #[test]
+fn raw_view_reuses_the_timeline_picture_across_cache_round_trips() {
+    let mut timeline = crate::timeline::Timeline::default();
+    timeline.set(arco_proto::Item {
+        id: "photo".into(),
+        ordinal: 1,
+        ts: None,
+        turn_id: None,
+        kind: arco_proto::ItemKind::ToolCall(
+            serde_json::from_value(serde_json::json!({
+                "callId":"photo", "name":"imageGeneration", "kind":"read", "title":"Image",
+                "status":"completed", "locations":[], "childThreadIds":[],
+                "content":[{"type":"image","mimeType":"image/png","data":"YQ=="}]
+            }))
+            .unwrap(),
+        ),
+    });
+    let tool = timeline.tools.get_mut("photo").unwrap();
+    let bytes = tool.compact_for_cache(1 << 20).unwrap();
+    for _ in 0..2 {
+        assert!(!tool.left_out_images());
+        tool.prepare();
+        let view = tool.view.as_mut().unwrap();
+        let View::Image(image) = view.part(0, &mut tool.call.content[0]) else {
+            panic!("missing image")
+        };
+        assert!(Rc::ptr_eq(image, tool.picture.as_ref().unwrap()));
+        assert_eq!(tool.compact_for_cache(bytes), Some(bytes));
+    }
+}
+#[test]
 fn caching_an_open_tool_preserves_the_only_image_copy_and_charges_it() {
     let data = "a".repeat(8192);
     let call: ToolCall = serde_json::from_value(serde_json::json!({
@@ -155,7 +185,12 @@ fn caching_an_open_tool_preserves_the_only_image_copy_and_charges_it() {
 }
 #[test]
 fn inactive_sessions_drop_only_the_derived_tool_view() {
-    let call: ToolCall = serde_json::from_value(serde_json::json!({"callId":"cache-tool","kind":"execute","title":"Command","status":"completed","content":[{"type":"text","text":"retained output"}],"locations":[],"childThreadIds":[]})).unwrap();
+    let call: ToolCall = serde_json::from_value(serde_json::json!({
+        "callId":"cache-tool","kind":"execute","title":"Command","status":"completed",
+        "input":{"command":"cargo check"},"content":[{"type":"text","text":"retained output"}],
+        "locations":[],"childThreadIds":[]
+    }))
+    .unwrap();
     let mut tool = Tool::new(call.clone());
     let initial = tool.compact_for_cache(1024 * 1024).unwrap();
     tool.prepare();
@@ -163,6 +198,8 @@ fn inactive_sessions_drop_only_the_derived_tool_view() {
     assert_eq!(tool.compact_for_cache(1024 * 1024), Some(initial));
     assert_eq!(tool.call, call);
     assert!(tool.view.is_none());
+    assert_eq!(tool.command_line(), "cargo check");
+    assert!(tool.compact_for_cache(initial).is_none());
     tool.prepare();
     assert!(tool.view.is_some());
 }
@@ -318,6 +355,13 @@ fn lazy_raw_lines_match_eager_ranges_after_filtering_and_eviction() {
             prefix_len: Some(1),
             retained: Some(12),
         });
+        let expected: Vec<_> = (0..raw.entries.len())
+            .filter(|&i| {
+                raw.filter
+                    .is_none_or(|d| raw.entries[i].entry.direction == d)
+            })
+            .collect();
+        assert_eq!(raw.shown, expected);
         raw.filter = [Some(RawDirection::Sent), Some(RawDirection::Received), None][next() % 3];
         raw.filter_rows();
         assert!(raw.entries.last().unwrap().lines.get().is_none());

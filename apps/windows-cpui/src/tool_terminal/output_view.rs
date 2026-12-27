@@ -24,6 +24,8 @@ impl Terminal {
             layout.viewport = 0.;
         }
         let count = self.lines.rows.len().max(usize::from(running));
+        let selection = (group, "terminal", self.lines.epoch);
+        let mut cursor_position = None;
         let limit = 288. * scale;
         let height = if layout.viewport > 0. {
             layout.viewport
@@ -41,15 +43,24 @@ impl Terminal {
                 .unwrap_or("")
                 .trim_end_matches('\r');
             let cursor = running && i + 1 == count;
-            Self::output_line(
-                ui,
-                text,
-                cursor,
-                ink,
-                self.cursor,
-                ((group, "terminal", self.lines.epoch), i),
-            );
+            if cursor {
+                cursor_position = Some((count as u64, text.len()));
+            }
+            Self::output_line(ui, text, cursor, ink, self.cursor, (selection, i));
         });
+        // Selection offsets include the cursor glyph. Pin them before new output takes its place.
+        if let Some((row, end)) = layout.cursor
+            && layout.cursor != cursor_position
+            && let Some((mut range, _)) = ui.document_selection(selection)
+        {
+            for point in [&mut range.start, &mut range.end] {
+                if point.order[0] == row {
+                    point.byte = point.byte.min(end);
+                }
+            }
+            ui.set_document_selection(selection, range);
+        }
+        layout.cursor = cursor_position;
         let measured = ui.list_content_height(&list).min(limit);
         if measured > 0. && (layout.viewport - measured).abs() > 0.5 {
             layout.viewport = measured;

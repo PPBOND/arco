@@ -141,6 +141,7 @@ async fn logical_timeline_reads_prior_cold_segments_without_starting_an_agent() 
             revision: None,
             segment: None,
             before: None,
+            bounds_only: None,
         })
         .await
         .unwrap()
@@ -155,6 +156,7 @@ async fn logical_timeline_reads_prior_cold_segments_without_starting_an_agent() 
             revision: Some(page.revision),
             segment: None,
             before: None,
+            bounds_only: None,
         })
         .await
         .unwrap_err();
@@ -168,6 +170,7 @@ async fn assert_cold_timeline(
     assert_eq!(page.page.rows[0].text, "original goal");
     assert_eq!(page.page.rows[1].text, "later instruction");
     assert_eq!(page.first, 6);
+    assert_eq!((page.start, page.end), (Some(0), Some(4)));
     assert!(page.next.is_none());
     assert!(core.sessions.get("claude:old").is_none());
     // A follow-up and a side question move the admission revision twice.
@@ -207,6 +210,7 @@ async fn assert_cold_timeline(
                 revision: Some(page.revision),
                 segment: Some(page.page.segment),
                 before: Some(3),
+                bounds_only: None,
             })
             .await
             .unwrap()

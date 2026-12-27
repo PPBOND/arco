@@ -139,7 +139,13 @@ fn build_output_links_reveal_without_launching_and_have_a_file_menu() {
         d.ctx.input.file_dialog = Some((dialog, vec![dest.clone()]));
         d.frame();
         let mut served = 0;
-        for _ in 0..40 {
+        // Offscreen frames can finish before the worker flushes and publishes the file.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while d.app.0.download.is_some() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "download stalled after {served} chunks"
+            );
             while let Ok(cmd) = requests.try_recv() {
                 if let Command::Rpc(id, "workspace.downloadFile", params) = cmd {
                     assert_eq!(params["path"], "dist/android/libarco.so");
@@ -156,10 +162,8 @@ fn build_output_links_reveal_without_launching_and_have_a_file_menu() {
                     served += 1;
                 }
             }
+            std::thread::sleep(std::time::Duration::from_millis(1));
             d.frame();
-            if d.app.0.download.is_none() {
-                break;
-            }
         }
         assert_eq!(served, 2);
         assert_eq!(std::fs::read(dest).unwrap(), b"abcdef");
@@ -258,10 +262,10 @@ fn file_links_show_their_type_icon_name_and_lines() {
         "a path label shows only the file's name"
     );
     link("the manifest");
-    // The Rust icon's orange sits in the 22 pixels before the name.
+    // CPUI includes the leading icon in the link's hit rectangle.
     let frame = target.snapshot();
     let scale = 1.25 * f64::from(context.zoom());
-    let orange = (((name.x0 - 22.) * scale) as usize..(name.x0 * scale) as usize)
+    let orange = ((name.x0 * scale) as usize..((name.x0 + 22.) * scale) as usize)
         .flat_map(|x| ((name.y0 * scale) as usize..(name.y1 * scale) as usize).map(move |y| (x, y)))
         .filter(|&(x, y)| {
             let pixel = frame.pixels[y * frame.width as usize + x];

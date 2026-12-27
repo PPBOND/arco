@@ -119,8 +119,11 @@ impl From<bool> for ToolOutput {
 
 pub(crate) fn summarize_tools(items: &mut [Item]) {
     for item in items {
-        if let Some(summary) = tool_summary(item) {
-            *item = summary;
+        if let ItemKind::ToolCall(tool) = &mut item.kind {
+            tool.input = None;
+            tool.output = None;
+            tool.content = Vec::new();
+            tool.locations = Vec::new();
         }
     }
 }
@@ -135,19 +138,23 @@ pub(crate) fn tool_summary(item: &Item) -> Option<Item> {
         ordinal: item.ordinal,
         turn_id: item.turn_id.clone(),
         ts: item.ts,
-        kind: ItemKind::ToolCall(ToolCall {
-            call_id: tool.call_id.clone(),
-            kind: tool.kind,
-            name: tool.name.clone(),
-            title: tool.title.clone(),
-            status: tool.status,
-            input: None,
-            output: None,
-            content: Vec::new(),
-            locations: Vec::new(),
-            child_thread_ids: tool.child_thread_ids.clone(),
-        }),
+        kind: ItemKind::ToolCall(tool_header(tool)),
     })
+}
+
+fn tool_header(tool: &ToolCall) -> ToolCall {
+    ToolCall {
+        call_id: tool.call_id.clone(),
+        kind: tool.kind,
+        name: tool.name.clone(),
+        title: tool.title.clone(),
+        status: tool.status,
+        input: None,
+        output: None,
+        content: Vec::new(),
+        locations: Vec::new(),
+        child_thread_ids: tool.child_thread_ids.clone(),
+    }
 }
 
 fn finished(tool: &ToolCall) -> bool {
@@ -160,15 +167,17 @@ fn finished(tool: &ToolCall) -> bool {
 /// Whether an MCP tool returned as much text as a page leaves out of a command. Its raw output
 /// holds the same text once more.
 fn long_result(tool: &ToolCall) -> bool {
+    if tool.kind != ToolKind::Mcp {
+        return false;
+    }
     let mut bytes = 0;
-    let only_text = tool.content.iter().all(|block| match block {
-        ToolContent::Text { text } => {
-            bytes += text.len();
-            true
-        }
-        _ => false,
-    });
-    tool.kind == ToolKind::Mcp && only_text && bytes > INLINE_OUTPUT_BYTES
+    for block in &tool.content {
+        let ToolContent::Text { text } = block else {
+            return false;
+        };
+        bytes += text.len();
+    }
+    bytes > INLINE_OUTPUT_BYTES
 }
 
 /// Takes the result out of a call. A client that finds this in a command asks for the whole item
@@ -194,6 +203,7 @@ pub(crate) fn leave_out_result(tool: &mut ToolCall) {
 }
 
 /// Leaves out what `page_item` does, of a call that nobody else holds.
+#[cfg(feature = "codex")]
 pub(crate) fn defer_output(tool: &mut ToolCall) {
     if !finished(tool) {
         return;
@@ -224,72 +234,42 @@ pub(crate) fn page_item(item: &Item) -> Item {
     if !finished(tool) {
         return item.clone();
     }
+    let mut brief = ToolCall {
+        input: tool.input.clone(),
+        locations: tool.locations.clone(),
+        ..tool_header(tool)
+    };
     if long_result(tool) {
-        let mut brief = ToolCall {
-            call_id: tool.call_id.clone(),
-            kind: tool.kind,
-            name: tool.name.clone(),
-            title: tool.title.clone(),
-            status: tool.status,
-            input: tool.input.clone(),
-            output: None,
-            content: Vec::new(),
-            locations: tool.locations.clone(),
-            child_thread_ids: tool.child_thread_ids.clone(),
-        };
         leave_out_result(&mut brief);
-        return Item {
-            id: item.id.clone(),
-            ordinal: item.ordinal,
-            turn_id: item.turn_id.clone(),
-            ts: item.ts,
-            kind: ItemKind::ToolCall(brief),
-        };
+    } else {
+        brief.output = tool.output.clone();
+        brief.content = tool.content.iter().map(page_block).collect();
     }
-    if !tool
-        .content
-        .iter()
-        .any(|b| matches!(b,ToolContent::Terminal{output,..} if output.len()>INLINE_OUTPUT_BYTES))
-    {
-        return item.clone();
-    }
-    let content = tool
-        .content
-        .iter()
-        .map(|block| match block {
-            ToolContent::Terminal {
-                command,
-                cwd,
-                output,
-                exit_code,
-                ..
-            } if output.len() > INLINE_OUTPUT_BYTES => ToolContent::Terminal {
-                command: command.clone(),
-                cwd: cwd.clone(),
-                output: String::new(),
-                output_deferred: Some(true),
-                exit_code: *exit_code,
-            },
-            other => other.clone(),
-        })
-        .collect();
     Item {
         id: item.id.clone(),
         ordinal: item.ordinal,
         turn_id: item.turn_id.clone(),
         ts: item.ts,
-        kind: ItemKind::ToolCall(ToolCall {
-            call_id: tool.call_id.clone(),
-            kind: tool.kind,
-            name: tool.name.clone(),
-            title: tool.title.clone(),
-            status: tool.status,
-            input: tool.input.clone(),
-            output: tool.output.clone(),
-            content,
-            locations: tool.locations.clone(),
-            child_thread_ids: tool.child_thread_ids.clone(),
-        }),
+        kind: ItemKind::ToolCall(brief),
+    }
+}
+
+fn page_block(block: &ToolContent) -> ToolContent {
+    match block {
+        ToolContent::Terminal {
+            command,
+            cwd,
+            output,
+            exit_code,
+            ..
+        } if output.len() > INLINE_OUTPUT_BYTES => ToolContent::Terminal {
+            command: command.clone(),
+            cwd: cwd.clone(),
+            output: String::new(),
+            output_deferred: Some(true),
+            exit_code: *exit_code,
+        },
+        other => other.clone(),
     }
 }
 
@@ -304,6 +284,23 @@ mod tests {
             .unwrap()
             .extend(kind.as_object().unwrap().clone());
         serde_json::from_value(item).unwrap()
+    }
+
+    #[test]
+    fn owned_summary_reuses_metadata() {
+        let mut page = [item(json!({
+            "type":"tool_call", "turnId":"t", "callId":"c", "kind":"execute",
+            "name":"run", "title":"task", "status":"completed", "childThreadIds":["child"],
+            "input":{"command":"run"}, "output":"raw", "locations":[{"path":"a","line":1}],
+            "content":[{"type":"text","text":"result"}]
+        }))];
+        let expected = tool_summary(&page[0]).unwrap();
+        let id = page[0].id.as_ptr();
+        for _ in 0..2 {
+            summarize_tools(&mut page);
+            assert_eq!(page[0], expected);
+            assert_eq!(page[0].id.as_ptr(), id);
+        }
     }
 
     #[test]

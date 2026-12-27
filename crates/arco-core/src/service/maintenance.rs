@@ -121,3 +121,11 @@ impl Core {
             .change_state(|home| home.remote_returns = home.remote.is_some())
     }
 }
+
+impl crate::home::Home {
+    /// That restart does not come, so the next launch follows the settings. The core can be gone
+    /// by then.
+    pub fn forget_remote_return(&self) -> Result<()> {
+        self.change_state(|home| home.remote_returns = false)
+    }
+}

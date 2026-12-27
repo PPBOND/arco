@@ -1,5 +1,15 @@
 use super::*;
 
+impl Target {
+    fn can_apply(&self) -> bool {
+        !self.rewind
+            || match &self.result {
+                Some(result) => result.dry_run && result.can_rewind,
+                None => !self.preview,
+            }
+    }
+}
+
 impl Conversation {
     pub(crate) fn incomplete_turn(&mut self, ui: &mut Ui<'_>, inset: f32) {
         let Some(reason) = self.incomplete_reason() else {
@@ -66,6 +76,7 @@ impl Conversation {
         let thread = self.product.thread.as_ref()?;
         if self.opening
             || !self.snapshot_ready
+            || self.timeline.has_pending_final()
             || thread.id != self.selected
             || crate::work_projection::running(Some(thread))
             || arco_proto::harness_of(&thread.agent_id) != "codex"
@@ -151,6 +162,7 @@ impl Conversation {
                     let data = data.filter(|data| !data.is_empty()).or_else(|| {
                         uri.and_then(|uri| {
                             uri.strip_prefix(&format!("data:{mime_type};base64,"))
+                                .filter(|data| !data.is_empty())
                                 .map(str::to_owned)
                         })
                     });
@@ -167,20 +179,15 @@ impl Conversation {
                 part => attachments.push(part),
             }
         }
-        if let Some(current) = self
-            .drafts
-            .get(thread)
-            .filter(|text| !text.trim().is_empty())
-        {
-            text.push(current.clone());
+        let current = self.drafts.entry(thread.into()).or_default();
+        let mut restored = text.join("\n");
+        if !restored.trim().is_empty() {
+            if !current.trim().is_empty() {
+                restored.push_str("\n\n");
+                restored.push_str(current);
+            }
+            *current = restored;
         }
-        self.drafts.insert(
-            thread.into(),
-            text.into_iter()
-                .filter(|text| !text.trim().is_empty())
-                .collect::<Vec<_>>()
-                .join("\n\n"),
-        );
         let stored = &mut self.product.composer.attachments;
         attachments.extend(stored.remove(thread).unwrap_or_default());
         if !attachments.is_empty() {
@@ -208,8 +215,9 @@ impl Conversation {
             fork: caps.fork,
             edit: caps.history_edit,
             idle: self.product.connected
+                && self.snapshot_ready
                 && !self.opening
-                && thread.is_some_and(|t| t.resumable)
+                && thread.is_some_and(|t| t.id == self.selected && t.resumable)
                 && !crate::work_projection::running(thread),
         }
     }
@@ -277,23 +285,11 @@ impl Conversation {
         rewind: bool,
         caps: crate::history_actions::Caps,
     ) {
-        let last = self
-            .timeline
-            .actions
-            .users
-            .last_key_value()
-            .map(|(_, item)| item.id.clone())
-            .unwrap_or_default();
+        let last = self.timeline.actions.last_user_id().to_owned();
         self.product.history_edit.epoch += 1;
         let epoch = self.product.history_edit.epoch;
         let loading = !rewind && left_out_images(&item);
-        if loading {
-            self.rpc(
-                "threads.items",
-                json!({"threadId":self.selected,"before":item.ordinal+1,"limit":1}),
-                crate::application::Pending::EditedMessage { epoch },
-            );
-        }
+        let ordinal = item.ordinal;
         self.product.history_edit.target = Some(Target {
             epoch,
             shown: false,
@@ -313,7 +309,13 @@ impl Conversation {
             result: None,
             error: String::new(),
         });
-        if rewind && caps.edit.preview_rewind_files {
+        if loading {
+            self.rpc(
+                "threads.items",
+                json!({"threadId":self.selected,"before":ordinal+1,"limit":1,"snapshotSeq":self.snapshot_seq}),
+                crate::application::Pending::EditedMessage { epoch },
+            );
+        } else if rewind && caps.edit.preview_rewind_files {
             self.history_submit(true);
         }
     }
@@ -336,9 +338,13 @@ impl Conversation {
         };
         target.loading = false;
         let whole = page.and_then(|page| page.items().ok()).and_then(|page| {
-            page.items
-                .into_iter()
-                .find(|item| item.id == target.item.id)
+            page.items.into_iter().find(|item| {
+                item.id == target.item.id
+                    && item.ordinal == target.item.ordinal
+                    && item.turn_id == target.item.turn_id
+                    && matches!(item.kind, ItemKind::UserMessage { .. })
+                    && !left_out_images(item)
+            })
         });
         match whole {
             Some(item) => target.item = item,
@@ -356,8 +362,15 @@ impl Conversation {
         if target.pending
             || target.loading
             || target.thread != self.selected
-            || !self.product.connected
+            || (dry_run && !(target.rewind && target.preview))
+            || (!dry_run && !target.can_apply())
         {
+            return;
+        }
+        // A different client may have run another turn since the preview or force warning.
+        if self.timeline.actions.last_user_id() != target.last {
+            self.product.history_edit.target = None;
+            self.status = assets::t("review.stale").into();
             return;
         }
         target.pending = true;
@@ -398,14 +411,24 @@ impl Conversation {
             return;
         };
         target.pending = false;
+        // A failed apply may already have changed files. Its preview is no longer current.
+        target.result = None;
         match result {
             Err((code, _)) if code == "background_work" && !target.rewind => {
                 target.leftover = true;
             }
             Err((code, error)) => {
                 target.error = error;
-                if code == "delivery_unknown" && !target.rewind {
-                    self.recover_uncertain_rollback();
+                // The relay encodes the snapshot after rollback has changed the conversation.
+                if matches!(code.as_str(), "delivery_unknown" | "response_too_large") {
+                    if !target.rewind {
+                        self.recover_uncertain_rollback();
+                    } else if !dry_run
+                        && self.product.connected
+                        && let Some(cwd) = target.cwd.clone()
+                    {
+                        self.refresh_workspace_after_history(&cwd);
+                    }
                 }
             }
             Ok(value) if target.rewind => self.finish_rewind(dry_run, value),
@@ -424,8 +447,11 @@ impl Conversation {
         };
         let warning = target.error;
         self.restore_history_draft(&thread, content);
-        if self.selected == thread {
-            self.open(thread);
+        if self.selected != thread {
+            self.recent
+                .mark_dirty(&thread, crate::hot_sessions::DirtyReason::Resync);
+        } else if self.product.connected && !self.opening {
+            self.reopen();
         }
         self.status = warning;
     }
@@ -442,12 +468,17 @@ impl Conversation {
                         "The file rewind response has a different operation mode.".into();
                     return;
                 }
-                let done = !dry_run && result.can_rewind && result.skipped_links == 0;
                 let refresh = !dry_run && result.can_rewind;
-                target.result = Some(result);
-                if done {
+                // The core omits its own warning because we promised to display skipped links.
+                if refresh && (result.skipped_links == 0 || target.thread != self.selected) {
+                    self.status = if result.skipped_links == 0 {
+                        assets::t("history.rewound").into()
+                    } else {
+                        skipped_links(result.skipped_links)
+                    };
                     self.product.history_edit.target = None;
-                    self.status = assets::t("history.rewound").into();
+                } else {
+                    target.result = Some(result);
                 }
                 if refresh && let Some(cwd) = cwd.as_deref() {
                     self.refresh_workspace_after_history(cwd);
@@ -465,13 +496,13 @@ impl Conversation {
             Ok(open) => open,
             Err(error) => {
                 target.error = error.to_string();
-                return;
+                return self.recover_uncertain_rollback();
             }
         };
         let thread = target.thread.clone();
         if open.thread.id != thread {
             target.error = "The rollback response belongs to another conversation.".into();
-            return;
+            return self.recover_uncertain_rollback();
         }
         let target = self.product.history_edit.target.take().unwrap();
         let cwd = target.cwd;
@@ -480,11 +511,19 @@ impl Conversation {
             _ => Vec::new(),
         };
         let images = self.restore_history_draft(&thread, content);
-        self.upsert(vec![open.thread]);
         if thread == self.selected {
-            self.bookmarks.remove(&thread);
-            self.open(thread);
-            self.product.composer.request_focus = true;
+            // AppResync can install a newer snapshot before the RPC receipt arrives.
+            if self.seq <= open.seq {
+                self.bookmarks.remove(&thread);
+                self.upsert(vec![open.thread]);
+                self.product.composer.request_focus = true;
+            }
+            if !self.opening && self.snapshot_seq < open.seq {
+                self.reopen();
+            }
+        } else {
+            self.recent
+                .mark_dirty(&thread, crate::hot_sessions::DirtyReason::Resync);
         }
         if let Some(cwd) = cwd.as_deref() {
             self.refresh_workspace_after_history(cwd);
@@ -507,13 +546,15 @@ impl Conversation {
             return;
         }
         let pending = target.pending;
-        if !target.shown {
+        let open = ui.is_dialog_open("history-edit");
+        if !target.shown || (pending && !open) {
             self.product.history_edit.target.as_mut().unwrap().shown = true;
             ui.open_dialog("history-edit");
-        } else if !ui.is_dialog_open("history-edit") {
+        } else if !open {
             self.product.history_edit.target = None;
             return;
         }
+        let idle = self.history_caps().idle;
         let target = self.product.history_edit.target.as_ref().unwrap();
         let title = assets::t(if target.rewind {
             "history.rewindTitle"
@@ -529,7 +570,7 @@ impl Conversation {
             .dismissible(!pending)
             .children(|ui| {
                 Self::history_details(ui, target);
-                (cancel, preview, submit) = Self::history_buttons(ui, target);
+                (cancel, preview, submit) = Self::history_buttons(ui, target, idle);
             });
         if cancel {
             self.product.history_edit.target = None;
@@ -566,13 +607,11 @@ impl Conversation {
         if let Some(result) = &target.result {
             if let Some(error) = &result.error {
                 ui.text(error).w_fill().selectable();
+            } else if !result.can_rewind {
+                ui.text(assets::t("history.rewindUnavailable")).w_fill();
             }
             if result.skipped_links > 0 {
-                ui.text(
-                    assets::t("history.rewoundSkipped")
-                        .replace("{n}", &result.skipped_links.to_string()),
-                )
-                .w_fill();
+                ui.text(skipped_links(result.skipped_links)).w_fill();
             }
             if result.insertions.is_some() || result.deletions.is_some() {
                 ui.text(format!(
@@ -595,7 +634,7 @@ impl Conversation {
                 });
         }
     }
-    fn history_buttons(ui: &mut Ui<'_>, target: &Target) -> (bool, bool, bool) {
+    fn history_buttons(ui: &mut Ui<'_>, target: &Target, idle: bool) -> (bool, bool, bool) {
         let mut cancel = false;
         let mut preview = false;
         let mut submit = false;
@@ -609,18 +648,10 @@ impl Conversation {
                 preview = ui
                     .button(assets::t("common.retry"))
                     .outline()
-                    .disabled(target.pending)
+                    .disabled(target.pending || !idle)
                     .clicked();
             }
-            let blocked = target.pending
-                || target.loading
-                || (target.rewind
-                    && target.preview
-                    && (target.result.is_none()
-                        || target
-                            .result
-                            .as_ref()
-                            .is_some_and(|r| !r.can_rewind || !r.dry_run)));
+            let blocked = !idle || target.pending || target.loading || !target.can_apply();
             let button = ui.button(assets::t(if target.leftover {
                 "history.leftoverConfirm"
             } else if target.rewind {
@@ -637,6 +668,10 @@ impl Conversation {
         });
         (cancel, preview, submit)
     }
+}
+
+fn skipped_links(count: u64) -> String {
+    assets::t("history.rewoundSkipped").replace("{n}", &count.to_string())
 }
 
 /// Whether the page left images of this message out.

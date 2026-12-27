@@ -244,6 +244,14 @@ pub(super) async fn retry_after_login(first: &mut Client, second: &mut Client, i
     second
         .until_event(id, |event| event["thread"]["status"] == "idle")
         .await;
+    // This is how a client that was away finds out that the turn was stopped and is not done.
+    let known = second
+        .call("threads.lookup", json!({"threadIds": [id]}))
+        .await;
+    assert_eq!(
+        known["threads"][0]["lastTurn"]["stopReason"], "cancelled",
+        "{known}"
+    );
     assert_eq!(
         first.request("threads.send", send.clone()).await["error"]["code"],
         "auth_required"

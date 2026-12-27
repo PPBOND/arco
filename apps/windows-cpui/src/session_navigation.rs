@@ -1,5 +1,10 @@
-use crate::{Command, Conversation, hot_sessions, timeline::Timeline};
-use std::time::Instant;
+use crate::{
+    Command, Conversation,
+    application::{Pending, ToolLoad},
+    hot_sessions,
+    timeline::Timeline,
+};
+use std::{collections::HashSet, time::Instant};
 
 #[cfg(test)]
 #[path = "session_navigation_tests.rs"]
@@ -29,24 +34,34 @@ impl Conversation {
         }
         if !refresh {
             self.product.workflows.page = None;
-            self.restoring_thread = false;
-        }
-        if !refresh && id == self.selected && (self.snapshot_ready || self.opening) {
             self.product.settings_page = None;
-            return;
-        }
-        if !refresh && self.go_to_open(&id) {
-            return;
+            self.restoring_thread = false;
+            if id == self.selected && (self.snapshot_ready || self.opening) {
+                return;
+            }
+            if self.go_to_open(&id) {
+                return;
+            }
+            if self.product.host.visible {
+                self.clear_unread(&id);
+            }
+            #[cfg(windows)]
+            if let Some(shell) = &self.shell {
+                shell.remove_notification(&id);
+            }
         }
         // The sidebar keeps the rows of every open conversation in place.
         self.product.sidebar.dirty |= self.split.many();
         let source = self.leave_thread(id);
         self.restore_thread(source);
-        self.pinned = None;
         self.invalidate_completions();
         self.sync_subscriptions();
         if self.opening {
-            self.request(Command::Open(self.generation, self.selected.clone()));
+            // A reader who went back stays there if the page reaches what is already here.
+            let back = self.timeline.oldest.is_some() && !self.timeline.provisional;
+            let back = back && self.bookmarks.contains_key(&self.selected);
+            let open = if back { Command::Reopen } else { Command::Open };
+            self.request(open(self.generation, self.selected.clone()));
         } else if self.product.connected
             && self.product.options.is_empty()
             && self
@@ -60,42 +75,26 @@ impl Conversation {
     }
 
     fn restore_thread(&mut self, source: Restore) {
-        self.product.continuity.inactive_route = None;
-        if self
-            .core
-            .upgrade()
-            .is_some_and(|core| core.may_be_managed(&self.selected))
+        let again = matches!(source, Restore::Current);
+        if !again {
+            self.product.continuity.inactive_route = None;
+        }
+        self.restore_source(source);
+        let core = self.core.upgrade();
+        let managed = core.as_ref().map(|c| c.may_be_managed(&self.selected));
+        // Whether a conversation of another computer has earlier sessions, only that one knows.
+        if managed.unwrap_or_else(|| self.remote_files())
+            && (self.lacks_past() || !again && !self.past_is_current())
         {
             self.request_past();
+        }
+        if managed == Some(true) {
             self.rpc(
                 "conversations.activeMember",
                 serde_json::json!({"threadId":self.selected}),
-                crate::application::Pending::ActiveMember(self.selected.clone(), self.generation),
+                Pending::ActiveMember(self.selected.clone(), self.generation),
             );
         }
-        self.product.thread = self
-            .product
-            .catalogue
-            .ids
-            .get(&self.selected)
-            .and_then(|&at| self.catalog.get(at))
-            .cloned();
-        self.opening = true;
-        self.restore = match source {
-            Restore::Current => self.bookmarks.get(&self.selected).copied(),
-            Restore::Cold => {
-                self.bookmarks.remove(&self.selected);
-                self.clear_session_snapshot();
-                None
-            }
-            Restore::Cached(state) => {
-                self.bookmarks.remove(&self.selected);
-                self.opening = state.dirty.is_some();
-                let anchor = state.tail_anchor.filter(|_| !self.opening);
-                self.restore_session(state);
-                anchor
-            }
-        };
         self.timeline
             .projection
             .set_running(crate::work_projection::at_work(
@@ -108,68 +107,136 @@ impl Conversation {
             self.snapshot_ready = false;
             self.seq = 0;
             self.snapshot_seq = 0;
-            self.history_before = None;
-            self.has_more = false;
+            if self.timeline.oldest.is_none() {
+                self.history_before = None;
+                self.has_more = false;
+            }
         }
         self.loading = false;
-        self.pending.clear();
         if self.product.connected {
             self.status.clear();
         }
     }
 
+    /// Puts back what is kept of the conversation, and where its reader was. It opens at the newest
+    /// message, unless they were in an earlier session.
+    fn restore_source(&mut self, source: Restore) {
+        // An open reply can be newer than the catalogue, or outside its loaded pages.
+        let thread = self.product.thread.as_ref();
+        if thread.is_none_or(|t| t.id != self.selected) {
+            self.product.thread = self
+                .product
+                .catalogue
+                .ids
+                .get(&self.selected)
+                .and_then(|&at| self.catalog.get(at))
+                .cloned();
+        }
+        self.opening = true;
+        let anchor = match source {
+            Restore::Current => {
+                // The list holds what it shows.
+                if self.timeline.oldest.is_none() {
+                    self.restore = self.bookmarks.get(&self.selected).copied();
+                }
+                return;
+            }
+            Restore::Cold => {
+                self.clear_session_snapshot();
+                None
+            }
+            Restore::Cached(state) => {
+                self.opening = state.dirty.is_some();
+                let anchor = state.tail_anchor.filter(|_| !self.opening);
+                self.restore_session(state);
+                anchor
+            }
+        };
+        // A switch or retry can interrupt the read before the earlier session is on screen.
+        self.restore = match self.bookmarks.get(&self.selected) {
+            Some(place) if place.is_past() => Some(*place),
+            Some(_) => {
+                self.bookmarks.remove(&self.selected);
+                anchor
+            }
+            None => anchor,
+        };
+    }
+
     fn leave_thread(&mut self, id: String) -> Restore {
-        let source = if id != self.selected {
+        let switching = id != self.selected;
+        let source = if switching {
             self.park_side_chat();
             self.resume_side_chat(&id);
-            self.reset_child();
             self.workspace.open = false;
             let (cached, _) = self.recent.take(&id, Instant::now());
             self.retain_current_session();
+            self.reset_child();
             cached.map_or(Restore::Cold, Restore::Cached)
         } else {
             Restore::Current
         };
         self.cancel_main_history();
-        self.close_find();
-        self.product.finder.results = Default::default();
+        if !switching && self.search_jump.is_some() {
+            // The new snapshot resolves the same item. Ignore the old lookup's reply or error.
+            self.supersede_fetch("search-item");
+        } else {
+            self.close_find();
+            self.product.finder.results = Default::default();
+        }
         #[cfg(windows)]
         self.cancel_voice();
-        self.product.settings_page = None;
-        if self.product.host.visible {
-            self.clear_unread(&id);
-        }
-        #[cfg(windows)]
-        if let Some(shell) = &self.shell {
-            shell.remove_notification(&id);
-        }
         self.generation += 1;
+        if switching {
+            self.view = self.generation;
+        }
+        self.behind = false;
         self.arrivals.clear();
         self.product.tools.raw.clear();
         self.product.new_thread_open = false;
         self.product.leave_child_draft();
         self.selected = id;
-        self.product.continuity.past = Default::default();
         source
     }
 
     pub(super) fn fail_open(&mut self, message: &str) {
         self.cancel_main_history();
-        if std::mem::take(&mut self.opening) {
+        self.loading = false;
+        if !std::mem::take(&mut self.opening) {
+            return;
+        }
+        // Only an empty timeline shows the error page. Otherwise let the status toast through.
+        if self.timeline.oldest.is_none() {
             self.open_error = Some(message.to_owned());
-            self.pending.clear();
+        } else if !self.product.tools.loads.is_empty() {
+            // The rows stay. Only tool reads started during this refresh can still finish.
+            let current: HashSet<_> = self
+                .product
+                .pending
+                .values()
+                .filter_map(|request| match request {
+                    Pending::Tool { generation, id, .. } if *generation == self.generation => {
+                        Some(id.as_str())
+                    }
+                    _ => None,
+                })
+                .collect();
+            self.product.tools.loads.retain(|id, load| {
+                matches!(load, ToolLoad::Failed(_)) || current.contains(id.as_str())
+            });
         }
     }
 
     pub(crate) fn sync_subscriptions(&self) {
-        let mut ids = Vec::with_capacity(self.recent.ids().size_hint().0 + 2);
-        ids.extend(self.recent.ids().map(str::to_owned));
+        let recent = self.recent.ids();
         // Unsubscribing also closes the server-side chat for that thread.
-        for id in [&self.selected, &self.child.id]
+        let others = [&self.selected, &self.child.id]
             .into_iter()
             .chain(self.split.threads())
-            .chain(self.product.side_questions.background_threads())
-        {
+            .chain(self.product.side_questions.background_threads());
+        let mut ids = Vec::with_capacity(recent.size_hint().0 + others.size_hint().0);
+        ids.extend(recent.map(str::to_owned));
+        for id in others {
             if !id.is_empty() && !ids.contains(id) {
                 ids.push(id.clone());
             }
@@ -197,6 +264,7 @@ impl Conversation {
                 self.timeline.settle();
                 std::mem::take(&mut self.timeline)
             },
+            past: std::mem::take(&mut self.product.continuity.past).put_away(),
             thread: self.product.thread.take(),
             options: std::mem::take(&mut self.product.options),
             commands: std::mem::take(&mut self.product.commands),
@@ -210,10 +278,30 @@ impl Conversation {
             tool_disclosures: std::mem::take(&mut self.product.tools.disclosures),
             dirty: None,
             tail_anchor: None,
+            tail: None,
         };
         let anchor = self.bookmarks.get(&self.selected).copied();
         if self.recent.compact(&mut state, anchor).is_none() {
             return;
+        }
+        // A late rejection cannot roll back an optimistic choice from a previous generation.
+        let mut edits = self.product.option_edits.keys();
+        if edits.any(|(id, _)| id == &self.selected) {
+            state.options = Vec::new();
+        }
+        // A panel that shows this conversation, here or beside another one, takes all its events.
+        // What is kept then misses the rest, so it is read again when it opens.
+        let mut panels = self.split.others().map(|pane| &pane.child.id);
+        let here = self.behind || self.child.id == self.selected;
+        // An installed page may also cover events the cache has yet to receive.
+        if here
+            || panels.any(|id| *id == self.selected)
+            || self
+                .history
+                .earlier(crate::history_load::Lane::Main)
+                .ahead(self.seq)
+        {
+            state.mark_dirty(hot_sessions::DirtyReason::Resync);
         }
         self.recent
             .put(self.selected.clone(), state, Instant::now());
@@ -221,6 +309,9 @@ impl Conversation {
 
     pub(crate) fn clear_session_snapshot(&mut self) {
         self.timeline = Timeline::default();
+        self.restore = None;
+        self.loading = false;
+        self.product.continuity.past = Default::default();
         self.product.replace_options(Vec::new());
         self.product.commands.clear();
         self.product.queue.clear();
@@ -236,6 +327,9 @@ impl Conversation {
 
     pub(crate) fn restore_session(&mut self, state: hot_sessions::State) {
         self.timeline = state.timeline;
+        // An unchanged end is as good as its snapshot, and pages go on from it.
+        self.timeline.provisional &= state.dirty.is_some();
+        self.product.continuity.past = state.past;
         if self.product.thread.is_none() {
             self.product.thread = state.thread;
         }

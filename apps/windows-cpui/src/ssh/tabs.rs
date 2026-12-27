@@ -10,15 +10,16 @@ impl Terminals {
                     continue;
                 }
             };
-            if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id) {
+            if let Some(at) = self.tabs.iter().position(|tab| tab.id == id) {
+                let tab = &mut self.tabs[at];
                 match result {
-                    Ok(session) => {
+                    Ok((session, login)) => {
                         tab.session = Some(session);
+                        tab.return_to = None;
                         tab.focus_on_show = true;
-                        if let Some(login) = tab.login.take() {
-                            self.picker.book.remember(&tab.title, login);
-                            self.preferences.extend(self.picker.book.patch());
-                        }
+                        self.picker.book.remember(&tab.title, login);
+                        self.host_rows = None;
+                        self.preferences.extend(self.picker.book.patch());
                         if self.pending == Some(id) {
                             self.picker.open = false;
                         }
@@ -28,9 +29,8 @@ impl Terminals {
                         self.picker.error = error;
                         if self.pending == Some(id) {
                             self.picker.form = Some(tab.title.clone());
-                            self.picker.open = self.open;
+                            self.picker.open = self.open && self.selected == at;
                             self.picker.focus = true;
-                            let at = self.tabs.iter().position(|tab| tab.id == id).unwrap();
                             self.close_tab(at);
                         }
                     }
@@ -103,6 +103,7 @@ impl Terminals {
         };
         if self.pending == Some(id) {
             self.pending = None;
+            self.picker.open = false;
         }
         self.close_tab(at);
         if self.tabs.is_empty() {
@@ -115,8 +116,12 @@ impl Terminals {
     }
 
     pub(super) fn close_tab(&mut self, at: usize) {
-        let selected = self.tabs.get(self.selected).map(|tab| tab.id);
-        let replaced = selected == self.tabs.get(at).map(|tab| tab.id);
+        let replaced = self.selected == at;
+        let selected = if replaced {
+            self.tabs[at].return_to
+        } else {
+            self.tabs.get(self.selected).map(|tab| tab.id)
+        };
         self.tabs.remove(at);
         self.selected = selected
             .and_then(|id| self.tabs.iter().position(|tab| tab.id == id))
@@ -166,7 +171,6 @@ impl Terminals {
                     .children(|_| {});
                 ui.row().fill().gap(0).children(|ui| {
                     if let Some(tab) = self.tabs.get_mut(self.selected) {
-                        let mut error = std::mem::take(&mut tab.error);
                         let terminal_height = (self.shown_height - HEADER - INSET * 2.).max(18.);
                         ui.column().fill().gap(0).children(|ui| {
                             let width = ui.available_width();
@@ -176,18 +180,18 @@ impl Terminals {
                                         ui,
                                         tab,
                                         bg,
-                                        &mut error,
                                         &mut self.focused,
                                         header.as_ref(),
                                         terminal_height,
                                     )
                                 });
                             });
-                            if !error.is_empty() {
-                                error_pill(ui, &error, width);
+                            if !tab.error.is_empty() {
+                                error_pill(ui, &tab.error, width);
+                            } else if let Some(error) = &tab.resize_error {
+                                error_pill(ui, error, width);
                             }
                         });
-                        tab.error = error;
                     } else {
                         self.connection_prompt(ui, prefs);
                     }

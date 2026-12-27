@@ -22,7 +22,18 @@ async fn meter_snapshot_skips_attachments_queue_commands_and_catalogues() {
             )
             .unwrap();
     }
+    let seq = state.seq;
+    state.usage.last_turn = Some(arco_proto::TokenUsage {
+        context_used: Some(41),
+        ..Default::default()
+    });
     let thread = Thread::new(&core, state);
+    let header = thread.header();
+    assert!(header.queued);
+    assert_eq!(header.seq, seq);
+    assert_eq!(header.next_ordinal, first);
+    assert_eq!(header.last_turn.unwrap().context_used, Some(41));
+    assert_eq!(header.thread.title, "title");
     let (small, before) = thread.meter_snapshot(8, false);
     assert_eq!(before, first);
     assert!(small.items.is_empty() && small.commands.is_empty() && small.queue.is_empty());
@@ -398,6 +409,80 @@ async fn queued_input_survives_a_failed_send_and_a_closed_session() {
     let state = thread.state.lock().unwrap();
     assert!(state.session.is_none());
     assert_eq!(state.queue.len(), 1, "a closed session keeps queued input");
-    assert_eq!(state.queue[0].content, content);
+    assert_eq!(*state.queue[0].content, content);
     assert!(state.queue_held);
+}
+
+/// The queue and the receipt of a message change together or not at all.
+#[tokio::test]
+async fn a_queued_message_stays_until_its_receipt_is_cancelled() {
+    let root = tempfile::tempdir().unwrap();
+    let home = crate::home::Home::open(root.path().join(".arco"), root.path().into()).unwrap();
+    let agent: Arc<dyn arco_agent_api::Agent> = Arc::new(QueueAgent);
+    let core = Core::new(home, crate::registry::Registry::new([agent]).unwrap());
+    let mut state = Timeline::new(new_summary("queue-fixture", "queued", "Q".into(), None));
+    let id = state.summary.id.clone();
+    state.session = Some(Arc::new(RefusingSession));
+    state.summary.live = true;
+    let thread = core.sessions.insert(Arc::new(Thread::new(&core, state)));
+    core.set_policy(arco_proto::conversation::Policy {
+        thread_id: id,
+        limit: Some(1_000_000),
+        warning: None,
+        reset: false,
+    })
+    .await
+    .unwrap();
+    let body = |text: &str| vec![ContentBlock::Text { text: text.into() }];
+    let key = ("local".to_owned(), "first".to_owned());
+    let (seq, _) = core
+        .admit_native(
+            thread.meter_snapshot(1, false),
+            &body("first"),
+            Some(&key),
+            false,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    core.settle_native(seq, &Ok(true), true, None, None, None)
+        .await
+        .unwrap();
+    {
+        let mut state = thread.state.lock().unwrap();
+        state.managed = true;
+        state.enqueue(&core, body("first"), Some(key)).unwrap();
+        state.queue_ops.insert("q:1".into(), seq);
+        state.enqueue(&core, body("second"), None).unwrap();
+    }
+    let ledger =
+        rusqlite::Connection::open(core.home.root().join("conversations.sqlite3")).unwrap();
+    ledger.busy_timeout(Duration::from_secs(5)).unwrap();
+    let phase = || {
+        let phase = "SELECT phase FROM operation WHERE seq=?1";
+        ledger
+            .query_row(phase, [seq], |row| row.get::<_, String>(0))
+            .unwrap()
+    };
+    ledger
+        .execute_batch(
+            "CREATE TRIGGER fail_cancel BEFORE UPDATE OF phase ON operation
+                WHEN NEW.phase='cancelled' BEGIN SELECT RAISE(ABORT,'disk fault'); END;",
+        )
+        .unwrap();
+    let before = thread.snapshot(Some(1));
+    assert!(thread.cancel_queued("q:1").await.is_err());
+    let after = thread.snapshot(Some(1));
+    assert_eq!((after.seq, &after.queue), (before.seq, &before.queue));
+    assert_eq!(*after.queue[0].content, body("first"));
+    assert_eq!(thread.state.lock().unwrap().queue_ops["q:1"], seq);
+    assert_eq!(phase(), "queued");
+
+    ledger.execute_batch("DROP TRIGGER fail_cancel").unwrap();
+    assert!(thread.cancel_queued("q:1").await.unwrap());
+    assert_eq!(phase(), "cancelled");
+    let after = thread.snapshot(Some(1)).queue;
+    assert_eq!(after, before.queue[1..]);
+    assert!(thread.state.lock().unwrap().queue_ops.is_empty());
+    assert!(!thread.cancel_queued("q:1").await.unwrap());
 }

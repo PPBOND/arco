@@ -182,8 +182,6 @@ impl Conversation {
                     .children(|ui| self.attachment_menu(ui, frame));
                 if !frame.switching || self.native_dario_selection(&frame.selected) {
                     self.option_controls(ui, (available - 30.).max(28.));
-                } else if frame.can_cancel {
-                    self.switch_access_control(ui, &frame.selected, (available - 30.).max(28.));
                 }
             });
     }
@@ -223,9 +221,14 @@ impl Conversation {
             .unwrap_or(&self.product.cwd);
         let file = assets::icon(ui, "file", false);
         let terminal = assets::icon(ui, "square-terminal", false);
-        let mention = !cwd.is_empty()
+        let calls = self.can_call_agents();
+        let mention = (calls || !cwd.is_empty())
             && ui
-                .menu_item(assets::t("composer.mentionFile"))
+                .menu_item(assets::t(if calls {
+                    "composer.mention"
+                } else {
+                    "composer.mentionFile"
+                }))
                 .icon(&file)
                 .clicked();
         let command = !self.product.commands.is_empty()
@@ -265,9 +268,7 @@ impl Conversation {
             .tooltip(label)
             .clicked()
         {
-            self.product.continuity.routes.remove(&frame.selected);
-            self.mark_draft(&frame.selected);
-            self.product.composer.request_focus = true;
+            self.cancel_switch(&frame.selected);
             frame.send = false;
         }
     }

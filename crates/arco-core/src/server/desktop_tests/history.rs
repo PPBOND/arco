@@ -23,6 +23,50 @@ async fn lagging_desktop_connection_resynchronizes_without_tcp_or_closing() {
 }
 
 #[tokio::test]
+async fn removal_supersedes_an_inflight_open_before_it_can_resubscribe() {
+    let (started, mut starts) = mpsc::unbounded_channel();
+    let agent = Arc::new(BlockedHistory {
+        started,
+        gate: tokio::sync::Semaphore::new(0),
+        transcript: Transcript::default(),
+    });
+    let registry = crate::registry::Registry::new([agent.clone() as Arc<dyn Agent>]).unwrap();
+    let (_root, state, _stop) = fixture_with_registry(registry);
+    let mut connection = DesktopConnector::new(state.clone()).unwrap().connect();
+    hello(&mut connection).await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let params = json!({"threadId":"blocked:a"});
+        connection
+            .send(json!({"id":2, "method":"threads.open", "params":params}).to_string())
+            .await
+            .unwrap();
+        assert_eq!(starts.recv().await.as_deref(), Some("a"));
+        state.core.publish(ServerEvent::ThreadsRemoved {
+            thread_ids: vec!["blocked:a".into()],
+        });
+        let removed = json_of(connection.recv().await.unwrap());
+        assert_eq!(removed["event"], "threads.removed");
+        let cancelled = json_of(connection.recv().await.unwrap());
+        assert_eq!(cancelled["id"], 2);
+        assert_eq!(cancelled["error"]["code"], "busy");
+        agent.gate.add_permits(1);
+        let reopened = request(&mut connection, 3, "threads.open", params).await;
+        assert_eq!(reopened["result"]["thread"]["id"], "blocked:a");
+        assert_eq!(
+            state
+                .core
+                .sessions
+                .get("blocked:a")
+                .unwrap()
+                .subscriber_count(),
+            1
+        );
+    })
+    .await
+    .expect("removal cancels the open even while the provider is blocked");
+}
+
+#[tokio::test]
 async fn desktop_replies_keep_their_batch_order_without_json() {
     let (started, mut starts) = mpsc::unbounded_channel();
     let agent = Arc::new(BlockedHistory {
@@ -119,23 +163,28 @@ async fn desktop_history_replies_are_typed_and_match_the_websocket_json() {
 #[tokio::test]
 async fn events_leave_out_the_images_that_the_client_reads_on_request() {
     let image = "A".repeat(64 * 1024);
-    for deferred in [false, true] {
-        let (started, _starts) = mpsc::unbounded_channel();
-        let agent = Arc::new(BlockedHistory {
-            started,
-            gate: tokio::sync::Semaphore::new(64),
-            transcript: history_transcript(),
-        });
-        let registry = crate::registry::Registry::new([agent as Arc<dyn Agent>]).unwrap();
-        let (_root, state, _stop) = fixture_with_registry(registry);
-        let mut connection = DesktopConnector::new(state.clone()).unwrap().connect();
-        hello(&mut connection).await;
-        let open = json!({"threadId":"blocked:history","limit":3,"deferImages":deferred});
+    let (started, _starts) = mpsc::unbounded_channel();
+    let agent = Arc::new(BlockedHistory {
+        started,
+        gate: tokio::sync::Semaphore::new(64),
+        transcript: history_transcript(),
+    });
+    let registry = crate::registry::Registry::new([agent as Arc<dyn Agent>]).unwrap();
+    let (_root, state, _stop) = fixture_with_registry(registry);
+    let mut connection = DesktopConnector::new(state.clone()).unwrap().connect();
+    hello(&mut connection).await;
+    // Both another pane and a fresh open can request full images on the same connection.
+    for (id, thread, deferred) in [
+        (2, "blocked:history", true),
+        (3, "blocked:other", false),
+        (4, "blocked:history", false),
+    ] {
+        let open = json!({"threadId":thread,"limit":3,"deferImages":deferred});
         connection
-            .send(json!({"id":2,"method":"threads.open","params":open}).to_string())
+            .send(json!({"id":id,"method":"threads.open","params":open}).to_string())
             .await
             .unwrap();
-        let DesktopReply::Opened(2, snapshot) = desktop_reply(&mut connection, 2).await else {
+        let DesktopReply::Opened(_, snapshot) = desktop_reply(&mut connection, id).await else {
             panic!("the desktop receives the open snapshot as a value");
         };
         let item = serde_json::from_value(json!({
@@ -146,16 +195,22 @@ async fn events_leave_out_the_images_that_the_client_reads_on_request() {
         }))
         .unwrap();
         state.core.publish(ServerEvent::Thread {
-            thread_id: "blocked:history".into(),
+            thread_id: thread.into(),
             seq: snapshot.seq + 1,
             event: arco_proto::ThreadEvent::ItemAdded { item },
         });
-        let frame = tokio::time::timeout(Duration::from_secs(5), connection.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        let text = frame.text().unwrap();
-        let event: Value = serde_json::from_str(&text).unwrap();
+        // The connection hears of other things as well, such as the state of the agent.
+        let (text, event) = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let text = connection.recv().await.unwrap().text().unwrap();
+                let event: Value = serde_json::from_str(&text).unwrap();
+                if event["data"]["event"]["item"]["id"] == "shot" {
+                    return (text, event);
+                }
+            }
+        })
+        .await
+        .unwrap();
         let item = &event["data"]["event"]["item"];
         if deferred {
             assert_eq!(item["content"][0]["data"], "");

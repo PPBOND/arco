@@ -23,7 +23,7 @@ impl Core {
             }
         }
         let _op = owner.operations.lock().await;
-        ensure_idle(&owner.snapshot(Some(1)))?;
+        super::reconciliation::idle_summary(&owner)?;
         self.ledger(move |db| {
             let tx = db
                 .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -55,7 +55,7 @@ impl Core {
         } else {
             None
         };
-        ensure_idle(&actor.snapshot(Some(1)))?;
+        super::reconciliation::idle_summary(&actor)?;
         self.ledger(move |db| {
             let tx = db
                 .transaction_with_behavior(TransactionBehavior::Immediate)

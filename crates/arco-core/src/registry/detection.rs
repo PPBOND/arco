@@ -1,5 +1,12 @@
-use arco_agent_api::detection::{path_index, usable};
-use std::{env, path::PathBuf};
+use arco_agent_api::detection::path_index;
+#[cfg(any(feature = "acp", all(test, windows)))]
+use arco_agent_api::detection::usable;
+#[cfg(any(
+    feature = "acp",
+    all(feature = "claude", any(windows, target_os = "macos"))
+))]
+use std::env;
+use std::path::PathBuf;
 
 fn binary_candidates(command: &str) -> Vec<String> {
     if cfg!(windows) {

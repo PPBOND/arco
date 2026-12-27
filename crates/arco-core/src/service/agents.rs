@@ -283,13 +283,17 @@ impl Core {
             if self.check_agent_enabled(&agent.id).is_err() {
                 continue;
             }
-            let before = agent.clone();
-            agent.rate_limits.clear();
-            agent.rate_limits_updated_at = None;
-            agent.rate_limits_source = None;
-            agent.rate_limits_external = false;
-            self.apply_agent_rate_limits(agent, &detection.external_rate_limits);
-            changed |= *agent != before;
+            let native = self
+                .home
+                .read_state(|state| state.agents.get(&agent.id).cloned())
+                .unwrap_or_default();
+            let external = detection.external_rate_limits.get(&agent.id);
+            changed |= rate_limits::resolve(
+                agent,
+                native.rate_limits,
+                native.rate_limits_updated_at,
+                external,
+            );
         }
         if changed {
             self.publish(ServerEvent::AgentsUpdated {
@@ -311,14 +315,12 @@ impl Core {
         if let Some(agents) = detection.agents.as_mut()
             && let Some(agent) = agents.iter_mut().find(|agent| agent.id == agent_id)
         {
-            let before = agent.clone();
-            rate_limits::resolve(
+            if rate_limits::resolve(
                 agent,
                 limits,
                 Some(observed_at),
                 detection.external_rate_limits.get(agent_id),
-            );
-            if *agent != before {
+            ) {
                 self.publish(ServerEvent::AgentChanged {
                     agent: agent.clone(),
                 });
@@ -433,8 +435,9 @@ impl Core {
     pub(super) async fn replace_agent_info(&self, info: AgentInfo) {
         let _refresh = self.detection_refresh.lock().await;
         let mut info = info;
-        self.merge_agent_rate_limits(&mut info);
         let mut cache = self.detection.write().unwrap();
+        // Resolve and publish under the same lock as feed reloads and native reports.
+        self.apply_agent_rate_limits(&mut info, &cache.external_rate_limits);
         let Some(agents) = cache.agents.as_mut() else {
             return;
         };

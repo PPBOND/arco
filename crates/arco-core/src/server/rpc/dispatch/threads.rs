@@ -170,12 +170,14 @@ impl RpcCall<'_> {
                 .clone();
             let id = outcome.ok_or_else(delivery_unknown)??;
             let thread = core.thread(&id).await?;
-            (thread.snapshot(Some(1)).thread, thread)
+            (thread.header().thread, thread)
         } else {
             core.start(params).await?
         };
         // Delegated starts return to the parent. The catalogue carries progress until opened.
-        if !summary.parent.as_ref().is_some_and(|p| p.delegated) {
+        // Asking for a receipt only tells where the message went. A client that goes there opens it,
+        // and one that stays elsewhere must not get the events of that thread.
+        if !recover_only && !summary.parent.as_ref().is_some_and(|p| p.delegated) {
             connection.subscribe(summary.id.clone(), thread, 0);
         }
         output(ThreadResult { thread: summary }).map_err(|_| delivery_unknown())
@@ -192,7 +194,7 @@ impl RpcCall<'_> {
 
         let params: ThreadForkParams = parse(params)?;
         let (summary, thread) = core.fork_thread(params).await?;
-        let seq = thread.snapshot(Some(1)).seq;
+        let seq = thread.header().seq;
         connection.subscribe(summary.id.clone(), thread, seq);
         output(ThreadResult { thread: summary })
     }
@@ -281,11 +283,11 @@ impl RpcCall<'_> {
         let core = &state.core;
 
         let params: ThreadQueueCancelParams = parse(params)?;
-        let removed = core
-            .thread(&params.thread_id)
-            .await?
-            .cancel_queued(&params.queue_id)
-            .await?;
+        let thread = core.thread(&params.thread_id).await?;
+        // The receipt and the queue change together, even if the requesting client disconnects.
+        let removed = tokio::spawn(async move { thread.cancel_queued(&params.queue_id).await })
+            .await
+            .map_err(internal)??;
         if method == "threads.editQueued" && !removed {
             return Err(AgentError::new(
                 ErrorCode::NotFound,
@@ -441,7 +443,7 @@ impl RpcCall<'_> {
             ..
         } = self;
         let core = &state.core;
-        output(open_thread(core, connection, params).await?)
+        open_with_reply(core, connection, params, |snapshot, _| output(snapshot)).await
     }
 
     async fn thread_items(self) -> Result<Output> {

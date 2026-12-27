@@ -27,6 +27,7 @@ pub(super) async fn call(
         "remote" | "voice" | "search" => rpc.services().await,
         "workspace" | "fs" => rpc.workspace().await,
         "workflows" => rpc.workflows().await,
+        "usage" => rpc.usage().await,
         _ => unknown(method),
     }
 }
@@ -57,6 +58,8 @@ mod harnesses;
 mod services;
 #[path = "dispatch/threads.rs"]
 mod threads;
+#[path = "dispatch/usage.rs"]
+mod usage;
 #[path = "dispatch/workflows.rs"]
 mod workflows;
 #[path = "dispatch/workspace.rs"]

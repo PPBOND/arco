@@ -1,4 +1,5 @@
 use super::*;
+use std::sync::Arc;
 
 pub(super) fn state_rollout(root: &Path, id: &str, profile: bool) -> Result<Option<PathBuf>> {
     let Some(path) = databases(root)?.state else {
@@ -90,10 +91,10 @@ impl RolloutMeter {
 pub(super) fn read_rollouts(spans: &[Span], id: &str) -> Result<Transcript> {
     let mut projection = RolloutProjection::default();
     for span in spans {
-        arco_agent_api::blocking::check()?;
-        projection.read_part(span, id)?;
+        visit_events(span, |part, at, row| {
+            projection.observe(row, id, part, at.index);
+        })?;
     }
-    arco_agent_api::blocking::check()?;
     Ok(Transcript {
         items: projection.items,
         usage: projection.meter.usage,
@@ -101,68 +102,216 @@ pub(super) fn read_rollouts(spans: &[Span], id: &str) -> Result<Transcript> {
     })
 }
 
-/// The items and ends of turns that a file holds from a byte on, each with its line, and the byte
-/// where the first line that counts begins. The file can end in half a line.
-pub(super) fn read_on(path: &Path, from: u64, span: &Span) -> Result<(Vec<Placed>, Option<u64>)> {
+/// Where a file holds an item: the line, and which of the items that the line makes it is.
+pub(super) type FoundAt = (LineAt, usize);
+
+/// Finds the items and ends of turns that a file holds from a byte on, each with the number of its
+/// line. Returns the byte where the first line that counts begins. The file can end in half a line.
+pub(super) fn read_on(
+    path: &Path,
+    from: u64,
+    span: &Span,
+    mut found: impl FnMut(i64, FoundAt, ItemDraft) -> Result<()>,
+) -> Result<Option<u64>> {
     static EVENT: std::sync::LazyLock<memchr::memmem::Finder<'static>> =
         std::sync::LazyLock::new(|| memchr::memmem::Finder::new(b"\"event_msg\""));
-    let mut found = Vec::new();
+    let counted = |line: &[u8]| line_number(line).filter(|number| span.holds(*number));
     let mut start = None;
-    let mut next = from;
-    for line in lines_from(path, from, u64::MAX)? {
-        let line = line?;
-        let at = next;
-        next += line.len() as u64 + 1;
-        let Some(number) = line_number(&line).filter(|number| span.holds(*number)) else {
-            continue;
-        };
-        start.get_or_insert(at);
-        // The kind of a record stands at its start. Most of them are no events.
-        if EVENT.find(&line[..line.len().min(256)]).is_none() {
-            continue;
+    // The kind of a record stands at its start. Most of them are no events.
+    let wants = |at, line: &[u8]| {
+        counted(line).is_some_and(|number| {
+            // A read from the projection cursor can begin well past the first usage or mail.
+            if number == span.first {
+                start = Some(at);
+            }
+            EVENT.find(&line[..line.len().min(256)]).is_some()
+        })
+    };
+    visit_lines(path, from, wants, |at, line| {
+        let number = counted(line).unwrap_or_default();
+        for (nth, item) in items_of(line).into_iter().enumerate() {
+            found(number, (at, nth), item)?;
         }
-        let Ok(row) = serde_json::from_slice::<Value>(&line) else {
-            continue;
-        };
-        // One record is one item here, or the end of a turn with the reason why it failed.
-        let mut one = RolloutProjection::default();
+        Ok(())
+    })?;
+    Ok(start)
+}
+
+/// One record is one item here, or the end of a turn with the reason why it failed.
+fn items_of(line: &[u8]) -> Vec<ItemDraft> {
+    let mut one = RolloutProjection::default();
+    if let Ok(row) = serde_json::from_slice::<Value>(line) {
         one.update_turn(&row["payload"], timestamp(&row["timestamp"]));
-        found.extend(one.items.into_iter().map(|item| (number, item)));
     }
-    Ok((found, start))
+    one.items
+}
+
+/// Reads an item again that `read_on` found.
+pub(super) fn read_again(file: &mut Again<'_>, (at, nth): FoundAt) -> Result<ItemDraft> {
+    let items = items_of(&file.line(at)?);
+    let item = items.into_iter().nth(nth);
+    item.ok_or_else(|| internal("The history file has changed"))
+}
+
+/// The lines of files that an item comes from. The last one can make two, of which this is one.
+/// Files of older versions hold only events, so the turn that ran at that line belongs to it.
+#[derive(Default)]
+pub(super) struct Made {
+    /// Each with the number of its file.
+    lines: Vec<(usize, LineAt)>,
+    nth: usize,
+    turn: Option<Arc<str>>,
+}
+
+impl Made {
+    pub fn bytes(&self) -> usize {
+        size_of::<Self>() + self.lines.capacity() * size_of::<(usize, LineAt)>()
+    }
+}
+
+/// Finds the items that `read_rollouts` reads, in the same order.
+pub(super) fn find_items(spans: &[Span], id: &str) -> Result<Vec<Made>> {
+    let mut reader = RolloutProjection::default();
+    let mut found: Vec<Made> = Vec::new();
+    let mut turn: Option<Arc<str>> = None;
+    // The end of a turn also says how many tokens an earlier line counted.
+    let mut counted = None;
+    for (file, span) in spans.iter().enumerate() {
+        visit_events(span, |part, at, row| {
+            if reader.active_turn.as_deref() != turn.as_deref() {
+                turn = reader.active_turn.as_deref().map(Arc::from);
+            }
+            let payload = &row["payload"];
+            let counts = row["type"] == "event_msg"
+                && payload["type"] == "token_count"
+                && rollout_usage(&payload["info"]).is_some();
+            reader.observe(row, id, part, at.index);
+            for (nth, item) in reader.touched.iter().copied().enumerate() {
+                if item == found.len() {
+                    found.push(Made::default());
+                }
+                let (made, draft) = (&mut found[item], &mut reader.items[item]);
+                if matches!(draft.kind, ItemKind::TurnEnd { .. }) {
+                    made.lines.extend(counted);
+                }
+                made.lines.push((file, at));
+                (made.nth, made.turn) = (nth, turn.clone());
+                // Nobody reads it here, and all of them together can be as long as the files.
+                draft.kind = ItemKind::user(Vec::new());
+            }
+            if counts {
+                counted = Some((file, at));
+            } else if reader.turn_usage.is_none() {
+                counted = None;
+            }
+        })?;
+    }
+    Ok(found)
+}
+
+/// Reads items again that `find_items` found.
+pub(super) fn read_made(
+    spans: &[Span],
+    id: &str,
+    made: &[Made],
+    defer: bool,
+) -> Result<Vec<ItemDraft>> {
+    let changed = || internal("The history file has changed");
+    // A compressed file can only be read forwards.
+    let lines = made.iter().enumerate();
+    let lines = lines.flat_map(|(item, made)| made.lines.iter().map(move |at| (*at, item)));
+    let mut lines: Vec<_> = lines.collect();
+    lines.sort_by_key(|((file, at), _)| (*file, at.offset));
+    let mut readers: Vec<_> = made.iter().map(|_| RolloutProjection::default()).collect();
+    let mut items: Vec<Option<ItemDraft>> = made.iter().map(|_| None).collect();
+    let mut open: Option<(usize, Again<'_>)> = None;
+    let mut read = (None, Vec::new());
+    for ((file, at), item) in lines {
+        arco_agent_api::blocking::check()?;
+        let path = spans[file].path.as_ref().ok_or_else(changed)?;
+        if read.0 != Some((file, at.offset)) {
+            let (_, again) = match &mut open {
+                Some(open) if open.0 == file => open,
+                open => open.insert((file, Again::new(path))),
+            };
+            read = (Some((file, at.offset)), again.line(at)?);
+        }
+        let row = serde_json::from_slice(&read.1).map_err(internal)?;
+        let (reader, made) = (&mut readers[item], &made[item]);
+        reader.active_turn = made.turn.as_deref().map(str::to_owned);
+        reader.observe(row, id, part_name(path), at.index);
+        let last = made.lines.last();
+        if last.is_some_and(|(last, line)| (*last, line.offset) == (file, at.offset)) {
+            let reader = std::mem::take(reader);
+            let at = *reader.touched.get(made.nth).ok_or_else(changed)?;
+            let mut draft = reader.items.into_iter().nth(at).ok_or_else(changed)?;
+            if defer && let ItemKind::ToolCall(tool) = &mut draft.kind {
+                crate::transcript::page::defer_output(tool);
+            }
+            items[item] = Some(draft);
+        }
+    }
+    items.into_iter().collect::<Option<_>>().ok_or_else(changed)
+}
+
+fn part_name(path: &Path) -> &str {
+    let name = path.file_name().and_then(|name| name.to_str());
+    name.unwrap_or_default()
+}
+
+/// Goes through the lines of a file that count, and past those of which the start tells that
+/// `observe` makes nothing of them. These are about half of a file.
+fn visit_events(span: &Span, mut visit: impl FnMut(&str, LineAt, Value)) -> Result<()> {
+    /// What the model gets and gives. A reader sees only the pictures among it.
+    const SILENT: [&[u8]; 6] = [
+        b"message",
+        b"reasoning",
+        b"function_call",
+        b"function_call_output",
+        b"custom_tool_call",
+        b"custom_tool_call_output",
+    ];
+    let Some(path) = &span.path else {
+        return Ok(());
+    };
+    let tells = |line: &[u8]| {
+        let kinds = kinds(line);
+        !kinds.is_some_and(|(record, held)| record == b"response_item" && SILENT.contains(&held))
+    };
+    visit_lines(
+        path,
+        0,
+        |_, line| tells(line),
+        |at, line| {
+            if line_number(line).is_none_or(|number| span.holds(number))
+                && let Ok(row) = serde_json::from_slice(line)
+            {
+                visit(part_name(path), at, row);
+            }
+            Ok(())
+        },
+    )
 }
 
 #[derive(Default)]
 struct RolloutProjection {
     items: Vec<ItemDraft>,
     positions: HashMap<String, usize>,
+    /// The items that the last line made or changed.
+    touched: Vec<usize>,
     meter: RolloutMeter,
     turn_usage: Option<arco_proto::TokenUsage>,
     active_turn: Option<String>,
 }
 
 impl RolloutProjection {
-    fn read_part(&mut self, span: &Span, id: &str) -> Result<()> {
-        let Some(path) = &span.path else {
-            return Ok(());
-        };
-        let part = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or_default();
-        for (index, line) in lines(path, u64::MAX)?.enumerate() {
-            arco_agent_api::blocking::check()?;
-            let line = line?;
-            if line_number(&line).is_none_or(|number| span.holds(number))
-                && let Ok(row) = serde_json::from_slice(&line)
-            {
-                self.observe(row, id, part, index);
-            }
-        }
-        Ok(())
+    fn put(&mut self, item: ItemDraft) {
+        let at = upsert_rollout_item(&mut self.items, &mut self.positions, item);
+        self.touched.push(at);
     }
 
     fn observe(&mut self, mut row: Value, id: &str, part: &str, index: usize) {
+        self.touched.clear();
         let payload = &row["payload"];
         if row["type"] == "event_msg" && self.usage_event(payload) {
             return;
@@ -198,7 +347,7 @@ impl RolloutProjection {
                     &call_id, generated, payload, false,
                 )),
             };
-            upsert_rollout_item(&mut self.items, &mut self.positions, draft);
+            self.put(draft);
             return;
         }
         if row["type"] == "event_msg" && self.update_turn(payload, ts) {
@@ -232,6 +381,7 @@ impl RolloutProjection {
             },
             _ => return,
         };
+        self.touched.push(self.items.len());
         self.items.push(ItemDraft {
             id: format!("{id}:{part}:{index}"),
             ts,
@@ -270,7 +420,7 @@ impl RolloutProjection {
             }
             Some("item_started" | "item_completed") => {
                 if let Some(item) = rollout_item(payload, ts, self.active_turn.as_deref()) {
-                    upsert_rollout_item(&mut self.items, &mut self.positions, item);
+                    self.put(item);
                 }
             }
             Some("patch_apply_end") => {
@@ -284,7 +434,7 @@ impl RolloutProjection {
                         )
                     })
                 {
-                    upsert_rollout_item(&mut self.items, &mut self.positions, item);
+                    self.put(item);
                 }
             }
             _ => return false,
@@ -305,7 +455,7 @@ impl RolloutProjection {
             if reason == StopReason::Error
                 && let Some(error) = turn_error(&turn, ts, error)
             {
-                upsert_rollout_item(&mut self.items, &mut self.positions, error);
+                self.put(error);
             }
             let item = ItemDraft::turn_end(
                 &turn,
@@ -314,7 +464,7 @@ impl RolloutProjection {
                 payload["duration_ms"].as_u64(),
                 self.turn_usage.take(),
             );
-            upsert_rollout_item(&mut self.items, &mut self.positions, item);
+            self.put(item);
         } else if reason == StopReason::EndTurn {
             arco_agent_api::drift::report(
                 "codex",
@@ -354,7 +504,7 @@ impl RolloutProjection {
             string(payload, "turn_id").or_else(|| self.active_turn.clone()),
             true,
         ) {
-            upsert_rollout_item(&mut self.items, &mut self.positions, item);
+            self.put(item);
         }
     }
 }

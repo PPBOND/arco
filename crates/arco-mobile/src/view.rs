@@ -1,7 +1,8 @@
 use crate::Failure;
 use arco_proto::*;
+use std::sync::Arc;
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq, Eq)]
 #[cfg_attr(feature = "ffi", derive(uniffi::Record))]
 pub struct Entry {
     pub id: String,
@@ -19,7 +20,7 @@ impl Entry {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "ffi", derive(uniffi::Record))]
 pub struct Prompt {
     pub id: String,
@@ -29,7 +30,7 @@ pub struct Prompt {
     pub free_text: bool,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "ffi", derive(uniffi::Record))]
 pub struct Approval {
     pub id: String,
@@ -141,7 +142,7 @@ pub fn message(blocks: Vec<ContentBlock>) -> String {
 
 /// What the user queued, with the ID that takes it back.
 pub fn queued(messages: Vec<QueuedMessage>) -> Vec<Entry> {
-    let entry = |m: QueuedMessage| Entry::new(m.id, "", message(m.content));
+    let entry = |m: QueuedMessage| Entry::new(m.id, "", message(Arc::unwrap_or_clone(m.content)));
     messages.into_iter().map(entry).collect()
 }
 
@@ -150,9 +151,67 @@ fn suggested(r: &InteractionRequest) -> bool {
         && matches!(r.body, RequestBody::Questions { .. })
 }
 
+/// Parts the quotes of a `Quoted` row, and in a quote who said it from the text. The user has no
+/// name there.
+pub const QUOTE: char = '\u{1e}';
+pub const SAID: char = '\u{1f}';
+
+/// The first message to an agent that takes over begins with what was said before. Leaves the
+/// user's own words in `content`.
+fn quoted(content: &mut Vec<ContentBlock>, name: impl Fn(&str) -> String) -> Option<String> {
+    let ContentBlock::Text { text } = content.first_mut()? else {
+        return None;
+    };
+    let (lines, body) = conversation::split_handoff(text)?;
+    let quotes: Vec<_> = lines
+        .lines()
+        .filter_map(|line| serde_json::from_str::<[String; 3]>(line).ok())
+        .map(|[source, kind, said]| {
+            // The source is the agent's ID and its model.
+            let agent = source.split(" / ").next().unwrap_or_default();
+            let who = if kind == "User" {
+                String::new()
+            } else {
+                name(agent)
+            };
+            format!("{who}{SAID}{said}")
+        })
+        .collect();
+    let body = body.to_owned();
+    if body.is_empty() {
+        content.remove(0);
+    } else {
+        *text = body;
+    }
+    Some(quotes.join(&QUOTE.to_string()))
+}
+
+/// What an item shows. `name` gives the name of an agent by its ID.
+pub fn rows(mut item: Item, name: impl Fn(&str) -> String) -> Vec<Entry> {
+    let quotes = match &mut item.kind {
+        ItemKind::UserMessage { content, .. } => quoted(content, name),
+        _ => None,
+    };
+    let quotes = quotes.map(|quotes| Entry::new(format!("{}:quoted", item.id), "Quoted", quotes));
+    let only = matches!(&item.kind, ItemKind::UserMessage { content, .. } if content.is_empty());
+    let own = if quotes.is_some() && only {
+        None
+    } else {
+        row(item)
+    };
+    quotes.into_iter().chain(own).collect()
+}
+
 pub fn row(item: Item) -> Option<Entry> {
     let (title, text) = match item.kind {
-        ItemKind::UserMessage { content, .. } => ("You", message(content)),
+        ItemKind::UserMessage { content, from } => match from {
+            None => ("You", message(content)),
+            // The apps show the title of nobody else. This text begins with the name of Arco.
+            Some(MessageSource::Arco { .. }) => ("Arco", message(content)),
+            Some(MessageSource::Parent { .. }) => {
+                ("Parent", format!("Parent session · {}", message(content)))
+            }
+        },
         ItemKind::AgentMessage { text, .. } => ("Agent", text),
         ItemKind::Reasoning { text, .. } => ("Reasoning", text),
         ItemKind::Notice { text, .. } => ("Notice", text),

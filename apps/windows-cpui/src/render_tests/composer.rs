@@ -142,11 +142,20 @@ fn composer_reads_windows_fixture() {
 fn sent_image_context_menu_copies_original() {
     use crate::test_driver::{Driver, center};
     use cpui::accesskit::Role;
+    use std::time::{Duration, Instant};
     let mut d = Driver::with_size(fixture(), 1050., 1060.);
-    for _ in 0..12 {
+    let label = assets::t("native.previewImage");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !d
+        .nodes()
+        .iter()
+        .any(|(_, node)| node.role() == Role::Button && node.label() == Some(label))
+    {
+        assert!(Instant::now() < deadline, "Sent image did not decode");
+        std::thread::sleep(Duration::from_millis(1));
         d.frame();
     }
-    let image = d.node(Role::Button, assets::t("native.previewImage"));
+    let image = d.node(Role::Button, label);
     d.ctx.input.pointer = Some(center(&image));
     d.ctx.input.secondary = true;
     for _ in 0..6 {

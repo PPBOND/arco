@@ -24,6 +24,7 @@ mod history;
 mod session;
 mod usage;
 
+pub use history::IndexReads;
 use session::{ClaudeSession, LaunchMode};
 
 const DRAFT_TTL: Duration = Duration::from_secs(60);
@@ -390,7 +391,7 @@ impl Agent for ClaudeAgent {
             self.launch(uuid()?, Some(req.cwd), LaunchMode::New, options, sink)
                 .await?
         };
-        if let Err(error) = arco_agent_api::verify_reviewed_access(session.as_ref()) {
+        if let Err(error) = arco_agent_api::settle_access(session.as_ref()).await {
             session.detach().await;
             return Err(error);
         }

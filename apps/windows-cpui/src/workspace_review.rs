@@ -1,6 +1,201 @@
 use super::*;
 use arco_proto::rpc::{ReviewNote, ReviewSide};
 
+pub(super) const MAX_DRAFTS: usize = 8;
+
+pub(super) struct NoteDraft {
+    thread: String,
+    cwd: String,
+    path: String,
+    detail: Detail,
+    origin: Option<String>,
+    snapshot: String,
+    text: String,
+    selection: Option<(String, u32, u32)>,
+    context: Option<(u32, u32)>,
+    attempt: Option<(Value, String)>,
+    request: Option<u64>,
+}
+
+impl NoteDraft {
+    fn same_view(&self, workspace: &Workspace) -> bool {
+        self.thread == workspace.preview_thread
+            && self.cwd == workspace.cwd
+            && self.path == workspace.path
+            && (self.detail == workspace.detail
+                || matches!(self.detail, Detail::File { .. })
+                    && matches!(workspace.detail, Detail::File { .. }))
+    }
+}
+
+impl Workspace {
+    // Reopening a Git diff folds expanded rows. Keep both line numbers with the draft.
+    pub(super) fn context_lines(&self) -> Option<(u32, u32)> {
+        let (side, start, end) = self.selection.as_ref()?;
+        let first = *start.min(end);
+        let matches = |&(old, new): &(u32, u32)| match side.as_str() {
+            "old" => first == old,
+            "new" => first == new,
+            _ => false,
+        };
+        let saved = self.note_context.filter(matches);
+        if saved.is_some()
+            || self.stale_note.is_some()
+            || !matches!(self.detail, Detail::WorktreeReview | Detail::CommitDiff(_))
+        {
+            return saved;
+        }
+        self.patch
+            .rows
+            .iter()
+            .filter(|row| row.kind == arco_proto::rpc::GitReviewRowKind::Context)
+            .filter_map(|row| row.old_line.zip(row.new_line))
+            .find(matches)
+    }
+
+    // A source link can move without changing the text, as can the old side of a rename.
+    fn note_identity(&self) -> (Option<&str>, &str) {
+        let (origin, review) = if matches!(self.detail, Detail::File { .. }) {
+            (self.file["resolvedPath"].as_str(), &self.file["review"])
+        } else {
+            (self.old_path.as_deref(), &self.review)
+        };
+        (origin, review["snapshot"].as_str().unwrap_or_default())
+    }
+
+    fn owned_note_identity(&self) -> (Option<String>, String) {
+        let (origin, snapshot) = self.note_identity();
+        (origin.map(str::to_owned), snapshot.into())
+    }
+
+    pub(super) fn block_note(&mut self) {
+        if self.selection.is_some() || !self.note.is_empty() {
+            if self.stale_note.is_none() {
+                self.note_context = self.context_lines();
+                self.stale_note = Some(self.owned_note_identity());
+            }
+            self.note_blocked = true;
+            self.after_save = None;
+            self.note_drag = None;
+        }
+    }
+
+    pub(super) fn park_note(&mut self) {
+        if !self.note.is_empty()
+            && (self.turn.is_some()
+                || matches!(
+                    self.detail,
+                    Detail::File { .. } | Detail::WorktreeReview | Detail::CommitDiff(_)
+                ))
+        {
+            self.keep_draft();
+        }
+        self.drafts_open = false;
+        self.note.clear();
+        self.note_context = None;
+        self.selection = None;
+        self.note_drag = None;
+        self.note_anchor = None;
+        self.note_blocked = false;
+        self.stale_note = None;
+        self.after_save = None;
+        self.note_attempt = None;
+        self.note_request = None;
+    }
+
+    pub(super) fn take_notes(&mut self) -> Vec<NoteDraft> {
+        self.park_note();
+        std::mem::take(&mut self.parked_notes)
+    }
+
+    fn keep_draft(&mut self) {
+        let context = self.context_lines();
+        let (origin, snapshot) = self
+            .stale_note
+            .take()
+            .unwrap_or_else(|| self.owned_note_identity());
+        // Selecting a range reserves a slot in defer_review_click.
+        debug_assert!(self.parked_notes.len() < MAX_DRAFTS);
+        self.parked_notes.push(NoteDraft {
+            thread: self.preview_thread.clone(),
+            cwd: self.cwd.clone(),
+            path: self.path.clone(),
+            detail: self.detail.clone(),
+            origin,
+            snapshot,
+            text: std::mem::take(&mut self.note),
+            context,
+            selection: self.selection.take(),
+            attempt: self.note_attempt.take(),
+            request: self.note_request.take(),
+        });
+    }
+
+    fn parked_note(&self) -> Option<usize> {
+        if self.parked_notes.is_empty() {
+            return None;
+        }
+        let (origin, snapshot) = self.note_identity();
+        if snapshot.is_empty() {
+            return None;
+        }
+        self.parked_notes.iter().position(|draft| {
+            draft.same_view(self) && origin == draft.origin.as_deref() && snapshot == draft.snapshot
+        })
+    }
+
+    pub(super) fn restore_note(&mut self) {
+        if self.note.is_empty()
+            && self.selection.is_none()
+            && let Some(index) = self.parked_note()
+        {
+            let draft = self.parked_notes.swap_remove(index);
+            self.note = draft.text;
+            self.note_context = draft.context;
+            self.selection = draft.selection;
+            self.note_attempt = draft.attempt;
+            self.note_request = draft.request;
+        }
+    }
+
+    pub(super) fn finish_parked_note(
+        &mut self,
+        id: u64,
+        text: &str,
+        selection: &(String, u32, u32),
+    ) -> bool {
+        if let Some(index) = self.parked_notes.iter().position(|draft| {
+            draft.request == Some(id)
+                && draft.text == text
+                && draft.selection.as_ref() == Some(selection)
+        }) {
+            let saved = self.parked_notes.swap_remove(index);
+            return saved.same_view(self)
+                && match self.detail {
+                    Detail::File { .. } => self.file.is_null() || self.file_unsettled(),
+                    _ => self.review.is_null(),
+                };
+        }
+        false
+    }
+}
+
+fn source_comment_range(
+    line: u32,
+    last: u64,
+    selection: Option<cpui::SelectionRange>,
+) -> Option<(u32, u32)> {
+    // A click inside a selection addresses the entire range, including a possible partial line.
+    let (start, end) = selection
+        .map(|range| {
+            let [a, b] = [range.start, range.end].map(|at| at.order[0].saturating_add(1));
+            (a.min(b), a.max(b))
+        })
+        .filter(|(a, b)| (*a..=*b).contains(&u64::from(line)))
+        .unwrap_or((line.into(), line.into()));
+    (end <= last).then_some((start as u32, end as u32))
+}
+
 pub(super) fn markdown_selection_range(
     ranges: &[(u32, u32)],
     last_line: u32,
@@ -44,22 +239,16 @@ impl Conversation {
         ui: &mut Ui<'_>,
         target: &cpui::Response,
         line: u32,
-        generation: u64,
+        generation: (u64, usize),
         lines: &[String],
     ) {
         ui.context_menu(target).children(|ui| {
             let selection = ui
                 .document_selection(("source", generation))
                 .map(|(range, _)| range);
-            let last = self.workspace.file["review"]["lastLine"].as_u64();
-            if last.is_some_and(|last| u64::from(line) <= last) {
-                // Selected lines count together if the click is on one of them.
-                let chosen = selection.map(|range| {
-                    let [first, last] = [range.start, range.end].map(|at| at.order[0] as u32 + 1);
-                    (first, last)
-                });
-                let chosen = chosen.filter(|(first, last)| (*first..=*last).contains(&line));
-                let (start, end) = chosen.unwrap_or((line, line));
+            if let Some(last) = self.workspace.file["review"]["lastLine"].as_u64()
+                && let Some((start, end)) = source_comment_range(line, last, selection)
+            {
                 self.comment_action(ui, "source", start, end);
             }
             if self.workspace.repo_file_path().is_some()
@@ -265,6 +454,23 @@ impl Conversation {
         start: u32,
         end: u32,
     ) -> bool {
+        if self.workspace.file_unconfirmed && self.workspace.parked_note().is_some() {
+            ui.toast(assets::t("item.pending")).key("review-wait");
+            return true;
+        }
+        if self.workspace.note_blocked && self.workspace.selection.is_none() {
+            self.workspace.park_note();
+        }
+        if self.workspace.parked_notes.len() >= MAX_DRAFTS {
+            self.workspace.drafts_open = true;
+            let label = if assets::current_language().starts_with("zh") {
+                "批注草稿已满，请先复制需要的文字，再移除一条草稿。"
+            } else {
+                "Drafts are full. Copy any text you need, then remove a draft."
+            };
+            ui.toast(label).warning();
+            return true;
+        }
         if self.workspace.note_blocked {
             ui.toast(assets::t("review.staleDraft")).warning();
             return true;
@@ -300,21 +506,21 @@ impl Conversation {
         // Web's gutter: right-aligned mono numbers in a `px-2 rounded-sm` cell, muted with a
         // neutral hover, `bg-info/20` for lines with notes and `bg-info/30` for the selected
         // range; never the primary colour. `width` is the whole cell, padding included.
-        let palette = assets::current_palette();
-        let info = assets::color(&palette["info"]);
-        let accent = assets::color(&palette["accent"]);
-        let note_text = assets::color(&palette["infoForeground"]);
         ui.row().w(width).children(|ui| {
             ui.action_row(line, None, |ui, response| {
                 let theme = ui.theme();
+                let color = |name: &str| assets::color(&assets::current_palette()[name]);
                 let (fill, color) = if response.hovered() {
-                    (accent, theme.foreground)
+                    (color("accent"), theme.foreground)
                 } else if selected {
-                    (info.alpha(0.3), theme.foreground)
+                    (color("info").alpha(0.3), theme.foreground)
                 } else if marked {
-                    (info.alpha(0.2), note_text)
+                    (color("info").alpha(0.2), color("infoForeground"))
                 } else {
-                    (accent.alpha(0.), theme.muted_foreground.alpha(0.75))
+                    (
+                        cpui::Color::hex(0).alpha(0.),
+                        theme.muted_foreground.alpha(0.75),
+                    )
                 };
                 ui.row()
                     .w_fill()
@@ -359,6 +565,21 @@ impl Conversation {
 #[cfg(test)]
 mod markdown_selection_tests {
     use super::*;
+
+    #[test]
+    fn source_comments_require_every_selected_line_to_be_complete() {
+        let point = |row| cpui::SelectionPoint {
+            order: [row, 0, 0],
+            byte: 1,
+        };
+        let selection = Some(cpui::SelectionRange {
+            start: point(2),
+            end: point(1),
+        });
+        assert_eq!(source_comment_range(2, 2, selection), None);
+        assert_eq!(source_comment_range(2, 3, selection), Some((2, 3)));
+        assert_eq!(source_comment_range(1, 2, selection), Some((1, 1)));
+    }
 
     #[test]
     fn rendered_text_selection_uses_source_blocks_and_rejects_incomplete_lines() {

@@ -16,20 +16,51 @@ pub(crate) struct Worktrees {
 impl Worktrees {
     pub(crate) fn replace(&mut self, cwd: &str, revision: u64, result: WorktreesResult) {
         let folder = path_key(cwd);
+        if self.newer(&folder, revision) {
+            return;
+        }
         let main = result
             .main_root
             .as_deref()
             .map(path_key)
             .unwrap_or_else(|| folder.clone());
-        if self
-            .snapshots
-            .get(&main)
-            .is_some_and(|(current, _)| *current > revision)
-        {
+        if folder == main {
+            self.install(main, revision, result);
             return;
         }
+        // A sibling's newer list knows the branches, but not which checkout owns this cwd.
+        let checkout = result
+            .worktrees
+            .iter()
+            .find(|item| item.is_current)
+            .map(|item| path_key(&item.path))
+            .unwrap_or_else(|| main.clone());
+        if !self.newer(&main, revision) {
+            self.install(main.clone(), revision, result);
+        }
+        if !self.checkouts.contains_key(&folder)
+            && self.main_key(&checkout) == main
+            && self
+                .snapshots
+                .get(&main)
+                .is_some_and(|(_, info)| info.is_repo)
+        {
+            self.subfolders
+                .insert(folder, (checkout, basename(cwd).into()));
+        }
+    }
+
+    fn install(&mut self, main: String, revision: u64, mut result: WorktreesResult) {
+        let mut removed = false;
         if let Some((_, old)) = self.snapshots.remove(&main) {
-            for item in old.worktrees {
+            for (index, item) in old.worktrees.into_iter().enumerate() {
+                if result
+                    .worktrees
+                    .get(index)
+                    .is_some_and(|new| new.path == item.path)
+                {
+                    continue;
+                }
                 let key = path_key(&item.path);
                 if self
                     .checkouts
@@ -37,34 +68,52 @@ impl Worktrees {
                     .is_some_and(|(owner, _)| *owner == main)
                 {
                     self.checkouts.remove(&key);
+                    removed = true;
                 }
             }
         }
-        self.subfolders.remove(&folder);
-        if !result.is_repo {
-            self.checkouts.remove(&folder);
+        self.subfolders.remove(&main);
+        if !result.is_repo
+            && let Some((owner, index)) = self.checkouts.remove(&main)
+            && let Some((_, repo)) = self.snapshots.get_mut(&owner)
+        {
+            // The switcher reads the list directly, while branch labels use its indices.
+            repo.worktrees.remove(index);
+            for (i, item) in repo.worktrees.iter().enumerate().skip(index) {
+                if let Some((root, at)) = self.checkouts.get_mut(&path_key(&item.path))
+                    && *root == owner
+                {
+                    *at = i;
+                }
+            }
+            removed = true;
         }
-        let mut current = None;
-        for (index, item) in result.worktrees.iter().enumerate() {
+        let mut index = 0;
+        result.worktrees.retain(|item| {
             let path = path_key(&item.path);
-            if item.is_current {
-                current = Some(path.clone());
+            if self.newer(&path, revision) {
+                return false;
             }
             self.subfolders.remove(&path);
             self.checkouts.insert(path, (main.clone(), index));
-        }
-        if folder != main && !self.checkouts.contains_key(&folder) {
-            self.subfolders.insert(
-                folder,
-                (current.unwrap_or_else(|| main.clone()), cwd.to_owned()),
-            );
-        }
+            index += 1;
+            true
+        });
         self.snapshots.insert(main, (revision, result));
+        if removed {
+            self.subfolders.retain(|_, (checkout, _)| {
+                self.checkouts.contains_key(checkout)
+                    || self
+                        .snapshots
+                        .get(checkout)
+                        .is_some_and(|(_, info)| info.is_repo)
+            });
+        }
     }
 
     pub(crate) fn failed(&mut self, cwd: &str) {
-        if !self.contains_key(cwd) {
-            let key = path_key(cwd);
+        let key = path_key(cwd);
+        if self.by_key(&key).is_none() {
             self.subfolders.remove(&key);
             self.snapshots.insert(key, (0, WorktreesResult::default()));
         }
@@ -80,13 +129,22 @@ impl Worktrees {
             .map_or(key, |(checkout, _)| checkout)
     }
 
-    pub(crate) fn by_key(&self, key: &str) -> Option<&WorktreesResult> {
-        let key = self.checkout_key(key);
-        let main = self
-            .checkouts
+    fn main_key<'a>(&'a self, key: &'a str) -> &'a str {
+        self.checkouts
             .get(key)
-            .map_or(key, |(main, _)| main.as_str());
-        self.snapshots.get(main).map(|(_, info)| info)
+            .map_or(key, |(main, _)| main.as_str())
+    }
+
+    fn newer(&self, key: &str, revision: u64) -> bool {
+        self.snapshots
+            .get(self.main_key(key))
+            .is_some_and(|(current, _)| *current > revision)
+    }
+
+    pub(crate) fn by_key(&self, key: &str) -> Option<&WorktreesResult> {
+        self.snapshots
+            .get(self.main_key(self.checkout_key(key)))
+            .map(|(_, info)| info)
     }
 
     pub(crate) fn current(&self, key: &str) -> Option<&WorktreeInfo> {
@@ -103,21 +161,23 @@ impl Worktrees {
                 .unwrap_or_else(|| basename(&item.path));
             Some((main.as_str(), key.as_str(), label))
         });
-        let folders = self.subfolders.iter().filter_map(|(key, (checkout, cwd))| {
-            let main = self
-                .checkouts
-                .get(checkout)
-                .map(|(main, _)| main)
-                .unwrap_or(checkout);
-            self.snapshots.get(main).filter(|(_, info)| info.is_repo)?;
-            Some((main.as_str(), key.as_str(), basename(cwd)))
-        });
+        let folders = self
+            .subfolders
+            .iter()
+            .filter_map(|(key, (checkout, label))| {
+                let main = self.main_key(checkout);
+                self.snapshots.get(main).filter(|(_, info)| info.is_repo)?;
+                Some((main, key.as_str(), label.as_str()))
+            });
         checkouts.chain(folders)
     }
 }
 
 fn basename(path: &str) -> &str {
-    path.rsplit(['/', '\\']).next().unwrap_or_default()
+    path.trim_end_matches(['/', '\\'])
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -156,7 +216,47 @@ mod tests {
         assert_eq!(cache.members().count(), 1);
         assert!(!cache.contains_key("C:/linked"));
         assert!(!cache.contains_key("C:/linked/src"));
+        cache.replace("C:/repo", 5, listing(&paths, paths[0]));
+        assert!(!cache.contains_key("C:/linked/src"));
         cache.failed("C:/repo");
         assert!(cache.by_key("c:/repo").unwrap().is_repo);
+    }
+
+    #[test]
+    fn a_late_subfolder_uses_the_new_branch_only_if_its_checkout_survives() {
+        let mut cache = Worktrees::default();
+        let paths = ["C:/repo", "C:/linked"];
+        let mut latest = listing(&paths, paths[0]);
+        latest.worktrees[1].branch = Some("renamed".into());
+        cache.replace(paths[0], 2, latest);
+        cache.replace("C:/linked/Src/", 1, listing(&paths, paths[1]));
+        assert_eq!(
+            cache.current("c:/linked/src").unwrap().branch.as_deref(),
+            Some("renamed")
+        );
+        assert!(
+            cache
+                .members()
+                .any(|entry| entry == ("c:/repo", "c:/linked/src", "Src"))
+        );
+        cache.replace(paths[0], 4, listing(&paths[..1], paths[0]));
+        cache.replace("C:/linked/tests", 3, listing(&paths, paths[1]));
+        assert!(!cache.contains_key("C:/linked/tests"));
+    }
+
+    #[test]
+    fn a_checkout_and_a_non_repo_reply_respect_each_others_revision() {
+        let mut cache = Worktrees::default();
+        let paths = ["C:/repo", "C:/linked", "C:/last"];
+        cache.replace(paths[0], 2, listing(&paths, paths[0]));
+        cache.replace(paths[1], 1, WorktreesResult::default());
+        assert_eq!(cache.current("c:/linked").unwrap().path, paths[1]);
+        cache.replace(paths[1], 4, WorktreesResult::default());
+        assert_eq!(cache.by_key("c:/repo").unwrap().worktrees.len(), 2);
+        assert_eq!(cache.current("c:/last").unwrap().path, paths[2]);
+        cache.replace(paths[0], 3, listing(&paths, paths[0]));
+        assert!(!cache.by_key("c:/linked").unwrap().is_repo);
+        assert_eq!(cache.by_key("c:/repo").unwrap().worktrees.len(), 2);
+        assert_eq!(cache.current("c:/last").unwrap().path, paths[2]);
     }
 }

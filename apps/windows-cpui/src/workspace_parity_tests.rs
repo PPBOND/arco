@@ -117,7 +117,9 @@ impl Window {
         let mut spent = Duration::ZERO;
         for _ in 0..12 {
             let (count, reply) = self.answer();
-            spent += reply + self.frame();
+            let start = Instant::now();
+            self.page.0.finish_preview();
+            spent += start.elapsed() + reply + self.frame();
             if count == 0 {
                 break;
             }

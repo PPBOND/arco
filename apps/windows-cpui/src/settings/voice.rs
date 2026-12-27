@@ -4,14 +4,13 @@ use crate::application::SettingsRequest;
 impl Conversation {
     pub(super) fn voice_settings(&mut self, ui: &mut Ui<'_>) {
         #[cfg(windows)]
-        if self.product.host.voice.is_null() {
+        if self.product.host.voice.is_null() && !self.awaits(&["voice"]) {
             self.refresh_voice();
         }
         let mut voice = self.product.settings["voice"].clone();
         if !voice.is_object() {
-            voice = json!({});
+            voice = Value::Null;
         }
-        let before = voice.clone();
         let status = self.product.host.voice.clone();
         #[cfg(windows)]
         let installing = status["installing"] == true
@@ -32,7 +31,7 @@ impl Conversation {
         Self::recognition_preferences(ui, &status, &mut voice);
         self.voice_terms_editor(ui, &mut voice);
         self.voice_endpoints(ui, &mut voice);
-        if voice != before {
+        if voice.is_object() && voice != self.product.settings["voice"] {
             self.setting("voice", voice);
         }
     }
@@ -192,7 +191,7 @@ impl Conversation {
     fn voice_download_status(&self, ui: &mut Ui<'_>, status: &Value, installing: bool) {
         #[cfg(windows)]
         if installing {
-            let progress = &self.voice.progress;
+            let progress = &self.product.host.voice_progress;
             let done = progress["downloadedBytes"].as_u64().unwrap_or(0);
             let total = progress["totalBytes"].as_u64().unwrap_or(0);
             row_divider(ui);
@@ -213,7 +212,9 @@ impl Conversation {
             });
         }
         #[cfg(windows)]
-        let progress_error = self.voice.progress["error"].as_str().map(str::to_owned);
+        let progress_error = self.product.host.voice_progress["error"]
+            .as_str()
+            .map(str::to_owned);
         #[cfg(not(windows))]
         let progress_error: Option<String> = None;
         let danger = assets::color(&assets::current_palette()["errorForeground"]);
@@ -280,25 +281,11 @@ impl Conversation {
         group(ui, |ui| {
             let hint = assets::t("voice.termsHint");
             field(ui, None, Some(hint), |ui| {
-                let terms = self
-                    .product
-                    .dialogs
-                    .fields
-                    .entry("voice:terms".into())
-                    .or_insert_with(|| {
-                        voice["terms"]
-                            .as_array()
-                            .map(|items| {
-                                items
-                                    .iter()
-                                    .filter_map(Value::as_str)
-                                    .collect::<Vec<_>>()
-                                    .join("\n")
-                            })
-                            .unwrap_or_default()
-                    });
+                let saved = voice["terms"].as_array().into_iter().flatten();
+                let saved: Vec<_> = saved.filter_map(Value::as_str).collect();
+                let mut field = self.setting_text("voice:terms".into(), saved.join("\n"));
                 let response = ui
-                    .text_input(terms)
+                    .text_input(&mut field.text)
                     .multiline(5)
                     .max_rows(8)
                     .w_fill()
@@ -306,11 +293,15 @@ impl Conversation {
                     .aria_label(assets::t("voice.terms"))
                     .response();
                 if response.lost_focus() {
-                    match voice_terms(terms) {
-                        Ok(terms) => voice["terms"] = json!(terms),
+                    match voice_terms(&field.text) {
+                        Ok(terms) => {
+                            field.text = terms.join("\n");
+                            voice["terms"] = json!(terms);
+                        }
                         Err(error) => self.report(error),
                     }
                 }
+                self.keep_setting_text(field);
             });
         });
     }
@@ -365,14 +356,10 @@ impl Conversation {
             _ => "whisper-1".to_owned(),
         };
         field(ui, Some(&name), hint.as_deref(), |ui| {
-            let text = self
-                .product
-                .dialogs
-                .fields
-                .entry(format!("voice:{key}"))
-                .or_insert_with(|| voice[key].as_str().unwrap_or("").into());
+            let saved = voice[key].as_str().unwrap_or("").to_owned();
+            let mut field = self.setting_text(format!("voice:{key}"), saved);
             let input = ui
-                .text_input(text)
+                .text_input(&mut field.text)
                 .w_fill()
                 .placeholder(&placeholder)
                 .aria_label(&name);
@@ -383,11 +370,15 @@ impl Conversation {
             };
             let response = input.response();
             if response.submitted() || response.lost_focus() {
-                match voice_optional(text, key.ends_with("Url")) {
-                    Ok(value) => voice[key] = value,
+                match voice_optional(&field.text, key.ends_with("Url")) {
+                    Ok(value) => {
+                        field.text = field.text.trim().to_owned();
+                        voice[key] = value;
+                    }
                     Err(error) => self.report(error),
                 }
             }
+            self.keep_setting_text(field);
         });
     }
 }

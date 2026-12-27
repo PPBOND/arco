@@ -1,10 +1,24 @@
 use crate::assets;
 use cpui::Ui;
 use serde_json::Value;
-use std::collections::HashMap;
 use tokio::sync::oneshot;
 
 type Choices = [Vec<(String, String)>; 2];
+
+fn menu(names: Vec<String>) -> Vec<(String, String)> {
+    // Reserve the custom and default rows so typing never shifts the installed list.
+    std::iter::repeat_n((String::new(), String::new()), 2)
+        .chain(names.into_iter().map(|name| (name.clone(), name)))
+        .collect()
+}
+
+#[derive(Default)]
+struct FontField {
+    value: String,
+    query: String,
+    unavailable: bool,
+    rejected: bool,
+}
 
 #[derive(Default)]
 pub struct FontPicker {
@@ -14,9 +28,7 @@ pub struct FontPicker {
     last_poll: Option<std::time::Duration>,
     error: Option<String>,
     normalized: [std::sync::OnceLock<std::collections::HashSet<String>>; 2],
-    query: [String; 2],
-    invalid: [bool; 2],
-    checked: HashMap<(String, bool), bool>,
+    fields: [FontField; 2],
 }
 
 impl FontPicker {
@@ -33,19 +45,18 @@ impl FontPicker {
         if !self.requested {
             let (tx, rx) = oneshot::channel();
             let wake = ui.waker();
-            self.pending = Some(rx);
             self.requested = true;
-            std::thread::spawn(move || {
-                let result = crate::fonts::native_families().map(|(all, mono)| {
-                    [all, mono].map(|names| {
-                        std::iter::once((String::new(), String::new()))
-                            .chain(names.into_iter().map(|name| (name.clone(), name)))
-                            .collect()
-                    })
-                });
-                let _ = tx.send(result);
-                wake.wake();
-            });
+            if let Err(error) = std::thread::Builder::new().spawn(move || {
+                let result =
+                    crate::fonts::native_families().map(|(all, mono)| [all, mono].map(menu));
+                if tx.send(result).is_ok() {
+                    wake.wake();
+                }
+            }) {
+                self.error = Some(error.to_string());
+                return;
+            }
+            self.pending = Some(rx);
         }
         if let Some(receiver) = self.pending.as_mut() {
             let result = match receiver.try_recv() {
@@ -64,14 +75,6 @@ impl FontPicker {
         }
     }
 
-    fn available(&mut self, name: &str, mono: bool) -> bool {
-        name.is_empty()
-            || *self
-                .checked
-                .entry((name.to_owned(), mono))
-                .or_insert_with(|| crate::fonts::native_family_available(name, mono))
-    }
-
     pub fn control(
         &mut self,
         ui: &mut Ui<'_>,
@@ -85,21 +88,30 @@ impl FontPicker {
             192.
         };
         let before = prefs[key].as_str().unwrap_or_default();
-        let mut value = before.to_owned();
         let i = usize::from(mono);
-        let valid = self.available(&value, mono);
-        self.font_choices(ui, prefs, mono, width, &mut value);
-        if value != before {
-            let available = value.is_empty() || crate::fonts::native_family_available(&value, mono);
-            self.checked.insert((value.clone(), mono), available);
-            self.invalid[i] = !available;
-            if self.invalid[i] {
-                value.clear();
-                value.push_str(before);
+        let available =
+            |name: &str| name.is_empty() || crate::fonts::native_family_available(name, mono);
+        let field = &mut self.fields[i];
+        if field.value != before {
+            before.clone_into(&mut field.value);
+            field.unavailable = !available(before);
+            field.rejected = false;
+        }
+        self.font_choices(ui, prefs, mono, width);
+        let field = &mut self.fields[i];
+        let mut change = None;
+        if field.value != before {
+            field.rejected = !available(&field.value);
+            if field.rejected {
+                field.value = before.to_owned();
+            } else {
+                field.unavailable = false;
+                change = Some(field.value.clone());
             }
         }
-        self.font_status(ui, prefs, mono, width, !valid || self.invalid[i]);
-        (value != before).then_some(value)
+        let invalid = field.unavailable || field.rejected;
+        self.font_status(ui, prefs, mono, width, invalid);
+        change
     }
 
     fn font_status(
@@ -142,52 +154,49 @@ impl FontPicker {
             {
                 self.error = None;
                 self.requested = false;
-                self.checked.clear();
+                self.fields = Default::default();
+                ui.request_repaint();
             }
         }
     }
 
-    fn font_choices(
-        &mut self,
-        ui: &mut Ui<'_>,
-        prefs: &Value,
-        mono: bool,
-        width: f32,
-        value: &mut String,
-    ) {
+    fn font_choices(&mut self, ui: &mut Ui<'_>, prefs: &Value, mono: bool, width: f32) {
         let i = usize::from(mono);
+        let field = &mut self.fields[i];
         let choices = &mut self.choices[i];
-        let default = assets::text(prefs, "settings.fontScale.default");
         if choices.is_empty() {
-            choices.push((String::new(), default.clone()));
+            *choices = menu(Vec::new());
         }
-        choices[0].1 = default;
-        let query = self.query[i].trim();
-        let custom =
-            !query.is_empty() && Self::custom_family(&self.normalized[i], choices, query, value);
-        let extra = !value.is_empty() && !choices.iter().any(|(name, _)| name == value);
+        choices[1].1 = assets::text(prefs, "settings.fontScale.default");
+        let query = field.query.trim();
+        let installed = &choices[2..];
+        let custom = !query.is_empty()
+            && Self::custom_family(&self.normalized[i], installed, query, &field.value);
+        let extra = !field.value.is_empty()
+            && installed
+                .binary_search_by(|(name, _)| name.cmp(&field.value))
+                .is_err();
         if extra {
-            choices.push((value.clone(), value.clone()));
+            choices.push((field.value.clone(), field.value.clone()));
         }
         if custom {
-            choices.insert(
-                0,
-                (
-                    query.into(),
-                    assets::text(prefs, "settings.fontSaveFamily").replace("{family}", query),
-                ),
+            choices[0] = (
+                query.into(),
+                assets::text(prefs, "settings.fontSaveFamily").replace("{family}", query),
             );
         }
+        let options = if custom { &choices[..] } else { &choices[1..] };
         // The reset button goes before the field, so that the field keeps the row's right edge.
         ui.row().gap(6).items_center().children(|ui| {
-            if !value.is_empty()
+            if !field.value.is_empty()
                 && assets::button(ui, "rotate-ccw", assets::t("composer.resetDefault"))
             {
-                value.clear();
-                self.query[i].clear();
+                field.value.clear();
+                field.query.clear();
             }
-            ui.combobox(value, choices)
-                .trimmed_query(&mut self.query[i])
+            let released = ui
+                .combobox(&mut field.value, options)
+                .trimmed_query(&mut field.query)
                 .small()
                 .aria_label(assets::text(
                     prefs,
@@ -197,10 +206,14 @@ impl FontPicker {
                         "settings.interfaceFont"
                     },
                 ))
-                .w(width);
+                .w(width)
+                .released();
+            if released || !field.query.is_empty() {
+                field.rejected = false;
+            }
         });
         if custom {
-            choices.remove(0);
+            choices[0] = Default::default();
         }
         if extra {
             choices.pop();
@@ -240,6 +253,7 @@ mod tests {
     impl App for Picker {
         fn ui(&mut self, ui: &mut Ui<'_>) {
             assets::set_current(&self.prefs, false);
+            self.fonts.poll(ui);
             ui.column().w(260).children(|ui| {
                 if let Some(value) = self.fonts.control(ui, &self.prefs, "fontSans", false) {
                     self.prefs["fontSans"] = json!(value);
@@ -249,19 +263,24 @@ mod tests {
     }
     fn picker(value: &str, failed: bool) -> Driver<Picker> {
         let fonts = FontPicker {
-            choices: [
-                vec![
-                    (String::new(), String::new()),
-                    ("Consolas".into(), "Consolas".into()),
-                ],
-                vec![],
-            ],
-            error: failed.then(|| "Unavailable".into()),
+            choices: if failed {
+                Default::default()
+            } else {
+                [menu(vec!["Consolas".into()]), vec![]]
+            },
+            requested: true,
+            // Dropping the sender simulates a worker that stopped without a result.
+            pending: failed.then(|| oneshot::channel().1),
             ..Default::default()
         };
         Driver::new(Picker {
             fonts,
             prefs: json!({"fontSans":value,"language":"en"}),
+        })
+    }
+    fn shows_invalid(d: &Driver<Picker>) -> bool {
+        d.nodes().iter().any(|(_, n)| {
+            n.role() == Role::Label && n.value() == Some(assets::t("settings.fontInvalid"))
         })
     }
     #[test]
@@ -288,15 +307,13 @@ mod tests {
         for failed in [false, true] {
             let mut d = picker("cOnSoLaS", failed);
             let (_tx, rx) = oneshot::channel();
-            if !failed {
+            if failed {
+                d.node(Role::Button, assets::t("common.retry"));
+            } else {
                 d.app.fonts.pending = Some(rx);
             }
             d.frame();
-            assert!(
-                !d.nodes()
-                    .iter()
-                    .any(|(_, n)| n.label() == Some(assets::t("settings.fontInvalid")))
-            );
+            assert!(!shows_invalid(&d));
             d.click(Role::Button, assets::t("composer.resetDefault"));
             assert_eq!(d.app.prefs["fontSans"], "");
         }
@@ -310,6 +327,35 @@ mod tests {
         d.frame();
         d.key(Key::Enter);
         assert_eq!(d.app.prefs["fontSans"], "Consolas");
-        assert!(d.app.fonts.invalid[0]);
+        d.frame();
+        assert!(shows_invalid(&d));
+
+        d.app.prefs["fontSans"] = json!("");
+        d.frame();
+        assert!(!shows_invalid(&d));
+    }
+
+    #[test]
+    fn a_loaded_family_replaces_the_custom_row_during_search() {
+        let mut d = picker("", false);
+        let (tx, rx) = oneshot::channel();
+        d.app.fonts.pending = Some(rx);
+        let field = d.first(Role::ComboBox);
+        d.click_node(&field);
+        d.type_text("Arial");
+        d.frame();
+        d.node(Role::ListBoxOption, "Save “Arial”");
+
+        tx.send(Ok([menu(vec!["Arial".into(), "Consolas".into()]), vec![]]))
+            .unwrap();
+        d.frame();
+        d.node(Role::ListBoxOption, "Arial");
+        assert!(
+            !d.nodes()
+                .iter()
+                .any(|(_, n)| n.label() == Some("Save “Arial”"))
+        );
+        d.key(Key::Enter);
+        assert_eq!(d.app.prefs["fontSans"], "Arial");
     }
 }

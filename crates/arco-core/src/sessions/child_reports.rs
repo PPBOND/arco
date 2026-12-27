@@ -2,8 +2,8 @@
 //! answered it. A call that waits gets the answer itself. Otherwise Arco tells the parent.
 use super::child_news::ChildNews;
 use super::{
-    Arc, BTreeMap, ChildTurnResult, Core, Duration, ItemKind, MessageSource, StopReason, Thread,
-    ThreadStatus, Timeline,
+    Arc, BTreeMap, ChildTurnResult, Core, Duration, Item, ItemKind, MessageSource, StopReason,
+    Thread, ThreadStatus, Timeline,
 };
 use crate::home::{ChildRecord, UnreadTurn};
 use std::{collections::BTreeSet, ops::Range};
@@ -12,7 +12,8 @@ use tokio::sync::Notify;
 /// A session can report idle shortly before the end of its turn arrives. An agent can also take up
 /// a message in a turn of its own if it came with the last word of the one before.
 pub(super) const SETTLE: Duration = Duration::from_secs(3);
-/// How many answered questions are kept for calls that still wait for them.
+/// How many answered questions are kept for calls that still wait for them, and how many unread
+/// turns of a child that goes on by itself.
 const KEPT: usize = 64;
 
 /// Why somebody looks for answers now.
@@ -31,6 +32,8 @@ pub(super) enum Look {
 pub(super) struct Asks {
     list: Vec<Ask>,
     next: u64,
+    /// A refusal of any of these messages must not start this child again.
+    stopped_through: u64,
     /// The turns, counted from 1, that answer the parent and that it has not read yet.
     pub unread: BTreeSet<u32>,
     /// The turn that the parent read last. The rest of a long text is looked for there.
@@ -41,20 +44,48 @@ pub(super) struct Asks {
     pub changed: Arc<Notify>,
     /// The unread turns as they were counted before the history is read again.
     pub stored: Option<Vec<UnreadTurn>>,
+    /// How many turns were over when somebody last looked. `None` until the history is known.
+    pub seen: Option<usize>,
+    /// Stops and early reads of turns waiting for their receipts. Cleared on history replay.
+    pub ended_by_parent: Option<BTreeMap<u32, ParentStop>>,
     /// The numbers that turns had then, with those that they have now.
     moved: BTreeMap<u32, u32>,
     /// Something will look again once the timeline had time to settle.
     timer: bool,
 }
 
+#[derive(Default)]
+pub(super) struct ParentStop {
+    pending: usize,
+    /// The parent stopped this turn or has already read it.
+    quiet: bool,
+}
+
 pub(super) struct Ask {
     pub id: u64,
     /// The parent wrote it after the task.
     follow_up: bool,
-    /// No call waits for the answer, so Arco has to tell the parent.
-    pub tell: bool,
+    notice: Notice,
     told: bool,
     pub stage: Stage,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Notice {
+    /// A call still waits for the answer or has yet to return the delivery status.
+    Pending,
+    Notify,
+    Silent,
+}
+
+impl Ask {
+    fn open(&self) -> bool {
+        matches!(self.stage, Stage::Waiting | Stage::Sent { .. })
+    }
+
+    pub fn tell(&self) -> bool {
+        self.notice == Notice::Notify
+    }
 }
 
 #[derive(Clone)]
@@ -89,7 +120,22 @@ impl Turn {
 }
 
 impl Asks {
-    pub fn add(&mut self, follow_up: bool, tell: bool, stage: Stage) -> u64 {
+    fn quiet_turn(&self, turn: u32) -> bool {
+        self.ended_by_parent
+            .as_ref()
+            .and_then(|stops| stops.get(&turn))
+            .is_some_and(|stop| stop.quiet)
+    }
+
+    pub fn stop_messages(&mut self) {
+        self.stopped_through = self.next;
+    }
+
+    pub fn stopped(&self, id: u64) -> bool {
+        id <= self.stopped_through
+    }
+
+    pub fn add(&mut self, follow_up: bool, notice: Notice, stage: Stage) -> u64 {
         if self.list.len() >= KEPT {
             let done = |ask: &Ask| matches!(ask.stage, Stage::Answered { .. } | Stage::Lost(_));
             if let Some(at) = self.list.iter().position(done) {
@@ -100,7 +146,7 @@ impl Asks {
         self.list.push(Ask {
             id: self.next,
             follow_up,
-            tell,
+            notice,
             told: false,
             stage,
         });
@@ -124,8 +170,27 @@ impl Asks {
 
     /// The latest question that has no answer yet.
     pub fn open(&self) -> Option<u64> {
-        let open = |ask: &&Ask| matches!(ask.stage, Stage::Waiting | Stage::Sent { .. });
-        self.list.iter().rev().find(open).map(|ask| ask.id)
+        self.list
+            .iter()
+            .rev()
+            .find(|ask| ask.open())
+            .map(|ask| ask.id)
+    }
+
+    pub fn needs_recovery(&self) -> bool {
+        self.list
+            .iter()
+            .any(|ask| ask.notice != Notice::Silent && ask.open())
+    }
+
+    /// An explicit read can ask to hear about an otherwise silent turn.
+    pub fn watch_open(&mut self) -> Option<(u64, bool)> {
+        let ask = self.list.iter_mut().rev().find(|ask| ask.open())?;
+        let changed = ask.notice == Notice::Silent;
+        if changed {
+            ask.notice = Notice::Pending;
+        }
+        Some((ask.id, changed))
     }
 
     /// The latest question that the child has and that no turn has answered yet.
@@ -135,9 +200,26 @@ impl Asks {
     }
 
     /// The parent ends the running turn itself, so nothing that it asked for there has an answer.
-    pub fn drop_sent(&mut self) {
-        self.list
-            .retain(|ask| !matches!(ask.stage, Stage::Sent { .. }));
+    /// Returns what that was, for the case that the turn goes on.
+    pub fn take_sent(&mut self) -> Vec<Ask> {
+        let (sent, others) = std::mem::take(&mut self.list)
+            .into_iter()
+            .partition(|ask| matches!(ask.stage, Stage::Sent { .. }));
+        self.list = others;
+        sent
+    }
+
+    /// Puts questions back whose turn was not ended after all.
+    pub fn restore(&mut self, sent: Vec<Ask>) {
+        self.list.extend(sent);
+        self.list.sort_by_key(|ask| ask.id);
+    }
+
+    /// Whether this turn, counted from 1, answers something that the parent asked.
+    fn answered_by(&self, turn: u32) -> bool {
+        let answers =
+            |ask: &Ask| matches!(ask.stage, Stage::Answered { turn: by, .. } if by == turn);
+        self.list.iter().any(answers)
     }
 
     /// Whether this turn ended without taking up something that the parent wrote after the task.
@@ -163,7 +245,65 @@ impl Asks {
     }
 }
 
+/// Whether the user began a turn of a child, or its parent did. `None` if nobody asked for it: the
+/// agent went on by itself, or a message of Arco set it to work. A message that joined it later
+/// does not count.
+fn begun_by(turn: &[Item]) -> Option<bool> {
+    let begins = |item: &&Item| {
+        matches!(
+            item.kind,
+            ItemKind::UserMessage { .. }
+                | ItemKind::AgentMessage { .. }
+                | ItemKind::Reasoning { .. }
+                | ItemKind::ToolCall(_)
+        )
+    };
+    match &turn.iter().find(begins)?.kind {
+        ItemKind::UserMessage { from: None, .. } => Some(true),
+        ItemKind::UserMessage {
+            from: Some(MessageSource::Parent { .. }),
+            ..
+        } => Some(false),
+        _ => None,
+    }
+}
+
+/// Whether the first of these turns of a child is the user's and not its parent's. The newest comes
+/// first. One that nobody asked for goes on with the one before.
+pub(super) fn led_by_user<'a>(turns: impl Iterator<Item = &'a [Item]>) -> bool {
+    let mut turns = turns.peekable();
+    while let Some(turn) = turns.next() {
+        // The first turn is the parent's, though an agent may not show what it was started with.
+        if turns.peek().is_none() {
+            break;
+        }
+        if let Some(users) = begun_by(turn) {
+            return users;
+        }
+    }
+    false
+}
+
 impl Timeline {
+    pub(super) fn begin_parent_stop(&mut self) -> Option<u32> {
+        if !self.active() {
+            return None;
+        }
+        let turn = self.ended_turns() + 1;
+        let stops = self.asks.ended_by_parent.get_or_insert_default();
+        stops.entry(turn).or_default().pending += 1;
+        Some(turn)
+    }
+
+    pub(super) fn finish_parent_stop(&mut self, turn: u32, taken: bool) {
+        if let Some(stops) = &mut self.asks.ended_by_parent
+            && let Some(stop) = stops.get_mut(&turn)
+        {
+            stop.quiet |= taken;
+            stop.pending = stop.pending.saturating_sub(1);
+        }
+    }
+
     /// The turns of this conversation, the oldest first.
     pub(super) fn turns(&self) -> Vec<Turn> {
         let mut turns = Vec::new();
@@ -196,9 +336,21 @@ impl Timeline {
         turns
     }
 
+    /// Counts the turns that are over once the history is known. What ends from here on is looked
+    /// at.
+    pub(super) fn count_turns(&mut self) {
+        let child = self.family.parent.is_some() && !self.paged_history;
+        if child && self.asks.seen.is_none() {
+            self.asks.seen = Some(self.ended_turns() as usize);
+        }
+    }
+
     /// How many turns are over.
     pub(super) fn ended_turns(&self) -> u32 {
-        let turns = self.turns();
+        self.ended_in(&self.turns())
+    }
+
+    pub(super) fn ended_in(&self, turns: &[Turn]) -> u32 {
         let running = self.active() && turns.last().is_some_and(|turn| turn.end.is_none());
         u32::try_from(turns.len() - usize::from(running)).unwrap_or(u32::MAX)
     }
@@ -317,12 +469,13 @@ impl Timeline {
     }
 
     /// Finds the answers to what the parent asked, and returns what it has to be told.
-    fn settle(&mut self, look: Look) -> Vec<ChildNews> {
-        if self.asks.on_its_way().is_none() {
+    fn settle(&mut self, look: Look, turns: &mut Vec<Turn>) -> Vec<ChildNews> {
+        // An answer may already be available when the last stop is refused.
+        if self.asks.on_its_way().is_none() && self.asks.ended_by_parent.is_none() {
             return Vec::new();
         }
-        let mut turns = self.turns();
-        if turns.is_empty() && look == Look::Settled && !self.active() {
+        if turns.is_empty() && !self.active() && (look == Look::Settled || self.asks.answered_by(1))
+        {
             // The agent broke off before it showed anything.
             turns.push(Turn {
                 items: 0..self.items.len(),
@@ -334,15 +487,70 @@ impl Timeline {
             let Stage::Sent { at, .. } = ask.stage else {
                 continue;
             };
-            let Some((n, took_up)) = self.answering(&turns, at, look) else {
+            let Some((n, took_up)) = self.answering(turns, at, look) else {
                 continue;
             };
             let turn = u32::try_from(n + 1).unwrap_or(u32::MAX);
             ask.stage = Stage::Answered { turn, took_up };
-            self.asks.unread.insert(turn);
+            if !self.asks.quiet_turn(turn) {
+                self.asks.unread.insert(turn);
+            }
         }
         self.asks.list = asks;
-        self.untold(&turns)
+        self.untold(turns)
+    }
+
+    /// Looks at the turns that ended since the last look and that nobody asked for. The agent went
+    /// on by itself, for example because a command in the background was done, or news of its own
+    /// children set it to work. Such a turn belongs to whoever the one before it was for. Returns
+    /// what the parent has to be told, and whether the turn before is still to be read.
+    pub(super) fn settle_own_turns(
+        &mut self,
+        look: Look,
+        turns: &[Turn],
+    ) -> Vec<(ChildNews, bool)> {
+        // The last turn can still answer a message that is on its way.
+        if self.asks.on_its_way().is_some() {
+            return Vec::new();
+        }
+        let open = |turn: &Turn| turn.end.is_none() && look != Look::Settled;
+        let mut over = turns.len() - usize::from(turns.last().is_some_and(open));
+        // A refusal can arrive after the end. Leave that turn for the receipt to settle.
+        if let Some(stops) = &self.asks.ended_by_parent
+            && let Some((&turn, _)) = stops.iter().find(|(_, stop)| stop.pending > 0)
+        {
+            over = over.min(turn as usize - 1);
+        }
+        let Some(seen) = self.asks.seen.replace(over) else {
+            return Vec::new();
+        };
+        let mut news = Vec::new();
+        for n in seen.max(1)..over {
+            let turn = u32::try_from(n + 1).unwrap_or(u32::MAX);
+            let items = |turn: &Turn| &self.items[turn.items.clone()];
+            if self.asks.quiet_turn(turn)
+                || self.asks.answered_by(turn)
+                || begun_by(items(&turns[n])).is_some()
+                || led_by_user(turns[..n].iter().rev().map(items))
+                || !self.worked(turns[n].items.clone())
+            {
+                continue;
+            }
+            let behind = self.asks.unread.range(..turn).next().is_some();
+            self.asks.unread.insert(turn);
+            // A child can go on by itself for as long as it likes, and its parent never read it.
+            if self.asks.unread.len() > KEPT {
+                self.asks.unread.pop_first();
+            }
+            news.push((self.news_of(turn, &turns[n], None), behind));
+        }
+        if let Some(stops) = &mut self.asks.ended_by_parent {
+            stops.retain(|turn, _| *turn as usize > over);
+            if stops.is_empty() {
+                self.asks.ended_by_parent = None;
+            }
+        }
+        news
     }
 
     /// What the parent has to be told now. A turn is told of once. So this waits until it is known
@@ -353,6 +561,7 @@ impl Timeline {
         }
         let mut news = BTreeMap::new();
         let unread = &self.asks.unread;
+        let stops = self.asks.ended_by_parent.as_ref();
         for ask in &mut self.asks.list {
             let Stage::Answered { turn, took_up } = ask.stage else {
                 continue;
@@ -360,8 +569,14 @@ impl Timeline {
             if ask.told || !unread.contains(&turn) {
                 continue;
             }
+            if let Some(stop) = stops.and_then(|stops| stops.get(&turn)) {
+                ask.told = stop.quiet;
+                if ask.told || stop.pending > 0 {
+                    continue;
+                }
+            }
             let (tell, answered) = news.entry(turn).or_insert((false, None));
-            *tell |= ask.tell;
+            *tell |= ask.tell();
             if ask.follow_up {
                 *answered = Some(took_up && answered.unwrap_or(true));
             }
@@ -393,7 +608,7 @@ impl Timeline {
     /// waits for that.
     pub(super) fn lose(&mut self, id: u64, why: &str) -> Option<ChildNews> {
         self.asks.set(id, Stage::Lost(why.into()));
-        let told = self.asks.get(id).is_some_and(|ask| ask.tell);
+        let told = self.asks.get(id).is_some_and(|ask| ask.tell() && !ask.told);
         told.then(|| self.lost_words())
     }
 
@@ -411,7 +626,17 @@ impl Timeline {
 impl Thread {
     /// Notes something that the parent asked, and returns its number.
     pub(super) fn ask(self: &Arc<Self>, follow_up: bool, tell: bool, stage: Stage) -> u64 {
-        let id = self.state.lock().unwrap().asks.add(follow_up, tell, stage);
+        let notice = if tell {
+            Notice::Notify
+        } else {
+            Notice::Pending
+        };
+        let id = self
+            .state
+            .lock()
+            .unwrap()
+            .asks
+            .add(follow_up, notice, stage);
         self.save_family();
         // A fast child can be done by now.
         self.settle_asks(Look::Event);
@@ -425,9 +650,10 @@ impl Thread {
             let Some(ask) = state.asks.list.iter_mut().find(|ask| ask.id == id) else {
                 return;
             };
-            if std::mem::replace(&mut ask.tell, true) {
+            if ask.notice != Notice::Pending {
                 return;
             }
+            ask.notice = Notice::Notify;
             if matches!(ask.stage, Stage::Lost(_)) {
                 vec![state.lost_words()]
             } else {
@@ -435,12 +661,12 @@ impl Thread {
                 state.untold(&turns)
             }
         };
-        self.tell_parent(news);
+        self.tell_parent(news, false);
     }
 
     /// Looks whether a turn of this child has answered its parent.
     pub(super) fn settle_asks(self: &Arc<Self>, look: Look) {
-        let (news, changed, look_again, seen) = {
+        let (news, own, changed, look_again, seen) = {
             let mut state = self.state.lock().unwrap();
             state.asks.changed.notify_waiters();
             // Nothing is over while the agent works, and a look goes through the whole timeline.
@@ -449,17 +675,24 @@ impl Thread {
             }
             state.recount();
             let before = (state.asks.on_its_way(), state.asks.unread.len());
-            let news = state.settle(look);
+            let mut turns = state.turns();
+            let ended = turns.len();
+            let news = state.settle(look, &mut turns);
+            let own = state.settle_own_turns(look, &turns);
             let open = state.asks.on_its_way();
-            let changed = before != (open, state.asks.unread.len()) || state.has_uncounted_turns();
+            let changed =
+                before != (open, state.asks.unread.len()) || state.has_uncounted_turns(ended);
             let open = open.is_some();
             let look_again = open && !std::mem::replace(&mut state.asks.timer, open);
-            (news, changed, look_again, state.items.len())
+            (news, own, changed, look_again, state.items.len())
         };
         if changed {
             self.save_family();
         }
-        self.tell_parent(news);
+        self.tell_parent(news, false);
+        for (news, behind) in own {
+            self.tell_parent([news], behind);
+        }
         if look_again {
             let child = Arc::downgrade(self);
             tokio::spawn(async move {
@@ -475,24 +708,33 @@ impl Thread {
         }
     }
 
-    pub(super) fn tell_parent(&self, news: impl IntoIterator<Item = ChildNews>) {
+    /// Tells the conversation whose agent started this child. For `behind` see
+    /// [`Thread::post_news`].
+    pub(super) fn tell_parent(&self, news: impl IntoIterator<Item = ChildNews>, behind: bool) {
         let parent = self.state.lock().unwrap().family.parent.clone();
         if let (Some(core), Some(parent)) = (self.core.upgrade(), parent) {
             for one in news {
-                core.tell_parent(&parent, one);
+                core.tell_parent(&parent, one, behind);
             }
         }
     }
 
     /// The parent has read this turn, so nobody has to tell it any more, and a failure there needs
-    /// nobody's attention. One of a turn that the user began still needs theirs.
-    pub(super) fn turn_was_read(self: &Arc<Self>, turn: u32) {
+    /// nobody's attention. One of a turn that the user began still needs theirs. `named` are the
+    /// turns that the answer said are still to be read.
+    pub(super) fn turn_was_read(self: &Arc<Self>, turn: u32, named: &BTreeSet<u32>) {
         let Some(core) = self.core.upgrade() else {
             return;
         };
         let (id, parent, unread) = {
             let mut state = self.state.lock().unwrap();
             state.asks.last_read = Some(turn);
+            // A stop also delays counting autonomous turns that follow it.
+            if let Some(stops) = &mut state.asks.ended_by_parent
+                && stops.range(..=turn).next().is_some()
+            {
+                stops.entry(turn).or_default().quiet = true;
+            }
             // A child that broke off before it showed anything has no turn to count.
             let latest = state.ended_turns() <= turn;
             let users = (state.summary.last_turn.as_ref()).is_some_and(|turn| turn.for_user);
@@ -507,7 +749,7 @@ impl Thread {
             self.save_family();
         }
         if let Some(parent) = parent {
-            core.withdraw_news(&parent, &id, Some(turn));
+            core.turn_was_read(&parent, &id, turn, named);
         }
     }
 }

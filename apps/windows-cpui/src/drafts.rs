@@ -254,6 +254,7 @@ enum Command {
     Write(Vec<(String, Patch)>),
     RememberThread(String),
     RememberSplit(Option<crate::split::Layout>),
+    RememberPlaces(Places),
     Claim(Vec<String>),
     Retry,
     Barrier(u64),
@@ -311,11 +312,16 @@ pub(crate) struct State {
     worker: Option<Worker>,
     last_thread: String,
     saved_generation: u64,
+    /// As they are kept, and since when they have been what they are now.
+    places: Places,
+    moved: Option<(Places, Instant)>,
     dirty: BTreeSet<String>,
     touched: BTreeSet<String>,
     known: BTreeSet<String>,
     protected: BTreeMap<String, String>,
     read_started: bool,
+    /// The core runs elsewhere and gave no directory, so drafts end with this window.
+    memory_only: bool,
     loaded: bool,
     stopped: bool,
     due: Option<Instant>,
@@ -343,6 +349,7 @@ struct Load {
     last_thread: String,
     /// The conversations of a split window.
     split: Option<crate::split::Layout>,
+    places: Places,
     drafts: HashMap<String, Saved>,
     blocked: BTreeMap<String, String>,
 }
@@ -429,6 +436,10 @@ fn directory(root: &Path) -> Result<(), String> {
 // draft must not clear the selection, and a bad marker cannot block sending.
 const LAST_THREAD: &str = "last-thread";
 const SPLIT: &str = "split.json";
+const PLACES: &str = "places.json";
+
+/// Where the readers of open conversations are in earlier sessions of them.
+type Places = BTreeMap<String, crate::reading::Place>;
 
 impl Drop for Conversation {
     fn drop(&mut self) {

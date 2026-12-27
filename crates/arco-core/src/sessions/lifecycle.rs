@@ -200,6 +200,10 @@ impl Thread {
         if idle.is_some_and(|idle| !state.can_release_idle(idle)) {
             return Ok(None);
         }
+        // A message that the agent never read can come back to the queue at any time before this.
+        if !force && idle.is_none() {
+            state.check_detach()?;
+        }
         let Some(session) = state.session.take() else {
             return Ok(None);
         };

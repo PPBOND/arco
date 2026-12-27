@@ -8,8 +8,7 @@ fn same_thread_model_send_retains_the_timeline() {
     let generation = app.generation;
     let thread = app.product.thread.clone().unwrap();
     let target = serde_json::from_value(json!({"agentId":thread.agent_id,"optionId":"model","model":"other","label":"Other","version":"fixture"})).unwrap();
-    let mut route = crate::completions::Selection::new(target, 0, String::new());
-    route.notice_shown = true;
+    let route = crate::completions::Selection::new(target);
     app.product.continuity.routes.insert(id.clone(), route);
     app.drafts.insert(id.clone(), "model-switch-marker".into());
     app.send_draft();

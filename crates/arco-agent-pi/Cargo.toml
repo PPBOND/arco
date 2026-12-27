@@ -18,7 +18,7 @@ arco-proto = { path = "../arco-proto" }
 
 [dev-dependencies]
 tempfile = "3"
-tokio = { version = "1", features = ["macros", "rt"] }
+tokio = { version = "1", features = ["macros", "rt", "test-util"] }
 
 [[test]]
 name = "fake"

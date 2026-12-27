@@ -44,6 +44,58 @@ fn late_results_cannot_cross_navigation_or_new_conversation_targets() {
     app.voice_reply(epoch, 1, false, Ok(json!({"text":"cancelled"})));
     assert!(app.voice.session.is_none());
 }
+
+#[test]
+fn microphone_handoff_preserves_only_stopped_recordings() {
+    for stopped in [false, true] {
+        let mut app = Conversation::default();
+        app.open("codex:a".into());
+        app.open_beside("codex:b".into());
+        let epoch = session(&mut app);
+        app.voice.session.as_mut().unwrap().stopping = stopped;
+        assert!(app.go_to_open("codex:a"));
+        app.take_microphone();
+        assert!(app.go_to_open("codex:b"));
+        app.voice_reply(epoch, 1, false, Ok(json!({"text":"for b"})));
+        if stopped {
+            assert_eq!(
+                app.voice.session.as_ref().unwrap().insert.as_deref(),
+                Some("for b")
+            );
+        } else {
+            assert!(!app.voice.in_use());
+        }
+    }
+}
+
+#[test]
+fn empty_recording_finishes_even_when_two_other_requests_are_pending() {
+    struct Editor(Conversation);
+    impl cpui::App for Editor {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            self.0.voice_tick(ui);
+        }
+    }
+    let mut app = Conversation::default();
+    session(&mut app);
+    let s = app.voice.session.as_mut().unwrap();
+    s.stage = None;
+    s.audio.ended = true;
+    for id in 1..=2 {
+        app.product.pending.insert(
+            id,
+            Pending::Settings(crate::application::SettingsRequest::Voice {
+                epoch: 0,
+                operation: id,
+                cleanup: true,
+            }),
+        );
+    }
+    let d = crate::test_driver::Driver::new(Editor(app));
+    assert!(!d.app.0.voice.in_use());
+    assert_eq!(d.app.0.product.pending.len(), 2);
+}
+
 #[test]
 fn cleanup_failure_and_empty_result_preserve_the_raw_transcript() {
     for result in [Ok(json!({"text":" "})), Err("offline".into())] {
@@ -147,6 +199,25 @@ fn deferred_voice_edit_does_not_follow_navigation_in_the_same_frame() {
     assert_eq!(d.app.app.drafts["b"], "other");
     assert!(d.app.app.voice.session.is_none());
 }
+#[test]
+fn late_status_cannot_undo_uninstall_or_block_a_new_read() {
+    let mut app = Conversation::default();
+    app.product.connected = true;
+    app.refresh_voice();
+    let old = app.product.next;
+    app.voice_model("test", false);
+    let uninstall = app.product.next;
+    app.receive_reply(uninstall, json!({"ready":false}));
+    app.refresh_voice();
+    let fresh = app.product.next;
+    assert!(fresh > uninstall);
+    app.receive_reply(old, json!({"ready":true}));
+    assert_eq!(app.product.host.voice["ready"], false);
+    app.receive_reply(fresh, json!({"ready":true}));
+    assert_eq!(app.product.host.voice["ready"], true);
+    assert_eq!(app.product.next, fresh);
+}
+
 #[test]
 fn status_refresh_requests_are_coalesced_without_losing_a_post_write_refresh() {
     let mut app = Conversation::default();

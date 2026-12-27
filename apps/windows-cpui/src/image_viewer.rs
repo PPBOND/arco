@@ -73,38 +73,53 @@ enum Copying {
 struct Reading {
     key: Key,
     picture: Option<Rc<RefCell<Picture>>>,
+    /// Even the largest remote read can be reduced to fit the transfer limit.
+    full_size: Option<(u32, u32)>,
 }
 
 enum Progress {
     Waiting,
-    Ready(Rc<RefCell<Picture>>),
+    Ready {
+        bitmap: Bitmap,
+        delay: Option<Duration>,
+        original: bool,
+    },
     Failed,
 }
 
 impl Reading {
     fn new(key: Key) -> Self {
-        Self { key, picture: None }
+        Self {
+            key,
+            picture: None,
+            full_size: None,
+        }
     }
 
     fn poll(&mut self, ui: &mut Ui<'_>, images: &mut Images) -> Progress {
         if self.picture.is_none() {
             match images.whole(&self.key) {
-                Preview::Picture(picture) => self.picture = Some(picture),
+                Preview::Picture(picture) => {
+                    self.full_size = images.known_size(&self.key);
+                    self.picture = Some(picture);
+                }
                 Preview::Loading(_) => return Progress::Waiting,
                 Preview::Failed(_) | Preview::Link => return Progress::Failed,
             }
         }
-        let picture = self.picture.clone().unwrap();
-        decoded(ui, &picture)
+        decoded(ui, self.picture.as_ref().unwrap(), self.full_size)
     }
 }
 
-fn decoded(ui: &mut Ui<'_>, picture: &Rc<RefCell<Picture>>) -> Progress {
-    let frame = picture.borrow_mut().frame(Instant::now(), ui.waker());
-    let state = picture.borrow();
-    if frame.is_some() {
-        return Progress::Ready(picture.clone());
+fn decoded(ui: &mut Ui<'_>, picture: &RefCell<Picture>, full_size: Option<(u32, u32)>) -> Progress {
+    if let Some((bitmap, delay)) = picture.borrow_mut().frame(Instant::now(), ui.waker()) {
+        return Progress::Ready {
+            original: full_size.is_none_or(|size| size == bitmap.size()),
+            bitmap,
+            delay,
+        };
     }
+    let state = picture.borrow();
     if !state.loading() {
         return Progress::Failed;
     }
@@ -162,14 +177,6 @@ pub(crate) fn copy_label() -> &'static str {
     }
 }
 
-fn copy_menu(ui: &mut Ui<'_>, target: &Response, bitmap: &Bitmap) {
-    ui.context_menu(target).children(|ui| {
-        if assets::context_action(ui, "copy", copy_label(), true, false) {
-            copy_bitmap(ui, bitmap);
-        }
-    });
-}
-
 /// What a click on a picture in the conversation asks for, or its menu. The caller does it, since
 /// what shows can be a smaller copy of what is opened or copied.
 pub(crate) fn picture_act(ui: &mut Ui<'_>, target: &Response) -> Option<Act> {
@@ -196,18 +203,17 @@ impl Viewer {
             return;
         };
         let progress = match copying {
-            Copying::Shown(picture) => decoded(ui, picture),
+            Copying::Shown(picture) => decoded(ui, picture, None),
             Copying::Whole(reading) => reading.poll(ui, images),
         };
         match progress {
             Progress::Waiting => return,
-            Progress::Ready(picture) => {
-                let frame = picture.borrow_mut().frame(Instant::now(), ui.waker());
-                if let Some((bitmap, _)) = frame {
-                    copy_bitmap(ui, &bitmap);
-                }
-            }
-            Progress::Failed => {
+            Progress::Ready {
+                bitmap,
+                original: true,
+                ..
+            } => copy_bitmap(ui, &bitmap),
+            Progress::Ready { .. } | Progress::Failed => {
                 ui.toast(assets::t("native.imageUnavailable")).danger();
             }
         }
@@ -216,8 +222,10 @@ impl Viewer {
 
     /// Shows one of the pictures of a conversation, from which the arrows lead to the others.
     pub(crate) fn open_among(&mut self, ui: &mut Ui<'_>, opening: Opening, slides: Vec<Slide>) {
-        let at = slides.iter().position(|slide| slide.shows(&opening));
-        let at = at.filter(|_| !opening.copy && slides.len() > 1);
+        if opening.copy || slides.len() < 2 {
+            return self.open(ui, opening);
+        }
+        let at = slides::position(&slides, &opening);
         self.open(ui, opening);
         if let Some(at) = at {
             (self.slides, self.at) = (slides, at);
@@ -232,10 +240,10 @@ impl Viewer {
         let (picture, whole, size) = match slide {
             Slide::Shown(picture) => (Some(picture), None, None),
             // The smaller copy that the conversation shows stands in until it is read.
-            Slide::Read(key) => {
-                let (picture, size) = images.copy_of(&key).unzip();
-                (picture, Some(Reading::new(key)), size.flatten())
-            }
+            Slide::Read(key) => match images.copy_of(&key) {
+                Some((picture, size)) => (Some(picture), size.map(|_| Reading::new(key)), size),
+                None => (None, Some(Reading::new(key)), None),
+            },
         };
         *self = Self {
             picture,
@@ -302,18 +310,32 @@ impl Viewer {
     }
 
     /// Puts the picture itself in place of its smaller copy.
-    fn read_whole(&mut self, ui: &mut Ui<'_>, images: &mut Images) {
-        let Some(reading) = &mut self.whole else {
-            return;
+    fn read_whole(
+        &mut self,
+        ui: &mut Ui<'_>,
+        images: &mut Images,
+    ) -> Option<(Bitmap, Option<Duration>)> {
+        let reading = self.whole.as_mut()?;
+        let frame = match reading.poll(ui, images) {
+            Progress::Waiting => return None,
+            Progress::Ready {
+                bitmap,
+                delay,
+                original,
+            } => {
+                self.picture = reading.picture.take();
+                self.failed = !original;
+                Some((bitmap, delay))
+            }
+            Progress::Failed => {
+                self.failed = true;
+                None
+            }
         };
-        match reading.poll(ui, images) {
-            Progress::Waiting => return,
-            Progress::Ready(picture) => self.picture = Some(picture),
-            Progress::Failed => self.failed = true,
-        }
         self.whole = None;
         self.size = None;
         self.scaled = Default::default();
+        frame
     }
 
     pub(crate) fn show(&mut self, ui: &mut Ui<'_>, images: &mut Images) {
@@ -327,15 +349,17 @@ impl Viewer {
             }
             return;
         }
-        self.read_whole(ui, images);
+        let ready = self.read_whole(ui, images);
         if self.picture.is_none() && self.slides.is_empty() {
             return;
         }
-        let picture = self.picture.clone();
-        let frame = picture
-            .as_ref()
-            .and_then(|picture| picture.borrow_mut().frame(Instant::now(), ui.waker()));
-        let held = picture.as_ref().map(|picture| picture.borrow());
+        let frame = ready.or_else(|| {
+            self.picture
+                .as_ref()?
+                .borrow_mut()
+                .frame(Instant::now(), ui.waker())
+        });
+        let held = self.picture.as_ref().map(|picture| picture.borrow());
         let loading = self.whole.is_some() || held.as_ref().is_some_and(|held| held.loading());
         let retry = held.as_ref().and_then(|held| held.retry());
         drop(held);
@@ -477,10 +501,12 @@ impl Viewer {
                             crate::activity::loading(ui, 13.);
                         });
                     }
+                    let can_copy = !reading && !self.failed;
                     if let Some((bitmap, _)) = shown
-                        && (tool(ui, "copy", assets::t("common.copy"), reading)
-                            || !reading && ui.shortcut_pressed(Shortcut::command('c')))
+                        && (tool(ui, "copy", assets::t("common.copy"), !can_copy)
+                            || can_copy && ui.shortcut_pressed(Shortcut::command('c')))
                     {
+                        self.copying = None;
                         copy_bitmap(ui, bitmap);
                     }
                     close = tool(ui, "x", assets::t("common.close"), false);
@@ -577,8 +603,13 @@ impl Viewer {
                         })
                     })
             });
-        if self.whole.is_none() {
-            copy_menu(ui, &image, bitmap);
+        if self.whole.is_none() && !self.failed {
+            ui.context_menu(&image).children(|ui| {
+                if assets::context_action(ui, "copy", copy_label(), true, false) {
+                    self.copying = None;
+                    copy_bitmap(ui, bitmap);
+                }
+            });
         }
         if !std::mem::replace(&mut self.focused, true) {
             ui.focus(&image);
@@ -845,7 +876,8 @@ fn anchored(before: Geometry, after: Geometry, offset: (f32, f32), at: (f32, f32
         // A smaller image is centered in the viewport.
         let inset = |image: f32, view: f32| ((view - image) / 2.).max(0.);
         let point = ((offset + at - inset(image.0, view.0)) / image.0).clamp(0., 1.);
-        let at = at * view.1 / view.0;
+        // The dialog grows equally on both sides of its center.
+        let at = at + (view.1 - view.0) / 2.;
         let scrolled = point * image.1 + inset(image.1, view.1) - at;
         scrolled.clamp(0., (image.1 - view.1).max(0.))
     };

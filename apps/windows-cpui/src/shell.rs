@@ -1,7 +1,13 @@
 use cpui::{AppControl, Bitmap, Options, Waker, Window};
 use std::{
+    cell::RefCell,
+    collections::HashMap,
     path::Path,
-    sync::{Arc, Weak, mpsc},
+    sync::{
+        Arc, Mutex, Weak,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc,
+    },
 };
 use tray_icon::{
     MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent,
@@ -10,6 +16,7 @@ use tray_icon::{
 use windows::core::w;
 
 const TRAY_FALLBACK: std::time::Duration = std::time::Duration::from_secs(2);
+const NOTIFICATION_LIMIT: usize = 64;
 
 mod maximize;
 
@@ -62,7 +69,7 @@ pub struct Shell {
     language: &'static str,
     tag: Option<String>,
     notifications: Option<Result<NativeNotifications, String>>,
-    _activation: Option<crate::activation::Activation>,
+    _activation: crate::activation::Activation,
     events: mpsc::Receiver<Event>,
     sender: mpsc::Sender<Event>,
     updater_core: Weak<arco_core::Core>,
@@ -78,29 +85,22 @@ impl Shell {
         let show = MenuItem::new(open_text, true, None);
         let quit = MenuItem::new(quit_text, true, None);
         menu.append_items(&[&show, &quit])?;
-        let (tx, events) = mpsc::channel();
-        let sender = tx.clone();
-        let activation = if tag.is_none() {
-            Some(crate::activation::Activation::new(
-                tx.clone(),
-                waker.clone(),
-            )?)
-        } else {
-            None
-        };
-        Self::register_events(tx, &waker, &show, &quit);
-        static FALLBACK: std::sync::Once = std::sync::Once::new();
-        FALLBACK.call_once(|| {
+        let (sender, events) = mpsc::channel();
+        let activation = crate::activation::Activation::new(sender.clone(), waker.clone())?;
+        static FALLBACK: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        let tray_deadline = *FALLBACK.get_or_init(|| {
+            let deadline = std::time::Instant::now() + TRAY_FALLBACK;
             let wake = waker.clone();
             std::thread::spawn(move || {
                 std::thread::sleep(TRAY_FALLBACK);
                 wake.wake();
             });
+            deadline
         });
         Ok(Self {
             _tray: None,
             menu: Some(menu),
-            tray_deadline: std::time::Instant::now() + TRAY_FALLBACK,
+            tray_deadline,
             listed: false,
             show_item: show,
             quit_item: quit,
@@ -117,11 +117,11 @@ impl Shell {
         })
     }
 
-    fn register_events(tx: mpsc::Sender<Event>, waker: &Waker, show: &MenuItem, quit: &MenuItem) {
-        let wake = waker.clone();
-        let menu_tx = tx.clone();
-        let show_id = show.id().clone();
-        let quit_id = quit.id().clone();
+    fn register_events(&self) {
+        let wake = self.waker.clone();
+        let menu_tx = self.sender.clone();
+        let show_id = self.show_item.id().clone();
+        let quit_id = self.quit_item.id().clone();
         MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
             let action = if event.id == show_id {
                 Some(Event::Show)
@@ -135,7 +135,8 @@ impl Shell {
                 wake.wake();
             }
         }));
-        let wake = waker.clone();
+        let wake = self.waker.clone();
+        let tx = self.sender.clone();
         TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| {
             if matches!(
                 event,
@@ -162,11 +163,12 @@ impl Shell {
     /// without a window. Explorer answers the request synchronously, which would otherwise hold
     /// up the first list by 10-20 ms.
     pub fn add_tray(&mut self, windowless: bool) -> anyhow::Result<()> {
-        let overdue = std::time::Instant::now() >= self.tray_deadline;
-        if !(windowless || self.listed || self.hide || overdue) {
-            return Ok(());
-        }
-        let Some(menu) = self.menu.take() else {
+        let Some(menu) = self.menu.take_if(|_| {
+            windowless
+                || self.listed
+                || self.hide
+                || std::time::Instant::now() >= self.tray_deadline
+        }) else {
             return Ok(());
         };
         let tray =
@@ -184,6 +186,8 @@ impl Shell {
                 .with_icon(icon)
                 .build()?,
         );
+        // Both handlers are process-wide and set only once. A failed build discards this Shell.
+        self.register_events();
         Ok(())
     }
     pub fn drain(&self) -> Vec<Event> {
@@ -231,11 +235,9 @@ impl Shell {
     }
     pub fn remove_notification(&self, id: &str) {
         if let Some(Ok(notifications)) = &self.notifications
-            && notifications.tickets.cancel(id)
+            && let Some(key) = notifications.tickets.borrow_mut().cancel(id)
         {
-            let _ = notifications
-                .sender
-                .send(NotificationCommand::Remove(id.into()));
+            let _ = notifications.sender.send(NotificationCommand::Remove(key));
         }
     }
     pub fn set_language(&mut self, language: &'static str) {
@@ -261,58 +263,53 @@ impl Shell {
 struct NativeNotifications {
     sender: mpsc::Sender<NotificationCommand>,
     clicked: mpsc::Receiver<String>,
-    queued: std::sync::Arc<std::sync::atomic::AtomicUsize>,
-    failure: std::sync::Arc<std::sync::Mutex<Option<String>>>,
-    tickets: NotificationTickets,
+    queued: Arc<AtomicUsize>,
+    failure: Arc<Mutex<Option<String>>>,
+    tickets: RefCell<NotificationTickets>,
 }
 enum NotificationCommand {
     Show(NotificationJob),
-    Remove(String),
+    Remove(Arc<str>),
     Clicks,
     Stop,
 }
 struct NotificationJob {
     params: arco_proto::rpc::NotifyParams,
-    current: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    current: Arc<AtomicBool>,
     _slot: NotificationSlot,
 }
-struct NotificationSlot(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+struct NotificationSlot(Arc<AtomicUsize>);
 impl Drop for NotificationSlot {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        self.0.fetch_sub(1, Ordering::AcqRel);
     }
 }
 #[derive(Default)]
-struct NotificationTickets(
-    std::sync::Mutex<
-        std::collections::HashMap<String, std::sync::Arc<std::sync::atomic::AtomicBool>>,
-    >,
-);
+struct NotificationTickets {
+    serial: u64,
+    active: HashMap<Arc<str>, (u64, Arc<AtomicBool>)>,
+}
 impl NotificationTickets {
-    fn issue(&self, key: &str) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
-        let ticket = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
-        if let Some(old) = self
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(key.into(), ticket.clone())
-        {
-            old.store(false, std::sync::atomic::Ordering::Release);
-        }
+    fn issue(&mut self, key: &str) -> Arc<AtomicBool> {
+        let key = self.cancel(key).unwrap_or_else(|| Arc::from(key));
+        let ticket = Arc::new(AtomicBool::new(true));
+        self.serial += 1;
+        self.active.insert(key, (self.serial, ticket.clone()));
         ticket
     }
-    fn cancel(&self, key: &str) -> bool {
-        if let Some(ticket) = self
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(key)
-        {
-            ticket.store(false, std::sync::atomic::Ordering::Release);
-            true
-        } else {
-            false
+    fn cancel(&mut self, key: &str) -> Option<Arc<str>> {
+        let (key, (_, ticket)) = self.active.remove_entry(key)?;
+        ticket.store(false, Ordering::Release);
+        Some(key)
+    }
+    // CPUI keeps a Windows toast and its click handler per key until explicitly removed.
+    fn evict_oldest(&mut self) -> Option<Arc<str>> {
+        if self.active.len() <= NOTIFICATION_LIMIT {
+            return None;
         }
+        let (oldest, _) = self.active.iter().min_by_key(|(_, (serial, _))| *serial)?;
+        let key = Arc::clone(oldest);
+        self.cancel(&key)
     }
 }
 impl NativeNotifications {
@@ -327,33 +324,35 @@ impl NativeNotifications {
         }
         if self
             .queued
-            .try_update(
-                std::sync::atomic::Ordering::AcqRel,
-                std::sync::atomic::Ordering::Acquire,
-                |count| (count < 64).then_some(count + 1),
-            )
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+                (count < NOTIFICATION_LIMIT).then_some(count + 1)
+            })
             .is_err()
         {
             return Err("Notification delivery queue is full".into());
         }
-        let key = params.thread_id.as_deref().unwrap_or("arco").to_owned();
-        let current = self.tickets.issue(&key);
-        let result = self.sender.send(NotificationCommand::Show(NotificationJob {
-            params,
-            current,
-            _slot: NotificationSlot(self.queued.clone()),
-        }));
-        if result.is_err() {
-            self.tickets.cancel(&key);
+        let mut tickets = self.tickets.borrow_mut();
+        let current = tickets.issue(params.thread_id.as_deref().unwrap_or("arco"));
+        if let Some(key) = tickets.evict_oldest() {
+            let _ = self.sender.send(NotificationCommand::Remove(key));
         }
-        result.map_err(|e| e.to_string())
+        self.sender
+            .send(NotificationCommand::Show(NotificationJob {
+                params,
+                current,
+                _slot: NotificationSlot(self.queued.clone()),
+            }))
+            .map_err(|error| {
+                tickets.active.clear();
+                error.to_string()
+            })
     }
     fn new(waker: Waker) -> Result<Self, String> {
         let (sender, receiver) = mpsc::channel::<NotificationCommand>();
         let (click_sender, clicked) = mpsc::channel();
         let wake_sender = sender.clone();
-        let queued = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let failure = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let queued = Arc::new(AtomicUsize::new(0));
+        let failure = Arc::new(Mutex::new(None));
         let worker_failure = failure.clone();
         std::thread::Builder::new()
             .name("arco-notifications".into())
@@ -394,7 +393,7 @@ impl NativeNotifications {
             clicked,
             queued,
             failure,
-            tickets: NotificationTickets::default(),
+            tickets: RefCell::default(),
         })
     }
 
@@ -404,7 +403,7 @@ impl NativeNotifications {
             current,
             _slot,
         } = job;
-        if !current.load(std::sync::atomic::Ordering::Acquire) {
+        if !current.load(Ordering::Acquire) {
             return;
         }
         let key = params.thread_id.unwrap_or_else(|| "arco".into());
@@ -415,7 +414,7 @@ impl NativeNotifications {
         if let Err(error) = service.send(key.clone(), notification) {
             eprintln!("Could not show desktop notification: {error}");
         }
-        if !current.load(std::sync::atomic::Ordering::Acquire) {
+        if !current.load(Ordering::Acquire) {
             service.remove(&key);
         }
     }
@@ -456,34 +455,36 @@ impl SingleInstance {
         if crate::desktop_state::side_by_side_tag().is_some() {
             return Ok(Some(Self(std::ptr::null_mut())));
         }
-        let name: Vec<u16> = format!(
+        let name = format!(
             "Local\\io.github.eveningstudy.arco.{}",
             std::env::var("USERNAME").unwrap_or_default()
-        )
-        .encode_utf16()
-        .chain([0])
-        .collect();
-        unsafe {
-            let handle = CreateMutexW(std::ptr::null(), 0, name.as_ptr());
-            let error = GetLastError();
+        );
+        let login = crate::autostart::launched_at_login();
+        Self::acquire_named(&name, || login || crate::activation::Activation::signal())
+    }
+
+    fn acquire_named(name: &str, mut signal: impl FnMut() -> bool) -> anyhow::Result<Option<Self>> {
+        let name: Vec<u16> = name.encode_utf16().chain([0]).collect();
+        for attempt in 0..=30 {
+            if attempt != 0 {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+            let error = unsafe { GetLastError() };
             if handle.is_null() {
                 anyhow::bail!("Could not acquire desktop instance: {error}");
             }
             let instance = Self(handle);
-            if error == 183 {
-                if crate::autostart::launched_at_login() {
-                    return Ok(None);
-                }
-                for _ in 0..30 {
-                    if crate::activation::Activation::signal() {
-                        return Ok(None);
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(100));
-                }
-                anyhow::bail!("Another Arco instance is still starting");
+            if error != windows::Win32::Foundation::ERROR_ALREADY_EXISTS.0 {
+                return Ok(Some(instance));
             }
-            Ok(Some(instance))
+            // A duplicate handle would keep the mutex alive after the installer or app exits.
+            drop(instance);
+            if signal() {
+                return Ok(None);
+            }
         }
+        anyhow::bail!("Another Arco instance is still starting")
     }
 }
 impl Drop for SingleInstance {

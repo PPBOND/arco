@@ -12,7 +12,7 @@ fn qualified_custom_ids_are_case_sensitive() {
         target.native_id = id.into();
         target.id = format!("custom:{id}");
         assert_eq!(
-            score(&target, None, None, None, "custom:parent", &call).is_some(),
+            score(&target, None, None, || None, "custom:parent", &call).is_some(),
             expected
         );
     }
@@ -165,7 +165,7 @@ fn explicit_child_uuid_does_not_bypass_the_launch_time_boundary() {
                 &child,
                 Some("codex:parent"),
                 None,
-                None,
+                || None,
                 "codex:parent",
                 &call
             )
@@ -330,7 +330,10 @@ fn matches_tiers_and_rejects_wrong_evidence() {
             &child,
             None,
             Some("a specific prompt"),
-            input,
+            || {
+                assert!(start <= child.created_at.unwrap(), "{label}");
+                input.map(str::to_owned)
+            },
             "claude:parent",
             &call,
         );
@@ -374,7 +377,7 @@ fn exact_matches() -> [MatchCase; 2] {
         ),
     ]
 }
-fn prompt_matches() -> [MatchCase; 4] {
+fn prompt_matches() -> [MatchCase; 5] {
     use LinkConfidence::Prompt;
     [
         (
@@ -403,6 +406,15 @@ fn prompt_matches() -> [MatchCase; 4] {
             "/other",
             24,
             Some(Prompt),
+        ),
+        (
+            "stdin prompt cannot override the launch time",
+            "",
+            "codex exec - < prompt.txt",
+            Some("a specific prompt"),
+            "/project",
+            26,
+            None,
         ),
         (
             "wrong prompt",
@@ -479,7 +491,7 @@ fn matches_all_agent_directions_and_native_task() {
                     &child,
                     None,
                     Some("a specific prompt"),
-                    None,
+                    || None,
                     &format!("{parent}:parent"),
                     &call
                 ),

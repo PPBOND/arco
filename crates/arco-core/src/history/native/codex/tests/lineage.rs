@@ -311,6 +311,7 @@ impl Codex {
     /// A conversation looks the same however it is read and however far Codex is.
     fn shows(&self, conversation: &str, newest: &Rollout, expected: &[&str]) {
         let store = StoreCache::default();
+        let paged = outline::Paged::default();
         let mut indexed: Option<Vec<String>> = None;
         for count in 0..=newest.lines.len() {
             self.prepare(newest, count);
@@ -328,6 +329,7 @@ impl Codex {
                 let pages = self.pages(conversation, limit);
                 assert_eq!(pages, expected, "{count} lines prepared, pages of {limit}");
             }
+            assert!(paged.is_like_whole(root, conversation, 3));
         }
     }
 }
@@ -653,7 +655,99 @@ fn a_child_that_has_only_begun_is_empty() {
         }
     }
     // The next read begins where the lines of the parent end.
-    assert!(store.lineage.start(TWO) > 0);
+    assert!(store.lineage.start(&codex.files(TWO)[0]) > 0);
+}
+
+#[test]
+fn copies_in_different_homes_have_their_own_history_start() {
+    let store = StoreCache::default();
+    for (first, inherited, own) in [(3, "long".repeat(1000), "one"), (2, "short".into(), "two")] {
+        let codex = Codex::new();
+        let meta = json!({"subagent_history_start_ordinal":first});
+        let mut lines = vec![asks("1", &inherited)];
+        if first == 3 {
+            lines.push(other());
+        }
+        lines.push(says("2", own));
+        codex.write(TWO, None, meta, &lines);
+        let read = super::super::fallback(codex.root.path(), TWO, None, false, &store, false);
+        let items = read.unwrap().unwrap().items;
+        assert_eq!(items.iter().map(words_of).collect::<Vec<_>>(), [own]);
+    }
+}
+
+/// Codex creates a file a moment before its first line is there, and Arco can look then.
+#[test]
+fn a_file_is_understood_as_soon_as_its_first_line_is_there() {
+    let codex = Codex::new();
+    let first = first_file(&codex);
+    codex.prepare(&first, first.lines.len());
+    let lines = [
+        starts("4"),
+        asks("4", "four"),
+        says("4", "Fourth"),
+        ends("4"),
+    ];
+    let back = codex.write(ONE, Some(BACK), after(ONE, THIRD), &lines);
+    let went_back = [&TWO_TURNS[..], &["user four", "Fourth", "EndTurn"]].concat();
+    let lines = [
+        starts("1"),
+        asks("1", "for the parent"),
+        ends("1"),
+        starts("2"),
+        says("2", "Done"),
+        ends("2"),
+    ];
+    let meta = json!({"subagent_history_start_ordinal":4,
+        "source":{"subagent":{"thread_spawn":{"parent_thread_id":ONE}}}});
+    let child = codex.write(TWO, None, meta, &lines);
+    for (id, file, shown) in [
+        (ONE, &back, &went_back[..]),
+        (TWO, &child, &["Done", "EndTurn"]),
+    ] {
+        let written = file.bytes();
+        for early in [0, written[0].len() / 2] {
+            let store = StoreCache::default();
+            let read = || -> Vec<String> {
+                let root = codex.root.path();
+                let read = super::super::fallback(root, id, None, false, &store, false);
+                let read = read.unwrap().map(|read| read.items).unwrap_or_default();
+                read.iter().map(words_of).collect()
+            };
+            codex.prepare(file, 0);
+            fs::write(&file.path, &written[0][..early]).unwrap();
+            read();
+            fs::write(&file.path, written.concat()).unwrap();
+            assert_eq!(read(), shown, "{early} bytes of {id} at first");
+            if id == TWO {
+                // Nothing begins with the lines of the parent any more.
+                assert!(store.lineage.start(&file.path) > 0);
+            }
+            codex.prepare(file, file.lines.len());
+            assert_eq!(read(), shown, "{early} bytes of {id} at first");
+        }
+    }
+}
+
+#[test]
+fn a_whole_first_line_is_read_once_whatever_it_says() {
+    let codex = Codex::new();
+    let file = codex.write(ONE, None, json!({}), &[]);
+    let files = codex.files(ONE);
+    for line in [
+        file.lines[0].to_string(),
+        // Older versions of Codex began with these.
+        json!({"id":ONE,"timestamp":"2025-06-01T00:00:00.000Z","instructions":null}).to_string(),
+        json!({"type":"message","role":"user","content":[]}).to_string(),
+        String::new(),
+    ] {
+        fs::write(&file.path, format!("{line}\n")).unwrap();
+        let lineage = Lineage::default();
+        let spans = || lineage.spans(codex.root.path(), ONE, &files);
+        let first = spans().unwrap();
+        fs::remove_file(&file.path).unwrap();
+        assert!(spans().unwrap()[0].is(&first[0]), "{line}");
+    }
 }
 
 /// The reason why a turn failed has a line of its own, wherever a page begins.
@@ -722,11 +816,13 @@ fn a_page_leaves_out_the_long_result_of_a_tool() {
         starts("1"),
         asks("1", "one"),
         calls("1", "short", "a few words"),
+        calls("1", "long", "earlier result"),
         calls("1", "long", &long),
         ends("1"),
     ];
     let file = codex.write(ONE, None, json!({}), &lines);
-    for prepared in [0, file.lines.len()] {
+    // The longer result can also replace a row that Codex has already prepared.
+    for prepared in [0, file.lines.len() - 2, file.lines.len()] {
         codex.prepare(&file, prepared);
         let page = codex.page(ONE, u64::MAX, 50, true);
         let tools: Vec<_> = page
@@ -956,14 +1052,39 @@ fn usage_goes_on_from_the_file_before() {
         assert_eq!(whole.unwrap().unwrap().usage, used);
         used.total.unwrap().output
     };
-    codex.prepare(&first, first.lines.len());
-    assert_eq!(used(), Some(200));
+    // The last token count can precede the first line not yet in the store.
+    for prepared in [first.lines.len() - 1, first.lines.len()] {
+        codex.prepare(&first, prepared);
+        assert_eq!(used(), Some(200));
+    }
     // Going back takes the count along, and it is what it was at that place.
     codex.write(ONE, Some(BACK), after(ONE, 5), &[]);
     assert_eq!(used(), Some(100));
     let lines = [starts("3"), asks("3", "three"), count(130), ends("3")];
     codex.write(ONE, Some(BACK), after(ONE, 5), &lines);
     assert_eq!(used(), Some(130));
+}
+
+#[test]
+fn a_prepared_turn_does_not_hide_an_earlier_parent_message() {
+    let codex = Codex::new();
+    codex
+        .store
+        .execute_batch("ALTER TABLE thread_turns ADD COLUMN rollout_byte_offset INTEGER")
+        .unwrap();
+    let meta = json!({"source":{"subagent":{"thread_spawn":{"parent_thread_id":"parent"}}},
+        "subagent_history_start_ordinal":2});
+    let letter = json!({"type":"response_item","payload":{"type":"agent_message","id":"note",
+        "author":"/root","recipient":"/root/a","content":[{"type":"input_text","text":"Check this"}]}});
+    let lines = [other(), letter, starts("1"), says("1", "Done"), ends("1")];
+    let file = codex.write(ONE, None, meta, &lines);
+    codex.prepare(&file, file.lines.len());
+    let offset: usize = file.bytes()[..3].iter().map(Vec::len).sum();
+    codex
+        .store
+        .execute("UPDATE thread_turns SET rollout_byte_offset=?1", [offset])
+        .unwrap();
+    assert_eq!(codex.whole(ONE), ["mail Check this", "Done", "EndTurn"]);
 }
 
 /// What the user wrote to a child stays in a copy of it.
@@ -1035,7 +1156,7 @@ fn large_children_timing() {
         // As if Codex had prepared nothing of it yet.
         let mut from = 0;
         let mut read = || {
-            let (_, start) = Rest::read(&conn, &path, from, span).unwrap();
+            let (_, start) = Rest::read(&conn, &path, from, span, None).unwrap();
             from = start.unwrap_or_default();
         };
         let (rest, again) = (time(&mut read), time(&mut read));
@@ -1211,4 +1332,209 @@ fn real_conversations_read_alike() {
         println!("{count:7} {what}");
     }
     assert!(!unlike.keys().any(|what| what.starts_with("pages")));
+}
+
+/// One core sees everything that happens to a conversation, and each time its pages are what a
+/// whole read gives.
+#[test]
+fn numbered_pages_follow_a_conversation() {
+    let codex = Codex::new();
+    let paged = outline::Paged::default();
+    let check = |id: &str, when: &str| {
+        assert!(paged.is_like_whole(codex.root.path(), id, 3), "{when}");
+    };
+    let lines = [
+        starts("1"),
+        asks("1", "one"),
+        thinks("1", "same", "a"),
+        calls("1", "call", &"word ".repeat(INLINE_OUTPUT_BYTES)),
+        fails("1", "Overloaded"),
+        starts("2"),
+        asks("2", "two"),
+        // It takes the place of the one before.
+        thinks("2", "same", "b"),
+        runs("2", "command", &["bash", "-c", "echo a b"]),
+        says("2", "Second"),
+        ends("2"),
+    ];
+    // The file grows, and Codex prepares its items sooner or later.
+    for count in 2..=lines.len() {
+        let file = codex.write(ONE, None, json!({}), &lines[..count]);
+        for prepared in [0, count - 1, count + 1] {
+            codex.prepare(&file, prepared);
+            check(ONE, &format!("{prepared} of {count} lines prepared"));
+        }
+    }
+    // Codex has prepared an item again, with other words of the same length.
+    codex
+        .store
+        .execute_batch(
+            "UPDATE thread_items SET item_json=replace(item_json,'Second','sEcond');
+             UPDATE thread_history_projection_state SET items_revision=hex(randomblob(16));",
+        )
+        .unwrap();
+    check(ONE, "another form");
+    // An older one did not note where turns ended.
+    codex
+        .store
+        .execute_batch("UPDATE thread_turns SET rollout_end_ordinal=NULL")
+        .unwrap();
+    check(ONE, "no ends");
+    let back = codex.write(
+        ONE,
+        Some(BACK),
+        after(ONE, 6),
+        &[starts("3"), asks("3", "three"), says("3", "Third")],
+    );
+    for prepared in 0..=back.lines.len() {
+        codex.prepare(&back, prepared);
+        check(ONE, &format!("went back, {prepared} lines prepared"));
+    }
+    // The history is written anew under the same names.
+    let file = codex.write(ONE, None, json!({}), &lines[5..]);
+    codex.prepare(&file, file.lines.len());
+    check(ONE, "written anew");
+    fs::remove_file(&back.path).unwrap();
+    check(ONE, "one file less");
+}
+
+/// Going back page by page looks at all rows of a conversation once, until somebody writes.
+#[test]
+fn pages_of_an_unchanged_store_count_its_rows_once() {
+    const TURNS: usize = 300;
+    for wal in [false, true] {
+        let codex = Codex::new();
+        if wal {
+            let mode = "PRAGMA journal_mode=WAL";
+            let mode = codex
+                .store
+                .query_row(mode, [], |row| row.get::<_, String>(0));
+            assert_eq!(mode.unwrap(), "wal");
+        }
+        let lines = (0..TURNS).flat_map(|turn| {
+            let id = turn.to_string();
+            let (question, answer) = (format!("question {turn:03}"), format!("answer {turn:03}"));
+            [
+                starts(&id),
+                asks(&id, &question),
+                says(&id, &answer),
+                ends(&id),
+            ]
+        });
+        let file = codex.write(ONE, None, json!({}), &lines.collect::<Vec<_>>());
+        codex.store.execute_batch("BEGIN").unwrap();
+        codex.prepare(&file, file.lines.len());
+        codex.store.execute_batch("COMMIT").unwrap();
+
+        let root = codex.root.path();
+        // Without a creation time a closed store has no version to rely on.
+        let info = fs::metadata(root.join("thread_history_1.sqlite")).unwrap();
+        let known = wal || info.created().is_ok();
+        let files = codex.files(ONE);
+        let (cache, store) = (ProjectionCache::default(), StoreCache::default());
+        let shown = |id: &str, kind: &ItemKind| match kind {
+            ItemKind::AgentMessage { text, .. } => text.clone(),
+            _ => id.to_owned(),
+        };
+        // The items, and the steps that SQLite took for each page to look at the state.
+        let go_back = || {
+            let (mut items, mut steps) = (Vec::new(), Vec::new());
+            let mut before = u64::MAX;
+            loop {
+                super::super::outline::STEPS.set(0);
+                let at = PageAt {
+                    before,
+                    limit: 50,
+                    defer: true,
+                    open: true,
+                };
+                let page = cache.numbered_page(root, (ONE, true), &files, &store, at);
+                let page = page.unwrap().unwrap();
+                steps.push(super::super::outline::STEPS.get());
+                before = page.items[0].ordinal;
+                let earlier = page.items.iter().map(|item| shown(&item.id, &item.kind));
+                items.splice(0..0, earlier);
+                if !page.has_more {
+                    break;
+                }
+            }
+            let whole = fallback(root, ONE, None, false).unwrap().unwrap().items;
+            let whole: Vec<_> = whole.iter().map(|i| shown(&i.id, &i.kind)).collect();
+            assert_eq!(items, whole, "wal: {wal}");
+            (items, steps)
+        };
+
+        let (first, steps) = go_back();
+        assert_eq!((first.len(), steps.len()), (3 * TURNS, 18));
+        println!("wal: {wal}, steps of each page: {steps:?}");
+        assert!(steps[0] > 3 * TURNS as i32);
+        assert!(!known || steps[1..].iter().all(|steps| *steps == 0));
+
+        // Other words of the same length.
+        codex
+            .store
+            .execute_batch(
+                "UPDATE thread_items SET item_json=replace(item_json,'answer 007','aNswer 007');
+                 UPDATE thread_history_projection_state SET items_revision=hex(randomblob(16));",
+            )
+            .unwrap();
+        let (changed, steps) = go_back();
+        assert!(changed.contains(&"aNswer 007".to_owned()));
+        assert!(steps[0] > 0, "a commit is looked at");
+        assert!(!known || steps[1..].iter().all(|steps| *steps == 0));
+
+        // A change that Codex takes back was never there.
+        codex
+            .store
+            .execute_batch("BEGIN; DELETE FROM thread_items; DELETE FROM thread_turns; ROLLBACK;")
+            .unwrap();
+        let (same, steps) = go_back();
+        assert_eq!(same, changed);
+        assert!(!wal || steps.iter().all(|steps| *steps == 0));
+
+        // Fewer items, although the revision stays.
+        codex
+            .store
+            .execute_batch("UPDATE thread_turns SET rollout_end_ordinal=NULL")
+            .unwrap();
+        let (fewer, steps) = go_back();
+        assert!(fewer.len() < changed.len() && steps[0] > 0);
+    }
+}
+
+/// The ledger can have the line of an item instead of its number. Only what came later tells.
+#[test]
+fn a_noted_line_is_told_from_a_number_by_the_time_of_what_follows() {
+    let codex = Codex::new();
+    let lines = [
+        starts("1"),
+        asks("1", "one"),
+        says("1", "First"),
+        ends("1"),
+        starts("2"),
+        asks("2", "two"),
+        says("2", "Second"),
+        says("2", "More"),
+        ends("2"),
+    ];
+    let file = codex.write(ONE, None, json!({}), &lines);
+    codex.prepare(&file, file.lines.len());
+    let files = codex.files(ONE);
+    let number = |place: u64, noted: i64| {
+        let (cache, store) = (ProjectionCache::default(), StoreCache::default());
+        let who = (ONE, true);
+        let number = cache.number_of_line(codex.root.path(), who, &files, &store, (place, noted));
+        number.unwrap()
+    };
+    // The first turn ends on line 4 with the third item, and the next item is from second 1.
+    assert_eq!(number(6, 500), Some(4));
+    assert_eq!(number(6, 1500), None, "the next one was there already");
+    assert_eq!(number(7, 500), None, "no item stands on line 5");
+    // Everything belongs to it either way.
+    assert_eq!(number(11, 500), None);
+    codex
+        .store
+        .execute_batch("UPDATE thread_items SET created_at_ms=NULL")
+        .unwrap();
+    assert_eq!(number(6, 500), None, "without a time nothing tells");
 }

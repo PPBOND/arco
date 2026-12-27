@@ -9,12 +9,14 @@ mod session;
 use std::{collections::BTreeMap, sync::Arc};
 
 use arco_proto::rpc::{
-    WorkflowRemedy, WorkflowRun, WorkflowRunStatus, WorkflowStepStatus, WorkflowTemplate,
+    WorkflowRemedy, WorkflowRun, WorkflowRunStatus, WorkflowStep, WorkflowStepState,
+    WorkflowStepStatus, WorkflowTemplate,
 };
 use cpui::Ui;
 use serde_json::{Value, json};
 
 use crate::{Conversation, application::Pending, assets, sidebar::grid};
+pub(crate) use canvas::display_model;
 use canvas::{Canvas, Hit};
 pub(crate) use editor::Editor;
 
@@ -24,6 +26,15 @@ pub(crate) enum Page {
     Run(String),
     /// A saved template's id, or an unsaved new one.
     Template(Option<String>),
+}
+
+#[derive(Default, PartialEq, Eq)]
+enum Load {
+    #[default]
+    Idle,
+    Loading,
+    Ready,
+    Failed,
 }
 
 #[derive(Default)]
@@ -38,9 +49,10 @@ pub(crate) struct State {
     revision: u64,
     notes: BTreeMap<String, String>,
     pub(crate) templates: Vec<WorkflowTemplate>,
-    loading: bool,
-    loaded: bool,
+    templates_load: Load,
+    runs_load: Load,
     selected: Option<String>,
+    reveal_step: bool,
     show_recent: bool,
     pub(crate) editor: Option<Editor>,
     pub(crate) popup: Option<Box<session::Popup>>,
@@ -63,6 +75,16 @@ pub enum Request {
         start: Option<Value>,
     },
     Options(String),
+}
+
+impl Request {
+    fn writing_template(pending: &Pending) -> Option<&str> {
+        match pending {
+            Pending::Workflow(Self::Saved { draft, .. }) => Some(&draft.id),
+            Pending::Workflow(Self::Deleted(id)) => Some(id),
+            _ => None,
+        }
+    }
 }
 
 /// What a page asks for after drawing, applied once the frame's borrows end.
@@ -89,10 +111,16 @@ impl Conversation {
         }
         self.product.settings_page = None;
         let state = &mut self.product.workflows;
+        if state.editor.is_some() {
+            self.product
+                .pending
+                .retain(|_, p| !matches!(p, Pending::Workflow(Request::Options(_))));
+        }
         state.revision += 1;
         state.editor = None;
         state.notes.clear();
         state.selected = None;
+        state.reveal_step = false;
         if let Page::Template(id) = &page {
             let template = id
                 .as_ref()
@@ -108,21 +136,35 @@ impl Conversation {
     }
 
     pub(crate) fn load_workflows(&mut self) {
-        let state = &self.product.workflows;
-        if state.loading || state.loaded || !self.product.connected {
+        if !self.product.connected {
             return;
         }
-        self.product.workflows.loading = true;
+        if matches!(
+            self.product.workflows.templates_load,
+            Load::Idle | Load::Failed
+        ) {
+            self.fetch_templates();
+        }
+        if matches!(self.product.workflows.runs_load, Load::Idle | Load::Failed) {
+            self.fetch_runs(self.product.workflows.before.clone());
+        }
+    }
+
+    fn fetch_templates(&mut self) {
+        // A list read started before a save or deletion can still be on its way.
+        self.product
+            .pending
+            .retain(|_, p| !matches!(p, Pending::Workflow(Request::Templates)));
+        self.product.workflows.templates_load = Load::Loading;
         self.rpc(
             "workflows.templates",
             json!({}),
             Pending::Workflow(Request::Templates),
         );
-        self.fetch_runs(None);
     }
 
     fn fetch_runs(&mut self, before: Option<String>) {
-        self.product.workflows.loading = true;
+        self.product.workflows.runs_load = Load::Loading;
         self.rpc(
             "workflows.list",
             json!({"includeArchived":true,"limit":20,"beforeId":before}),
@@ -132,22 +174,28 @@ impl Conversation {
 
     /// A new transport drops replies to earlier reads, so the sidebar reads runs again.
     pub(crate) fn workflows_connected(&mut self) {
-        let state = &mut self.product.workflows;
-        let refresh = state.loaded || state.loading || state.page.is_some();
-        state.loading = false;
-        state.loaded = false;
-        if refresh {
-            self.load_workflows();
+        if let Some(editor) = self.product.workflows.editor.as_mut() {
+            self.product
+                .pending
+                .retain(|_, p| !matches!(p, Pending::Workflow(Request::Options(_))));
+            editor.reset_options();
         }
+        self.reload_workflows();
     }
 
     /// After a resync the core may have runs this client never saw.
     pub(crate) fn reload_workflows(&mut self) {
         let state = &mut self.product.workflows;
-        if state.loaded {
-            state.loaded = false;
-            self.load_workflows();
+        if !self.product.connected || (state.runs_load == Load::Idle && state.page.is_none()) {
+            return;
         }
+        // A late page must not replace the cursor of the new first page.
+        self.product
+            .pending
+            .retain(|_, p| !matches!(p, Pending::Workflow(Request::Runs)));
+        state.before = None;
+        self.fetch_templates();
+        self.fetch_runs(None);
     }
 
     pub(crate) fn workflow_updated(&mut self, run: WorkflowRun) {
@@ -176,17 +224,9 @@ impl Conversation {
     pub(crate) fn workflow_failed(&mut self, request: &Request) {
         let state = &mut self.product.workflows;
         match request {
-            Request::Saved { .. } if self.product.connected => {
-                self.rpc(
-                    "workflows.templates",
-                    json!({}),
-                    Pending::Workflow(Request::Templates),
-                );
-            }
-            Request::Runs | Request::Templates => {
-                state.loading = false;
-                state.loaded = false;
-            }
+            Request::Saved { .. } if self.product.connected => self.fetch_templates(),
+            Request::Runs => state.runs_load = Load::Failed,
+            Request::Templates => state.templates_load = Load::Failed,
             Request::Options(agent) => {
                 if let Some(editor) = state.editor.as_mut() {
                     editor.options_loaded(agent.clone(), &Value::Null);
@@ -197,6 +237,12 @@ impl Conversation {
     }
 
     pub(crate) fn workflow_reply(&mut self, request: Request, value: Value) {
+        if matches!(request, Request::Saved { .. } | Request::Deleted(_))
+            && self.product.workflows.templates_load == Load::Loading
+            && self.product.connected
+        {
+            self.fetch_templates();
+        }
         let state = &mut self.product.workflows;
         match request {
             Request::Interrupted { thread, text } => {
@@ -206,19 +252,43 @@ impl Conversation {
                 }
             }
             Request::Templates => {
-                state.templates =
-                    serde_json::from_value(value["templates"].clone()).unwrap_or_default();
+                if let Ok(reply) =
+                    serde_json::from_value::<arco_proto::rpc::WorkflowTemplatesResult>(value)
+                {
+                    state.templates = reply.templates;
+                    state.templates_load = Load::Ready;
+                } else {
+                    state.templates_load = Load::Failed;
+                }
             }
             Request::Runs => {
-                state.loading = false;
-                state.loaded = true;
                 if let Ok(page) =
                     serde_json::from_value::<arco_proto::rpc::WorkflowRunsResult>(value)
                 {
+                    state.runs_load = Load::Ready;
+                    // An open run can be older than the entire first page after a resync.
+                    let older = match &state.page {
+                        Some(Page::Run(id))
+                            if state.before.is_none()
+                                && page.next_before.as_ref().is_some_and(|before| id < before) =>
+                        {
+                            Some(id.clone())
+                        }
+                        _ => None,
+                    };
                     state.before = page.next_before;
                     for run in page.runs {
                         self.workflow_updated(run);
                     }
+                    if let Some(id) = older {
+                        self.rpc(
+                            "workflows.get",
+                            json!({"runId":id}),
+                            Pending::Workflow(Request::Run),
+                        );
+                    }
+                } else {
+                    state.runs_load = Load::Failed;
                 }
             }
             Request::Run | Request::Started(_) | Request::Limit(..) => {
@@ -226,7 +296,13 @@ impl Conversation {
                     serde_json::from_value::<arco_proto::rpc::WorkflowRunResult>(value)
                 {
                     let id = reply.run.id.clone();
-                    let open = matches!(request,Request::Started(revision) if revision==state.revision && matches!(state.page,Some(Page::Template(_))));
+                    let open = matches!(request, Request::Started(revision) if revision == state.revision)
+                        && self.product.settings_page.is_none()
+                        && matches!(state.page, Some(Page::Template(_)))
+                        && state
+                            .editor
+                            .as_ref()
+                            .is_some_and(|e| e.unchanged(&reply.run.template));
                     self.workflow_updated(reply.run);
                     if open {
                         self.open_workflows(Page::Run(id));
@@ -252,22 +328,25 @@ impl Conversation {
                 {
                     return;
                 }
+                let unchanged = state.revision == revision
+                    && matches!(state.page, Some(Page::Template(_)))
+                    && state
+                        .editor
+                        .as_mut()
+                        .is_some_and(|editor| editor.saved(&draft, &template));
+                let updated_at = template.updated_at;
                 state.templates.retain(|t| t.id != template.id);
-                state.templates.insert(0, template.clone());
-                if state.revision != revision || !matches!(state.page, Some(Page::Template(_))) {
-                    return;
-                }
-                if let Some(editor) = state.editor.as_mut() {
-                    if editor.saved(&draft, &template)
-                        && let Some(mut params) = start
-                    {
-                        params["templateUpdatedAt"] = json!(template.updated_at);
-                        self.rpc(
-                            "workflows.start",
-                            params,
-                            Pending::Workflow(Request::Started(revision)),
-                        );
-                    }
+                state.templates.insert(0, template);
+                if unchanged
+                    && self.product.connected
+                    && let Some(mut params) = start
+                {
+                    params["templateUpdatedAt"] = json!(updated_at);
+                    self.rpc(
+                        "workflows.start",
+                        params,
+                        Pending::Workflow(Request::Started(revision)),
+                    );
                 }
             }
             Request::Options(agent) => {
@@ -337,7 +416,7 @@ impl Conversation {
                             });
                         })
                         .clicked()
-                        && !matches!(state.page, Some(Page::List))
+                        && (!active || !matches!(state.page, Some(Page::List)))
                     {
                         acts.push(Act::Open(Page::List));
                     }
@@ -421,11 +500,26 @@ impl Conversation {
 
     fn list_page(&mut self, ui: &mut Ui<'_>) {
         let mut acts = Vec::new();
-        let templates = &self.product.workflows.templates;
         let theme = ui.theme();
         // Keep the creation action clear of the native caption even in a
         // narrow split. A first visit needs no empty list or history chrome.
         ui.row().w_fill().h(48).drag_window().children(|_| {});
+        let state = &self.product.workflows;
+        if (state.templates_load == Load::Failed || state.runs_load == Load::Failed)
+            && ui
+                .button(assets::t("common.retry"))
+                .disabled(!self.product.connected)
+                .clicked()
+        {
+            self.load_workflows();
+        }
+        let templates = &self.product.workflows.templates;
+        let writing: std::collections::HashSet<_> = self
+            .product
+            .pending
+            .values()
+            .filter_map(Request::writing_template)
+            .collect();
         let empty = templates.is_empty() && self.product.workflows.runs.is_empty();
         if empty {
             ui.column().fill().center().px(20).children(|ui| {
@@ -508,6 +602,7 @@ impl Conversation {
                         for template in templates {
                             ui.row()
                                 .w_fill()
+                                .disabled(writing.contains(template.id.as_str()))
                                 .p(12)
                                 .gap(8)
                                 .items_center()
@@ -540,11 +635,13 @@ impl Conversation {
                                             template.id.clone(),
                                         ))));
                                     }
-                                    if assets::button(
-                                        ui,
-                                        "trash-2",
-                                        assets::t("workflow.deleteTemplate"),
-                                    ) {
+                                    if ui.row().disabled(!self.product.connected).children(|ui| {
+                                        assets::button(
+                                            ui,
+                                            "trash-2",
+                                            assets::t("workflow.deleteTemplate"),
+                                        )
+                                    }) {
                                         acts.push(Act::Rpc(
                                             "workflows.deleteTemplate",
                                             json!({"templateId": template.id}),
@@ -567,7 +664,10 @@ impl Conversation {
                         if self.product.workflows.before.is_some()
                             && ui
                                 .button(assets::t("files.more"))
-                                .disabled(self.product.workflows.loading)
+                                .disabled(
+                                    !self.product.connected
+                                        || self.product.workflows.runs_load == Load::Loading,
+                                )
                                 .clicked()
                         {
                             acts.push(Act::More);
@@ -579,31 +679,32 @@ impl Conversation {
     }
 
     fn run_page(&mut self, ui: &mut Ui<'_>, id: &str) {
-        let Some(run) = self.product.workflows.runs.get(id).cloned() else {
+        let state = &mut self.product.workflows;
+        let Some(run) = state.runs.get(id) else {
             ui.column().p(32).children(|ui| {
                 ui.text(assets::t("workflow.missing")).muted();
             });
             return;
         };
-        let selected = self.product.workflows.selected.clone();
+        let connected = self.product.connected;
+        let reveal = std::mem::take(&mut state.reveal_step);
         let mut acts = Vec::new();
-        let mut notes = std::mem::take(&mut self.product.workflows.notes);
         let board = canvas::board(&ui.theme());
         ui.column().fill().bg(board).gap(0).children(|ui| {
-            run_header(ui, &run, &mut acts);
+            run_header(ui, run, &mut acts, connected);
             ui.column().w_fill().h_fill().children(|ui| {
                 run_canvas(
                     ui,
-                    &run,
-                    selected.as_deref(),
+                    run,
+                    state.selected.as_deref(),
+                    reveal,
                     &mut acts,
-                    &mut notes,
-                    self.product.connected,
+                    &mut state.notes,
+                    connected,
                 )
             });
-            run_bar(ui, &run, &mut acts);
+            run_bar(ui, run, &mut acts, connected);
         });
-        self.product.workflows.notes = notes;
         self.apply_workflow_acts(acts);
     }
 
@@ -652,6 +753,17 @@ fn completed(run: &WorkflowRun) -> usize {
         .iter()
         .filter(|s| s.status == WorkflowStepStatus::Done)
         .count()
+}
+
+fn step_state<'a>(
+    run: &'a WorkflowRun,
+    index: usize,
+    step: &WorkflowStep,
+) -> Option<&'a WorkflowStepState> {
+    run.steps
+        .get(index)
+        .filter(|s| s.step_id == step.id)
+        .or_else(|| run.steps.iter().find(|s| s.step_id == step.id))
 }
 
 fn run_row(
@@ -716,7 +828,7 @@ fn run_row(
                     });
             })
             .clicked();
-        if clicked {
+        if clicked && !open {
             acts.push(Act::Open(Page::Run(run.id.clone())));
         }
     });
@@ -724,12 +836,7 @@ fn run_row(
         return;
     }
     for (i, step) in run.template.steps.iter().enumerate() {
-        let status = run
-            .steps
-            .get(i)
-            .filter(|s| s.step_id == step.id)
-            .or_else(|| run.steps.iter().find(|s| s.step_id == step.id))
-            .map_or(WorkflowStepStatus::Pending, |s| s.status);
+        let status = step_state(run, i, step).map_or(WorkflowStepStatus::Pending, |s| s.status);
         if ui
             .action_row(&step.title, None, |ui, _| {
                 ui.row()
@@ -804,7 +911,7 @@ fn toolbar(ui: &mut Ui<'_>, body: impl FnOnce(&mut Ui<'_>)) {
         });
 }
 
-fn run_header(ui: &mut Ui<'_>, run: &WorkflowRun, acts: &mut Vec<Act>) {
+fn run_header(ui: &mut Ui<'_>, run: &WorkflowRun, acts: &mut Vec<Act>, connected: bool) {
     toolbar(ui, |ui| {
         if assets::button(ui, "arrow-left", assets::t("workflow.templates")) {
             acts.push(Act::Open(Page::List));
@@ -836,7 +943,13 @@ fn run_header(ui: &mut Ui<'_>, run: &WorkflowRun, acts: &mut Vec<Act>) {
         } else {
             assets::t("workflow.archive")
         };
-        if ui.button(label).ghost().small().clicked() {
+        if ui
+            .button(label)
+            .ghost()
+            .small()
+            .disabled(!connected)
+            .clicked()
+        {
             acts.push(Act::Rpc(
                 "workflows.archive",
                 json!({"runId": run.id, "archived": !run.archived}),
@@ -849,6 +962,7 @@ fn run_canvas(
     ui: &mut Ui<'_>,
     run: &WorkflowRun,
     selected: Option<&str>,
+    reveal: bool,
     acts: &mut Vec<Act>,
     notes: &mut BTreeMap<String, String>,
     connected: bool,
@@ -858,12 +972,13 @@ fn run_canvas(
         steps: &run.template.steps,
         run: Some(run),
         selected,
+        reveal,
         editing: false,
         connected,
     };
     ui.scroll().both_axes().fill().children(|ui| {
-        canvas.show(ui, &mut hits, None, |ui, step| {
-            step_actions(ui, run, step, acts, notes)
+        canvas.show(ui, &mut hits, None, |ui, def, state| {
+            step_actions(ui, run, def, state, acts, notes, connected)
         });
     });
     for hit in hits {
@@ -878,9 +993,11 @@ fn run_canvas(
 fn step_actions(
     ui: &mut Ui<'_>,
     run: &WorkflowRun,
-    step: &str,
+    def: &WorkflowStep,
+    state: &WorkflowStepState,
     acts: &mut Vec<Act>,
     notes: &mut BTreeMap<String, String>,
+    connected: bool,
 ) {
     if matches!(
         run.status,
@@ -888,21 +1005,15 @@ fn step_actions(
     ) {
         return;
     }
+    let step = def.id.as_str();
     let attention = run.attention.iter().find(|a| a.step_id == step);
-    let status = run
-        .steps
-        .iter()
-        .find(|s| s.step_id == step)
-        .map(|s| s.status);
-    let deciding = status == Some(WorkflowStepStatus::AwaitingDecision)
+    let deciding = state.status == WorkflowStepStatus::AwaitingDecision
         || attention.is_some_and(|a| a.remedy == WorkflowRemedy::Decide);
     let running = matches!(
-        status,
-        Some(
-            WorkflowStepStatus::Running
-                | WorkflowStepStatus::Queued
-                | WorkflowStepStatus::AwaitingInput
-        )
+        state.status,
+        WorkflowStepStatus::Running
+            | WorkflowStepStatus::Queued
+            | WorkflowStepStatus::AwaitingInput
     );
     if attention.is_none() && !deciding && !running {
         return;
@@ -920,12 +1031,18 @@ fn step_actions(
                     .truncate()
                     .w_fill();
             }
-            let allow_return = run.template.steps.iter().any(|s|s.id==step && !s.send_back.is_empty());
+            let allow_return = !def.send_back.is_empty();
             if deciding && allow_return {
-                ui.text_input(notes.entry(step.to_owned()).or_default()).placeholder(assets::t("review.add")).w_fill();
+                let mut empty = String::new();
+                let label = assets::t("review.add");
+                ui.text_input(notes.get_mut(step).unwrap_or(&mut empty))
+                    .aria_label(label).placeholder(label).w_fill();
+                if !empty.is_empty() {
+                    notes.insert(step.to_owned(), empty);
+                }
             }
-            ui.row().w_fill().gap(6).children(|ui| {
-                let params = json!({"runId": run.id, "stepId": step});
+            ui.row().w_fill().gap(6).disabled(!connected).children(|ui| {
+                let params = || json!({"runId": run.id, "stepId": step});
                 if deciding {
                     if ui
                         .button(assets::t("workflow.approve"))
@@ -952,25 +1069,25 @@ fn step_actions(
                         assets::t("workflow.continue")
                     };
                     let exhausted = attention.is_some_and(|a| a.remedy == WorkflowRemedy::RaiseLimit)
-                        && run.steps.iter().any(|s| s.step_id == step && s.send_back_used >= arco_proto::rpc::MAX_SEND_BACK_LIMIT);
+                        && state.send_back_used >= arco_proto::rpc::MAX_SEND_BACK_LIMIT;
                     if !exhausted && ui.button(label).primary().small().clicked() {
-                        acts.push(Act::Rpc("workflows.resume", params));
+                        acts.push(Act::Rpc("workflows.resume", params()));
                     }
                 } else if ui.button(assets::t("workflow.stopStep")).small().clicked() {
-                    acts.push(Act::Rpc("workflows.stopStep", params));
+                    acts.push(Act::Rpc("workflows.stopStep", params()));
                 }
             });
         });
 }
 
-fn run_bar(ui: &mut Ui<'_>, run: &WorkflowRun, acts: &mut Vec<Act>) {
+fn run_bar(ui: &mut Ui<'_>, run: &WorkflowRun, acts: &mut Vec<Act>, connected: bool) {
     let theme = ui.theme();
     let title = |id: &str| {
         run.template
             .steps
             .iter()
             .find(|s| s.id == id)
-            .map_or(id.to_owned(), |s| s.title.clone())
+            .map_or_else(|| id.to_owned(), |s| s.title.clone())
     };
     let waiting = run.steps.iter().find(|s| {
         matches!(
@@ -1002,16 +1119,18 @@ fn run_bar(ui: &mut Ui<'_>, run: &WorkflowRun, acts: &mut Vec<Act>) {
             .replace("{reason}", assets::t(canvas::status_key(state.status)));
         (theme.warning, text, Some(state.step_id.clone()))
     } else {
-        let active: Vec<String> = run
+        let active: Vec<_> = run
+            .template
             .steps
             .iter()
-            .filter(|s| {
+            .enumerate()
+            .filter_map(|(i, step)| {
                 matches!(
-                    s.status,
+                    step_state(run, i, step)?.status,
                     WorkflowStepStatus::Running | WorkflowStepStatus::Queued
                 )
+                .then_some(step.title.as_str())
             })
-            .map(|s| title(&s.step_id))
             .collect();
         (
             theme.accent,
@@ -1049,9 +1168,78 @@ fn run_bar(ui: &mut Ui<'_>, run: &WorkflowRun, acts: &mut Vec<Act>) {
                     {
                         acts.push(Act::OpenStep(step));
                     }
-                    if live && ui.button(assets::t("workflow.stopRun")).small().clicked() {
+                    if live
+                        && ui
+                            .button(assets::t("workflow.stopRun"))
+                            .small()
+                            .disabled(!connected)
+                            .clicked()
+                    {
                         acts.push(Act::Rpc("workflows.stop", json!({"runId": run.id})));
                     }
                 });
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn template_failure_before_runs_success_retries_only_templates() {
+        let mut app = Conversation::default();
+        app.product.connected = true;
+        app.open_workflows(Page::List);
+        let runs = app.product.next;
+        app.reject_reply(runs - 1, "failed".into(), "Templates unavailable".into());
+        app.receive_reply(runs, json!({"runs": [], "nextBefore": "older"}));
+        app.load_workflows();
+        assert_eq!(app.product.pending.len(), 1);
+        assert!(matches!(
+            app.product.pending.get(&app.product.next),
+            Some(Pending::Workflow(Request::Templates))
+        ));
+        assert_eq!(app.product.workflows.before.as_deref(), Some("older"));
+    }
+
+    #[test]
+    fn resync_refreshes_an_open_run_beyond_the_first_page_once() {
+        let mut app = Conversation::default();
+        app.product.connected = true;
+        app.open_workflows(Page::Run("01".into()));
+        app.workflows_connected();
+        let first = app.product.next;
+        app.receive_reply(first, json!({"runs": [], "nextBefore": "21"}));
+        assert!(matches!(
+            app.product.pending.get(&(first + 1)),
+            Some(Pending::Workflow(Request::Run))
+        ));
+        app.fetch_runs(Some("21".into()));
+        let second = app.product.next;
+        app.receive_reply(second, json!({"runs": [], "nextBefore": "10"}));
+        assert_eq!(app.product.next, second);
+    }
+
+    #[test]
+    fn a_late_list_cannot_restore_a_deleted_template_or_an_old_cursor() {
+        let mut app = Conversation::default();
+        app.product.connected = true;
+        app.open_workflows(Page::List);
+        let runs = app.product.next;
+        app.workflow_reply(Request::Deleted("gone".into()), json!({}));
+        app.receive_reply(
+            runs - 1,
+            json!({"templates": [
+                {"id":"gone", "name":"Old", "steps":[]}
+            ]}),
+        );
+        assert!(app.product.workflows.templates.is_empty());
+        app.reload_workflows();
+        app.receive_reply(
+            app.product.next,
+            json!({"runs": [], "nextBefore": "current"}),
+        );
+        app.receive_reply(runs, json!({"runs": [], "nextBefore": "old"}));
+        assert_eq!(app.product.workflows.before.as_deref(), Some("current"));
+    }
 }

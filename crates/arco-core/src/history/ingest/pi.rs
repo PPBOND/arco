@@ -294,7 +294,7 @@ impl Core {
         let reads = self.native_reads.clone();
         let source = thread.clone();
         let mark = mark.to_owned();
-        let title = self.overlay(source.clone()).title;
+        let title = self.index_title(&source).into_owned();
         let read = blocking(job("pi-index", "pi", Some(id)), move || {
             reads.pi.read(&root, source, mark, title)
         });

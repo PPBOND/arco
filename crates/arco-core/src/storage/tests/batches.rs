@@ -76,14 +76,6 @@ fn cancelled_batches_roll_back_every_thread() {
     let index = Index::temporary();
     let threads: Vec<_> = (0..3).map(batch_thread).collect();
     let cancel_on = |table, count| cancel_after(&index, table, count);
-    let clear_hook = || {
-        index
-            .0
-            .lock()
-            .unwrap()
-            .update_hook(None::<fn(rusqlite::hooks::Action, &str, &str, i64)>)
-            .unwrap();
-    };
 
     // The second thread's row is written, then the whole batch goes.
     let token = cancel_on("threads", 2);
@@ -92,7 +84,7 @@ fn cancelled_batches_roll_back_every_thread() {
             .scope(|| index.mark_many(&native_marks(&threads)))
             .is_err()
     );
-    clear_hook();
+    clear_hook(&index);
     assert!(index.marks("codex").unwrap().is_empty());
     assert!(search_rows(&index, "title").is_empty());
     assert!(index.0.lock().unwrap().is_autocommit());
@@ -105,7 +97,7 @@ fn cancelled_batches_roll_back_every_thread() {
             .scope(|| index.index_histories(&indexed_histories(&threads)))
             .is_err()
     );
-    clear_hook();
+    clear_hook(&index);
     verify_rollback(&index);
     let conn = index.0.lock().unwrap();
     assert!(conn.is_autocommit());
@@ -121,6 +113,33 @@ fn cancelled_batches_roll_back_every_thread() {
     drop(conn);
     index.index_histories(&indexed_histories(&threads)).unwrap();
     assert_eq!(search_rows(&index, "shared").len(), 3);
+}
+
+#[test]
+fn rolled_back_replacement_does_not_mask_a_same_mark_retry() {
+    let index = Index::temporary();
+    let mut histories = indexed_histories(&[batch_thread(0), batch_thread(1)]);
+    index.index_histories(&histories[..1]).unwrap();
+    // The first thread reuses its row IDs. The second aborts the batch after the first was cached.
+    for message in &mut histories[0].projection.messages {
+        message.text = "replacement".into();
+    }
+    let token = cancel_after(&index, "message_items", 3);
+    assert!(token.scope(|| index.index_histories(&histories)).is_err());
+    clear_hook(&index);
+    assert_eq!(search_rows(&index, "Shared").len(), 1);
+    index.index_histories(&histories[..1]).unwrap();
+    assert!(search_rows(&index, "Shared").is_empty());
+    assert_eq!(search_rows(&index, "replacement").len(), 1);
+}
+
+fn clear_hook(index: &Index) {
+    index
+        .0
+        .lock()
+        .unwrap()
+        .update_hook(None::<fn(rusqlite::hooks::Action, &str, &str, i64)>)
+        .unwrap();
 }
 
 fn cancel_after(
@@ -163,6 +182,54 @@ fn verify_rollback(index: &crate::storage::Index) {
     );
     assert!(search_rows(index, "shared").is_empty());
     assert_eq!(search_rows(index, "title").len(), 3);
+}
+
+#[test]
+fn removing_a_middle_thread_publishes_both_surviving_ends() {
+    let index = Index::temporary();
+    let mut threads = [batch_thread(0), batch_thread(1), batch_thread(2)];
+    threads[1].parent = Some(ThreadParent::delegated(threads[0].id.clone()));
+    threads[2].parent = Some(ThreadParent::delegated(threads[1].id.clone()));
+    index.mark_many(&native_marks(&threads)).unwrap();
+    assert_eq!(index.links().unwrap().len(), 2);
+
+    let changes = index.remove(vec![threads[1].id.clone()]).unwrap();
+    assert_eq!(changes.removed, [threads[1].id.clone()]);
+    assert_eq!(changes.upserted.len(), 2);
+    for thread in [&threads[0], &threads[2]] {
+        let current = index.get(&thread.id).unwrap().unwrap();
+        assert_eq!((current.parent.as_ref(), current.child_count), (None, 0));
+        assert!(changes.upserted.contains(&current));
+    }
+}
+
+#[test]
+fn uncached_reindex_removes_only_missing_range_and_live_rows() {
+    let index = Index::temporary();
+    let thread = batch_thread(0);
+    let write = |words: &[&str]| {
+        let mut projection = Projection::default();
+        for &word in words {
+            projection.messages.push(IndexedMessage {
+                item_id: word.into(),
+                text: word.into(),
+            });
+        }
+        index
+            .index(&thread, None, &projection, &thread.title)
+            .unwrap();
+    };
+    write(&["apple", "banana", "cherry", "date", "fig", "grape"]);
+    write(&["banana", "cherry", "date", "fig"]);
+    assert_eq!(range_rows(&index.0.lock().unwrap(), &thread.id), 4);
+    write(&["banana", "cherry", "fig", "kiwi"]);
+    write(&["banana", "kiwi"]);
+    for word in ["apple", "cherry", "date", "fig", "grape"] {
+        assert!(search_rows(&index, word).is_empty(), "{word}");
+    }
+    for word in ["banana", "kiwi"] {
+        assert_eq!(search_rows(&index, word)[0].1.as_deref(), Some(word));
+    }
 }
 
 #[test]

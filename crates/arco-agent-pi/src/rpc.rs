@@ -4,7 +4,7 @@ use std::{
     collections::HashMap,
     ffi::OsString,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, Weak,
         atomic::{AtomicU64, Ordering},
     },
     time::Duration,
@@ -42,13 +42,32 @@ pub(crate) struct Rpc {
 }
 
 /// A command whose reply is still to come.
-pub(crate) struct Reply(oneshot::Receiver<Result<Value>>);
+pub(crate) struct Reply {
+    id: String,
+    receiver: oneshot::Receiver<Result<Value>>,
+}
 
 impl Reply {
-    pub async fn get(&mut self) -> Result<Value> {
-        (&mut self.0)
+    async fn get(&mut self) -> Result<Value> {
+        (&mut self.receiver)
             .await
             .map_err(|_| unavailable("Pi closed before it answered"))?
+    }
+
+    /// The line was written. Only an explicit refusal proves the prompt did not arrive.
+    pub async fn prompt(&mut self) -> Result<Value> {
+        self.get().await.map_err(|error| {
+            if error.code == ErrorCode::AgentUnavailable {
+                AgentError::new(
+                    ErrorCode::DeliveryUnknown,
+                    format!(
+                        "Pi did not confirm delivery. Check the session before retrying. {error}"
+                    ),
+                )
+            } else {
+                error
+            }
+        })
     }
 }
 
@@ -63,11 +82,12 @@ impl Rpc {
             next: AtomicU64::new(1),
         });
         let (reports, receiver) = mpsc::channel(REPORTS);
-        tokio::spawn(Self::receive(rpc.clone(), stdout, reports));
+        // A cancelled launch or handoff must not leave a silent process owning itself.
+        tokio::spawn(Self::receive(Arc::downgrade(&rpc), stdout, reports));
         Ok((rpc, receiver))
     }
 
-    async fn receive(self: Arc<Self>, mut stdout: Stdout, reports: mpsc::Sender<Report>) {
+    async fn receive(weak: Weak<Self>, mut stdout: Stdout, reports: mpsc::Sender<Report>) {
         let mut failure = None;
         while let Some(line) = stdout.recv().await {
             let line = match line {
@@ -81,14 +101,20 @@ impl Rpc {
                 continue;
             };
             if record["type"] == "response" {
-                self.settle(&record);
+                let Some(rpc) = weak.upgrade() else {
+                    return;
+                };
+                rpc.settle(&record);
             } else if reports.send(Report::Event(record)).await.is_err() {
                 return;
             }
         }
+        let Some(rpc) = weak.upgrade() else {
+            return;
+        };
         if failure.is_none() {
-            let detail = self.process.exit_detail().await;
-            failure = match self.process.stop().await {
+            let detail = rpc.process.exit_detail().await;
+            failure = match rpc.process.stop().await {
                 Ok(status) if status.success() => None,
                 Ok(_) if !detail.is_empty() => Some(format!("Pi closed{detail}")),
                 Ok(status) => Some(format!("Pi closed ({status})")),
@@ -96,7 +122,7 @@ impl Rpc {
             };
         }
         let left = {
-            let mut waiting = self.waiting.lock().unwrap();
+            let mut waiting = rpc.waiting.lock().unwrap();
             waiting.closed = Some(failure.clone().unwrap_or_else(|| "Pi closed".into()));
             std::mem::take(&mut waiting.replies)
         };
@@ -114,12 +140,12 @@ impl Rpc {
         let Some(reply) = self.waiting.lock().unwrap().replies.remove(id) else {
             return;
         };
-        let _ = reply.send(if record["success"] == true {
-            Ok(record["data"].clone())
-        } else {
-            Err(refusal(
+        let _ = reply.send(match record["success"].as_bool() {
+            Some(true) => Ok(record["data"].clone()),
+            Some(false) => Err(refusal(
                 string(record, "error").unwrap_or("Pi refused the command"),
-            ))
+            )),
+            None => Err(unavailable("Pi returned an invalid command response")),
         });
     }
 
@@ -144,7 +170,11 @@ impl Rpc {
                 format!("Pi closed{detail}")
             }));
         }
-        Ok(Reply(receiver))
+        Ok(Reply { id, receiver })
+    }
+
+    pub fn forget(&self, reply: Reply) {
+        self.waiting.lock().unwrap().replies.remove(&reply.id);
     }
 
     pub async fn call(&self, command: Value, deadline: Duration) -> Result<Value> {

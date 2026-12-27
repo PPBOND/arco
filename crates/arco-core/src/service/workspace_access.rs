@@ -154,10 +154,12 @@ impl Core {
             } else {
                 Some(files::directory(Path::new(raw_cwd))?)
             };
-            let result = match edge {
-                Some(edge) => workspace::read_scaled(cwd.as_deref(), &params.path, edge)?,
-                None => workspace::read_file(cwd.as_deref(), &params.path)?,
-            };
+            let result = workspace::read_preview(
+                cwd.as_deref(),
+                &params.path,
+                edge,
+                params.known_snapshot.as_deref(),
+            )?;
             let resolved = Path::new(&result.resolved_path);
             let absolute = cwd
                 .as_deref()
@@ -292,8 +294,18 @@ impl Core {
                     cwd: params.cwd,
                     path: params.path,
                     edge: None,
+                    known_snapshot: None,
                 })
                 .await?;
+            if params
+                .resolved_path
+                .as_ref()
+                .is_some_and(|expected| *expected != file.resolved_path)
+            {
+                return Err(bad_request(
+                    "The reviewed file target changed. Reopen the file before saving",
+                ));
+            }
             let file = file
                 .review
                 .ok_or_else(|| bad_request("Expected a text preview"))?;

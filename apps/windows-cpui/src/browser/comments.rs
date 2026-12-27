@@ -36,10 +36,10 @@ pub(crate) struct Selection {
 }
 
 fn source(value: &str) -> Option<String> {
-    if value.len() > 8192 || !super::allowed(value) {
+    if value.len() > 8192 {
         return None;
     }
-    let mut url = Url::parse(value).ok()?;
+    let mut url = Url::parse(value).ok().filter(super::allowed_url)?;
     url.set_query(None);
     url.set_fragment(None);
     Some(url.into())
@@ -210,7 +210,7 @@ fn measure(
 impl Editor {
     fn new(app: &Conversation, page: String, quote: WebQuote) -> Self {
         Self {
-            thread: app.selected.clone(),
+            thread: app.draft_owner().to_owned(),
             generation: app.generation,
             page,
             quote,
@@ -226,6 +226,10 @@ impl Editor {
             bounds: None,
             editing: None,
         }
+    }
+
+    fn current(&self, app: &Conversation) -> bool {
+        self.generation == app.generation && self.thread == app.draft_owner()
     }
 
     fn found(&mut self, Found { anchor, text }: Found) {
@@ -391,11 +395,6 @@ impl Conversation {
     }
 
     pub(crate) fn start_page_comment(&mut self, ui: &mut Ui<'_>, mut pick: Selection) {
-        // What is typed so far follows to the new place, as it does beside the lines of a file.
-        let before = self
-            .web_comment
-            .take()
-            .filter(|form| form.editing.is_none());
         let Some(tab) = self.browser.as_ref().and_then(|b| b.tabs.get(b.active)) else {
             return;
         };
@@ -410,11 +409,20 @@ impl Conversation {
         };
         // A preview's comment names the file on the conversation's host, which the agent can
         // read, rather than the page's private address.
-        let file = |url: String| match self.browser.as_ref().and_then(|b| b.previews.shown(&url)) {
-            Some(shown) => shown.path,
-            None => url,
+        let file = |url: String| {
+            if super::preview::preview_address(&url) {
+                self.browser
+                    .as_ref()?
+                    .previews
+                    .shown(&url)
+                    .map(|shown| shown.path)
+            } else {
+                Some(url)
+            }
         };
-        let page = file(page);
+        let Some(page) = file(page) else {
+            return;
+        };
         let mut loading = None;
         if let Some(WebQuote::Image(url)) = &mut pick.quote {
             if self
@@ -424,7 +432,7 @@ impl Conversation {
                 loading = image::cached(view, url);
             }
             *url = source(url)
-                .map(file)
+                .and_then(file)
                 .unwrap_or_else(|| assets::t("item.image").into());
         }
         let scale = ui.scale_factor();
@@ -435,7 +443,13 @@ impl Conversation {
         );
         let mut editor = Editor::new(self, page, WebQuote::Text(String::new()));
         editor.loading = loading;
-        editor.text = before.map(|form| form.text).unwrap_or_default();
+        // Only a valid new selection in the same draft carries the unfinished comment.
+        if let Some(before) = self.web_comment.take()
+            && before.editing.is_none()
+            && before.current(self)
+        {
+            editor.text = before.text;
+        }
         let _ = view.focus_parent();
         ui.clear_focus();
         editor.anchor = cpui::Rect::new(at.0 + 10., at.1 - 16., 1., 40.);
@@ -497,8 +511,7 @@ impl Conversation {
                 .input()
                 .pointer
                 .is_some_and(|(x, y)| form.bounds.is_some_and(|rect| !rect.contains(x, y)));
-        if self.selected != form.thread
-            || self.generation != form.generation
+        if !form.current(self)
             || (form.editing.is_none() && !self.browser_open())
             || (form.opened && outside)
             || (ui.input().preedit.is_empty() && ui.take_key(cpui::Key::Escape))
@@ -631,7 +644,7 @@ impl super::Tab {
                 if let Some([l, t, r, b, ..]) = region {
                     let radius = (24. * scale).round() as i32;
                     let cut = CreateRoundRectRgn(l, t, r + 1, b + 1, radius, radius);
-                    ok = ok && combine(cut, RGN_DIFF);
+                    ok &= combine(cut, RGN_DIFF);
                 }
                 if let Some([left, right, width, height]) = shape {
                     // It reaches past the sides that keep their corners.
@@ -640,7 +653,7 @@ impl super::Tab {
                     let to = width + 1 + if right > 0 { 0 } else { radius };
                     let (d, top) = (2 * radius, -2 * radius);
                     let body = CreateRoundRectRgn(from, top, to, height + 1, d, d);
-                    ok = ok && combine(body, RGN_AND);
+                    ok &= combine(body, RGN_AND);
                 }
                 if !ok {
                     if !full.is_invalid() {

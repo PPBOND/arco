@@ -168,6 +168,10 @@ async fn verify_rate_updates(
     );
     let during_override = core.agents(false).await;
     assert_eq!(during_override[0].rate_limits[0].used_percent, 8.5);
+    assert!(matches!(
+        events.try_recv(),
+        Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+    ));
 
     // Removing the external feed restores the persisted native snapshot cleanly.
     std::fs::remove_file(&feed_path).unwrap();

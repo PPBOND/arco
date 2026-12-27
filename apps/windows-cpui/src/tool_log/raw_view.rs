@@ -40,20 +40,23 @@ impl Raw {
             RawEntry::new(self.next, entry)
         }));
         self.cursor = result.cursor;
-        self.filter_rows();
+        if self.filter.is_none() {
+            // With every row visible, even a rotating window keeps the same indices.
+            self.shown.truncate(self.entries.len());
+            self.shown.extend(self.shown.len()..self.entries.len());
+        } else {
+            self.filter_rows();
+        }
     }
 
     pub(super) fn filter_rows(&mut self) {
-        self.shown = self
-            .entries
-            .iter()
-            .enumerate()
-            .filter(|(_, entry)| {
+        self.shown.clear();
+        self.shown
+            .extend(self.entries.iter().enumerate().filter_map(|(i, entry)| {
                 self.filter
                     .is_none_or(|direction| direction == entry.entry.direction)
-            })
-            .map(|(i, _)| i)
-            .collect();
+                    .then_some(i)
+            }));
     }
 
     pub(crate) fn controls(&mut self, ui: &mut Ui<'_>) {

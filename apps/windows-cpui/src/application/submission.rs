@@ -7,7 +7,17 @@ pub(crate) struct FirstSend {
     receipt: String,
 }
 
-struct OutgoingDraft {
+impl FirstSend {
+    pub(super) fn new(draft: OutgoingDraft, params: Value, receipt: String) -> Self {
+        Self {
+            draft,
+            params,
+            receipt,
+        }
+    }
+}
+
+pub(super) struct OutgoingDraft {
     text: String,
     attachments: usize,
     reviews: Vec<crate::review::Draft>,
@@ -15,7 +25,7 @@ struct OutgoingDraft {
 }
 
 impl OutgoingDraft {
-    fn content(&self, app: &Conversation, thread: &str) -> Value {
+    pub(super) fn content(&self, app: &Conversation, thread: &str) -> Value {
         let Self {
             text,
             reviews,
@@ -173,7 +183,12 @@ impl Conversation {
         );
     }
 
-    fn dispatch_submission(&mut self, thread: String, method: &'static str, send: FirstSend) {
+    pub(super) fn dispatch_submission(
+        &mut self,
+        thread: String,
+        method: &'static str,
+        send: FirstSend,
+    ) {
         let FirstSend {
             draft,
             params,
@@ -199,7 +214,7 @@ impl Conversation {
         self.product.pending_sends.insert(thread.clone());
         if self.draft_owner() == thread {
             self.product.composer.send_failure = None;
-            self.see_failed_child();
+            self.see_failed_children();
         }
         let params = Arc::new(params);
         if self.draft_owner() == thread && !self.workflows_open() {
@@ -231,7 +246,7 @@ impl Conversation {
     /// The core queues a message behind a turn, and the queue shows it. One that follows a stop
     /// goes before the queue. A new conversation keeps its centred composer in place and shows the
     /// message when it opens.
-    fn show_outgoing(&mut self, thread: &str, method: &str, params: &Arc<Value>) {
+    pub(super) fn show_outgoing(&mut self, thread: &str, method: &str, params: &Arc<Value>) {
         if !matches!(
             method,
             "threads.send" | "conversations.submit" | "conversations.preview"
@@ -249,7 +264,10 @@ impl Conversation {
             .iter()
             .filter_map(|block| block["text"].as_str())
             .collect();
-        let preview = preview(&texts.join("\n\n"));
+        let preview = match texts.as_slice() {
+            [text] => preview(text),
+            _ => preview(&texts.join("\n\n")),
+        };
         let attachments = blocks.len() - texts.len();
         let drops_files = self
             .product
@@ -301,7 +319,7 @@ impl Conversation {
                         .continuity
                         .routes
                         .get(thread)
-                        .is_some_and(|route| route.send_generation == Some(self.generation))
+                        .is_some_and(|route| route.sending.is_some())
                     && self
                         .product
                         .pending
@@ -339,17 +357,8 @@ impl Conversation {
         {
             return false;
         }
-        if self.unresolved_model() {
-            self.status = if assets::language(&self.product.prefs).starts_with("zh") {
-                "请选择模型，或按原文保留 @ 内容"
-            } else {
-                "Choose a model or keep the @ text literally"
-            }
-            .into();
-            return false;
-        }
         if !self.product.connected
-            || self.product.worktrees.draft.creating
+            || self.product.worktrees.draft.creating.is_some()
             || self.opening
             || self.drafts_send_blocked(thread)
         {
@@ -359,30 +368,6 @@ impl Conversation {
             && (self.product.new_options.loading() || !self.new_agent_can_send())
         {
             return false;
-        }
-        // Older drafts saved even a native Dario mode as a cross-agent override.
-        if self.native_dario_selection(thread)
-            && let Some(route) = self.product.continuity.routes.get_mut(thread)
-            && let Some(mode) = &route.target.permission_mode
-        {
-            if !self.product.options.iter().any(|o| {
-                o.id == "mode"
-                    && o.category == arco_proto::ConfigCategory::Mode
-                    && o.current_value == *mode
-            }) {
-                route.send_error = Some(
-                    if assets::language(&self.product.prefs).starts_with("zh") {
-                        "草稿权限已变化。请重新选择权限后发送。"
-                    } else {
-                        "Draft permissions changed. Choose permissions again before sending."
-                    }
-                    .into(),
-                );
-                return false;
-            }
-            route.target.permission_mode = None;
-            route.dismiss_review();
-            route.send_error = None;
         }
         let composer = &self.product.composer;
         let text = self.drafts.get(thread).map_or("", String::as_str);
@@ -420,7 +405,7 @@ impl Conversation {
         true
     }
 
-    fn outgoing_draft(&self, thread: &str) -> OutgoingDraft {
+    pub(super) fn outgoing_draft(&self, thread: &str) -> OutgoingDraft {
         let text = self.drafts.get(thread).cloned().unwrap_or_default();
         let attachments = self
             .product
@@ -496,7 +481,9 @@ impl Conversation {
             return Some(("threads.start", params));
         }
         if self.product.continuity.routes.contains_key(thread) {
-            return self.routed_request(thread, content, receipt);
+            // It goes out once the core has prepared the switch.
+            self.begin_switch(thread, content);
+            return None;
         }
         let mut params = json!({"threadId":thread,"mode":mode,"clientMessageId":receipt});
         params["content"] = content;
@@ -529,114 +516,6 @@ impl Conversation {
         true
     }
 
-    fn routed_request(
-        &mut self,
-        thread: &str,
-        content: Value,
-        receipt: &str,
-    ) -> Option<(&'static str, Value)> {
-        let selection = self.product.continuity.routes.get_mut(thread)?;
-        selection.send_error = None;
-        // Switching the destination must never rewrite an owner's budget policy.
-        let mut intent =
-            json!({"threadId":thread,"target":selection.target,"currentSourceOnly":true});
-        intent["content"] = content;
-        if selection.history_pages > 0 {
-            intent["historyPages"] = json!(selection.history_pages);
-        }
-        if let Some((previous, preview)) = &selection.preview
-            && previous == &intent
-        {
-            if preview.tokens > preview.available {
-                return None;
-            }
-            let error = if !preview.text.is_empty()
-                && preview
-                    .access
-                    .iter()
-                    .any(|v| v.starts_with("Earlier source · "))
-            {
-                Some((
-                    "预览含未经审核的早期账号历史。请重新选择目标。",
-                    "The preview contains unreviewed history from an earlier account. Select the destination again.",
-                ))
-            } else if !(selection.can_send_without_review(preview)
-                || (selection.confirmed && selection.can_confirm_review(preview)))
-            {
-                Some(if selection.can_confirm_review(preview) {
-                    (
-                        "请先核对切换详情并确认发送。",
-                        "Review the switch details and confirm before sending.",
-                    )
-                } else {
-                    (
-                        "目标权限无法沿用。请选择兼容的模型或账号。",
-                        "Destination permissions could not be carried over. Choose a compatible model or account.",
-                    )
-                })
-            } else {
-                None
-            };
-            if let Some((zh, en)) = error {
-                selection.send_error = Some(
-                    if assets::language(&self.product.prefs).starts_with("zh") {
-                        zh
-                    } else {
-                        en
-                    }
-                    .into(),
-                );
-                return None;
-            }
-            intent["approval"] = json!(preview.digest);
-            intent["allowAccessChange"] = json!(preview.requires_access);
-            intent["allowTransfer"] = json!(!preview.text.is_empty());
-            intent["approvedSources"] = json!([]);
-            intent["handoff"] = json!(preview.text);
-            intent["clientMessageId"] = json!(receipt);
-            Some(("conversations.submit", intent))
-        } else {
-            let fresh = selection.preview.is_none()
-                && selection.notice_shown
-                && !self
-                    .product
-                    .continuity
-                    .recovered_blocks
-                    .contains_key(thread);
-            selection.dismiss_review();
-            selection.send_generation = fresh.then_some(self.generation);
-            if fresh {
-                self.show_outgoing(thread, "conversations.preview", &Arc::new(intent.clone()));
-            }
-            let pending = Pending::RoutePreview(
-                thread.to_owned(),
-                intent.clone(),
-                super::PreviewStep::Initial,
-            );
-            intent["clientMessageId"] = json!(receipt);
-            self.rpc("conversations.preview", intent, pending);
-            None
-        }
-    }
-
-    pub(super) fn finish_switch_preview(&mut self, thread: &str) {
-        if self.selected != thread || !self.can_submit_draft(thread) {
-            return;
-        }
-        let draft = self.outgoing_draft(thread);
-        let content = draft.content(self, thread);
-        let Some(selection) = self.product.continuity.routes.get(thread) else {
-            return;
-        };
-        let Some((intent, preview)) = &selection.preview else {
-            return;
-        };
-        if intent["content"] != content || preview.warning || preview.tokens > preview.available {
-            return;
-        }
-        // Reuse the exact draft just compared with the preview, including large attachments.
-        self.submit_draft(thread.to_owned(), None, draft, content);
-    }
     pub(super) fn restore_held_body(
         &mut self,
         id: &str,
@@ -815,7 +694,7 @@ fn preview(text: &str) -> String {
     const BYTES: usize = 4096;
     const LINES: usize = 8;
     const MORE: &str = "…";
-    let lines = text
+    let lines = text[..text.floor_char_boundary(BYTES)]
         .match_indices('\n')
         .nth(LINES - 1)
         .map_or(text.len(), |(at, _)| at);

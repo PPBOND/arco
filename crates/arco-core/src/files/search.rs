@@ -52,7 +52,7 @@ type Rank = (u8, usize, usize, usize);
 
 impl Query {
     fn new(text: &str) -> Self {
-        let text = display_separators(text.trim().to_lowercase());
+        let text = display_separators(text.trim().to_lowercase().into());
         let length = text.chars().count();
         let words: Vec<_> = text.split_whitespace().map(str::to_owned).collect();
         let mask = words.iter().fold(0, |bits, v| bits | mask(v));
@@ -335,7 +335,7 @@ impl Snapshot {
             let Ok(path) = entry.path().strip_prefix(&root) else {
                 continue;
             };
-            let path = display_separators(path.to_string_lossy().into_owned());
+            let path = display_separators(path.to_string_lossy());
             let e = Entry::new(path, entry.file_type().is_some_and(|kind| kind.is_file()));
             if (params.files_only != Some(true) || e.file)
                 && let Some(rank) = query.rank(&e)

@@ -16,6 +16,14 @@ pub(super) fn observe_with_proof(
         .find(|i| matches!(i.kind, ItemKind::TurnEnd { .. }))
         .map(|i| i.ordinal);
     let mut newly_attributed = new_end.is_some() && new_end == last_end;
+    // A preview can revisit hundreds of turns with no receipt left to match.
+    if last_end.is_none()
+        || !db
+            .prepare_cached("SELECT EXISTS(SELECT 1 FROM awaiting WHERE thread=?)")?
+            .query_row([&s.thread.id], |r| r.get::<_, bool>(0))?
+    {
+        return observe_counts(db, s, newly_attributed);
+    }
     // Consume every terminal boundary before looking at optional counters. A
     // missing counter must not let the next response settle the previous turn.
     for item in &s.items {
@@ -220,6 +228,9 @@ fn observe_cumulative(
         {
             cumulative = Some(delta);
         }
+        if now == old {
+            return Ok(cumulative);
+        }
     }
     if reset && !newly_attributed && already_attributed(db, s) {
         return Ok(None);
@@ -278,30 +289,39 @@ fn attribute_turn(
     codex: bool,
 ) -> rusqlite::Result<()> {
     let existing = db
-        .query_row(
-            "SELECT seq FROM attribution WHERE thread=? AND turn=?",
-            params![id, key],
-            |r| r.get::<_, i64>(0),
-        )
+        .prepare_cached(
+            "SELECT a.seq, d.seq IS NOT NULL,
+                    a.source=?3 AND o.phase IS 'settled' AND a.cost IS (m.input+m.output),
+                    m.input, m.cached, m.output, m.reasoning
+             FROM attribution a LEFT JOIN attributed_delta d USING(seq)
+             LEFT JOIN operation o USING(seq) LEFT JOIN meter m USING(thread,turn)
+             WHERE a.thread=?1 AND a.turn=?2",
+        )?
+        .query_row(params![id, key, source], |r| {
+            let prior: Counters = [r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?];
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, bool>(1)?,
+                r.get::<_, bool>(2)?,
+                prior,
+            ))
+        })
         .optional()?;
-    let Some(seq) = existing else {
+    let Some((seq, split, settled, prior)) = existing else {
         db.execute(
             "INSERT INTO gaps(thread,turn,input,output) SELECT ?1,?2,?3,?4
                 WHERE EXISTS(SELECT 1 FROM member WHERE thread=?1) ON CONFLICT(thread,turn)
-                DO UPDATE SET input=excluded.input,output=excluded.output",
+                DO UPDATE SET input=coalesce(excluded.input,input),output=coalesce(excluded.output,output)
+                WHERE (excluded.input IS NOT NULL AND input IS NOT excluded.input)
+                   OR (excluded.output IS NOT NULL AND output IS NOT excluded.output)",
             params![id, key, values[0], values[2]],
         )?;
         return Ok(());
     };
-    db.execute(
-        "DELETE FROM gaps WHERE thread=? AND turn=?",
-        params![id, key],
-    )?;
-    if db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM attributed_delta WHERE seq=?)",
-        [seq],
-        |r| r.get::<_, bool>(0),
-    )? {
+    // A later receipt can resolve a previously unattributed turn.
+    db.prepare_cached("DELETE FROM gaps WHERE thread=? AND turn=?")?
+        .execute(params![id, key])?;
+    if split || (!codex && settled && values == prior) {
         return Ok(());
     }
     let detailed = source == "providerModelDelta";
@@ -309,36 +329,26 @@ fn attribute_turn(
         "UPDATE attribution SET source=? WHERE seq=?",
         params![source, seq],
     )?;
-    let measured = if codex {
-        accumulate_turn(db, id, key, values)?
-    } else {
-        values
-    };
-    update_totals(db, id, key, seq, detailed, measured)?;
-    record_measurement(db, id, key, seq, measured)
-}
-
-fn accumulate_turn(
-    db: &Connection,
-    id: &str,
-    key: &str,
-    mut measured: Counters,
-) -> rusqlite::Result<Counters> {
-    let prior = db
-        .query_row(
-            "SELECT input, cached, output, reasoning
-                      FROM meter WHERE thread=? AND turn=?",
-            params![id, key],
-            |r| Ok([r.get::<_, Option<u64>>(0)?, r.get(1)?, r.get(2)?, r.get(3)?]),
-        )
-        .optional()?
-        .unwrap_or_default();
-    for (v, previous) in measured.iter_mut().zip(prior) {
-        if let Some(n) = previous {
-            *v = Some(n.saturating_add(v.unwrap_or_default()));
+    let mut measured = values;
+    if !detailed {
+        // A missing field leaves its contribution in model_total. Keep its baseline too.
+        for (value, previous) in measured.iter_mut().zip(prior) {
+            if let Some(n) = previous {
+                if codex {
+                    *value = Some(n.saturating_add(value.unwrap_or_default()));
+                } else {
+                    value.get_or_insert(n);
+                }
+            }
         }
     }
-    Ok(measured)
+    // Only a complete turn report can settle an estimate. Codex reports cumulative deltas.
+    let billable = if codex { measured } else { values };
+    let cost = billable[0]
+        .zip(billable[2])
+        .map(|(i, o)| i.saturating_add(o));
+    update_totals(db, id, key, seq, detailed, measured, prior)?;
+    record_measurement(db, id, key, seq, measured, cost)
 }
 
 fn update_totals(
@@ -348,6 +358,7 @@ fn update_totals(
     seq: i64,
     detailed: bool,
     measured: Counters,
+    prior: Counters,
 ) -> rusqlite::Result<()> {
     if detailed {
         // A late breakdown replaces any previously recorded main-loop-only counters.
@@ -363,26 +374,20 @@ fn update_totals(
                 reasoning) SELECT o.root, o.agent, o.model, ?1, ?2, ?3, ?4
                 FROM operation o WHERE o.seq=?5
                 ON CONFLICT(root,agent,model) DO UPDATE
-                SET input=CASE WHEN ?1 IS NULL THEN input ELSE coalesce(input,
-                0)+?1-coalesce((SELECT input FROM meter
-                WHERE thread=?6 AND turn=?7), 0) END, cached=CASE
-                WHEN ?2 IS NULL THEN cached ELSE coalesce(cached, 0)+?2-coalesce((SELECT
-                cached FROM meter WHERE thread=?6
-                AND turn=?7), 0) END, output=CASE
-                WHEN ?3 IS NULL THEN output ELSE coalesce(output, 0)+?3-coalesce((SELECT
-                output FROM meter WHERE thread=?6
-                AND turn=?7), 0) END, reasoning=CASE
-                WHEN ?4 IS NULL THEN reasoning ELSE coalesce(reasoning,
-                0)+?4-coalesce((SELECT reasoning
-                FROM meter WHERE thread=?6 AND turn=?7), 0) END",
+                SET input=CASE WHEN ?1 IS NULL THEN input ELSE coalesce(input,0)+?1-coalesce(?6,0) END,
+                    cached=CASE WHEN ?2 IS NULL THEN cached ELSE coalesce(cached,0)+?2-coalesce(?7,0) END,
+                    output=CASE WHEN ?3 IS NULL THEN output ELSE coalesce(output,0)+?3-coalesce(?8,0) END,
+                    reasoning=CASE WHEN ?4 IS NULL THEN reasoning ELSE coalesce(reasoning,0)+?4-coalesce(?9,0) END",
             params![
                 measured[0],
                 measured[1],
                 measured[2],
                 measured[3],
                 seq,
-                id,
-                key
+                prior[0],
+                prior[1],
+                prior[2],
+                prior[3]
             ],
         )?;
     }
@@ -395,6 +400,7 @@ fn record_measurement(
     key: &str,
     seq: i64,
     measured: Counters,
+    cost: Option<u64>,
 ) -> rusqlite::Result<()> {
     db.execute(
         "INSERT OR REPLACE INTO meter(thread, turn, model, input, cached, output,
@@ -410,8 +416,7 @@ fn record_measurement(
             seq
         ],
     )?;
-    if let (Some(input), Some(output)) = (measured[0], measured[2]) {
-        let cost = input.saturating_add(output);
+    if let Some(cost) = cost {
         db.execute(
             "UPDATE attribution SET cost=? WHERE seq=?",
             params![cost, seq],

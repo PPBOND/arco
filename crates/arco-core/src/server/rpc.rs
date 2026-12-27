@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, VecDeque, hash_map::Entry},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
@@ -33,8 +33,6 @@ pub(super) struct Connection {
     /// A client behind a relay that did not say it passes over events it does not know. An older one
     /// gives up the connection on them.
     pub(super) old_events: bool,
-    /// The client opened a thread without its images, so its events leave them out as well.
-    defer_images: bool,
     pub(super) search_cancel: Option<arco_agent_api::blocking::Cancellation>,
     /// Set on the socket's own connection, so `app.presence` knows which client it describes.
     pub(super) presence: Option<u64>,
@@ -45,8 +43,22 @@ pub(super) struct Connection {
 struct Subscription {
     thread: Arc<Thread>,
     seq: u64,
+    /// Only an explicit open chooses the image policy. A rollback keeps the previous choice.
+    defer_images: Option<bool>,
     last_delta: Option<(String, bool)>,
 }
+impl Subscription {
+    fn new(thread: Arc<Thread>, seq: u64, defer_images: Option<bool>) -> Self {
+        thread.add_subscriber();
+        Self {
+            thread,
+            seq,
+            defer_images,
+            last_delta: None,
+        }
+    }
+}
+
 impl Drop for Subscription {
     fn drop(&mut self) {
         self.thread.remove_subscriber();
@@ -120,66 +132,52 @@ impl Connection {
         self.side_chat.prepare(parse(params)?)
     }
 
-    pub(super) fn accepts(&mut self, event: &ServerEvent) -> bool {
+    /// Apply the same subscription filter and projection to live and replayed events.
+    pub(super) fn event(&mut self, event: Arc<ServerEvent>) -> Option<Arc<ServerEvent>> {
         let newer = matches!(
-            event,
-            ServerEvent::SignInChanged { .. } | ServerEvent::HarnessesUpdated { .. }
+            &*event,
+            ServerEvent::SignInChanged { .. }
+                | ServerEvent::HarnessesUpdated { .. }
+                | ServerEvent::SettingsChanged { .. }
         );
         if !self.hello || newer && self.old_events {
-            return false;
+            return None;
         }
-        if let ServerEvent::Thread { thread_id, seq, .. } = event {
-            let Some(subscription) = self.subscriptions.get_mut(thread_id) else {
-                return false;
-            };
-            if *seq <= subscription.seq {
-                return false;
+        if let ServerEvent::Thread {
+            thread_id,
+            seq,
+            event: change,
+        } = &*event
+        {
+            let sub = self.subscriptions.get_mut(thread_id)?;
+            if *seq <= sub.seq {
+                return None;
             }
-            subscription.seq = *seq;
-        }
-        if let ServerEvent::ThreadsRemoved { thread_ids } = event {
+            sub.seq = *seq;
+            if self.tool_summaries
+                && let Some(summary) =
+                    summary_event(change, &mut sub.last_delta, |id| sub.thread.is_tool(id))
+            {
+                return Some(Arc::new(ServerEvent::Thread {
+                    thread_id: thread_id.clone(),
+                    seq: *seq,
+                    event: summary,
+                }));
+            }
+            if sub.defer_images == Some(true) {
+                return Some(crate::transcript::live::without_images(event));
+            }
+        } else if let ServerEvent::ThreadsRemoved { thread_ids } = &*event {
             for id in thread_ids {
                 self.subscriptions.remove(id);
             }
         }
-        true
-    }
-
-    /// An accepted event as this client reads it.
-    pub(super) fn event(&mut self, event: Arc<ServerEvent>) -> Arc<ServerEvent> {
-        if self.tool_summaries
-            && let ServerEvent::Thread {
-                thread_id,
-                seq,
-                event: change,
-            } = &*event
-            && let Some(sub) = self.subscriptions.get_mut(thread_id)
-            && let Some(summary) =
-                summary_event(change, &mut sub.last_delta, |id| sub.thread.is_tool(id))
-        {
-            return Arc::new(ServerEvent::Thread {
-                thread_id: thread_id.clone(),
-                seq: *seq,
-                event: summary,
-            });
-        }
-        if self.defer_images {
-            crate::transcript::live::without_images(event)
-        } else {
-            event
-        }
+        Some(event)
     }
 
     fn subscribe(&mut self, id: String, thread: Arc<Thread>, seq: u64) {
-        thread.add_subscriber();
-        self.subscriptions.insert(
-            id,
-            Subscription {
-                thread,
-                seq,
-                last_delta: None,
-            },
-        );
+        self.subscriptions
+            .insert(id, Subscription::new(thread, seq, None));
     }
 
     fn tool_output(&self, defer: Option<bool>) -> ToolOutput {
@@ -192,17 +190,31 @@ impl Connection {
 
     pub(super) fn merge(&mut self, completed: Self) -> Option<Vec<Arc<ServerEvent>>> {
         let mut replay = Some(Vec::new());
-        self.defer_images |= completed.defer_images;
-        for (id, subscription) in completed.subscriptions {
-            match subscription.thread.events_after(subscription.seq) {
-                Some(events) => {
-                    if let Some(replay) = &mut replay {
-                        replay.extend(events);
-                    }
+        for (id, mut subscription) in completed.subscriptions {
+            let slot = self.subscriptions.entry(id);
+            let mut after = subscription.seq;
+            if let Entry::Occupied(current) = &slot {
+                let previous = current.get();
+                subscription.defer_images = subscription.defer_images.or(previous.defer_images);
+                // Another pane can still be waiting for an event included in the new snapshot.
+                if Arc::ptr_eq(&previous.thread, &subscription.thread) {
+                    after = after.min(previous.seq);
                 }
-                None => replay = None,
             }
-            self.subscriptions.insert(id, subscription);
+            if let Some(buffer) = &mut replay {
+                match subscription.thread.events_after(after) {
+                    Some(events) => {
+                        subscription.seq = after;
+                        if buffer.is_empty() {
+                            *buffer = events;
+                        } else {
+                            buffer.extend(events);
+                        }
+                    }
+                    None => replay = None,
+                }
+            }
+            slot.insert_entry(subscription);
         }
         replay
     }
@@ -272,6 +284,16 @@ impl Response {
     }
 }
 
+// The operation has already succeeded by the time the relay encodes its reply.
+// A full buffer here must not look like a rejection before the operation ran.
+fn needs_relay_receipt(method: &str, params: &Value) -> bool {
+    match method {
+        "threads.start" | "threads.send" | "threads.rollback" => true,
+        "threads.rewindFiles" => params["dryRun"] != true,
+        _ => false,
+    }
+}
+
 pub(super) async fn dispatch(
     state: &Arc<HttpState>,
     client: &Client,
@@ -279,20 +301,14 @@ pub(super) async fn dispatch(
     request: RpcRequest,
 ) -> Response {
     let id = request.id;
-    let delivery = matches!(client, Client::Relay(_))
-        && matches!(request.method.as_str(), "threads.start" | "threads.send");
+    let delivery =
+        matches!(client, Client::Relay(_)) && needs_relay_receipt(&request.method, &request.params);
     let future = async {
         let result = call(state, client, connection, request).await;
         Response::new(id, result)
     };
     if let Client::Relay(principal) = client {
-        super::relay::encoding::scoped(
-            state.auth.relay.memory.device(&principal.id),
-            id,
-            delivery,
-            future,
-        )
-        .await
+        super::relay::encoding::scoped(principal.budget.clone(), id, delivery, future).await
     } else {
         future.await
     }
@@ -315,13 +331,11 @@ pub(super) async fn relay_open(
     connection: &mut Connection,
     params: Value,
 ) -> Result<Output> {
-    let snapshot = open_thread(core, connection, params).await?;
-    let subscription = connection
-        .subscriptions
-        .get(&snapshot.thread.id)
-        .ok_or_else(|| crate::not_found("Unknown thread"))?;
-    let actions = subscription.thread.relay_actions()?;
-    super::relay::encoding::open(&RelayThreadOpenResult { snapshot, actions })
+    open_with_reply(core, connection, params, |snapshot, thread| {
+        let actions = thread.relay_actions()?;
+        super::relay::encoding::open(&RelayThreadOpenResult { snapshot, actions })
+    })
+    .await
 }
 
 /// `threads.open` without the JSON step: the snapshot, with the connection subscribed after it.
@@ -330,21 +344,37 @@ pub(super) async fn open_thread(
     connection: &mut Connection,
     params: Value,
 ) -> Result<ThreadOpenResult> {
+    open_with_reply(core, connection, params, |snapshot, _| Ok(snapshot)).await
+}
+
+/// A failed reply must not replace the client's cursor or image policy.
+async fn open_with_reply<T>(
+    core: &Arc<crate::Core>,
+    connection: &mut Connection,
+    params: Value,
+    reply: impl FnOnce(ThreadOpenResult, &Thread) -> Result<T>,
+) -> Result<T> {
     let params: ThreadOpenParams = parse(params)?;
-    let (mut snapshot, thread) = core
-        .open_with_output(
+    let (mut snapshot, thread, opening) = core
+        .open_for_subscription(
             &params.thread_id,
             params.limit,
             connection.tool_output(params.defer_terminal_output),
         )
         .await?;
-    if params.defer_images == Some(true) {
+    let defer_images = params.defer_images == Some(true);
+    if defer_images {
         crate::transcript::page::leave_out_images(&mut snapshot.items);
-        connection.defer_images = true;
     }
-    connection.subscribe(params.thread_id, thread, snapshot.seq);
-    core.follow_if_open(&snapshot.thread.id);
-    Ok(snapshot)
+    // Opening can already have started a child listener. The guard releases it on error.
+    let subscription = Subscription::new(thread, snapshot.seq, Some(defer_images));
+    drop(opening);
+    let result = reply(snapshot, &subscription.thread)?;
+    core.follow_if_open(&params.thread_id);
+    connection
+        .subscriptions
+        .insert(params.thread_id, subscription);
+    Ok(result)
 }
 
 /// `threads.items` without the JSON step.
@@ -426,9 +456,169 @@ fn an_older_client_behind_a_relay_gets_no_event_that_it_gives_up_on() {
             old_events,
             ..Connection::default()
         };
-        assert!(connection.accepts(&ServerEvent::AppResync {}));
-        assert_eq!(connection.accepts(&sign_in), !old_events);
-        assert_eq!(connection.accepts(&harnesses), !old_events);
+        let mut accepts = |event| connection.event(Arc::new(event)).is_some();
+        assert!(accepts(ServerEvent::AppResync {}));
+        assert_eq!(accepts(sign_in.clone()), !old_events);
+        assert_eq!(accepts(harnesses.clone()), !old_events);
+        assert_eq!(accepts(ServerEvent::SettingsChanged {}), !old_events);
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn relay_history_edits_with_no_room_for_the_receipt_are_not_safe_to_retry() {
+    use super::relay::encoding;
+    use serde_json::json;
+
+    let budget = arco_relay_client::memory::Pool::default().device("test");
+    let mut held = budget.lease();
+    held.reserve(2 * arco_relay_channel::LIMIT).unwrap();
+    for (method, params, expected) in [
+        ("threads.rollback", json!({}), ErrorCode::DeliveryUnknown),
+        ("threads.rewindFiles", json!({}), ErrorCode::DeliveryUnknown),
+        (
+            "threads.rewindFiles",
+            json!({"dryRun":false}),
+            ErrorCode::DeliveryUnknown,
+        ),
+        (
+            "threads.rewindFiles",
+            json!({"dryRun":true}),
+            ErrorCode::Busy,
+        ),
+    ] {
+        let delivery = needs_relay_receipt(method, &params);
+        let reply =
+            encoding::scoped(budget.clone(), 1, delivery, async { output("applied") }).await;
+        assert_eq!(reply.err().unwrap().code, expected, "{method} {params}");
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn reopening_on_a_second_pane_keeps_the_first_panes_pending_event() {
+    let (_root, state, _stop) = super::desktop_tests::fixture();
+    state
+        .core
+        .sessions
+        .insert_test_status(&state.core, "shared", arco_proto::ThreadStatus::Idle);
+    let id = "codex:shared";
+    let actor = state.core.sessions.get(id).unwrap();
+    let mut live = Connection {
+        hello: true,
+        ..Default::default()
+    };
+    live.subscribe(id.into(), actor.clone(), actor.header().seq);
+    actor.overlay_changed();
+    let mut second = Connection::default();
+    second.subscribe(id.into(), actor.clone(), actor.header().seq);
+    let [pending]: [_; 1] = live.merge(second).unwrap().try_into().unwrap();
+    assert!(live.event(pending.clone()).is_some());
+    assert!(live.event(pending).is_none());
+    assert_eq!(actor.subscriber_count(), 1);
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn a_failed_relay_reopen_keeps_the_subscription_and_image_choice() {
+    use super::relay::encoding;
+    use serde_json::json;
+    let (_root, state, _stop) = super::desktop_tests::fixture();
+    state
+        .core
+        .sessions
+        .insert_test_status(&state.core, "images", arco_proto::ThreadStatus::Idle);
+    let id = "codex:images";
+    let actor = state.core.sessions.get(id).unwrap();
+    let mut first = Connection::default();
+    let refused: Result<()> = open_with_reply(
+        &state.core,
+        &mut first,
+        json!({"threadId":id}),
+        |_, thread| {
+            assert_eq!(thread.subscriber_count(), 1);
+            Err(bad_request("Could not encode the reply"))
+        },
+    )
+    .await;
+    assert!(refused.is_err() && first.subscriptions.is_empty());
+    assert_eq!(actor.subscriber_count(), 0);
+    let mut live = Connection {
+        hello: true,
+        ..Default::default()
+    };
+    open_thread(
+        &state.core,
+        &mut live,
+        json!({"threadId":id,"deferImages":true}),
+    )
+    .await
+    .unwrap();
+    live.subscriptions.get_mut(id).unwrap().seq = 42;
+    let budget = arco_relay_client::memory::Pool::default().device("test");
+    let mut held = budget.lease();
+    held.reserve(2 * arco_relay_channel::LIMIT).unwrap();
+    let mut request = Connection::default();
+    let result = encoding::scoped(
+        budget,
+        1,
+        false,
+        relay_open(
+            &state.core,
+            &mut request,
+            json!({"threadId":id,"deferImages":false}),
+        ),
+    )
+    .await;
+    assert!(matches!(result, Err(e) if e.code == ErrorCode::Busy));
+    assert!(request.subscriptions.is_empty());
+    live.merge(request).unwrap();
+    assert_eq!(live.subscriptions[id].seq, 42);
+    assert_eq!(live.subscriptions[id].defer_images, Some(true));
+    assert_eq!(actor.subscriber_count(), 1);
+}
+
+#[tokio::test]
+async fn asking_for_a_start_receipt_does_not_subscribe() {
+    use serde_json::json;
+
+    let (_root, state, _stop) = super::desktop_tests::fixture();
+    let idle = arco_proto::ThreadStatus::Idle;
+    (state.core.sessions).insert_test_status(&state.core, "started", idle);
+    let client = Client::Local {
+        token_hash: String::new(),
+    };
+    let key = client_message_key(&client, Some("message".into()), false);
+    let (_receipt, sender) = state.starts.reserve(key.unwrap().unwrap(), false).unwrap();
+    sender
+        .unwrap()
+        .send_replace(Some(Ok("codex:started".into())));
+    let mut connection = Connection {
+        hello: true,
+        ..Connection::default()
+    };
+    let progress = Arc::new(ServerEvent::Thread {
+        thread_id: "codex:started".into(),
+        seq: 1,
+        event: ThreadEvent::Queue {
+            messages: Vec::new(),
+        },
+    });
+    // The same request without `recoverOnly` is an ordinary start that was repeated.
+    for recover_only in [true, false] {
+        let request = RpcRequest {
+            id: 1,
+            method: "threads.start".into(),
+            params: json!({"agentId":"codex","cwd":"","content":[],"options":{},
+                "clientMessageId":"message","recoverOnly":recover_only}),
+        };
+        let response = dispatch(&state, &client, &mut connection, request).await;
+        let response = serde_json::to_value(response).unwrap();
+        assert_eq!(
+            response["result"]["thread"]["id"], "codex:started",
+            "{response}"
+        );
+        assert_eq!(connection.event(progress.clone()).is_some(), !recover_only);
     }
 }
 

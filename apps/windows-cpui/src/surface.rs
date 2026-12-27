@@ -2,6 +2,7 @@
 //! the conversation or a page. Each is one plain color of the palette.
 use crate::assets;
 use cpui::{Color, FillRule, Path, StrokeStyle, Ui};
+use std::cell::RefCell;
 use std::f32::consts::{FRAC_PI_2, PI};
 
 /// Between the panel and the edges of the window. A maximized window has none, so that the pointer
@@ -91,7 +92,8 @@ fn corner(
         place.top(margin)
     };
     place.children(|ui| {
-        ui.canvas(RADIUS, RADIUS).paint(|p| {
+        let canvas = ui.canvas(RADIUS, RADIUS).pointer_events_none();
+        canvas.paint(|p| {
             let edge = |far: bool| if far { RADIUS } else { 0. };
             let center = (edge(!right), edge(!below));
             let from = if below { FRAC_PI_2 } else { -FRAC_PI_2 };
@@ -102,16 +104,22 @@ fn corner(
             };
             // It reaches past the canvas, which cuts it off, so that its straight sides are sharp.
             let out = |far: bool| if far { RADIUS + 2. } else { -2. };
-            let mut outside = Path::new();
-            outside.move_to(out(right), out(below));
-            outside.line_to(center.0, out(below));
-            outside.line_to(center.0, edge(below));
-            outside.arc(center, RADIUS, from, to);
-            outside.line_to(out(right), center.1).close();
-            p.fill_path(&outside, FillRule::NonZero, chrome);
-            let mut around = Path::new();
-            around.arc(center, RADIUS - hair * 0.5, from, to);
-            p.stroke_path(&around, StrokeStyle::new(hair), line);
+            // CPUI copies each path into the frame, so all corners can reuse the same buffers.
+            thread_local! {
+                static PATH: RefCell<Path> = const { RefCell::new(Path::new()) };
+            }
+            PATH.with_borrow_mut(|path| {
+                path.clear();
+                path.move_to(out(right), out(below));
+                path.line_to(center.0, out(below));
+                path.line_to(center.0, edge(below));
+                path.arc(center, RADIUS, from, to);
+                path.line_to(out(right), center.1).close();
+                p.fill_path(path, FillRule::NonZero, chrome);
+                path.clear();
+                path.arc(center, RADIUS - hair * 0.5, from, to);
+                p.stroke_path(path, StrokeStyle::new(hair), line);
+            });
         });
     });
 }
@@ -246,4 +254,35 @@ pub(crate) fn height(ui: &Ui<'_>) -> f32 {
 /// The height of the tray for cards.
 pub(crate) fn tray_height(ui: &Ui<'_>) -> f32 {
     (ui.window_size().1 - 2. * margin(ui)).max(0.)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rounded_corners_leave_visible_card_content_clickable() {
+        struct Page(bool);
+        impl cpui::App for Page {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                let edge = Edge {
+                    line: line(ui),
+                    flush: Sides::of(ui, false, true, true),
+                    marked: false,
+                };
+                card(ui, edge, |ui| {
+                    ui.column().fill().p(8).children(|ui| {
+                        self.0 |= ui
+                            .canvas(cpui::Sizing::FILL, cpui::Sizing::FILL)
+                            .paint(|_| {})
+                            .clicked();
+                    });
+                });
+            }
+        }
+        let mut d = crate::test_driver::Driver::with_size(Page(false), 400., 300.);
+        // Inside the terminal's padding box and the clear part of the bottom-left corner.
+        d.click_at((11., 289.));
+        assert!(d.app.0);
+    }
 }

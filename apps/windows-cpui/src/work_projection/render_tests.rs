@@ -170,6 +170,7 @@ fn an_open_turn_review_gains_earlier_files_without_retargeting_comments() {
     app.begin_history_earlier(
         app.generation,
         arco_proto::rpc::ThreadItemsResult {
+            seq: None,
             items: vec![change(1, "src/a.rs"), change(2, "src/b.rs")],
             has_more: false,
         },
@@ -486,6 +487,7 @@ fn a_search_reveals_a_folded_answer_after_older_history_arrives() {
     d.app.0.update_model(crate::backend::Update::Earlier(
         d.app.0.generation,
         arco_proto::rpc::ThreadItemsResult {
+            seq: None,
             items: older,
             has_more: false,
         },
@@ -501,7 +503,10 @@ fn a_search_reveals_a_folded_answer_after_older_history_arrives() {
 fn a_group_header_bookmark_with_a_zero_row_first_member_stops_loading_history() {
     let mut f = fixture();
     let thread = f.0.product.thread.clone().unwrap();
-    f.0.bookmarks.insert("fixture".into(), (1, usize::MAX, 0.));
+    f.0.bookmarks.insert(
+        "fixture".into(),
+        crate::reading::Place::item(1, usize::MAX, 0.),
+    );
     f.0.open("fixture".into());
     f.0.update_model(crate::backend::Update::opened(
         f.0.generation,
@@ -737,7 +742,8 @@ fn add_queued_messages(app: &mut crate::Conversation, width: f32) {
         id: "queue-one".into(),
         content: vec![ContentBlock::Text {
             text: "还有上下文都给我配置为 1m，950k 再压缩".into(),
-        }],
+        }]
+        .into(),
     });
     if width < 900. {
         app.product.queue.push(QueuedMessage {
@@ -750,7 +756,8 @@ fn add_queued_messages(app: &mut crate::Conversation, width: f32) {
                     name: None,
                     path: "C:/work/logs/install.log".into(),
                 },
-            ],
+            ]
+            .into(),
         });
     }
 }

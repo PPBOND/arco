@@ -65,7 +65,7 @@ pub(super) fn sized_mark(ui: &mut Ui<'_>, agent: Option<&str>, size: f32) {
         });
 }
 
-pub(super) fn display_model(id: &str) -> String {
+pub(crate) fn display_model(id: &str) -> String {
     let family = match id {
         "codex" => "Codex",
         "claude" => "Claude",
@@ -97,6 +97,7 @@ pub(super) fn first_upper(value: &str) -> String {
 
 #[derive(Clone, Copy)]
 pub(super) struct Box {
+    index: usize,
     root: bool,
     x: f32,
     y: f32,
@@ -113,8 +114,8 @@ impl Box {
     }
 }
 
-pub(super) struct Layout {
-    boxes: HashMap<String, Box>,
+pub(super) struct Layout<'a> {
+    boxes: HashMap<&'a str, Box>,
     start_x: f32,
     row_gap: f32,
     width: f32,
@@ -122,7 +123,11 @@ pub(super) struct Layout {
 }
 
 /// Rows by longest path along `next`, so a merge sits below all of its branches.
-pub(super) fn layout(steps: &[WorkflowStep], run: Option<&WorkflowRun>, available: f32) -> Layout {
+pub(super) fn layout<'a>(
+    steps: &'a [WorkflowStep],
+    run: Option<&WorkflowRun>,
+    available: f32,
+) -> Layout<'a> {
     let mut rank: HashMap<&str, usize> = steps.iter().map(|s| (s.id.as_str(), 0)).collect();
     // `next` is acyclic (the core checks it), so steps.len() passes settle every rank.
     for _ in 0..steps.len() {
@@ -143,9 +148,9 @@ pub(super) fn layout(steps: &[WorkflowStep], run: Option<&WorkflowRun>, availabl
         }
     }
     let rows = rank.values().copied().max().map_or(0, |r| r + 1);
-    let mut by_row: Vec<Vec<&WorkflowStep>> = vec![Vec::new(); rows];
-    for step in steps {
-        by_row[rank[step.id.as_str()]].push(step);
+    let mut by_row: Vec<Vec<usize>> = vec![Vec::new(); rows];
+    for (index, step) in steps.iter().enumerate() {
+        by_row[rank[step.id.as_str()]].push(index);
     }
     let widest = by_row.iter().map(Vec::len).max().unwrap_or(1).max(1) as f32;
     // Reserve the outer lanes before sizing the cards. On smaller canvases the
@@ -163,9 +168,10 @@ pub(super) fn layout(steps: &[WorkflowStep], run: Option<&WorkflowRun>, availabl
         let count = row_steps.len() as f32;
         let span = count * card_w + (count - 1.).max(0.) * gap;
         let mut row_height: f32 = 0.;
-        for (column, step) in row_steps.iter().enumerate() {
+        for (column, &index) in row_steps.iter().enumerate() {
+            let step = &steps[index];
             let x = (width - span) / 2. + column as f32 * (card_w + gap);
-            let state = run.and_then(|r| r.steps.iter().find(|s| s.step_id == step.id));
+            let state = run.and_then(|r| super::step_state(r, index, step));
             let h = match state.map(|s| s.status) {
                 Some(WorkflowStepStatus::NeedsAttention)
                     if run.is_some_and(|r| {
@@ -199,8 +205,9 @@ pub(super) fn layout(steps: &[WorkflowStep], run: Option<&WorkflowRun>, availabl
                 (x, y)
             };
             boxes.insert(
-                step.id.clone(),
+                step.id.as_str(),
                 Box {
+                    index,
                     x,
                     y: card_y,
                     w: card_w,
@@ -233,7 +240,7 @@ struct Back<'s> {
     target: &'s str,
     to: Box,
     from_box: Box,
-    lane: usize,
+    control: f32,
     left: bool,
 }
 
@@ -241,22 +248,19 @@ pub(super) struct Canvas<'a> {
     pub steps: &'a [WorkflowStep],
     pub run: Option<&'a WorkflowRun>,
     pub selected: Option<&'a str>,
+    pub reveal: bool,
     pub editing: bool,
     pub connected: bool,
 }
 
 impl Canvas<'_> {
-    fn state(&self, id: &str) -> Option<&WorkflowStepState> {
-        self.run?.steps.iter().find(|s| s.step_id == id)
-    }
-
     /// Draws the canvas and returns what was clicked. `extra` adds buttons under a card.
     pub(super) fn show(
         &self,
         ui: &mut Ui<'_>,
         hits: &mut Vec<Hit>,
         mut gesture: Option<&mut Gesture>,
-        mut extra: impl FnMut(&mut Ui<'_>, &str),
+        mut extra: impl FnMut(&mut Ui<'_>, &WorkflowStep, &WorkflowStepState),
     ) {
         let mut layout = layout(self.steps, self.run, ui.available_width());
         if let Some(g) = gesture.as_deref_mut() {
@@ -320,7 +324,7 @@ impl Canvas<'_> {
                         .font_semibold();
                 });
             for step in self.steps {
-                let at = layout.boxes[&step.id];
+                let at = layout.boxes[step.id.as_str()];
                 self.card(ui, step, at, hits, gesture.as_deref_mut(), &mut extra);
                 for y in [at.y, at.y + at.h] {
                     if y == at.y || (!self.editing && !step.next.is_empty()) {
@@ -353,14 +357,15 @@ impl Canvas<'_> {
         });
     }
 
-    fn backs<'s>(&'s self, layout: &Layout) -> Vec<Back<'s>> {
+    fn backs<'s>(&'s self, layout: &Layout<'_>) -> Vec<Back<'s>> {
         let (mut left_lanes, mut right_lanes) = (0, 0);
         let mut backs = Vec::new();
         for step in self.steps {
             for target in &step.send_back {
-                let (Some(&from_box), Some(&to)) =
-                    (layout.boxes.get(&step.id), layout.boxes.get(target))
-                else {
+                let (Some(&from_box), Some(&to)) = (
+                    layout.boxes.get(step.id.as_str()),
+                    layout.boxes.get(target.as_str()),
+                ) else {
                     continue;
                 };
                 let left = (from_box.cx() + to.cx()) / 2. < layout.width / 2.;
@@ -374,7 +379,7 @@ impl Canvas<'_> {
                     target,
                     to,
                     from_box,
-                    lane: *lane,
+                    control: Self::back_control(layout, from_box, to, left, *lane),
                     left,
                 });
                 *lane += 1;
@@ -384,15 +389,15 @@ impl Canvas<'_> {
     }
 
     /// The control x of a send-back curve, outside every card between its two ends.
-    fn back_control(layout: &Layout, back: &Back<'_>) -> f32 {
-        let top = back.from_box.y.min(back.to.y);
-        let bottom = back.from_box.y.max(back.to.y) + back.from_box.h;
+    fn back_control(layout: &Layout<'_>, from: Box, to: Box, left: bool, lane: usize) -> f32 {
+        let top = from.y.min(to.y);
+        let bottom = (from.y + from.h).max(to.y + to.h);
         let between = layout
             .boxes
             .values()
             .filter(|b| b.y + b.h >= top && b.y <= bottom);
-        let lane = back.lane as f32 * 16.;
-        if back.left {
+        let lane = lane as f32 * 16.;
+        if left {
             between.map(|b| b.x).fold(f32::MAX, f32::min) - 56. - lane
         } else {
             between.map(|b| b.x + b.w).fold(f32::MIN, f32::max) + 56. + lane
@@ -416,19 +421,20 @@ impl Canvas<'_> {
     fn paint_edges(
         &self,
         p: &mut cpui::Painter<'_>,
-        layout: &Layout,
+        layout: &Layout<'_>,
         backs: &[Back<'_>],
         idle: Color,
         done: Color,
         danger: Color,
     ) {
         for step in self.steps {
-            let from = layout.boxes[&step.id];
+            let from = layout.boxes[step.id.as_str()];
             let finished = self
-                .state(&step.id)
+                .run
+                .and_then(|run| super::step_state(run, from.index, step))
                 .is_some_and(|s| s.status == WorkflowStepStatus::Done);
             for next in &step.next {
-                let Some(&to) = layout.boxes.get(next) else {
+                let Some(&to) = layout.boxes.get(next.as_str()) else {
                     continue;
                 };
                 let (x1, y1, x2, y2) = (from.cx(), from.y + from.h, to.cx(), to.y - 4.);
@@ -447,7 +453,7 @@ impl Canvas<'_> {
         }
         let dashes = [5., 5.];
         for back in backs {
-            let control = Self::back_control(layout, back);
+            let control = back.control;
             let ((sx, sy), (tx, ty)) = Self::back_ends(back);
             let mut path = Path::new();
             path.move_to(sx, sy)
@@ -465,8 +471,8 @@ impl Canvas<'_> {
         }
     }
 
-    fn badge(&self, ui: &mut Ui<'_>, layout: &Layout, back: &Back<'_>, hits: &mut Vec<Hit>) {
-        let control = Self::back_control(layout, back);
+    fn badge(&self, ui: &mut Ui<'_>, layout: &Layout<'_>, back: &Back<'_>, hits: &mut Vec<Hit>) {
+        let control = back.control;
         let ((sx, sy), (tx, ty)) = Self::back_ends(back);
         let x = 0.125 * sx + 0.75 * control + 0.125 * tx;
         let y = (sy + ty) / 2.;
@@ -518,7 +524,10 @@ impl Canvas<'_> {
         if let Some((mut text, first)) = draft
             && !ended
         {
-            let min = self.state(&back.from.id).map_or(0, |s| s.send_back_used);
+            let min = self
+                .run
+                .and_then(|run| super::step_state(run, back.from_box.index, back.from))
+                .map_or(0, |s| s.send_back_used);
             let enabled = self.editing || self.connected;
             let mut done = ui.take_key(cpui::Key::Escape);
             let (_, row) = ui
@@ -695,10 +704,12 @@ impl Canvas<'_> {
         at: Box,
         hits: &mut Vec<Hit>,
         gesture: Option<&mut Gesture>,
-        extra: &mut impl FnMut(&mut Ui<'_>, &str),
+        extra: &mut impl FnMut(&mut Ui<'_>, &WorkflowStep, &WorkflowStepState),
     ) {
         let theme = ui.theme();
-        let state = self.state(&step.id);
+        let state = self
+            .run
+            .and_then(|run| super::step_state(run, at.index, step));
         let status = state.map(|s| s.status);
         let selected = self.selected == Some(step.id.as_str());
         let human = step.kind == WorkflowStepKind::Human;
@@ -762,17 +773,22 @@ impl Canvas<'_> {
                             self.card_body(ui, step, state, self.editing && at.w < 280.)
                         });
                 });
+                if self.reveal && selected {
+                    ui.scroll_into_view(&response);
+                }
                 if let Some(g) = gesture {
                     g.card(ui, &response, step, at, hits);
                 } else if response.clicked() {
                     hits.push(Hit::Card(step.id.clone()));
                 }
-                ui.column()
-                    .absolute()
-                    .left(15)
-                    .bottom(12)
-                    .w(at.w - 30.)
-                    .children(|ui| extra(ui, &step.id));
+                if let Some(state) = state {
+                    ui.column()
+                        .absolute()
+                        .left(15)
+                        .bottom(12)
+                        .w(at.w - 30.)
+                        .children(|ui| extra(ui, step, state));
+                }
             });
     }
 
@@ -841,7 +857,7 @@ impl Canvas<'_> {
                 } else if step.agent_id.is_none() {
                     assets::t("workflow.chooseModel").to_owned()
                 } else {
-                    display_model(model.as_deref().unwrap_or(agent))
+                    display_model(model.unwrap_or(agent))
                 };
                 ui.text(name)
                     .font_semibold()
@@ -851,7 +867,7 @@ impl Canvas<'_> {
                 let level = if human {
                     Some(assets::t("common.confirm").to_owned())
                 } else {
-                    effort.map(|s| first_upper(&s))
+                    effort.map(first_upper)
                 };
                 if let Some(level) = level {
                     ui.row()
@@ -1014,7 +1030,7 @@ fn used_meter(ui: &mut Ui<'_>, used: u32, limit: u32, color: Color) {
 }
 
 /// The model and effort values a step chose, for its card.
-pub(super) fn option_labels(step: &WorkflowStep) -> (Option<String>, Option<String>) {
+pub(super) fn option_labels(step: &WorkflowStep) -> (Option<&str>, Option<&str>) {
     let model = step
         .options
         .get("model")
@@ -1024,7 +1040,7 @@ pub(super) fn option_labels(step: &WorkflowStep) -> (Option<String>, Option<Stri
                 .find(|(id, _)| id.to_ascii_lowercase().contains("model"))
                 .map(|(_, v)| v)
         })
-        .cloned();
+        .map(String::as_str);
     let effort = step
         .options
         .iter()
@@ -1034,7 +1050,7 @@ pub(super) fn option_labels(step: &WorkflowStep) -> (Option<String>, Option<Stri
                 .iter()
                 .any(|w| id.contains(w))
         })
-        .map(|(_, v)| v.clone());
+        .map(|(_, v)| v.as_str());
     (model, effort)
 }
 

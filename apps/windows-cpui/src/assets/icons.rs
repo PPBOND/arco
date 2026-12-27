@@ -116,14 +116,7 @@ pub(super) fn footer_icon(
     name: &str,
 ) -> Bitmap {
     let color = ui.theme().muted_foreground;
-    let key = [
-        color.r,
-        color.g,
-        color.b,
-        color.a,
-        ui.scale_factor() * ui.zoom(),
-    ]
-    .map(f32::to_bits);
+    let key = [color.r, color.g, color.b, color.a, ui.scale_factor()].map(f32::to_bits);
     cache.with_borrow_mut(|slot| {
         if let Some((last, image)) = slot
             && *last == key
@@ -177,13 +170,8 @@ pub(super) fn cached_icon(
     } else {
         name
     };
-    let variant = icon_variant(
-        ui.scale_factor() * ui.zoom(),
-        ui.theme().is_dark(),
-        kind,
-        color,
-        size,
-    );
+    // CPUI's scale factor already includes the interface zoom.
+    let variant = icon_variant(ui.scale_factor(), ui.theme().is_dark(), kind, color, size);
     ICONS.with_borrow_mut(|cache| {
         if let Some(image) = cache.lookup(name, variant) {
             return image;
@@ -344,7 +332,7 @@ pub(crate) fn warm_settings_icons<'a>(
 ) {
     use std::sync::mpsc::TryRecvError;
     let theme = ui.theme();
-    let scale = ui.scale_factor() * ui.zoom();
+    let scale = ui.scale_factor();
     let dark = theme.is_dark();
     let ink = theme.muted_foreground.mix(theme.accent, 0.32);
     let stamp = (
@@ -365,10 +353,15 @@ pub(crate) fn warm_settings_icons<'a>(
                             .iter()
                             .map(|name| icon_key(scale, dark, name, IconKind::Ui, ink, 17.)),
                     )
-                    .chain(["sun", "moon", "monitor", "file-up", "plus"].map(|name| {
-                        icon_key(scale, dark, name, IconKind::Ui, theme.foreground, 14.)
-                    }))
+                    .chain(
+                        ["sun", "moon", "monitor", "file-up", "plus"]
+                            .into_iter()
+                            .map(|name| {
+                                icon_key(scale, dark, name, IconKind::Ui, theme.foreground, 14.)
+                            }),
+                    )
                     .filter(|key| !cache.contains(key))
+                    .take(ICON_CAPACITY - cache.len)
                     .collect()
             });
             rasterize_settings(keys)
@@ -394,14 +387,15 @@ fn rasterize_settings(keys: Vec<IconKey>) -> Option<std::sync::mpsc::Receiver<(I
         return None;
     }
     let (tx, rx) = std::sync::mpsc::channel();
-    let _ = crate::history_load::background(move || {
+    crate::history_load::try_background(move || {
         for key in keys {
             let image = raster_icon(&key);
             if tx.send((key, image)).is_err() {
                 break;
             }
         }
-    });
+    })
+    .ok()?;
     Some(rx)
 }
 
@@ -412,11 +406,11 @@ pub fn file_icon_name(path: &str, dark: bool) -> &'static str {
     let icons = &product()["fileIcons"];
     let file = path.rsplit(['/', '\\']).next().unwrap_or(path);
     let folded;
-    let file = if file.is_ascii() && !file.bytes().any(|b| b.is_ascii_uppercase()) {
-        file
-    } else {
+    let file = if file.chars().any(char::is_uppercase) {
         folded = file.to_lowercase();
         folded.as_str()
+    } else {
+        file
     };
     let extension = file.rsplit_once('.').map(|(_, extension)| extension);
     let name = icons["names"][file]
@@ -436,7 +430,7 @@ pub fn file_icon(ui: &Ui<'_>, path: &str, size: f32, gap: f32) -> Option<Bitmap>
     type Key = (&'static str, u32, u32);
     thread_local! {static CACHE: RefCell<HashMap<Key, Option<Bitmap>>> = RefCell::new(HashMap::new());}
     let name = file_icon_name(path, ui.theme().is_dark());
-    let scale = ui.scale_factor() * ui.zoom();
+    let scale = ui.scale_factor();
     let height = (size * scale).ceil().max(size) as u32;
     let width = ((size + gap) * scale).ceil().max(size + gap) as u32;
     CACHE.with_borrow_mut(|cache| {

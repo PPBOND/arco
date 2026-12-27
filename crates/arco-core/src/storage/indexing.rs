@@ -266,7 +266,8 @@ impl Index {
         arco_agent_api::blocking::check()?;
         let mut conn = self.0.lock().unwrap();
         arco_agent_api::blocking::check()?;
-        cancellable_transaction(&mut conn, work)
+        // A replacement can reuse both the mark and the row IDs of the rolled-back rows.
+        cancellable_transaction(&mut conn, work).inspect_err(|_| self.4.clear())
     }
 
     pub(super) fn write(
@@ -477,24 +478,26 @@ impl Index {
             let mut changes = Changes::default();
             let mut affected = HashSet::new();
             let mut published = HashSet::new();
+            let mut unlink = tx
+                .prepare_cached(
+                    "DELETE FROM links WHERE child=?1 OR parent=?1
+                     RETURNING iif(child=?1,parent,child)",
+                )
+                .map_err(internal)?;
             for id in ids {
                 arco_agent_api::blocking::check()?;
                 if get(tx, &id)?.is_some_and(|summary| summary.live) {
                     continue;
                 }
                 affected.extend(dependents(tx, &id)?);
-                published.extend(
-                    parent(tx, &id)
-                        .map_err(internal)?
-                        .map(|value| value.thread_id),
-                );
+                // Relinking cannot see the old parent of a child that becomes a root.
+                published.extend(collect(&mut unlink, [&id], |row| row.get::<_, String>(0))?);
                 delete_thread_messages(tx, &id)?;
                 for sql in [
                     "DELETE FROM rollout_cursors WHERE thread=?1",
                     "DELETE FROM threads WHERE id=?1",
                     "DELETE FROM calls WHERE parent=?1",
                     "DELETE FROM call_sessions WHERE parent=?1",
-                    "DELETE FROM links WHERE child=?1 OR parent=?1",
                     "DELETE FROM thread_options WHERE thread=?1",
                     "DELETE FROM thread_usage WHERE thread=?1",
                     "DELETE FROM histories WHERE thread=?1",

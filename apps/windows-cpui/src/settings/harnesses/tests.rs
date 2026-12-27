@@ -44,13 +44,55 @@ fn the_agent_being_edited_cannot_be_removed_under_its_form() {
     app.product.settings = json!({"customAcpAgents":[agent("one"), agent("two")]});
     app.begin_custom_agent(Some(&agent("one")));
     let d = crate::test_driver::Driver::with_size(Page(app), 700., 900.);
-    let removes: Vec<bool> = d
-        .nodes()
-        .iter()
-        .filter(|(_, node)| {
-            node.role() == Role::Button && node.label() == Some(assets::t("custom.remove"))
-        })
-        .map(|(_, node)| node.is_disabled())
-        .collect();
-    assert_eq!(removes, [true, false]);
+    let disabled = |label| {
+        d.nodes()
+            .iter()
+            .filter(|(_, node)| node.role() == Role::Button && node.label() == Some(label))
+            .map(|(_, node)| node.is_disabled())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(disabled(assets::t("custom.remove")), [true, false]);
+    assert_eq!(disabled(assets::t("thread.rename")), [true, true]);
+}
+
+/// The list is saved as a whole.
+#[cfg(windows)]
+#[test]
+fn an_agent_that_another_client_added_stays_when_one_is_added_here() {
+    use crate::backend::{Backend, Command, Update};
+    use arco_proto::rpc::ServerEvent;
+    use cpui::{App, accesskit::Role};
+    struct Page(Conversation);
+    impl App for Page {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            self.0.custom_agents_ui(ui, false);
+        }
+    }
+    let agent = |id: &str| json!({"id":id,"name":id,"command":"run","args":[],"env":{}});
+    let (backend, mut commands) = Backend::recording();
+    let mut app = Conversation::default();
+    app.backend = Some(backend);
+    app.product.connected = true;
+    app.product.settings = json!({"customAcpAgents":[agent("one")]});
+    app.begin_custom_agent(None);
+    for (field, text) in [("custom:name", "Mine"), ("custom:command", "mine")] {
+        let fields = &mut app.product.dialogs.fields;
+        fields.insert(field.into(), text.into());
+    }
+    let mut d = crate::test_driver::Driver::with_size(Page(app), 700., 900.);
+    let app = &mut d.app.0;
+    app.update_model(Update::event(ServerEvent::SettingsChanged {}));
+    let settings = json!({"customAcpAgents":[agent("one"), agent("phone")]});
+    app.receive_reply(app.product.next, settings);
+    d.frame();
+    d.click(Role::Button, assets::t("common.save"));
+    let sent = std::iter::from_fn(|| commands.try_recv().ok());
+    let saved = sent.filter_map(|command| match command {
+        Command::Rpc(_, "settings.update", params) => Some(params),
+        _ => None,
+    });
+    let saved: Vec<_> = saved.collect();
+    let list = saved[0]["patch"]["customAcpAgents"].as_array().unwrap();
+    let names: Vec<_> = list.iter().map(|agent| agent["name"].as_str()).collect();
+    assert_eq!(names, [Some("one"), Some("phone"), Some("Mine")]);
 }

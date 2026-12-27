@@ -3,10 +3,19 @@
 use super::*;
 use arco_agent_api::{ChildInput, ChildThreadState};
 
+type Gate = Mutex<Option<Arc<tokio::sync::Notify>>>;
+
 /// Runs the parent. Codex takes no turns from outside for its child, but passes messages on.
 pub(super) struct Owner {
     status: Mutex<ThreadStatus>,
     input: Mutex<ChildInput>,
+    /// Codex answers a Stop with an error.
+    refuses: std::sync::atomic::AtomicBool,
+    /// Hold back the next answer about what a child does, and the next one to a Stop.
+    read_gate: Gate,
+    stop_gate: Gate,
+    check_turn: Gate,
+    native_turn: Mutex<String>,
     passed: Mutex<Vec<(String, Vec<ContentBlock>)>>,
     stopped: Mutex<Vec<String>>,
     sent: Mutex<Vec<String>>,
@@ -26,6 +35,7 @@ impl Session for Owner {
         "parent"
     }
     async fn inspect_child(&self, _: &str) -> Option<ChildThreadState> {
+        pass(&self.read_gate).await;
         Some(ChildThreadState {
             status: Some(*self.status.lock().unwrap()),
             input: Some(*self.input.lock().unwrap()),
@@ -79,7 +89,24 @@ impl Session for Owner {
     }
     async fn interrupt_child(&self, child: &str) -> Result<()> {
         self.stopped.lock().unwrap().push(child.into());
+        pass(&self.stop_gate).await;
+        if self.refuses.load(Ordering::Relaxed) {
+            return Err(AgentError::new(
+                ErrorCode::AgentUnavailable,
+                "It did not answer",
+            ));
+        }
         Ok(())
+    }
+    fn child_turn_id(&self, _: &str) -> Option<String> {
+        Some(self.native_turn.lock().unwrap().clone())
+    }
+    async fn interrupt_child_turn(&self, child: &str, turn: &str) -> Result<()> {
+        pass(&self.check_turn).await;
+        if self.child_turn_id(child).as_deref() != Some(turn) {
+            return Err(crate::bad_request("Stale turn"));
+        }
+        self.interrupt_child(child).await
     }
     async fn send(&self, content: Vec<ContentBlock>) -> Result<()> {
         let [ContentBlock::Text { text }] = content.as_slice() else {
@@ -107,6 +134,17 @@ impl Session for Owner {
     fn wire_log(&self) -> Arc<arco_agent_api::WireLog> {
         Arc::default()
     }
+}
+
+async fn pass(gate: &Gate) {
+    let gate = gate.lock().unwrap().take();
+    if let Some(gate) = gate {
+        gate.notified().await;
+    }
+}
+
+fn close(gate: &Gate) -> Arc<tokio::sync::Notify> {
+    gate.lock().unwrap().insert(Arc::default()).clone()
 }
 
 #[derive(Default)]
@@ -171,6 +209,8 @@ pub(super) struct Family {
     parent: Arc<Thread>,
     pub(super) child: Arc<Thread>,
     pub(super) events: mpsc::UnboundedSender<SessionEvent>,
+    /// The events of the sessions that the parent had before.
+    past: Vec<mpsc::UnboundedSender<SessionEvent>>,
     _home: tempfile::TempDir,
 }
 
@@ -185,17 +225,7 @@ impl Family {
             crate::home::Home::open(home.path().join("arco"), home.path().into()).unwrap(),
             crate::registry::Registry::new([codex.clone() as _]).unwrap(),
         );
-        let owner = Arc::new(Owner {
-            status: Mutex::new(ThreadStatus::Running),
-            input: Mutex::new(ChildInput::Relayed),
-            passed: Mutex::default(),
-            stopped: Mutex::default(),
-            sent: Mutex::default(),
-            under_way: Mutex::default(),
-            answered: Mutex::default(),
-            silent: Default::default(),
-            listeners: Mutex::default(),
-        });
+        let owner = Self::owner();
         let summary = new_summary("codex", "parent", "Parent".into(), None);
         core.store.attached(&summary, "Parent").unwrap();
         let mut state = Timeline::new(summary);
@@ -214,10 +244,59 @@ impl Family {
             parent,
             child,
             events,
+            past: Vec::new(),
             _home: home,
         };
         family.report("child", ThreadStatus::Running).await;
         family
+    }
+
+    fn owner() -> Arc<Owner> {
+        Arc::new(Owner {
+            status: Mutex::new(ThreadStatus::Running),
+            input: Mutex::new(ChildInput::Relayed),
+            refuses: Default::default(),
+            read_gate: Gate::default(),
+            stop_gate: Gate::default(),
+            check_turn: Gate::default(),
+            native_turn: Mutex::new("first".into()),
+            passed: Mutex::default(),
+            stopped: Mutex::default(),
+            sent: Mutex::default(),
+            under_way: Mutex::default(),
+            answered: Mutex::default(),
+            silent: Default::default(),
+            listeners: Mutex::default(),
+        })
+    }
+
+    /// Gives the parent another session, in which nobody has reported a child yet.
+    fn reconnect(&mut self) {
+        self.owner = Self::owner();
+        let (events, received) = mpsc::unbounded_channel();
+        let generation = {
+            let mut state = self.parent.state.lock().unwrap();
+            state.session = Some(self.owner.clone());
+            state.relay.attach(false);
+            state.generation += 1;
+            state.generation
+        };
+        self.parent.listen(generation, received, None);
+        self.past.push(std::mem::replace(&mut self.events, events));
+    }
+
+    /// What another device sends to stop the turn that it sees now.
+    fn seen_turn(&self) -> arco_proto::rpc::RelayInterruptParams {
+        let actions = self.child.relay_actions().unwrap();
+        arco_proto::rpc::RelayInterruptParams {
+            thread_id: "codex:child".into(),
+            incarnation: actions.incarnation.unwrap(),
+            turn_id: actions.turn_id.unwrap(),
+        }
+    }
+
+    fn refuse_stops(&self, refuses: bool) {
+        self.owner.refuses.store(refuses, Ordering::Relaxed);
     }
 
     fn thread(core: &Arc<Core>, id: &str, parent: &str) -> Arc<Thread> {
@@ -396,6 +475,153 @@ async fn another_device_stops_only_the_turn_that_it_saw() {
     assert_eq!(*family.owner.stopped.lock().unwrap(), ["child"]);
 }
 
+#[tokio::test]
+async fn a_new_child_turn_during_the_providers_check_is_not_stopped() {
+    let family = Family::new(ThreadStatus::Running).await;
+    let seen = family.seen_turn();
+    let check = close(&family.owner.check_turn);
+    let child = family.child.clone();
+    let stop = tokio::spawn(async move { child.interrupt_relay(seen).await });
+    until(|| family.owner.check_turn.lock().unwrap().is_none()).await;
+    // The provider already knows the next turn. Its events have not reached the core.
+    *family.owner.native_turn.lock().unwrap() = "next".into();
+    check.notify_one();
+    assert_eq!(stop.await.unwrap().unwrap_err().message, "Stale turn");
+    assert!(family.owner.stopped.lock().unwrap().is_empty());
+    family
+        .child
+        .interrupt_relay(family.seen_turn())
+        .await
+        .unwrap();
+    assert_eq!(*family.owner.stopped.lock().unwrap(), ["child"]);
+}
+
+#[tokio::test]
+async fn a_late_stop_spares_the_turn_of_the_same_number_after_a_reconnect() {
+    let mut family = Family::new(ThreadStatus::Running).await;
+    let before = family.seen_turn();
+    family.reconnect();
+    family.report("child", ThreadStatus::Running).await;
+    let now = family.seen_turn();
+    assert_eq!(before.turn_id, now.turn_id, "turns count from one again");
+    assert_ne!(before.incarnation, now.incarnation);
+    let late = family.child.interrupt_relay(before).await;
+    assert_eq!(late.unwrap_err().message, "Stale turn");
+    assert!(family.owner.stopped.lock().unwrap().is_empty());
+    family.child.interrupt_relay(now).await.unwrap();
+    assert_eq!(*family.owner.stopped.lock().unwrap(), ["child"]);
+}
+
+#[tokio::test]
+async fn a_reconnect_while_the_child_is_read_ends_the_stop() {
+    let mut family = Family::new(ThreadStatus::Running).await;
+    let seen = family.seen_turn();
+    let before = family.owner.clone();
+    let read = close(&before.read_gate);
+    let child = family.child.clone();
+    let stop = tokio::spawn(async move { child.interrupt_relay(seen).await });
+    until(|| before.read_gate.lock().unwrap().is_none()).await;
+    family.reconnect();
+    family.report("child", ThreadStatus::Running).await;
+    read.notify_one();
+    let late = stop.await.unwrap();
+    assert_eq!(late.unwrap_err().message, "Stale turn");
+    assert!(before.stopped.lock().unwrap().is_empty());
+    assert!(family.owner.stopped.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_child_that_was_not_stopped_still_tells_its_parent_of_its_end() {
+    let family = Family::new(ThreadStatus::Running).await;
+    family.refuse_stops(true);
+    assert!(family.child.interrupt().await.is_err());
+    family.report("child", ThreadStatus::Idle).await;
+    end_parent(&family);
+    let news = family.news(1).await;
+    assert!(news[0].contains("wait_agent"), "{news:?}");
+    tokio::time::sleep(QUIET).await;
+    assert_eq!(family.told().len(), 1);
+}
+
+#[tokio::test]
+async fn an_end_during_a_refused_stop_reaches_the_parent() {
+    let family = Family::new(ThreadStatus::Idle).await;
+    family.refuse_stops(true);
+    let answer = close(&family.owner.stop_gate);
+    let child = family.child.clone();
+    let stop = tokio::spawn(async move { child.interrupt().await });
+    until(|| !family.owner.stopped.lock().unwrap().is_empty()).await;
+    family.report("child", ThreadStatus::Idle).await;
+    tokio::time::sleep(QUIET).await;
+    assert_eq!(family.told(), [""; 0], "the answer says what the end means");
+    answer.notify_one();
+    assert!(stop.await.unwrap().is_err());
+    let news = family.news(1).await;
+    assert!(news[0].contains("wait_agent"), "{news:?}");
+    tokio::time::sleep(QUIET).await;
+    assert_eq!(family.told().len(), 1);
+}
+
+#[tokio::test]
+async fn a_stop_after_a_refused_one_tells_the_parent_once() {
+    let family = Family::new(ThreadStatus::Running).await;
+    family.refuse_stops(true);
+    assert!(family.child.interrupt().await.is_err());
+    family.refuse_stops(false);
+    family.child.interrupt().await.unwrap();
+    family.report("child", ThreadStatus::Idle).await;
+    end_parent(&family);
+    let news = family.news(1).await;
+    assert!(news[0].contains("stopped"), "{news:?}");
+    tokio::time::sleep(QUIET).await;
+    assert_eq!(family.told().len(), 1);
+}
+
+/// The agent answers two clicks in any order, and the child ends before both answers.
+#[test]
+fn two_stops_at_once_make_one_piece_of_news() {
+    let report = |state: &mut Timeline, status| {
+        let update = ChildThreadState {
+            status: Some(status),
+            ..Default::default()
+        };
+        state.observe_child("child".into(), update)
+    };
+    for answers in [[true, false], [false, true], [false, false]] {
+        let mut state = Timeline::new(new_summary("codex", "parent", "Parent".into(), None));
+        report(&mut state, ThreadStatus::Running);
+        let asked = [state.ask_stop("child"), state.ask_stop("child")];
+        let ended = report(&mut state, ThreadStatus::Idle).unwrap().ended;
+        assert_eq!(ended, None);
+        let stopped = asked
+            .iter()
+            .zip(answers)
+            .filter(|(asked, taken)| state.answer_stop(asked, *taken))
+            .count();
+        let taken = answers.contains(&true);
+        assert_eq!(stopped, usize::from(taken));
+        assert_eq!(state.unread_children.len(), usize::from(!taken));
+        // The next turn has nothing to do with them.
+        report(&mut state, ThreadStatus::Running);
+        let next = report(&mut state, ThreadStatus::Idle).unwrap().ended;
+        assert_eq!(next, Some(ThreadStatus::Idle));
+    }
+}
+
+#[tokio::test]
+async fn an_end_that_a_stop_finds_out_reaches_the_parent() {
+    let family = Family::new(ThreadStatus::Idle).await;
+    // The child is done, but the event that says so is still on its way.
+    *family.owner.status.lock().unwrap() = ThreadStatus::Idle;
+    family.child.interrupt().await.unwrap();
+    assert!(family.owner.stopped.lock().unwrap().is_empty());
+    family.report("child", ThreadStatus::Idle).await;
+    let news = family.news(1).await;
+    assert!(news[0].contains("wait_agent"), "{news:?}");
+    tokio::time::sleep(QUIET).await;
+    assert_eq!(family.told().len(), 1);
+}
+
 fn end_parent(family: &Family) {
     let end = ItemDraft::turn_end("turn", StopReason::EndTurn, None, None, None);
     family.events.send(SessionEvent::Item(end)).unwrap();
@@ -444,6 +670,21 @@ async fn a_parent_that_the_user_stopped_is_left_alone() {
     family.report("child", ThreadStatus::Idle).await;
     tokio::time::sleep(QUIET).await;
     assert_eq!(family.told(), [""; 0]);
+}
+
+/// A client that was away asks for all that works. Such a child has no session of its own, and can go
+/// on after the turn of its parent.
+#[tokio::test]
+async fn a_child_that_codex_runs_is_active_while_it_works() {
+    let family = Family::new(ThreadStatus::Idle).await;
+    let active = || {
+        let threads = family.core.active_threads().unwrap().threads;
+        let row = |thread: ThreadSummary| (thread.id, thread.status);
+        threads.into_iter().map(row).collect::<Vec<_>>()
+    };
+    assert_eq!(active(), [("codex:child".into(), ThreadStatus::Running)]);
+    family.report("child", ThreadStatus::Idle).await;
+    assert_eq!(active(), []);
 }
 
 #[tokio::test]

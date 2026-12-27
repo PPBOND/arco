@@ -152,6 +152,7 @@ async fn check_commit_reviews(cwd: &str, second: &str, repo: &Path, core: &Arc<C
     let save = |id: &str, side, line, snapshot: &str| ReviewSaveParams {
         cwd: cwd.to_owned(),
         path: "a.txt".into(),
+        resolved_path: None,
         old_path: None,
         id: id.repeat(16),
         snapshot: snapshot.into(),
@@ -183,6 +184,94 @@ async fn check_commit_reviews(cwd: &str, second: &str, repo: &Path, core: &Arc<C
 }
 
 #[tokio::test]
+async fn known_file_snapshot_omits_only_text_and_returns_new_notes() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = files::normalize(temp.path());
+    let core = Core::new(
+        Home::open(root.join(".arco"), root.clone()).unwrap(),
+        Registry::default(),
+    );
+    let body = "let value = 123;\n".repeat(4096);
+    std::fs::write(root.join("file.rs"), &body).unwrap();
+    let read = async |params: Value| {
+        let params = serde_json::from_value(params).unwrap();
+        json!(core.read_workspace_file(params).await.unwrap())
+    };
+    let legacy = json!({"cwd":root,"path":"file.rs"});
+    let first = read(legacy.clone()).await;
+    assert_eq!(first["content"]["text"], body);
+    assert!(first["review"].get("textOmitted").is_none());
+    let snapshot = first["review"]["snapshot"].as_str().unwrap();
+    core.home
+        .save_review_note(
+            &review_key("source", &root, "file.rs"),
+            ReviewNote {
+                id: "01".repeat(16),
+                path: "file.rs".into(),
+                snapshot: snapshot.into(),
+                side: ReviewSide::Source,
+                start_line: 1,
+                end_line: 1,
+                text: "new note".into(),
+            },
+        )
+        .unwrap();
+    let mut expected = read(legacy.clone()).await;
+    assert_eq!(expected["review"]["notes"][0]["text"], "new note");
+    assert_eq!(expected["content"], first["content"]);
+    expected["content"]["text"] = json!("");
+    expected["review"]["textOmitted"] = json!(true);
+    let mut request = legacy;
+    request["knownSnapshot"] = json!(snapshot);
+    assert_eq!(read(request.clone()).await, expected);
+    // The paired desktop sets edge even for source files.
+    request["edge"] = json!(4096);
+    let confirmed = read(request).await;
+    assert_eq!(confirmed, expected);
+    assert!(serde_json::to_vec(&confirmed).unwrap().len() < body.len() / 8);
+}
+
+#[tokio::test]
+#[cfg(unix)]
+async fn source_review_rejects_a_retargeted_link_with_identical_text() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = files::normalize(temp.path());
+    let core = Core::new(
+        Home::open(root.join(".arco"), root.clone()).unwrap(),
+        Registry::default(),
+    );
+    for name in ["a.rs", "b.rs"] {
+        std::fs::write(root.join(name), "same\n").unwrap();
+    }
+    let link = root.join("link.rs");
+    std::os::unix::fs::symlink("a.rs", &link).unwrap();
+    let read = || serde_json::from_value(json!({"cwd":root,"path":"link.rs"})).unwrap();
+    let old = core.read_workspace_file(read()).await.unwrap();
+    let mut params: ReviewSaveParams = serde_json::from_value(json!({
+        "cwd":root, "path":"link.rs", "resolvedPath":old.resolved_path,
+        "id":"03".repeat(16), "side":"source","startLine":1, "endLine":1,
+        "text":"check", "snapshot":old.review.unwrap().snapshot
+    }))
+    .unwrap();
+    std::fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink("b.rs", &link).unwrap();
+    let fresh = core.read_workspace_file(read()).await.unwrap();
+    assert_eq!(fresh.review.unwrap().snapshot, params.snapshot);
+    assert!(core.save_review(None, params.clone()).await.is_err());
+    assert!(
+        core.read_workspace_file(read())
+            .await
+            .unwrap()
+            .review
+            .unwrap()
+            .notes
+            .is_empty()
+    );
+    params.resolved_path = Some(fresh.resolved_path);
+    assert_eq!(core.save_review(None, params).await.unwrap().path, "b.rs");
+}
+
+#[tokio::test]
 async fn source_notes_share_workspace_identity_across_absolute_and_relative_opens() {
     let temp = tempfile::tempdir().unwrap();
     let root = files::normalize(temp.path());
@@ -200,6 +289,7 @@ async fn source_notes_share_workspace_identity_across_absolute_and_relative_open
         cwd: cwd.into(),
         path: path.into(),
         edge: None,
+        known_snapshot: None,
     };
     let core = Core::new(
         Home::open(home_path.clone(), root.clone()).unwrap(),
@@ -263,6 +353,7 @@ async fn verify_legacy_notes(
     let save = ReviewSaveParams {
         cwd: String::new(),
         path: absolute.to_owned(),
+        resolved_path: None,
         old_path: None,
         id: "02".repeat(16),
         snapshot,
@@ -302,6 +393,7 @@ async fn links_outside_the_workspace_open_where_they_point() {
         cwd: cwd.into(),
         path: path.to_string_lossy().into_owned(),
         edge: None,
+        known_snapshot: None,
     };
 
     // A link the agent wrote opens where it points, from the thread's workspace or from none.

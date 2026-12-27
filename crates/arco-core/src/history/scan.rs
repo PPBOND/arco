@@ -1,11 +1,11 @@
-#[cfg(feature = "codex")]
-use super::CodexRollouts;
 use super::{
     Agent, Arc, Changes, Core, Duration, Entry, ErrorCode, FIRST_MARK_BATCH, HashMap, HashSet,
     Instant, JoinSet, Listed, MARK_BATCH, NativeMark, PastReads, Registry, Result, SETTLED, Synced,
-    blocking, combined_mark, file_first_mark, insert, internal, is_codex, job, list, native,
-    record_mark, same_transcript, time, transcript_mark, unworded,
+    blocking, combined_mark, file_first_mark, insert, internal, job, list, native, record_mark,
+    same_transcript, time, transcript_mark, unworded,
 };
+#[cfg(feature = "codex")]
+use super::{CodexRollouts, is_codex};
 
 use arco_agent_api::SessionRecord;
 type KnownMarks = HashMap<String, (Option<String>, Option<String>)>;
@@ -18,6 +18,8 @@ struct Scan<'a> {
     synced: Synced,
     entries: HashMap<String, Entry>,
     unindexed: Vec<(String, String)>,
+    #[cfg(any(feature = "claude", feature = "pi"))]
+    paths: HashMap<String, std::path::PathBuf>,
     changes: Changes,
 }
 
@@ -109,6 +111,8 @@ impl Core {
             synced,
             entries: HashMap::new(),
             unindexed: Vec::new(),
+            #[cfg(any(feature = "claude", feature = "pi"))]
+            paths: HashMap::new(),
             changes: Changes::default(),
         };
         scan.merge_records(list, &inventory.files)?;
@@ -124,6 +128,12 @@ impl Core {
         #[cfg(feature = "acp")]
         scan.sync_archives(registry).await?;
 
+        #[cfg(any(feature = "claude", feature = "pi"))]
+        {
+            let scanned = &self.native_reads.scanned;
+            let paths = std::mem::take(&mut scan.paths);
+            scanned.keep(&registry.history_paths, id, paths, &scan.synced.queue);
+        }
         scan.finish()
     }
 
@@ -297,11 +307,16 @@ impl Scan<'_> {
             let mark = record_mark(&record);
             insert(&mut self.entries, id, record, false, mark);
         }
-        self.synced.total = self.entries.len()
-            + files
-                .keys()
-                .filter(|native| !self.entries.contains_key(&format!("{id}:{native}")))
-                .count();
+        self.synced.total = if files.is_empty() {
+            self.entries.len()
+        } else {
+            files.len()
+                + self
+                    .entries
+                    .values()
+                    .filter(|entry| !files.contains_key(&entry.thread.native_id))
+                    .count()
+        };
         Ok(())
     }
 
@@ -357,14 +372,22 @@ impl Scan<'_> {
                     entry.thread.title = task;
                 }
             }
-        } else if self.is_known(&thread_id, &file) {
-            let (mark, indexed) = self.known.remove(&thread_id).unwrap_or_default();
-            let mark = mark.unwrap_or(file.mark);
-            if indexed.as_ref() == Some(&mark) || self.past.spent(&thread_id, &mark, &self.synced) {
-                self.synced.scanned += 1;
-            } else {
-                self.unindexed.push((thread_id, mark));
-            }
+            return Ok(());
+        }
+        let known = self.take_known(&thread_id, &file);
+        if matches!(known, Some((_, true))) {
+            self.synced.scanned += 1;
+            return Ok(());
+        }
+        // Only sessions that may still enter the queue need a copy of their path.
+        #[cfg(any(feature = "claude", feature = "pi"))]
+        if native::scanned::reads(id)
+            && let Some(path) = file.paths.first()
+        {
+            self.paths.insert(native_id.clone(), path.clone());
+        }
+        if let Some((mark, _)) = known {
+            self.unindexed.push((thread_id, mark));
         } else if let Some(record) = file.record {
             insert(&mut self.entries, id, record, file.archived, file.mark);
         } else if !file.paths.is_empty() {
@@ -374,23 +397,26 @@ impl Scan<'_> {
         Ok(())
     }
 
-    /// Whether the index has a file as it is now. Most of them it has, and making an entry to find
-    /// that out looks for the folder of every session on the disk.
-    fn is_known(&self, thread_id: &str, file: &native::NativeFile) -> bool {
+    /// Takes an unchanged listing and says whether the transcript can be skipped as well.
+    fn take_known(&mut self, thread_id: &str, file: &native::NativeFile) -> Option<(String, bool)> {
         let Some((Some(mark), indexed)) = self.known.get(thread_id) else {
-            return false;
+            return None;
         };
         let (plain, here) = match mark.strip_suffix("|arco") {
             Some(plain) => (plain, true),
             None => (mark.as_str(), false),
         };
-        if plain != file.mark || file.record.is_none() {
-            return plain == file.mark;
+        if plain != file.mark {
+            return None;
         }
         // A transcript is still read with the entry that comes with it, and a session that was
         // started here gets another one once Arco knows that.
         let read = indexed.as_ref() == Some(mark) || self.past.spent(thread_id, mark, &self.synced);
-        read && here == self.core.created_here(thread_id)
+        if file.record.is_some() && (!read || here != self.core.created_here(thread_id)) {
+            return None;
+        }
+        let (mark, _) = self.known.remove(thread_id)?;
+        Some((mark?, read))
     }
 
     fn skip_deepseek(&self, thread_id: &str, mark: &str) -> bool {

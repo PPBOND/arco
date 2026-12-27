@@ -460,7 +460,8 @@ fn nested_preview_keeps_its_direct_parent_across_reload() {
 #[test]
 fn stale_peeks_and_gapped_streams_preserve_the_primary_conversation() {
     let mut app = app();
-    app.bookmarks.insert("parent".into(), (9, 0, -4.));
+    app.bookmarks
+        .insert("parent".into(), crate::reading::Place::item(9, 0, -4.));
     app.open_child("old".into(), None);
     let old = app.product.next;
     app.open_child("child".into(), Some("parent".into()));
@@ -485,7 +486,7 @@ fn stale_peeks_and_gapped_streams_preserve_the_primary_conversation() {
         },
     );
     assert_eq!(app.child.seq, 11);
-    app.child.bookmark = Some((1, 0, -3.));
+    app.child.bookmark = Some(crate::reading::Place::item(1, 0, -3.));
     app.child.disclosures.insert(
         "launch".into(),
         work_log::Disclosure {
@@ -502,12 +503,18 @@ fn stale_peeks_and_gapped_streams_preserve_the_primary_conversation() {
         },
     );
     assert!(app.child.epoch > epoch && app.child.opening);
-    assert_eq!(app.child.restore, Some((1, 0, -3.)));
+    assert_eq!(
+        app.child.restore,
+        Some(crate::reading::Place::item(1, 0, -3.))
+    );
     assert!(app.child.disclosures["launch"].expanded);
     assert_eq!(app.selected, "parent");
     assert_eq!(app.generation, 7);
     assert_eq!(app.drafts["parent"], "keep draft 中文");
-    assert_eq!(app.bookmarks["parent"], (9, 0, -4.));
+    assert_eq!(
+        app.bookmarks["parent"],
+        crate::reading::Place::item(9, 0, -4.)
+    );
     let pending = app.product.next;
     app.close_child();
     app.receive_reply(pending, opened("child", 20, json!([]), false));
@@ -553,7 +560,7 @@ fn snapshot_replay_deduplicates_events_and_bounds_the_opening_queue() {
                 },
             );
         } else {
-            for seq in 0..513 {
+            for seq in 1..=crate::history_load::PENDING_EVENTS as u64 + 1 {
                 app.child_event(seq, ThreadEvent::Options { options: vec![] });
             }
         }
@@ -617,6 +624,7 @@ fn directory_retry_keeps_loaded_children_and_retries_only_the_failed_cursor() {
 fn child_history_retry_preserves_the_snapshot_and_scroll_context() {
     let mut app = app();
     app.child.id = "child".into();
+    app.child.has_more = true;
     app.child.history_before = Some(30);
     app.child.snapshot_seq = 73;
     app.child_earlier();
@@ -630,6 +638,175 @@ fn child_history_retry_preserves_the_snapshot_and_scroll_context() {
     assert_eq!(params["before"], 30);
     assert_eq!(params["snapshotSeq"], 73);
     assert!(app.child.error.is_empty() && app.child.loading);
+}
+
+#[test]
+fn interrupted_child_pages_retry_from_the_last_complete_cursor() {
+    let items = |from, to| {
+        let rows: Vec<_> = (from..=to)
+            .map(|n| answer(&format!("m{n}"), n, "Body"))
+            .collect();
+        json!(rows)
+    };
+    for replacing in [false, true] {
+        let mut app = app();
+        app.open_child("child".into(), None);
+        app.receive_reply(app.product.next, opened("child", 1, items(4, 6), true));
+        app.finish_history_for_test();
+        let earlier = json!({"items":items(1, 3),"hasMore":false});
+        if replacing {
+            app.reload_child();
+            app.receive_reply(app.product.next, opened("child", 2, items(1, 6), false));
+        } else {
+            app.child_earlier();
+            app.receive_reply(app.product.next, earlier.clone());
+        }
+        // Apply just the first row before cancelling the rest of the worker's page.
+        let first = if replacing { 1 } else { 3 };
+        let item = answer(&format!("m{first}"), first, "Body");
+        let prepared = crate::timeline::prepare_history(&item);
+        app.child_apply_history_item(None, item, prepared);
+        assert_eq!(app.child_history_cursor(), (Some(4), true));
+        assert_eq!(app.child.timeline.ordinal("m6"), Some(6));
+        app.reload_child();
+        app.receive_reply(app.product.next, opened("child", 8, items(5, 7), true));
+        app.finish_history_for_test();
+        let (backend, mut commands) = crate::backend::Backend::recording();
+        app.backend = Some(backend);
+        app.child_earlier();
+        let Command::Rpc(id, "threads.items", params) = commands.try_recv().unwrap() else {
+            panic!("history page expected")
+        };
+        assert_eq!(params["before"], 4);
+        assert_eq!(params["snapshotSeq"], 8);
+        app.receive_reply(id, earlier);
+        app.finish_history_for_test();
+        assert_eq!(app.child.timeline.item_count(), 7);
+        assert_eq!(app.child_history_cursor(), (Some(1), false));
+    }
+}
+
+fn child_permission() -> Item {
+    serde_json::from_value(json!({
+        "id":"old", "ordinal":1, "type":"request", "requestId":"old",
+        "title":"Allow?", "body":{"type":"permission", "options":[]}
+    }))
+    .unwrap()
+}
+
+#[test]
+fn child_reopen_rechecks_requests_and_edits_outside_the_tail() {
+    for (pending, edited) in [(true, false), (false, false), (true, true)] {
+        let mut app = app();
+        app.open_child("child".into(), None);
+        let tail = answer("tail", 11, "Tail");
+        let mut page = opened("child", 1, json!([answer("prefix", 10, "Old"), tail]), true);
+        page["pendingRequests"] = json!([child_permission()]);
+        app.receive_reply(app.product.next, page);
+        app.finish_history_for_test();
+        app.reload_child();
+        if edited {
+            app.child_event(
+                2,
+                ThreadEvent::ItemUpdated {
+                    item: answer("prefix", 10, "Changed"),
+                },
+            );
+        }
+        let mut page = opened("child", 2, json!([tail]), true);
+        if pending {
+            page["pendingRequests"] = json!([child_permission()]);
+        }
+        app.receive_reply(app.product.next, page);
+        app.finish_history_for_test();
+        assert_eq!(app.child.timeline.requests.contains_key("old"), pending);
+        let keep = pending && !edited;
+        assert_eq!(app.child.timeline.ordinal("prefix").is_some(), keep);
+        assert_eq!(app.child.history_before, Some(if keep { 10 } else { 11 }));
+    }
+}
+
+#[test]
+fn a_late_child_page_cannot_revive_a_resolved_request() {
+    let mut app = app();
+    app.open_child("child".into(), None);
+    let mut page = opened("child", 1, json!([answer("tail", 2, "Tail")]), true);
+    page["pendingRequests"] = json!([child_permission()]);
+    app.receive_reply(app.product.next, page);
+    app.finish_history_for_test();
+    app.child_earlier();
+    let mut item = child_permission();
+    let ItemKind::Request(request) = &mut item.kind else {
+        unreachable!()
+    };
+    request.resolution = Some(arco_proto::RequestResolution::Cancelled);
+    app.child_event(2, ThreadEvent::ItemUpdated { item });
+    app.receive_reply(
+        app.product.next,
+        json!({"items":[child_permission()],"hasMore":false}),
+    );
+    app.finish_history_for_test();
+    assert!(app.child.timeline.requests.is_empty());
+    assert_eq!(app.child.timeline.ordinal("old"), Some(1));
+    assert_eq!(app.child_history_cursor(), (Some(1), false));
+}
+
+#[test]
+fn a_child_gap_refreshes_the_bookmark_without_losing_live_text() {
+    let mut app = app();
+    app.open_child("child".into(), None);
+    let tail = answer("tail", 11, "New");
+    let page = opened("child", 1, json!([answer("old", 10, "Old"), tail]), true);
+    app.receive_reply(app.product.next, page);
+    app.finish_history_for_test();
+    app.child.bookmark = Some(Place::item(10, 0, 0.));
+    app.child_event(3, ThreadEvent::Queue { messages: vec![] });
+    app.receive_reply(app.product.next, opened("child", 3, json!([tail]), true));
+    app.finish_history_for_test();
+    assert!(app.child.loading);
+    assert_eq!(app.child.timeline.ordinal("old"), Some(10));
+    assert!(!app.child.clear_selection);
+    app.child_event(
+        4,
+        ThreadEvent::TextDelta {
+            item_id: "tail".into(),
+            delta: " text".into(),
+        },
+    );
+    app.receive_reply(
+        app.product.next,
+        json!({
+            "items":[answer("changed", 10, "Changed")], "hasMore":false
+        }),
+    );
+    app.finish_history_for_test();
+    assert_eq!(app.child.timeline.ordinal("old"), None);
+    assert_eq!(app.child.timeline.ordinal("changed"), Some(10));
+    assert!(app.child.clear_selection);
+    assert_eq!(app.child.timeline.last_text(), "New text");
+    assert_eq!(app.child_history_cursor(), (Some(10), false));
+}
+
+#[test]
+fn covered_child_events_release_their_budget_before_preparation() {
+    let mut app = app();
+    app.open_child("child".into(), None);
+    let last = crate::history_load::PENDING_EVENTS as u64;
+    for seq in 1..=last {
+        app.child_event(seq, ThreadEvent::Queue { messages: vec![] });
+    }
+    app.receive_reply(app.product.next, opened("child", last, json!([]), false));
+    assert!(app.child.pending.is_empty());
+    assert_eq!(app.child.pending_bytes, 0);
+    app.child_event(
+        last + 1,
+        ThreadEvent::ItemAdded {
+            item: answer("new", 1, "New"),
+        },
+    );
+    app.finish_history_for_test();
+    assert_eq!(app.child.seq, last + 1);
+    assert_eq!(app.child.timeline.ordinal("new"), Some(1));
 }
 
 #[test]
@@ -656,7 +833,7 @@ fn directory_resync_replaces_members_and_drops_late_pages() {
     );
     app.child.directory.refresh(
         "parent",
-        (app.product.catalogue.clock, app.generation),
+        app.product.catalogue.clock,
         app.child.directory_started,
         &app.product.catalogue.changes,
         &app.catalog,
@@ -841,6 +1018,22 @@ fn child_relative_time_matches_the_original_rounding_boundaries() {
         assert_eq!(relative_time(now - ms, now, &prefs), expected);
     }
     assert!(relative_time(0, now, &prefs).is_empty());
+    assert!(relative_time(i64::MIN, now, &prefs).is_empty());
+    assert!(month_day(i64::MAX, "en").is_empty());
+}
+
+#[cfg(not(windows))]
+#[test]
+fn child_month_day_changes_at_local_midnight_before_the_epoch() {
+    let midnight = jiff::civil::date(1968, 3, 1)
+        .at(0, 0, 0, 0)
+        .to_zoned(jiff::tz::TimeZone::system())
+        .unwrap()
+        .timestamp()
+        .as_millisecond();
+    let prefs = json!({"language":"en"});
+    assert_eq!(relative_time(midnight - 1, 0, &prefs), "02-29");
+    assert_eq!(relative_time(midnight, 0, &prefs), "03-01");
 }
 
 #[test]
@@ -857,7 +1050,7 @@ fn directory_call_cache_is_invalidated_when_the_primary_timeline_is_rebuilt() {
     });
     app.child
         .directory
-        .refresh("parent", (1, 1), 0, &HashMap::new(), &[], &app.timeline);
+        .refresh("parent", 1, 0, &HashMap::new(), &[], &app.timeline);
     assert_eq!(app.child.directory.calls["child"].1, "first");
     let mut timeline = Timeline::default();
     timeline.set(Item {
@@ -868,9 +1061,10 @@ fn directory_call_cache_is_invalidated_when_the_primary_timeline_is_rebuilt() {
         kind: ItemKind::ToolCall(tool(ToolStatus::Completed)),
     });
     assert_eq!(app.timeline.tool_revision, timeline.tool_revision);
+    // A staged replacement lands in the same generation after the old rows were drawn.
     app.child
         .directory
-        .refresh("parent", (1, 2), 0, &HashMap::new(), &[], &timeline);
+        .refresh("parent", 1, 0, &HashMap::new(), &[], &timeline);
     assert_eq!(app.child.directory.calls["child"].1, "second");
 }
 

@@ -1,5 +1,8 @@
 use super::*;
 
+/// The longest that a few words of a child wait for more before they show.
+pub(super) const TEXT_DELAY: Duration = Duration::from_millis(250);
+
 impl ClaudeSession {
     pub async fn launch(
         mut spec: SpawnSpec,
@@ -350,21 +353,32 @@ impl ClaudeSession {
 
     pub(super) async fn receive(weak: Weak<Self>, mut stdout: Stdout) {
         let mut failure = None;
-        while let Some(line) = stdout.recv().await {
+        let mut due: Option<Instant> = None;
+        loop {
+            let line = match due {
+                Some(due) => tokio::time::timeout_at(due.into(), stdout.recv()).await,
+                None => Ok(stdout.recv().await),
+            };
+            if matches!(line, Ok(None)) {
+                break;
+            }
             let Some(session) = weak.upgrade() else {
                 return;
             };
             match line {
-                Ok(line) => {
+                Ok(Some(Ok(line))) => {
                     if let Ok(row) = serde_json::from_str(&line) {
                         session.accept(&row).await;
                     }
                 }
-                Err(error) => {
+                Ok(Some(Err(error))) => {
                     failure = Some(error.to_string());
                     break;
                 }
+                // Claude is silent, and what its children wrote before that is due.
+                Ok(None) | Err(_) => {}
             }
+            due = session.show_late_text(due);
         }
         if let Some(session) = weak.upgrade() {
             if failure.is_none() {
@@ -409,11 +423,22 @@ impl ClaudeSession {
         }
     }
 
+    fn show_late_text(&self, due: Option<Instant>) -> Option<Instant> {
+        let mut events = Vec::new();
+        let mut state = self.state.lock().unwrap();
+        let due = state.late_text(due, Instant::now(), &mut events);
+        for event in events {
+            self.emit(event);
+        }
+        due
+    }
+
     pub(super) async fn accept(&self, row: &Value) {
         let mut events = Vec::new();
         let mut unsupported = None;
         {
             let mut state = self.state.lock().unwrap();
+            state.timeline.before(row, &mut events);
             match string(row, "type") {
                 Some("control_response" | "control_request" | "control_cancel_request") => {
                     unsupported = Self::apply_control(&mut state, row, &mut events)
@@ -604,5 +629,26 @@ impl ClaudeSession {
 
     pub(super) fn emit(&self, event: SessionEvent) {
         let _ = self.sink.lock().unwrap().send(event);
+    }
+}
+
+impl State {
+    /// Shows what children wrote once it has waited for [`TEXT_DELAY`], whether or not Claude goes
+    /// on. Returns when to look again.
+    pub(super) fn late_text(
+        &mut self,
+        due: Option<Instant>,
+        now: Instant,
+        events: &mut Vec<SessionEvent>,
+    ) -> Option<Instant> {
+        if !self.timeline.text_waits() {
+            return None;
+        }
+        let due = due.unwrap_or(now + TEXT_DELAY);
+        if now < due {
+            return Some(due);
+        }
+        self.timeline.show_text(events);
+        None
     }
 }

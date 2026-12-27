@@ -3,7 +3,7 @@ use arco_proto::ThreadSummary;
 use cpui::Ui;
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeSet, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     time::{Duration, Instant},
 };
 #[cfg(all(test, windows))]
@@ -103,7 +103,10 @@ fn thread_mark(ui: &mut Ui<'_>, mark: model::Mark) {
 fn age(ui: &mut Ui<'_>, at: i64, prefs: &Value) {
     let now = crate::wall_time::now_ms();
     let language = assets::current_language();
-    // The words hold for a minute. They stand closer than in a sentence.
+    // The words hold for a minute, also when nothing else draws the window again. They stand
+    // closer than in a sentence.
+    let left = 60_000 - now.rem_euclid(60_000);
+    ui.request_repaint_after(Duration::from_millis(left as u64 + 1));
     let text = ui.local(("age", at, now / 60_000, language), || {
         let text = crate::child::relative_time(at, now, prefs);
         let close = matches!(language, "zh" | "zh-Hant");
@@ -303,7 +306,8 @@ fn project_button(
 /// that of the folded session or project above it, and nothing moves out of view.
 #[derive(Default)]
 pub(crate) struct Marks {
-    seen: std::cell::RefCell<Vec<String>>,
+    // Catalogue positions are stable for the frame, even when several rows stand for one child.
+    seen: std::cell::RefCell<HashSet<usize>>,
     /// The top and bottom of the list, as last laid out.
     view: std::cell::Cell<(f32, f32)>,
 }
@@ -316,7 +320,12 @@ impl Marks {
         self.view.set((list.y, list.y + list.h));
     }
     /// Whether the row at `row` marks any of the conversations it stands for.
-    fn claim<'a>(&self, row: cpui::Rect, ids: impl IntoIterator<Item = &'a String>) -> bool {
+    fn claim<'a>(
+        &self,
+        row: cpui::Rect,
+        index: &HashMap<String, usize>,
+        ids: impl IntoIterator<Item = &'a String>,
+    ) -> bool {
         let (top, bottom) = self.view.get();
         // The list also builds a screen of rows on each side of the view. A new row has no place yet.
         let known = row.h > 0. && bottom > top;
@@ -325,11 +334,7 @@ impl Marks {
         }
         let mut seen = self.seen.borrow_mut();
         let before = seen.len();
-        for id in ids {
-            if !seen.contains(id) {
-                seen.push(id.clone());
-            }
-        }
+        seen.extend(ids.into_iter().filter_map(|id| index.get(id)));
         seen.len() > before
     }
 }
@@ -365,7 +370,9 @@ impl Places {
         });
         let now = Instant::now();
         self.frame = Some(now);
-        if input.pressed || input.released || input.scroll != 0. || !input.key_events.is_empty() {
+        // The user moves the rows too while they hold the scroll bar.
+        let pressed = input.pressed || input.down || input.released;
+        if pressed || input.scroll != 0. || !input.key_events.is_empty() {
             self.touched = Some(now);
         }
         std::mem::swap(&mut self.rows, &mut self.drawn);

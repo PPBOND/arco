@@ -2,7 +2,7 @@
 
 use crate::assets;
 use cpui::{FontKind, Ui};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 #[path = "user_message/code.rs"]
 mod code;
 
@@ -83,7 +83,11 @@ pub(crate) fn copy_text(text: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
-pub(crate) fn answered_card(ui: &mut Ui<'_>, rows: &[Answer], owner: Option<(&str, u64, usize)>) {
+pub(crate) fn answered_card(
+    ui: &mut Ui<'_>,
+    rows: &[Answer],
+    owner: Option<(crate::timeline_view::Document<'_>, u64, usize)>,
+) {
     let theme = ui.theme();
     let (size, font) = assets::chat_style();
     let label_size = (size * 0.93).max(11.);
@@ -126,7 +130,7 @@ pub(crate) fn answered_card(ui: &mut Ui<'_>, rows: &[Answer], owner: Option<(&st
 fn answer_rows(
     ui: &mut Ui<'_>,
     rows: &[Answer],
-    owner: Option<(&str, u64, usize)>,
+    owner: Option<(crate::timeline_view::Document<'_>, u64, usize)>,
     size: f32,
     font: FontKind,
     label_size: f32,
@@ -154,7 +158,7 @@ fn answer_rows(
                 };
                 if let Some((group, ordinal, part)) = owner {
                     ui.selection_block(
-                        ("conversation", group),
+                        group,
                         [ordinal, part as u64, (2 * i + offset) as u64],
                         draw,
                     );
@@ -179,8 +183,8 @@ const FADE: f32 = 28.;
 /// showing whole, and a resize refolds a message only once at the new width.
 #[derive(Default)]
 pub(crate) struct Folds {
-    panels: HashMap<u64, std::collections::BTreeMap<usize, CodePanel>>,
-    folds: HashMap<(u64, usize), Fold>,
+    panels: HashMap<u64, BTreeMap<usize, CodePanel>>,
+    folds: BTreeMap<(u64, usize), Fold>,
     /// A find result in this message: it opens when shown, as the original reveals it.
     reveal: Option<u64>,
     /// A long code block's control clicked this frame, by item and row part; the timeline
@@ -190,7 +194,9 @@ pub(crate) struct Folds {
 
 #[derive(Default)]
 struct Fold {
-    spans: Option<std::rc::Rc<Vec<Span>>>,
+    spans: Option<Vec<Span>>,
+    /// Prepared spans have no calls until the window applies its current agent list.
+    callees: Option<u64>,
     /// The text it was measured for, by length: an edited message is measured again.
     bytes: usize,
     /// The bubble's maximum width and whether the text is taller than the fold there.
@@ -210,8 +216,7 @@ impl Folds {
     pub(crate) fn retain_from(&mut self, first: u64) {
         self.panels.retain(|at, _| *at >= first);
         self.panels.shrink_to_fit();
-        self.folds.retain(|(at, _), _| *at >= first);
-        self.folds.shrink_to_fit();
+        self.folds = self.folds.split_off(&(first, 0));
         self.reveal = None;
         self.code = None;
     }
@@ -221,7 +226,8 @@ impl Folds {
     }
     pub(crate) fn install(&mut self, key: (u64, usize), bytes: usize, spans: Vec<Span>) {
         let fold = self.folds.entry(key).or_default();
-        fold.spans = Some(std::rc::Rc::new(spans));
+        fold.spans = Some(spans);
+        fold.callees = None;
         fold.bytes = bytes;
         fold.tall = None;
     }
@@ -230,14 +236,16 @@ impl Folds {
         let mut budget = crate::hot_sessions::Budget::new(limit);
         budget.add(
             self.folds
-                .capacity()
+                .len()
                 .checked_mul(std::mem::size_of::<Fold>() + 64)?,
         )?;
         for fold in self.folds.values() {
             if let Some(spans) = &fold.spans {
                 budget.add(spans.capacity().checked_mul(std::mem::size_of::<Span>())?)?;
                 for span in spans.iter() {
-                    budget.string(&span.body)?;
+                    if let Some(body) = &span.body {
+                        budget.string(body)?;
+                    }
                     if let Some(link) = &span.link {
                         budget.string(link)?;
                     }
@@ -256,11 +264,12 @@ impl Folds {
 
     pub(crate) fn invalidate(&mut self, ordinal: u64, parts: usize) {
         self.panels.remove(&ordinal);
-        for part in 0..parts {
-            if let Some(fold) = self.folds.get_mut(&(ordinal, part)) {
-                fold.spans = None;
-                fold.tall = None;
-            }
+        // A replacement of another kind reports zero parts, even for a multipart bubble.
+        for (_, fold) in self.folds.range_mut((ordinal, 0)..=(ordinal, usize::MAX)) {
+            *fold = Fold {
+                expanded: parts > 0 && fold.expanded,
+                ..Fold::default()
+            };
         }
     }
 }
@@ -268,7 +277,71 @@ impl Folds {
 pub(crate) struct Span {
     range: std::ops::Range<usize>,
     link: Option<String>,
-    body: String,
+    /// Only Markdown with a different display label needs its own text.
+    body: Option<String>,
+    /// It calls an agent with @.
+    call: bool,
+}
+
+impl Span {
+    fn text<'a>(&'a self, source: &'a str) -> &'a str {
+        self.body
+            .as_deref()
+            .unwrap_or_else(|| &source[self.range.clone()])
+    }
+}
+
+thread_local! {
+    /// Keep only the current names. Older bubbles retain just the revision.
+    static CALLEES: std::cell::RefCell<(u64, Vec<String>)> =
+        const { std::cell::RefCell::new((0, Vec::new())) };
+}
+
+/// The window says at each frame which agents there are.
+pub(crate) fn set_callees(agents: &[arco_proto::AgentInfo]) {
+    let names = || agents.iter().flat_map(|agent| [&agent.name, &agent.id]);
+    CALLEES.with_borrow_mut(|(revision, known)| {
+        if !known.iter().eq(names()) {
+            *revision += 1;
+            *known = names().cloned().collect();
+        }
+    });
+}
+
+/// Adds the calls of these agents to the spans of a text.
+fn with_calls(text: &str, spans: Vec<Span>, names: &[String]) -> Vec<Span> {
+    if names.is_empty() || !text.contains('@') {
+        return spans;
+    }
+    let calls = crate::completions::calls_in(text, names.iter().map(String::as_str));
+    if calls.is_empty() {
+        return spans;
+    }
+    // Both inputs are in source order. Code and links take precedence over calls.
+    let mut merged = Vec::with_capacity(if spans.is_empty() {
+        calls.len()
+    } else {
+        spans.len()
+    });
+    let mut spans = spans.into_iter().peekable();
+    for (range, _) in calls {
+        while let Some(span) = spans.next_if(|span| span.range.end <= range.start) {
+            merged.push(span);
+        }
+        if spans
+            .peek()
+            .is_none_or(|span| range.end <= span.range.start)
+        {
+            merged.push(Span {
+                body: None,
+                range,
+                link: None,
+                call: true,
+            });
+        }
+    }
+    merged.extend(spans);
+    merged
 }
 
 pub(crate) fn spans(text: &str) -> Vec<Span> {
@@ -279,14 +352,15 @@ pub(crate) fn spans(text: &str) -> Vec<Span> {
     let mut spans = Vec::new();
     let mut events = pulldown_cmark::TextMergeWithOffset::new(Parser::new(text).into_offset_iter());
     while let Some((event, range)) = events.next() {
-        let (link, mut body) = match event {
+        let (link, body) = match event {
             Event::Text(_) if text[range.clone()].contains("://") => {
                 crate::web_links::for_each_bare(&text[range.clone()], |start, url| {
                     let start = range.start + start;
                     spans.push(Span {
                         range: start..start + url.len(),
                         link: Some(url.into()),
-                        body: url.into(),
+                        body: None,
+                        call: false,
                     });
                 });
                 continue;
@@ -314,10 +388,12 @@ pub(crate) fn spans(text: &str) -> Vec<Span> {
             }
             _ => continue,
         };
-        if body.is_empty() {
-            body.push_str(&text[range.clone()]);
-        }
-        spans.push(Span { range, link, body });
+        spans.push(Span {
+            range,
+            link,
+            body: (!body.is_empty()).then_some(body),
+            call: false,
+        });
     }
     spans
 }
@@ -327,7 +403,7 @@ pub(crate) fn visible_text(text: &str) -> String {
     let mut start = 0;
     for span in spans(text) {
         output.push_str(&text[start..span.range.start]);
-        output.push_str(&span.body);
+        output.push_str(span.text(text));
         start = span.range.end;
     }
     output.push_str(&text[start..]);
@@ -345,6 +421,58 @@ fn user_markdown_spans_keep_unicode_source_ranges_and_skip_nested_syntax() {
     assert_eq!(&text[spans[0].range.clone()], "[文档](https://example.com)");
     assert_eq!(&text[spans[1].range.clone()], "`代码`");
     assert!(text[spans[2].range.clone()].contains("let s = 1;"));
+    let bare = "见 https://example.org/a。";
+    assert_eq!(visible_text(bare), bare);
+}
+
+#[test]
+fn calls_follow_agent_changes_without_overriding_links_or_code() {
+    let text = "@Pi [see @Pi](https://example.org) `@Pi` 交给@Pi (M, High) @Pi";
+    let key = (1, 0);
+    let mut folds = Folds::default();
+    folds.install(key, text.len(), spans(text));
+    set_callees(&[serde_json::from_value(serde_json::json!({
+        "id":"pi", "name":"Pi", "kind":"acp", "installed":true,
+        "auth":{"state":"ok","methods":[]},
+        "capabilities":{"imageInput":true,"midTurnInput":true,"resume":true,"listSessions":true}
+    }))
+    .unwrap()]);
+    let fold = folds.folds.get_mut(&key).unwrap();
+    let styled = fold.message_spans(text);
+    assert_eq!(
+        styled
+            .iter()
+            .map(|s| (s.text(text), s.call))
+            .collect::<Vec<_>>(),
+        [
+            ("@Pi", true),
+            ("see @Pi", false),
+            ("@Pi", false),
+            ("@Pi (M, High)", true),
+            ("@Pi", true),
+        ]
+    );
+    assert!(fold.message_spans("再问@Pi")[0].call);
+    assert_eq!(fold.message_spans(text).len(), 5);
+    set_callees(&[]);
+    let plain = fold.message_spans(text);
+    assert_eq!(plain.len(), 2);
+    assert_eq!(plain[0].link.as_deref(), Some("https://example.org"));
+}
+
+#[test]
+fn replacing_a_multipart_bubble_drops_spans_even_when_the_new_kind_has_no_parts() {
+    let mut folds = Folds::default();
+    let key = (7, 1);
+    let old = "a`b`";
+    let new = "中!";
+    assert_eq!(old.len(), new.len());
+    let fold = folds.folds.entry(key).or_default();
+    assert_eq!(fold.message_spans(old).len(), 1);
+    folds.invalidate(7, 0);
+    folds.invalidate(7, 1);
+    let fold = folds.folds.entry(key).or_default();
+    assert!(fold.message_spans(new).is_empty());
 }
 
 /// A message on its way, dimmed, with a note. `preview` is the start of a long text, because
@@ -428,7 +556,7 @@ pub(crate) fn bubble_of(
     text: &str,
     size: f32,
     font: FontKind,
-    mut folds: Option<(&mut Folds, (u64, usize))>,
+    folds: Option<(&mut Folds, (u64, usize))>,
     look: Look,
 ) -> Option<String> {
     let palette = assets::current_palette();
@@ -445,7 +573,6 @@ pub(crate) fn bubble_of(
         ui.theme().text_size(size).to_bits(),
         ui.font_system().revision(),
     );
-    let styled = message_spans(text, &mut folds);
     let mut clicked = None;
     ui.row().w_fill().justify_end().children(|ui| {
         ui.column()
@@ -464,14 +591,15 @@ pub(crate) fn bubble_of(
                 // The outer bubble fits short messages. Once it has been capped,
                 // every inner column and text node must wrap at the padded width.
                 // A fit-sized child can otherwise grow back to a path's min-content width.
-                let mut body = |ui: &mut Ui<'_>| {
+                let mut body = |ui: &mut Ui<'_>, fold: &mut Fold| {
+                    let styled = fold.message_spans(text);
                     if !styled.is_empty() {
                         let ink = ui.theme().foreground;
                         let code = ink.alpha(if ui.theme().is_dark() { 0.14 } else { 0.08 });
                         return rich_bubble(
                             ui,
                             text,
-                            &styled,
+                            styled,
                             code,
                             (size, font, line),
                             &mut clicked,
@@ -482,29 +610,33 @@ pub(crate) fn bubble_of(
                 if let Some((folds, key)) = folds {
                     folds.folded_body(ui, key, maximum, metrics, surface, body);
                 } else {
-                    body(ui);
+                    body(ui, &mut Fold::default());
                 }
             });
     });
     clicked
 }
 
-fn message_spans(
-    text: &str,
-    folds: &mut Option<(&mut Folds, (u64, usize))>,
-) -> std::rc::Rc<Vec<Span>> {
-    if let Some((state, key)) = folds.as_mut() {
-        let fold = state.folds.entry(*key).or_default();
-        if fold.bytes != text.len() {
-            fold.spans = None;
-            fold.tall = None;
-            fold.bytes = text.len();
+impl Fold {
+    fn message_spans(&mut self, text: &str) -> &[Span] {
+        if self.bytes != text.len() {
+            self.spans = None;
+            self.callees = None;
+            self.tall = None;
+            self.bytes = text.len();
         }
-        fold.spans
-            .get_or_insert_with(|| std::rc::Rc::new(spans(text)))
-            .clone()
-    } else {
-        std::rc::Rc::new(spans(text))
+        let styled = self.spans.get_or_insert_with(|| spans(text));
+        CALLEES.with_borrow(|(revision, callees)| {
+            if self.callees == Some(*revision) {
+                return;
+            }
+            if self.callees.is_some() {
+                styled.retain(|span| !span.call);
+            }
+            *styled = with_calls(text, std::mem::take(styled), callees);
+            self.callees = Some(*revision);
+        });
+        styled
     }
 }
 
@@ -526,6 +658,7 @@ fn rich_bubble(
     (size, font, line): (f32, FontKind, f32),
     clicked: &mut Option<String>,
 ) -> cpui::Rect {
+    let theme = ui.theme();
     let mark = styled
         .iter()
         .any(|span| span.link.as_deref().is_some_and(crate::rich_text::is_web))
@@ -542,7 +675,7 @@ fn rich_bubble(
                         if span.range.start > start {
                             rich.text(&text[start..span.range.start]);
                         }
-                        let raw = span.body.as_str();
+                        let raw = span.text(text);
                         if let Some(href) = span.link.as_deref() {
                             if let Some((icon, side)) = &mark
                                 && crate::rich_text::is_web(href)
@@ -555,6 +688,10 @@ fn rich_bubble(
                                 rich.link(raw, href)
                                     .text_color(crate::work_header::token("infoForeground"));
                             }
+                        } else if span.call {
+                            rich.text(raw)
+                                .font_weight(cpui::FontWeight::MEDIUM)
+                                .text_color(crate::completions::ink(&theme));
                         } else {
                             rich.code(raw)
                                 .text_size(size * crate::typography::INLINE_SCALE)
@@ -588,13 +725,13 @@ impl Folds {
         maximum: f32,
         metrics: (FontKind, u32, u64),
         surface: cpui::Color,
-        body: impl FnOnce(&mut Ui<'_>) -> cpui::Rect,
+        body: impl FnOnce(&mut Ui<'_>, &mut Fold) -> cpui::Rect,
     ) {
+        let fold = self.folds.entry(key).or_default();
         if self.reveal == Some(key.0) {
             self.reveal = None;
-            self.folds.entry(key).or_default().expanded = true;
+            fold.expanded = true;
         }
-        let fold = self.folds.entry(key).or_default();
         let tall = fold
             .tall
             .filter(|(width, key, _)| *key == metrics && (width - maximum).abs() < 0.5)
@@ -612,7 +749,7 @@ impl Folds {
             area = area.max_h(clip).overflow_hidden();
         }
         let rect = area.children(|ui| {
-            let rect = body(ui);
+            let rect = body(ui, fold);
             if clip == Some(FOLDED) {
                 ui.column()
                     .absolute()

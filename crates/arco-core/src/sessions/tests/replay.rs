@@ -200,6 +200,61 @@ fn identical_history_user_messages_are_each_matched_once() {
 }
 
 #[test]
+fn repeated_native_user_id_updates_one_live_message() {
+    let mut state = Timeline::new(new_summary("codex", "t1", "t1".into(), None));
+    state.item(user("local-1", None, "again"));
+    state.item(user("local-2", None, "again"));
+    let first = user("native-1", Some("turn-1"), "again");
+    let mut updated = first.clone();
+    updated.ts = Some(42);
+    let history = vec![first, updated, user("native-2", Some("turn-2"), "again")];
+
+    state.unconfirmed = true;
+    let changes = state
+        .confirm(Transcript {
+            items: history.clone(),
+            ..Transcript::default()
+        })
+        .unwrap();
+    assert!(
+        changes
+            .iter()
+            .all(|event| matches!(event, ThreadEvent::ItemUpdated { .. }))
+    );
+    assert_eq!(state.items.len(), 2);
+    assert_eq!(state.items[0].ts, Some(42));
+    assert_eq!(state.items[1].turn_id.as_deref(), Some("turn-2"));
+    assert!(state.merge_history(history).is_empty());
+}
+
+#[test]
+fn edited_native_message_matches_on_the_second_rescan() {
+    let mut state = Timeline::new(new_summary("codex", "t1", "t1".into(), None));
+    state.item(user("local", None, "draft"));
+    state.item(user("other", None, "draft"));
+    let mut first = user("native", Some("t"), "draft");
+    first.ts = Some(42);
+    let history = vec![
+        first,
+        assistant("reply", Some("t"), "ok"),
+        user("native", Some("t"), "final"),
+        user("native-2", Some("t"), "draft"),
+    ];
+    state.merge_history(history.clone());
+    assert!(state.merge_history(history).is_empty());
+    assert_eq!(state.items.len(), 3);
+    assert_eq!(state.items[0].id, "local");
+    assert_eq!(state.items[0].ts, Some(42));
+    assert_eq!(state.items[0].kind, user("native", Some("t"), "final").kind);
+    assert_eq!(state.items[1].id, "other");
+    assert_eq!(
+        state.items[1].kind,
+        user("native-2", Some("t"), "draft").kind
+    );
+    assert_eq!(state.items[2].id, "reply");
+}
+
+#[test]
 fn acp_replay_aligns_repeated_turns_by_order_and_keeps_live_completion() {
     let mut state = Timeline::new(new_summary("kiro", "session", "Test".into(), None));
     let items = |prefix: &str, duration_ms| {

@@ -10,11 +10,15 @@ impl Conversation {
         let Suggestions {
             trigger,
             agent_name,
-            model_query,
-            zh,
+            owner,
             ..
         } = *menu;
+        // Enter was pressed on the previous frame's list. A reply can reorder it before drawing.
+        let accepted = state
+            .accept
+            .then(|| state.choices.swap_remove(state.active));
         state.choices.clear();
+        state.calls_off = false;
         let mut slash_skills = std::collections::HashSet::new();
         if trigger.command {
             let commands = if use_native {
@@ -70,12 +74,20 @@ impl Conversation {
                     });
                 }
             }
-            if model_query && let Some(models) = &state.models {
-                self.model_choices_for_query(&mut state.choices, models, trigger);
-                self.agent_choices(&mut state.choices, models, trigger, state.tab, zh);
+            if state.calls != Calls::Never {
+                let agents = self.agent_choices(&owner.agent, &trigger.query);
+                if state.calls == Calls::Allowed {
+                    state.choices.extend(agents);
+                } else {
+                    // Only for someone who looks for an agent.
+                    let sought = !trigger.query.is_empty() && !agents.is_empty();
+                    state.calls_off = state.tab == 1 || state.tab == 0 && sought;
+                }
+            } else if state.tab == 1 {
+                state.tab = 0;
             }
         }
-        order_choices(state, trigger);
+        order_choices(state, trigger, accepted);
     }
     fn command_choices(
         &self,
@@ -118,91 +130,8 @@ impl Conversation {
             });
         }
     }
-    fn model_choices_for_query(
-        &self,
-        choices: &mut Vec<Choice>,
-        models: &[arco_proto::conversation::ModelTarget],
-        trigger: &Trigger,
-    ) {
-        let agents: std::collections::HashMap<_, _> = self
-            .product
-            .agents
-            .iter()
-            .map(|agent| (agent.id.as_str(), agent.name.as_str()))
-            .collect();
-        let mut counts = std::collections::HashMap::new();
-        for target in models.iter().map(|row| &row.target) {
-            *counts
-                .entry((&target.agent_id, &target.account, &target.label))
-                .or_insert(0usize) += 1;
-        }
-        for target in models.iter().map(|row| &row.target) {
-            let name = agents
-                .get(target.agent_id.as_str())
-                .copied()
-                .unwrap_or(&target.agent_id);
-            let detail = match &target.account {
-                Some(account) => format!("{name} · {account}"),
-                None => name.to_owned(),
-            };
-            let detail = if counts[&(&target.agent_id, &target.account, &target.label)] > 1 {
-                format!("{} · {} · {detail}", target.model, target.option_id)
-            } else {
-                detail
-            };
-            if trigger.query.is_empty()
-                || format!(
-                    "{} {} {} {}",
-                    target.label, detail, target.model, target.agent_id
-                )
-                .to_lowercase()
-                .contains(&trigger.query)
-            {
-                choices.push(Choice {
-                    label: target.label.clone(),
-                    detail,
-                    insert: String::new(),
-                    kind: Entry::Model(target.clone()),
-                });
-            }
-        }
-    }
-    fn agent_choices(
-        &self,
-        choices: &mut Vec<Choice>,
-        models: &[arco_proto::conversation::ModelTarget],
-        trigger: &Trigger,
-        tab: usize,
-        zh: bool,
-    ) {
-        let tr = |cn: &'static str, en: &'static str| if zh { cn } else { en };
-        if tab != 1 && trigger.query.is_empty() {
-            return;
-        }
-        let listed = models
-            .iter()
-            .map(|m| m.target.agent_id.as_str())
-            .collect::<std::collections::HashSet<_>>();
-        for a in self.product.usable_agents().filter(|a| {
-            a.auth.state != arco_proto::AuthState::Required && !listed.contains(a.id.as_str())
-        }) {
-            if tab == 1
-                || !trigger.query.is_empty()
-                    && format!("{} {}", a.name, a.id)
-                        .to_lowercase()
-                        .contains(&trigger.query)
-            {
-                choices.push(Choice {
-                    label: a.name.clone(),
-                    detail: tr("查看该智能体的模型", "Browse models for this agent").into(),
-                    insert: String::new(),
-                    kind: Entry::Load(a.id.clone()),
-                });
-            }
-        }
-    }
 }
-fn order_choices(state: &mut State, trigger: &Trigger) {
+fn order_choices(state: &mut State, trigger: &Trigger, accepted: Option<Choice>) {
     let tab = state.tab;
     state.choices.retain(|c| tab == 0 || c.kind.tab() == tab);
     state.choices.sort_by_key(|c| {
@@ -211,14 +140,46 @@ fn order_choices(state: &mut State, trigger: &Trigger) {
             .trim_start_matches(['@', '/'])
             .eq_ignore_ascii_case(&trigger.query);
         let group = match c.kind {
-            Entry::Model(_) => 1,
-            Entry::File(_) => 2,
-            Entry::Skill => 0,
-            Entry::Command => 1,
-            Entry::Load(_) => 3,
+            Entry::Agent(_) => 0,
+            Entry::Skill => 1,
+            Entry::Command => 2,
+            Entry::File(_) => 3,
         };
         (!exact, group)
     });
     state.active = state.active.min(state.choices.len().saturating_sub(1));
+    if let Some(previous) = accepted {
+        let same = |c: &Choice| c.kind == previous.kind && c.insert == previous.insert;
+        if let Some(index) = state.choices.iter().position(same) {
+            state.active = index;
+        } else {
+            state.accept = false;
+        }
+    }
     state.dirty = false;
+}
+
+#[test]
+fn enter_keeps_the_displayed_choice_when_a_reply_reorders_the_list() {
+    let file = Choice {
+        label: "Codex".into(),
+        insert: "@Codex ".into(),
+        detail: String::new(),
+        kind: Entry::File("Codex".into()),
+    };
+    let agent = Choice {
+        kind: Entry::Agent("codex".into()),
+        ..file.clone()
+    };
+    let trigger = trigger("@co", 3).unwrap();
+    let mut state = State {
+        accept: true,
+        choices: vec![file.clone(), agent],
+        ..Default::default()
+    };
+    order_choices(&mut state, &trigger, Some(file.clone()));
+    assert!(state.accept && state.active == 1);
+    state.choices.pop();
+    order_choices(&mut state, &trigger, Some(file));
+    assert!(!state.accept);
 }

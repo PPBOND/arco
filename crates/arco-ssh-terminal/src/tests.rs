@@ -46,6 +46,37 @@ fn exit_notification_follows_an_already_consumed_output_finish() {
 }
 
 #[test]
+fn a_failed_resize_keeps_the_grid_and_the_same_size_tries_again() {
+    let (input, _) = mpsc::sync_channel(1);
+    let (old, new) = (Size::new(80, 12), Size::new(96, 18));
+    let screen = Mutex::new(Screen::new(old, TEST_BG, input));
+    let console = Mutex::new(Some(()));
+    let mut calls = 0;
+    let mut submit = |fails: bool| {
+        resize_grid(&console, &screen, new, |(), size| {
+            calls += 1;
+            assert!(size == new);
+            assert!(screen.try_lock().is_ok(), "the parser can drain output");
+            if fails {
+                return Err(io::Error::other("injected"));
+            }
+            Ok(())
+        })
+    };
+    assert!(submit(true).is_err());
+    assert!(screen.lock().unwrap().size() == old);
+    submit(false).unwrap();
+    assert!(screen.lock().unwrap().size() == new);
+    // The console has the size now, so it is not asked again.
+    submit(true).unwrap();
+    assert_eq!(calls, 2);
+    // Without a console the grid alone follows the window.
+    let gone: Mutex<Option<()>> = Mutex::new(None);
+    resize_grid(&gone, &screen, old, |(), _| unreachable!()).unwrap();
+    assert!(screen.lock().unwrap().size() == old);
+}
+
+#[test]
 fn ssh_destination_is_one_argument() {
     let private_key = Authentication::PrivateKey;
     assert!(
@@ -450,7 +481,8 @@ fn fixture_askpass() {
 fn until(session: &Session, size: Size, matches: impl Fn(&Value) -> bool) -> Value {
     let deadline = Instant::now() + Duration::from_secs(8);
     loop {
-        let frame = json(session.frame(None, size, 0, TEST_BG).unwrap().unwrap());
+        session.resize(size).unwrap();
+        let frame = json(session.frame(None, 0, TEST_BG).unwrap());
         if matches(&frame) {
             return frame;
         }

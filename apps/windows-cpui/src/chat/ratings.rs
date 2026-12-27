@@ -94,6 +94,24 @@ pub(super) fn model_description(suffix: &str, description: Option<&str>) -> Stri
         .join(" · ")
 }
 
+/// The second line of a model: its provider, so that models of the same name from two of them can be
+/// told apart, what its brackets say, and what it is for or else its ID.
+pub(super) fn about_model(choice: &arco_proto::ConfigChoice) -> String {
+    let (_, suffix) = name_parts(&choice.name);
+    let said = choice.description.as_deref();
+    let id = || (!choice.name.eq_ignore_ascii_case(&choice.value)).then_some(&*choice.value);
+    let about = said.filter(|said| !said.trim().is_empty()).or_else(id);
+    let provider = choice.group.as_deref().unwrap_or_default();
+    model_description(provider, Some(&model_description(suffix, about)))
+}
+
+/// Whether one of these models has meters.
+pub(crate) fn rated(models: &[arco_proto::ConfigChoice]) -> bool {
+    models
+        .iter()
+        .any(|model| model_rating(&model.value, &model.name).is_some())
+}
+
 /// Whether `word` appears in `text` with no letter, digit or underscore on either side.
 pub(super) fn has_word(text: &str, word: &str) -> bool {
     let edge = |c: Option<char>| !c.is_some_and(|c| c.is_alphanumeric() || c == '_');

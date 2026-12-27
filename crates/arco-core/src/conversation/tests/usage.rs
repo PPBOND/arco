@@ -1,6 +1,49 @@
 use super::*;
 
 #[test]
+fn partial_turn_replays_keep_each_counter_once() {
+    let db = journal();
+    operation(&db, "main", "confirmed");
+    db.execute("INSERT INTO awaiting VALUES(1,'b',1)", [])
+        .unwrap();
+    let mut s = snapshot();
+    s.thread.id = "b".into();
+    s.thread.agent_id = "B".into();
+    let mut report = |input, cached_input, output| {
+        s.items = vec![Item {
+            kind: ItemKind::TurnEnd {
+                usage: Some(TokenUsage {
+                    input,
+                    cached_input,
+                    output,
+                    ..Default::default()
+                }),
+                stop_reason: StopReason::EndTurn,
+                duration_ms: None,
+            },
+            ..user(1, "")
+        }];
+        observe(&db, &s).unwrap();
+    };
+    let read = || read_usage(&db, route(&db, "b", "B").unwrap(), "b", false).unwrap();
+    report(Some(7), Some(2), None);
+    report(None, None, Some(3));
+    assert_eq!(read().estimated, 20);
+    report(Some(7), Some(2), Some(3));
+    assert_eq!(read().exposure, 10);
+    report(Some(9), None, None);
+    report(Some(9), Some(2), Some(3));
+    let view = read();
+    assert_eq!(view.exposure, 12);
+    assert_eq!(view.measured.input, Some(9));
+    assert_eq!(view.measured.cached, Some(2));
+    assert_eq!(view.measured.output, Some(3));
+    let changes = db.total_changes();
+    report(Some(9), Some(2), Some(3));
+    assert_eq!(db.total_changes(), changes);
+}
+
+#[test]
 fn restart_retires_ordinal_matches_and_unallocated_is_idempotent() {
     let db = journal();
     operation(&db, "missed", "confirmed");
@@ -14,7 +57,6 @@ fn restart_retires_ordinal_matches_and_unallocated_is_idempotent() {
         kind: ItemKind::TurnEnd {
             usage: Some(TokenUsage {
                 input: Some(7),
-                output: Some(3),
                 ..Default::default()
             }),
             stop_reason: StopReason::EndTurn,
@@ -22,9 +64,19 @@ fn restart_retires_ordinal_matches_and_unallocated_is_idempotent() {
         },
         ..user(1, "")
     });
-    for _ in 0..2 {
-        observe(&db, &s).unwrap();
-    }
+    observe(&db, &s).unwrap();
+    let ItemKind::TurnEnd {
+        usage: Some(usage), ..
+    } = &mut s.items.last_mut().unwrap().kind
+    else {
+        unreachable!()
+    };
+    usage.input = None;
+    usage.output = Some(3);
+    observe(&db, &s).unwrap();
+    let changes = db.total_changes();
+    observe(&db, &s).unwrap();
+    assert_eq!(db.total_changes(), changes);
     let view = read_usage(&db, route(&db, "b", "B").unwrap(), "b", false).unwrap();
     assert_eq!(
         (view.gaps, view.unallocated.input, view.unallocated.output),
@@ -65,6 +117,9 @@ fn confirmed_zero_delta_and_period_corrections_leave_new_budget_intact() {
     let view = read_usage(&db, route(&db, "b", "B").unwrap(), "b", false).unwrap();
     assert_eq!((view.reserved, view.estimated, view.exposure), (0, 0, 0));
     assert_eq!(view.measured.input, Some(0));
+    let changes = db.total_changes();
+    observe(&db, &s).unwrap();
+    assert_eq!(db.total_changes(), changes);
     s.usage.total.as_mut().unwrap().input = Some(47);
     observe(&db, &s).unwrap();
     let view = read_usage(&db, route(&db, "b", "B").unwrap(), "b", false).unwrap();

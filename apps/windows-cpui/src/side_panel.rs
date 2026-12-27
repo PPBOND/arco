@@ -51,7 +51,7 @@ impl Conversation {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Hash)]
 enum Tool {
     Web,
     Files,
@@ -130,28 +130,16 @@ impl Conversation {
                             dismiss = assets::button(ui, "x", assets::t("common.close"));
                         });
                     let width = (ui.available_width() - 48.).clamp(208., 324.);
-                    let short = self.conversation_height(ui) < 495.;
-                    if short {
-                        ui.scroll().fill().items_center().children(|ui| {
-                            chosen = choices(
-                                ui,
-                                width,
-                                self.side_supported(),
-                                self.browser.is_some(),
-                                web,
-                            );
-                        });
-                    } else {
-                        ui.column().fill().center().pb(36).children(|ui| {
-                            chosen = choices(
-                                ui,
-                                width,
-                                self.side_supported(),
-                                self.browser.is_some(),
-                                web,
-                            );
-                        });
-                    }
+                    // The launcher can be shorter than the conversation in a stacked split.
+                    chosen = ui.scroll().fill().center().pb(36).children(|ui| {
+                        choices(
+                            ui,
+                            width,
+                            self.side_supported(),
+                            self.browser.is_some(),
+                            web,
+                        )
+                    });
                 });
         });
         match chosen {
@@ -205,7 +193,7 @@ fn choices(ui: &mut Ui<'_>, width: f32, ask: bool, resume: bool, web: bool) -> O
                         if matches!(tool, Tool::Ask) && !ask || matches!(tool, Tool::Web) && !web {
                             continue;
                         }
-                        if tool.row(ui, resume) {
+                        if ui.key(tool, |ui| tool.row(ui, resume)) {
                             chosen = Some(tool);
                         }
                     }
@@ -423,6 +411,40 @@ mod tests {
         assert!(d.app.0.panel_picker);
         assert!(d.app.0.browser.is_none());
     }
+
+    #[test]
+    fn losing_the_web_tool_does_not_transfer_its_press_to_files() {
+        let mut d = fixture(1280., false);
+        open(&mut d);
+        let web = d.node(Role::Button, assets::t("panel.web"));
+        d.ctx.input.pointer = Some(crate::test_driver::center(&web));
+        (d.ctx.input.pressed, d.ctx.input.down) = (true, true);
+        d.frame();
+        d.app.0.link_ui.available = Some(false);
+        (d.ctx.input.released, d.ctx.input.down) = (true, false);
+        d.frame();
+        assert!(d.app.0.panel_picker && !d.app.0.workspace.open);
+    }
+
+    #[test]
+    fn launcher_scrolls_to_the_last_tool_with_large_system_text() {
+        let mut d = fixture(900., false);
+        open(&mut d);
+        d.ctx.set_system_text_scale(2.);
+        for _ in 0..3 {
+            d.frame();
+        }
+        d.ctx.input.pointer = Some((740., 300.));
+        d.ctx.input.scroll = 10_000.;
+        for _ in 0..4 {
+            d.frame();
+        }
+        let ask = d.node(Role::Button, assets::t("side.title"));
+        assert!(ask.bounds().unwrap().y1 <= 600.);
+        d.click_node(&ask);
+        assert!(d.app.0.side_open());
+    }
+
     #[test]
     fn launcher_opens_existing_tools_and_preserves_the_draft() {
         for (tool, tab) in [

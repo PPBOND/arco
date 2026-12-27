@@ -9,6 +9,7 @@ use crate::{
 };
 use arco_proto::{ChildTurn, ChildTurnResult, ContentBlock, MessageSource};
 use cpui::Ui;
+use std::{borrow::Cow, collections::HashMap};
 
 /// Room for the icon, the state and the turn beside a long name.
 const BESIDE_NAME: f32 = 120.;
@@ -34,14 +35,36 @@ impl Source {
             MessageSource::Parent { thread_id } => return Self::Parent(thread_id.clone()),
             MessageSource::Arco { children } => children,
         };
-        let news = children.iter().map(|about| News {
+        // The core recognizes one message even if its store split a line across text blocks.
+        let text = match content {
+            [ContentBlock::Text { text }] => Cow::Borrowed(text.as_str()),
+            _ => Cow::Owned(
+                content
+                    .iter()
+                    .map(|block| match block {
+                        ContentBlock::Text { text } => text.as_str(),
+                        _ => "\n",
+                    })
+                    .collect::<String>(),
+            ),
+        };
+        let mut names = text.lines().filter_map(called);
+        let news = |about: &ChildTurn, name: Option<&str>| News {
             about: about.clone(),
-            name: content.iter().find_map(|block| match block {
-                ContentBlock::Text { text } => called(text, &about.thread_id),
-                _ => None,
-            }),
-        });
-        Self::News(news.collect())
+            name: name.map(str::to_owned),
+        };
+        if let [one] = children.as_slice() {
+            let name = names.find_map(|(id, name)| (id == one.thread_id).then_some(name));
+            return Self::News(vec![news(one, name)]);
+        }
+        let mut by_id = HashMap::new();
+        for (id, name) in names {
+            by_id.entry(id).or_insert(name);
+        }
+        let rows = children
+            .iter()
+            .map(|about| news(about, by_id.get(about.thread_id.as_str()).copied()));
+        Self::News(rows.collect())
     }
 
     pub fn bytes(&self) -> usize {
@@ -58,15 +81,18 @@ impl Source {
     }
 }
 
-/// The name that a message of Arco has in quotes before the ID of a child.
-fn called(text: &str, id: &str) -> Option<String> {
-    text.lines().find_map(|line| {
-        let (before, _) = line.split_once(id)?;
-        let before = before.trim_end_matches(['(', '（', ' ']);
-        let quoted = before.strip_suffix(['"', '」'])?;
-        let (_, name) = quoted.split_once(['"', '「'])?;
-        (!name.is_empty()).then(|| name.to_owned())
-    })
+/// A title can itself contain quotes and IDs. Only the ID after its closing quote counts.
+fn called(line: &str) -> Option<(&str, &str)> {
+    let start = line.find(['「', '"'])?;
+    let line = &line[start..];
+    let (name, id) = if let Some(line) = line.strip_prefix('「') {
+        let (name, rest) = line.rsplit_once('」')?;
+        (name, rest.strip_prefix('（')?.rsplit_once('）')?.0)
+    } else {
+        let (name, rest) = line.strip_prefix('"')?.rsplit_once('"')?;
+        (name, rest.strip_prefix(" (")?.rsplit_once(')')?.0)
+    };
+    (!name.is_empty() && !id.is_empty()).then_some((id, name))
 }
 
 fn outcome(result: ChildTurnResult) -> Outcome {
@@ -78,7 +104,7 @@ fn outcome(result: ChildTurnResult) -> Outcome {
 }
 
 /// The agent and the title of a session, as far as they are known.
-fn session<'a>(tools: &Tools<'a>, id: &'a str) -> (&'a str, Option<&'a str>) {
+fn session<'a>(tools: &Tools<'a>, id: &'a str) -> (&'a str, Option<&'a str>, bool) {
     let at = tools.catalog_ids.get(id);
     let summary = at.and_then(|at| tools.catalog.get(*at));
     let agent = summary.map_or_else(
@@ -86,15 +112,18 @@ fn session<'a>(tools: &Tools<'a>, id: &'a str) -> (&'a str, Option<&'a str>) {
         |summary| summary.agent_id.as_str(),
     );
     let title = summary.map(|summary| crate::child::task_title(Some(summary), None));
-    (agent, title.filter(|title| !title.is_empty()))
+    (
+        agent,
+        title.filter(|title| !title.is_empty()),
+        summary.is_some(),
+    )
 }
 
 /// The mark of an agent and the name of its session.
 struct Name<'a> {
     agent: &'a str,
     title: &'a str,
-    /// It leads to the session, and says whether the pointer is there.
-    link: Option<bool>,
+    lit: bool,
 }
 
 impl Name<'_> {
@@ -107,10 +136,10 @@ impl Name<'_> {
         };
         ui.image(&mark).size(16, 16);
         ui.row().max_w(room.max(48.)).children(|ui| {
-            let ink = match self.link {
-                Some(true) => token("infoForeground").mix(theme.foreground, 0.35),
-                Some(false) => token("infoForeground"),
-                None => theme.foreground,
+            let ink = if self.lit {
+                token("infoForeground")
+            } else {
+                theme.foreground
             };
             ui.text(self.title)
                 .text_size(13.)
@@ -136,18 +165,17 @@ pub(crate) fn news(ui: &mut Ui<'_>, news: &[News], tools: &mut Tools<'_>) {
         .children(|ui| {
             for (at, one) in news.iter().enumerate() {
                 let id = &one.about.thread_id;
-                let (agent, title) = session(tools, id);
-                let known = tools.catalog_ids.contains_key(id);
+                let (agent, title, known) = session(tools, id);
                 let title = title
                     .or(one.name.as_deref())
                     .unwrap_or_else(|| assets::t("drawer.child"));
                 let turn = one.about.turn.filter(|turn| *turn > 1);
-                let line = |ui: &mut Ui<'_>, link: Option<bool>| {
+                let line = |ui: &mut Ui<'_>, lit: bool| {
                     let row = ui.row().w_fill().min_h(30. * scale).px(8).gap(8);
                     let row = row.items_center().rounded(9);
-                    let lit = if link == Some(true) { 0.05 } else { 0. };
-                    row.bg(theme.foreground.alpha(lit)).children(|ui| {
-                        let name = Name { agent, title, link };
+                    let alpha = if lit { 0.05 } else { 0. };
+                    row.bg(theme.foreground.alpha(alpha)).children(|ui| {
+                        let name = Name { agent, title, lit };
                         name.draw(ui, widest - BESIDE_NAME * scale);
                         let state = draw_outcome(ui, outcome(one.about.result), None, None, true);
                         if let Some(turn) = turn {
@@ -161,12 +189,12 @@ pub(crate) fn news(ui: &mut Ui<'_>, news: &[News], tools: &mut Tools<'_>) {
                 };
                 ui.key((at, id), |ui| {
                     if !known {
-                        line(ui, None);
+                        line(ui, false);
                         return;
                     }
                     let mut state = None;
                     let row = ui.action_row(title, None, |ui, row| {
-                        state = line(ui, Some(row.hovered() || row.focused()));
+                        state = line(ui, row.hovered() || row.focused());
                     });
                     if let Some(state) = state {
                         ui.aria_description(&row, state);
@@ -181,16 +209,16 @@ pub(crate) fn news(ui: &mut Ui<'_>, news: &[News], tools: &mut Tools<'_>) {
 
 /// Names the conversation whose agent wrote the message below.
 pub(crate) fn parent(ui: &mut Ui<'_>, id: &str, tools: &mut Tools<'_>) {
-    let (agent, title) = session(tools, id);
+    let (agent, title, _) = session(tools, id);
     let title = title.unwrap_or_else(|| assets::t("thread.parent"));
     let scale = ui.theme().text_scale;
     let widest = ui.available_width() * 0.8;
     ui.row().w_fill().justify_end().children(|ui| {
         ui.column().max_w(widest).children(|ui| {
             let row = ui.action_row(title, None, |ui, row| {
-                let link = Some(row.hovered() || row.focused());
+                let lit = row.hovered() || row.focused();
                 let line = ui.row().min_h(24. * scale).gap(7).items_center();
-                line.children(|ui| Name { agent, title, link }.draw(ui, widest - 24.));
+                line.children(|ui| Name { agent, title, lit }.draw(ui, widest - 24.));
             });
             ui.aria_description(&row, assets::t("thread.openParent"));
             if row.clicked() {
@@ -223,7 +251,14 @@ mod tests {
             (single, "starting:1a2b", Some("Read (all) files")),
             (single, "codex:y", None),
         ] {
-            assert_eq!(called(text, id).as_deref(), name, "{id}");
+            let from = MessageSource::Arco {
+                children: vec![turn(id)],
+            };
+            let Source::News(rows) = Source::of(&from, &[ContentBlock::Text { text: text.into() }])
+            else {
+                unreachable!()
+            };
+            assert_eq!(rows[0].name.as_deref(), name, "{id}");
         }
         let content = [ContentBlock::Text {
             text: single.into(),
@@ -241,6 +276,33 @@ mod tests {
         assert_eq!(
             Source::of(&parent, &content),
             Source::Parent("codex:parent".into())
+        );
+    }
+
+    #[test]
+    fn news_match_whole_ids_after_titles_across_text_blocks() {
+        let from = MessageSource::Arco {
+            children: vec![
+                turn("codex:a"),
+                turn("codex:ab"),
+                turn("codex:x"),
+                turn("codex:a"),
+            ],
+        };
+        let content = [
+            "- 「长编号」（codex:ab）第 2 轮失败了\n- 「核对「伪标题」（codex:x）和 codex:a」（cod",
+            "ex:a）第 2 轮失败了\n- codex:x 第 2 轮失败了",
+        ]
+        .map(|text| ContentBlock::Text { text: text.into() });
+        let Source::News(rows) = Source::of(&from, &content) else {
+            unreachable!()
+        };
+        let names: Vec<_> = rows.iter().map(|row| row.name.as_deref()).collect();
+        let short = Some("核对「伪标题」（codex:x）和 codex:a");
+        assert_eq!(names, [short, Some("长编号"), None, short]);
+        assert_eq!(
+            called(r#"- "Check "title" (codex:x)" (codex:y) failed"#),
+            Some(("codex:y", r#"Check "title" (codex:x)"#))
         );
     }
 }

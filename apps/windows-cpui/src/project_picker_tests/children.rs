@@ -69,6 +69,18 @@ fn a_child_that_is_done_leads_to_its_parent_or_goes_on_as_a_copy() {
     assert_eq!(d.app.0.selected, "codex:parent");
 }
 
+/// The parent of a workflow step is its run, which is no conversation.
+#[test]
+fn a_step_that_takes_no_messages_has_no_parent_to_open() {
+    let (mut d, _rx) = led_child(ThreadStatus::Idle);
+    assert!(has(&d, Role::Button, t("thread.openParent")));
+    let step = d.app.0.product.thread.as_mut().unwrap();
+    step.parent_led = false;
+    step.parent.as_mut().unwrap().thread_id = "workflow:run".into();
+    settle(&mut d);
+    assert!(!has(&d, Role::Button, t("thread.openParent")));
+}
+
 #[test]
 fn a_child_can_be_stopped_from_the_conversation_that_shows_it() {
     let (mut d, mut rx) = existing_picker(true);
@@ -93,16 +105,14 @@ fn a_child_can_be_stopped_from_the_conversation_that_shows_it() {
         let stop = nodes.filter(|(_, node)| node.label() == Some(t("item.stopChild")));
         stop.map(|(_, node)| node).collect::<Vec<_>>()
     };
-    // On the line of the child and on the card above the composer.
-    assert_eq!(stops(&d).len(), 2);
-    for at in 0..2 {
-        d.click_node(&stops(&d)[at]);
-        settle(&mut d);
-        assert_eq!(
-            call(&mut rx, "threads.interrupt")["threadId"],
-            "claude:child"
-        );
-    }
+    // The card of the child is the only place for it.
+    assert_eq!(stops(&d).len(), 1);
+    d.click_node(&stops(&d)[0]);
+    settle(&mut d);
+    assert_eq!(
+        call(&mut rx, "threads.interrupt")["threadId"],
+        "claude:child"
+    );
     for (status, live) in [("idle", true), ("running", false)] {
         d.app.0.upsert(vec![child(status, live)]);
         settle(&mut d);
@@ -144,66 +154,86 @@ fn send(d: &mut Driver<Page>, rx: &mut UnboundedReceiver<Command>) -> Vec<Value>
     seen.map(|(.., params)| params).collect()
 }
 
-/// A failure does not go unnoticed, and does not stay for ever either.
+/// The button in the header that leads to the children, with what it says.
+fn header(d: &mut Driver<Page>, wanted: &str) -> bool {
+    let nodes = d.nodes().into_iter();
+    let count = nodes.filter(|(_, node)| node.role() == Role::Button && node.label() == Some("2"));
+    let count = count.last().expect("the number of children").1;
+    d.ctx.input.pointer = Some(crate::test_driver::center(&count));
+    let start = std::time::Instant::now();
+    for after in [0, 900, 1000] {
+        d.ctx.input.time = Some(start + std::time::Duration::from_millis(after));
+        d.frame();
+    }
+    let nodes = d.nodes().into_iter();
+    let said = nodes.filter_map(|(_, node)| {
+        let text = node.label().or(node.value()).or(node.description())?;
+        Some(text.to_owned())
+    });
+    let said = said.collect::<Vec<_>>().join("\n");
+    d.ctx.input.pointer = None;
+    d.ctx.input.time = None;
+    d.frame();
+    said.contains(&[" · ", wanted].concat())
+}
+
+/// The cards of these children can be far up in the conversation. What needs the user shows in the
+/// header all the same, and whoever writes on has seen every failure.
 #[test]
-fn the_line_of_a_failed_child_goes_when_the_user_writes_on_below_it() {
+fn the_header_tells_of_a_child_that_needs_the_user() {
     let (mut d, mut rx) = existing_picker(true);
     let parent = d.app.0.selected.clone();
+    d.app.0.product.thread.as_mut().unwrap().child_count = 2;
+    let mut asks = hosted(&parent, WORDS, "awaiting_input");
     let mut failed = hosted(&parent, README, "error");
-    d.app.0.upsert(vec![failed.clone()]);
+    d.app.0.upsert(vec![failed.clone(), asks.clone()]);
+    d.app.0.product.thread.as_mut().unwrap().child_count = 2;
     settle(&mut d);
-    save(&mut d, "child-line-failed-draft");
-    assert!(has(&d, Role::Button, README));
+    save(&mut d, "header-child-asks");
+    assert!(header(&mut d, t("status.awaiting_input")));
     let failure = json!({"threadId":failed.id,"failureId":"Check the README failed"});
     // Should the core miss it, the next message tells it again.
     for _ in 0..2 {
         assert_eq!(send(&mut d, &mut rx), std::slice::from_ref(&failure));
-        assert!(has(&d, Role::Button, README));
     }
-    // The core tells every window that somebody has seen it.
-    failed.unseen_failure_id = None;
-    d.app.0.upsert(vec![failed.clone()]);
-    settle(&mut d);
-    save(&mut d, "child-line-failed-sent");
-    assert!(!has(&d, Role::Button, README));
-    // The next time that it fails is news again.
-    failed.unseen_failure_id = Some("again".into());
-    d.app.0.upsert(vec![failed]);
-    settle(&mut d);
-    assert!(has(&d, Role::Button, README));
-}
-
-#[test]
-fn a_failure_that_the_line_does_not_name_is_still_news() {
-    let (mut d, mut rx) = existing_picker(true);
-    let parent = d.app.0.selected.clone();
-    let mut asks = hosted(&parent, WORDS, "awaiting_input");
-    let failed = hosted(&parent, README, "error");
-    d.app.0.upsert(vec![failed, asks.clone()]);
-    settle(&mut d);
-    assert!(has(&d, Role::Button, WORDS) && !has(&d, Role::Button, README));
-    assert_eq!(send(&mut d, &mut rx), Vec::<Value>::new());
     asks.status = ThreadStatus::Idle;
     d.app.0.upsert(vec![asks]);
     settle(&mut d);
-    assert!(has(&d, Role::Button, README) && !has(&d, Role::Button, WORDS));
+    save(&mut d, "header-child-failed");
+    assert!(header(&mut d, t("item.failed")));
+    // The core tells every window that somebody has seen it.
+    failed.unseen_failure_id = None;
+    d.app.0.upsert(vec![failed]);
+    settle(&mut d);
+    assert!(!header(&mut d, t("item.failed")));
+    assert_eq!(send(&mut d, &mut rx), Vec::<Value>::new());
 }
 
+/// Puts the step that started a child into the conversation.
+fn start(d: &mut Driver<Page>, ordinal: u64, child: &arco_proto::ThreadSummary) {
+    let step = json!({"id":child.id,"ordinal":ordinal,"type":"tool_call","callId":child.native_id,
+        "kind":"agent","name":"arco_start_child","title":child.title,"status":"completed",
+        "content":[],"locations":[],"childThreadIds":[child.id]});
+    let app = &mut d.app.0;
+    app.set_item(serde_json::from_value(step).unwrap());
+    app.upsert(vec![child.clone()]);
+}
+
+/// Neither the card nor what comes and goes above the message takes the keyboard away.
 #[test]
-fn typing_goes_on_while_the_line_of_a_child_comes_and_goes() {
+fn typing_goes_on_while_the_card_of_a_child_changes() {
     let (mut d, _rx) = existing_picker(true);
     let parent = d.app.0.selected.clone();
     d.app.0.product.composer.request_focus = true;
     settle(&mut d);
-    let states = [("running", true), ("idle", false), ("awaiting_input", true)];
-    for ((status, shown), word) in states
-        .into_iter()
-        .chain([("idle", false)])
-        .zip(["一", "二", "三", "四"])
-    {
-        d.app.0.upsert(vec![hosted(&parent, README, status)]);
+    let states = ["running", "idle", "awaiting_input", "error"];
+    for (status, word) in states.into_iter().zip(["一", "二", "三", "四"]) {
+        // With its first step the turn has no end, and a line above the message says so.
+        start(&mut d, 999, &hosted(&parent, README, status));
         settle(&mut d);
-        assert_eq!(has(&d, Role::Button, README), shown, "{status}");
+        let line = "历史记录缺少结束信息";
+        let shown = |(_, node): (_, cpui::accesskit::Node)| node.value() == Some(line);
+        assert!(d.nodes().into_iter().any(shown));
         assert!(d.app.0.product.composer.focused, "{status}");
         d.type_text(word);
     }
@@ -211,18 +241,15 @@ fn typing_goes_on_while_the_line_of_a_child_comes_and_goes() {
     assert!(draft.contains("一二三四"), "{draft}");
 }
 
-/// The line changes to another child under the pointer. What was pressed there was the first.
+/// A child ends under the pointer. What was pressed there is gone, and no other takes its place.
 #[test]
-fn a_press_on_the_line_of_one_child_never_stops_the_next() {
+fn a_press_on_the_card_of_one_child_never_stops_the_next() {
     let (mut d, mut rx) = existing_picker(true);
     let parent = d.app.0.selected.clone();
-    let mut newest = hosted(&parent, WORDS, "running");
-    newest.created_at = Some(2);
-    d.app
-        .0
-        .upsert(vec![hosted(&parent, README, "running"), newest.clone()]);
+    let mut first = hosted(&parent, WORDS, "running");
+    start(&mut d, 998, &first);
+    start(&mut d, 999, &hosted(&parent, README, "running"));
     settle(&mut d);
-    assert!(has(&d, Role::Button, WORDS));
     let stop = crate::test_driver::center(&d.node(Role::Button, t("item.stopChild")));
     let press = |d: &mut Driver<Page>, down: bool| {
         d.ctx.input.pointer = Some(stop);
@@ -230,24 +257,14 @@ fn a_press_on_the_line_of_one_child_never_stops_the_next() {
         d.frame();
     };
     press(&mut d, true);
-    newest.status = ThreadStatus::Idle;
-    d.app.0.upsert(vec![newest]);
+    first.status = ThreadStatus::Idle;
+    d.app.0.upsert(vec![first]);
     d.frame();
-    assert!(has(&d, Role::Button, README));
     rpcs(&mut rx);
     press(&mut d, false);
     settle(&mut d);
     let calls = rpcs(&mut rx);
-    assert!(
-        !calls
-            .iter()
-            .any(|(_, name, _)| *name == "threads.interrupt"),
-        "{calls:?}"
-    );
-    // A whole click stops the one that is named there now.
-    press(&mut d, true);
-    press(&mut d, false);
-    settle(&mut d);
-    let stopped = call(&mut rx, "threads.interrupt");
-    assert_eq!(stopped["threadId"], "claude:Check the README");
+    let stopped = |(_, name, _): &(u64, &str, Value)| *name == "threads.interrupt";
+    assert!(!calls.iter().any(stopped), "{calls:?}");
+    assert!(d.app.0.selected == parent, "it opens nothing either");
 }

@@ -1,6 +1,180 @@
 use super::*;
 
 #[test]
+fn scrolling_long_replies_repaints_width_handles_when_they_appear_and_disappear() {
+    for table in [false, true] {
+        let mut body = if table {
+            String::from("| Item | Text |\n|---|---|\n")
+        } else {
+            String::new()
+        };
+        for i in 0..144 {
+            if table {
+                body.push_str(&format!("| {i} | 文字 and `code` |\n"));
+            } else {
+                body.push_str(&format!(
+                    "Line {i} · 中文 · a long answer with descenders gy.\n"
+                ));
+            }
+        }
+        let make = || {
+            let mut page = fixture(false, 1.);
+            page.conversation.timeline = Timeline::default();
+            page.conversation.timeline.set(user(1, "Read this"));
+            page.conversation.timeline.set(Item {
+                id: "answer".into(),
+                ordinal: 2,
+                ts: None,
+                turn_id: Some("turn-1".into()),
+                kind: ItemKind::AgentMessage {
+                    text: body.clone(),
+                    streaming: false,
+                },
+            });
+            let mut d = driver(page, 1152., 720.);
+            if table {
+                // The two windows have independent wall-time budgets for measuring cells.
+                // A table requests another frame until all columns have settled.
+                let cells = 2 * (144 + 1);
+                assert!(
+                    (0..=cells).any(|_| !d.frame().repaint),
+                    "table kept repainting"
+                );
+            }
+            d
+        };
+        let (mut retained, mut full) = (make(), make());
+        let mut clock = align_clocks(&mut retained, &mut full);
+        assert!(
+            retained.r.snapshot().pixels == full.r.snapshot().pixels,
+            "different initial layouts"
+        );
+        let grip = retained.node(Role::Slider, assets::t("settings.chatWidth"));
+        let edge = middle(grip.bounds().unwrap());
+        let center = (576., 300.);
+        for (step, (point, delta)) in [
+            (center, -36.),
+            (edge, 0.),
+            (edge, -36.),
+            (center, -36.),
+            (center, 36.),
+            (edge, 36.),
+            (center, 0.),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            clock += std::time::Duration::from_millis(16);
+            for d in [&mut retained, &mut full] {
+                d.ctx.input.time = Some(clock);
+                d.ctx.input.pointer = Some(point);
+                d.ctx.input.scroll = delta;
+            }
+            full.r.invalidate();
+            let frame = retained.frame();
+            full.frame();
+            if step == 1 {
+                assert_eq!(frame.cursor, cpui::CursorIcon::ResizeHorizontal);
+            }
+            let (a, b) = (retained.r.snapshot(), full.r.snapshot());
+            if a.pixels != b.pixels {
+                crate::render_tests::save(&retained.r, "partial-scroll-mismatch");
+                crate::render_tests::save(&full.r, "full-scroll-mismatch");
+                assert_unchanged_pixels(a, b, 1152., step, 0);
+            }
+            if step == 3 {
+                crate::render_tests::save(
+                    &retained.r,
+                    if table {
+                        "scroll-table"
+                    } else {
+                        "scroll-lines"
+                    },
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn streaming_rich_rows_match_full_redraw_at_125_percent() {
+    use std::time::Duration;
+
+    const WIDTH: f32 = 1080.;
+    let make = || {
+        let mut page = fixture(false, 1.);
+        // Keep the rail visible without racing its background bitmap preparation.
+        page.conversation.timeline = Timeline::default();
+        for i in 1..=12 {
+            page.conversation.timeline.set(user(i, "Earlier message"));
+        }
+        page.conversation.timeline.set(Item {
+            id: "live".into(),
+            ordinal: 13,
+            ts: None,
+            turn_id: Some("turn-12".into()),
+            kind: ItemKind::AgentMessage {
+                streaming: true,
+                text: "A **growing** paragraph ".into(),
+            },
+        });
+        driver(page, WIDTH, 720.)
+    };
+    let (mut retained, mut full) = (make(), make());
+    let mut clock = align_clocks(&mut retained, &mut full);
+    let prose = "混排 **bold** and `code` with a [link](https://example.org/). ".repeat(36);
+    let code = "    let count = values.iter().count();\n".repeat(12);
+    let mut partial = false;
+    for (step, (delta, scroll)) in [
+        ("", 0.),
+        (prose.as_str(), 0.),
+        ("\n\n```rust\nfn measure() {\n", 0.),
+        (code.as_str(), 0.),
+        ("    let message = \"中文", 0.),
+        ("\";\n}\n```\n\nStream tail", 0.),
+        ("", -8.8),
+        ("", -60.),
+        ("", -180.),
+        ("", -75.2),
+        (" grows while reading", 0.),
+        ("", 60.),
+        ("", 180.),
+        ("", 1_000_000.),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        clock += Duration::from_millis(16);
+        for d in [&mut retained, &mut full] {
+            if !delta.is_empty() {
+                d.app.conversation.timeline.delta("live", delta);
+            }
+            d.ctx.input.time = Some(clock);
+            d.ctx.input.pointer = Some((WIDTH * 0.5, 240.));
+            d.ctx.input.scroll = scroll;
+        }
+        full.r.invalidate();
+        let output = retained.frame();
+        full.frame();
+        partial |= scroll != 0. && output.damaged > 0. && output.damaged < WIDTH * 720.;
+        let (a, b) = (retained.r.snapshot(), full.r.snapshot());
+        if a.pixels != b.pixels {
+            crate::render_tests::save(&retained.r, "streaming-partial-mismatch");
+            crate::render_tests::save(&full.r, "streaming-full-mismatch");
+            assert_unchanged_pixels(a, b, WIDTH, step, 0);
+        }
+        if step == 8 {
+            crate::render_tests::save(&retained.r, "streaming-scroll");
+        }
+    }
+    assert!(
+        partial,
+        "at least one scroll must repaint only part of the frame"
+    );
+    text(&retained, "Stream tail grows while reading");
+}
+
+#[test]
 fn conversation_and_child_keep_full_width_and_vertical_footers_across_virtual_scrolls() {
     for child in [false, true] {
         for (dpi, zoom) in [(1., 1.), (1.25, 1.), (1.25, 1.5)] {

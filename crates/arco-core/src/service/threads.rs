@@ -6,6 +6,20 @@ use super::{
 };
 
 impl Core {
+    /// Indexing only needs the title. A custom title must outlive the state read.
+    pub(crate) fn index_title<'a>(&self, thread: &'a ThreadSummary) -> std::borrow::Cow<'a, str> {
+        self.home.read_state(|state| {
+            match state
+                .threads
+                .get(&thread.id)
+                .and_then(|entry| entry.title.as_ref())
+            {
+                Some(title) => std::borrow::Cow::Owned(title.clone()),
+                None => std::borrow::Cow::Borrowed(thread.title.as_str()),
+            }
+        })
+    }
+
     pub(crate) fn overlay(&self, mut thread: ThreadSummary) -> ThreadSummary {
         self.home.read_state(|state| {
             if let Some(overlay) = state.threads.get(&thread.id) {
@@ -67,10 +81,7 @@ impl Core {
         if self.thread_purged(&thread.id) {
             return;
         }
-        match self
-            .store
-            .attached(&thread, &self.overlay(thread.clone()).title)
-        {
+        match self.store.attached(&thread, &self.index_title(&thread)) {
             Ok(changes) if thread.parent.as_ref().is_some_and(|p| p.delegated) => {
                 self.publish_history(changes);
                 return;
@@ -205,8 +216,8 @@ impl Core {
             self.request_project_refresh();
         }
         if let Some(existing) = existing.as_ref().filter(|_| title_changed) {
-            let title = self.overlay(existing.clone()).title;
-            self.store.rename(&params.thread_id, &title)?;
+            self.store
+                .rename(&params.thread_id, &self.index_title(existing))?;
         }
         if let Some(actor) = actor {
             return Ok(actor.overlay_changed());
@@ -427,7 +438,12 @@ impl Core {
             .filter(|thread| !self.thread_deleted(&thread.id))
             // Overlay first: it adds the workflow run as parent of step sessions.
             .map(|thread| self.overlay_with_live(thread))
-            .filter(|thread| thread.parent.is_none() || crate::sessions::needs_user(thread))
+            // A child that failed is news for its parent, unless the user has to see to it.
+            .filter(|thread| {
+                thread.parent.is_none()
+                    || thread.status == ThreadStatus::Running
+                    || crate::sessions::needs_user(thread)
+            })
             .filter(crate::sessions::is_active_summary)
             .collect();
         Ok(ThreadsListResult {
@@ -453,9 +469,10 @@ impl Core {
         })
     }
 
+    /// What the lists, the projects and the search of the index take from the overlays.
     pub(crate) fn overlay_json(&self) -> Result<String> {
         self.home
-            .read_state(|state| serde_json::to_string(&state.threads))
+            .read_state(crate::home::State::listed_threads)
             .map_err(internal)
     }
 }

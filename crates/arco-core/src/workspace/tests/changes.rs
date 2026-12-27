@@ -241,6 +241,22 @@ async fn diff_caps_text_and_omits_binary_content() {
 }
 
 #[test]
+fn diff_text_preserves_utf8_at_the_cap() {
+    let mut data = vec![b'a'; TEXT_LIMIT - 3];
+    data.extend_from_slice("🦀".as_bytes());
+    data.resize(TEXT_LIMIT * 2, b'b');
+    let mut truncated = false;
+    let text = Capture {
+        data,
+        ..Default::default()
+    }
+    .text(&mut truncated);
+    assert!(truncated);
+    assert_eq!(text.len(), TEXT_LIMIT - 3);
+    assert!(text.capacity() < TEXT_LIMIT * 2);
+}
+
+#[test]
 fn external_opener_rejects_traversal_and_unknown_editor() {
     let root = tempfile::tempdir().unwrap();
     let cwd = root.path().join("workspace");

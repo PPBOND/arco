@@ -8,7 +8,10 @@ impl Timeline {
         if self.family.parent.is_some() && !self.paged_history {
             self.asks.stored = Some(self.unread_turns());
             self.asks.unread.clear();
+            self.asks.seen = None;
+            self.asks.ended_by_parent = None;
         }
+        self.guidance.forget_items();
         self.size_cache = None;
         self.history_view = None;
         self.index_source += 1;
@@ -128,15 +131,24 @@ impl Timeline {
             self.rebuild(transcript);
             return None;
         }
-        Some(self.absorb(transcript))
+        let events = self.merge_drafts(transcript.items);
+        Some(self.finish_merge(events, transcript.usage))
     }
 
     /// Merges stored history into the timeline and returns what clients have to be told.
     pub(super) fn absorb(&mut self, transcript: Transcript) -> Vec<ThreadEvent> {
-        let mut events = self.merge_history(transcript.items);
-        let usage = self.usage.clone();
-        self.merge_history_usage(transcript.usage);
-        if self.usage != usage {
+        let events = self.merge_history(transcript.items);
+        self.finish_merge(events, transcript.usage)
+    }
+
+    fn finish_merge(
+        &mut self,
+        mut events: Vec<ThreadEvent>,
+        usage: ThreadUsage,
+    ) -> Vec<ThreadEvent> {
+        let before = self.usage.clone();
+        self.merge_history_usage(usage);
+        if self.usage != before {
             let usage = self.usage.clone();
             events.push(ThreadEvent::Usage { usage });
         }
@@ -206,20 +218,24 @@ impl Timeline {
         events
     }
 
-    fn reuse_live_user_ids(&self, drafts: &mut [ItemDraft]) {
+    fn reuse_live_user_ids(&self, drafts: &mut Vec<ItemDraft>) {
         if !self.has_unmatched_user(drafts) {
             return;
         }
 
-        let history_ids: HashSet<_> = drafts.iter().map(|draft| draft.id.clone()).collect();
+        let last: HashMap<_, _> = drafts
+            .iter()
+            .enumerate()
+            .map(|(at, draft)| (draft.id.as_str(), at))
+            .collect();
         let turns: HashSet<_> = drafts
             .iter()
-            .filter_map(|draft| draft.turn_id.clone())
+            .filter_map(|draft| draft.turn_id.as_deref())
             .collect();
         let mut candidates: HashMap<&[ContentBlock], Matches<'_>> = HashMap::new();
         for (index, item) in self.items.iter().enumerate() {
             if let ItemKind::UserMessage { content, .. } = &item.kind {
-                if history_ids.contains(&item.id) {
+                if last.contains_key(item.id.as_str()) {
                     continue;
                 }
                 let matched = candidates.entry(content).or_default();
@@ -228,40 +244,69 @@ impl Timeline {
                 matched.by_turn.entry(turn).or_default().push_back(index);
             }
         }
+        if candidates.is_empty() {
+            return;
+        }
+        // Match the final text first so replaying an edit does not steal another
+        // local message that still has the original text.
         let mut claimed = HashSet::new();
-        let mut new_ids = HashSet::new();
-        for draft in drafts {
-            if self.by_id.contains_key(&draft.id) || new_ids.contains(&draft.id) {
+        let mut aliases = HashMap::new();
+        let mut updates = Vec::new();
+        let mut revisions = Vec::new();
+        for (at, draft) in drafts.iter().enumerate() {
+            let ItemKind::UserMessage { .. } = &draft.kind else {
+                continue;
+            };
+            if self.by_id.contains_key(&draft.id) {
                 continue;
             }
-            let index = match &draft.kind {
-                ItemKind::UserMessage { content, .. } => {
-                    candidates.get_mut(content.as_slice()).and_then(|matched| {
-                        if let Some(turn) = draft.turn_id.as_deref() {
-                            [None, Some(turn)]
-                                .into_iter()
-                                .filter_map(|key| {
-                                    matched
-                                        .by_turn
-                                        .get_mut(&key)
-                                        .and_then(|items| Self::first_unclaimed(items, &claimed))
-                                })
-                                .min()
-                        } else {
-                            Self::first_unclaimed(&mut matched.all, &claimed)
-                        }
-                    })
-                }
-                _ => None,
-            };
-            if let Some(index) = index {
-                claimed.insert(index);
-                let existing = &self.items[index];
-                draft.id.clone_from(&existing.id);
-                draft.ts = draft.ts.or(existing.ts);
-            } else {
-                new_ids.insert(draft.id.clone());
+            let (first, matched) = aliases.entry(draft.id.as_str()).or_insert((at, false));
+            if at != *first {
+                revisions.push((*first, at));
             }
+            if *matched {
+                continue;
+            }
+            let mut find = |position: usize| {
+                let version = &drafts[position];
+                let ItemKind::UserMessage { content, .. } = &version.kind else {
+                    return None;
+                };
+                candidates
+                    .get_mut(content.as_slice())?
+                    .find(version.turn_id.as_deref(), &claimed)
+            };
+            let latest = last[draft.id.as_str()];
+            let preferred = if at == *first && at != latest {
+                find(latest)
+            } else {
+                None
+            };
+            if let Some(index) = preferred.or_else(|| find(at)) {
+                *matched = true;
+                claimed.insert(index);
+                updates.push((*first, index));
+            }
+        }
+        // Keep one row in its original position. A revision may omit the timestamp.
+        for &(first, later) in &revisions {
+            drafts[later].ts = drafts[later].ts.or(drafts[first].ts);
+            drafts.swap(first, later);
+        }
+        for (at, index) in updates {
+            let draft = &mut drafts[at];
+            let existing = &self.items[index];
+            draft.id.clone_from(&existing.id);
+            draft.ts = draft.ts.or(existing.ts);
+        }
+        if !revisions.is_empty() {
+            let mut remove = revisions.into_iter().map(|(_, at)| at).peekable();
+            let mut at = 0;
+            drafts.retain(|_| {
+                let keep = remove.next_if_eq(&at).is_none();
+                at += 1;
+                keep
+            });
         }
     }
 
@@ -270,13 +315,6 @@ impl Timeline {
             matches!(draft.kind, ItemKind::UserMessage { .. })
                 && !self.by_id.contains_key(&draft.id)
         })
-    }
-
-    fn first_unclaimed(items: &mut VecDeque<usize>, claimed: &HashSet<usize>) -> Option<usize> {
-        while items.front().is_some_and(|index| claimed.contains(index)) {
-            items.pop_front();
-        }
-        items.front().copied()
     }
 
     fn matches_deepseek_image_message(&self, stored: &ItemKind, live: &ItemKind) -> bool {
@@ -409,4 +447,22 @@ impl Timeline {
 struct Matches<'a> {
     all: VecDeque<usize>,
     by_turn: HashMap<Option<&'a str>, VecDeque<usize>>,
+}
+
+impl<'a> Matches<'a> {
+    fn find(&mut self, turn: Option<&'a str>, claimed: &HashSet<usize>) -> Option<usize> {
+        let first = |items: &mut VecDeque<usize>| {
+            while items.front().is_some_and(|index| claimed.contains(index)) {
+                items.pop_front();
+            }
+            items.front().copied()
+        };
+        let Some(turn) = turn else {
+            return first(&mut self.all);
+        };
+        [None, Some(turn)]
+            .into_iter()
+            .filter_map(|key| self.by_turn.get_mut(&key).and_then(first))
+            .min()
+    }
 }

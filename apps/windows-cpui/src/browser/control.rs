@@ -41,7 +41,7 @@ impl Tab {
             return;
         };
         // A preview keeps showing its file, never its private address.
-        if !super::preview::names_preview(&url) {
+        if !super::preview::preview_address(&url) {
             self.address.clone_from(&url);
         }
         self.editing = false;

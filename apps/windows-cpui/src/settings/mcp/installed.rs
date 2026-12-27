@@ -199,7 +199,9 @@ impl Center {
             Some((assets::t("mcp.keyMissing"), false))
         } else if signed_out() {
             Some((assets::t("mcp.signInNeeded"), false))
-        } else if let Some(Checked::Done(Err(_))) = self.checked(&server.server) {
+        } else if let Some(Checked::Done(Err(failure))) = self.checked(&server.server)
+            && !(matches!(failure, McpFailure::Unauthorized) && self.signs_in(&server.server, None))
+        {
             Some((assets::t("mcp.failed"), true))
         } else {
             None

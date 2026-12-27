@@ -6,8 +6,18 @@ use super::{
 use arco_agent_api::{MODEL_RESTORE_FAILED, is_access_option, reviewed_access};
 use arco_proto::ConfigCategory;
 
+impl super::Timeline {
+    pub(super) fn workflow_ended(&self, first: usize) -> bool {
+        self.items.get(first..).is_none_or(|items| {
+            items
+                .iter()
+                .any(|item| matches!(item.kind, arco_proto::ItemKind::TurnEnd { .. }))
+        })
+    }
+}
+
 impl Thread {
-    async fn lock_for_stop(
+    pub(super) async fn lock_for_stop(
         &self,
         guard: Option<&arco_proto::rpc::RelayInterruptParams>,
     ) -> Result<tokio::sync::MutexGuard<'_, ()>> {
@@ -42,6 +52,12 @@ impl Thread {
     }
 
     pub(crate) async fn interrupt_workflow(&self, first: usize) -> Result<()> {
+        {
+            let mut state = self.state.lock().unwrap();
+            if state.guidance.workflow_cancelled() {
+                state.hold_stopped_queue(&self.core());
+            }
+        }
         let _operation = self.operations.lock().await;
         self.interrupt_locked(Some(false), None, Some(first)).await
     }
@@ -50,9 +66,11 @@ impl Thread {
         self: &Arc<Self>,
         params: arco_proto::rpc::RelayInterruptParams,
     ) -> Result<()> {
-        if self.stop_native_child(Some(&params.turn_id)).await? {
+        if self.stop_native_child(Some(&params)).await? {
             return Ok(());
         }
+        // A Stop for a turn that is over changes nothing.
+        self.state.lock().unwrap().relay.check_turn(&params)?;
         self.rest();
         let _operation = self.lock_for_stop(Some(&params)).await?;
         self.interrupt_locked(None, Some(params), None).await
@@ -80,11 +98,7 @@ impl Thread {
         let session = {
             let mut state = self.state.lock().unwrap();
             if let Some(first) = workflow_start
-                && state.items.get(first..).is_none_or(|items| {
-                    items
-                        .iter()
-                        .any(|item| matches!(item.kind, arco_proto::ItemKind::TurnEnd { .. }))
-                })
+                && (!state.queue_stopped || state.workflow_ended(first))
             {
                 return Ok(());
             }
@@ -105,19 +119,13 @@ impl Thread {
             }
             if state.managed || held || workflow_start.is_some() {
                 if !state.queue.is_empty() && !state.queue_held {
-                    state.queue_stopped = true;
-                    state.queue_held = true;
-                    state.wake_route_if_ready();
-                    let notice = state.notice_with_level(
-                        NoticeLevel::Warning,
-                        "Stopped. Resume or discard held messages before sending again.".into(),
-                    );
-                    state.emit(&core, notice);
+                    state.hold_stopped_queue(&core);
                 }
                 if !state.active() {
                     return Ok(());
                 }
             } else {
+                state.guidance.stopped |= state.active();
                 state.rest_queue(&core);
             }
             state.session.clone()
@@ -659,15 +667,8 @@ impl Thread {
 
     pub(crate) async fn detach(&self, force: bool) -> Result<()> {
         let _operation = self.operations.lock().await;
-        {
-            let state = self.state.lock().unwrap();
-            if !state.queue_ops.is_empty() || state.managed && !state.queue.is_empty() {
-                return Err(AgentError::new(
-                    ErrorCode::Busy,
-                    "Resolve queued messages before detaching the managed session",
-                ));
-            }
-        }
+        // `take_session` checks again. Here it comes before the question about other processes.
+        self.state.lock().unwrap().check_detach()?;
         let background = self.background_processes();
         if !force && background > 0 {
             return Err(AgentError::new(

@@ -489,7 +489,7 @@ fn a_small_window_hides_one_and_it_comes_back_where_it_was() {
     d.r = cpui::Offscreen::with_fonts(1300., 700., 1., &fonts).unwrap();
     settle(&mut d);
     assert_eq!(inputs(&d).len(), 2);
-    assert_eq!(d.app.0.bookmarks[A].0, place.0);
+    assert_eq!(d.app.0.bookmarks[A].spot, place.spot);
 }
 
 /// The lists of both forget where they were while the settings are shown.
@@ -517,7 +517,11 @@ fn the_settings_give_every_conversation_back_where_it_was() {
         d.app.0.settings_back();
         settle(&mut d);
         let now = d.app.0.bookmarks.get(A).copied();
-        assert_eq!(now.map(|place| place.0), Some(place.0), "many: {many}");
+        assert_eq!(
+            now.map(|place| place.spot),
+            Some(place.spot),
+            "many: {many}"
+        );
     }
 }
 
@@ -537,6 +541,155 @@ fn a_removed_conversation_closes_its_pane() {
     d.app.0.deliver(removed(A));
     settle(&mut d);
     assert!(d.app.0.selected.is_empty());
+}
+
+#[test]
+fn only_changed_conversations_and_shares_write_a_split_layout() {
+    let (mut app, _commands) = app();
+    app.open(A.into());
+    app.open_beside(B.into());
+    let saved = app.changed_layout().unwrap().unwrap();
+    app.go_to_open(A);
+    app.start_beside();
+    assert_eq!(app.changed_layout(), None);
+    app.open(C.into());
+    assert_ne!(app.changed_layout().unwrap().unwrap(), saved);
+    let grid = &mut app.split.grid;
+    let plan = grid.plan((1600., 800.), grid::GAP, 1., 0);
+    grid.widen(&plan, 0, 600.);
+    assert_eq!(app.changed_layout(), Some(app.changed_layout_for_test()));
+    assert_eq!(app.changed_layout(), None);
+    app.close_split_of(C);
+    assert!(app.changed_layout().unwrap().is_some());
+    app.close_split_of(B);
+    assert_eq!(app.changed_layout(), Some(None));
+    assert_eq!(app.changed_layout(), None);
+}
+
+#[test]
+fn a_malformed_split_cannot_override_the_last_valid_thread() {
+    for bad in [":missing-agent", "agent:", "bad:\nline"] {
+        let (mut app, _commands) = app();
+        let layout = json!({"columns":[{"share":1.0, "panes":[
+            {"share":1.0, "thread":bad}, {"share":1.0, "thread":B}
+        ]}]});
+        app.return_later(Some(serde_json::from_value(layout).unwrap()));
+        assert!(app.split.instead_of(A).is_none());
+    }
+}
+
+#[test]
+fn restart_keeps_one_pane_per_known_conversation_after_a_model_switch() {
+    for also_saved in [false, true] {
+        let (mut previous, _commands) = app();
+        previous.open(A.into());
+        previous.open_beside(B.into());
+        if also_saved {
+            previous.open_beside(C.into());
+        }
+        let (mut view, mut commands) = app();
+        view.return_later(previous.changed_layout_for_test());
+        let binding = arco_proto::conversation::Binding {
+            root: A.into(),
+            active: C.into(),
+            members: vec![A.into(), C.into()],
+            revision: 2,
+        };
+        view.product.continuity.logical.apply(binding);
+        view.finish_restore(C.into());
+        assert_eq!(answer_opens(&mut view, &mut commands), 1);
+        view.return_split();
+        assert_eq!(answer_opens(&mut view, &mut commands), 1);
+        assert_eq!(view.selected, C);
+        assert_eq!(view.split.ids().len(), 2);
+        assert!(view.has_open(B) && !view.has_open(A));
+    }
+}
+
+#[test]
+fn split_restart_resolves_all_members_before_the_sidebar_bindings_arrive() {
+    for (saved, focused) in [(&[A, B][..], C), (&[C, B, A], C), (&[B, A], B)] {
+        let (mut previous, _commands) = app();
+        previous.open(saved[0].into());
+        for &thread in &saved[1..] {
+            previous.open_beside(thread.into());
+        }
+        let (mut view, mut commands) = app();
+        view.return_later(previous.changed_layout_for_test());
+        view.product.host.app_info = Some(
+            serde_json::from_value(json!({
+                "version":"1", "protocolVersion":arco_proto::PROTOCOL_VERSION,
+                "platform":"windows", "hostname":"fixture", "homeDir":"", "dataDir":"",
+                "remoteClient":true
+            }))
+            .unwrap(),
+        );
+        view.restore_last_thread();
+        let Command::Rpc(id, "conversations.bindings", params) = commands.try_recv().unwrap()
+        else {
+            panic!("expected one lookup for the saved split");
+        };
+        let id = if saved == [A, B] {
+            view.reject_reply(id, "lookup_disconnected".into(), "lost".into());
+            view.restore_last_thread();
+            assert!(commands.try_recv().is_err());
+            assert!(view.selected.is_empty());
+            view.deliver(Update::Disconnected("lost".into()));
+            view.product.connected = true;
+            view.restore_last_thread();
+            let Command::Rpc(retry, "conversations.bindings", again) = commands.try_recv().unwrap()
+            else {
+                panic!("expected a fresh lookup after reconnect");
+            };
+            assert_eq!(again, params);
+            assert_ne!(retry, id);
+            retry
+        } else {
+            id
+        };
+        let ids = params["threadIds"].as_array().unwrap();
+        assert_eq!(ids.len(), saved.len());
+        assert!(ids.contains(&json!(A)) && ids.contains(&json!(B)));
+        view.receive_reply(
+            id,
+            json!([{"root":A,"active":C,"members":[A,C],"revision":2}]),
+        );
+        assert_eq!(answer_opens(&mut view, &mut commands), 1);
+        view.return_split();
+        assert_eq!(answer_opens(&mut view, &mut commands), 1);
+        assert_eq!(view.selected, focused);
+        assert!(view.has_open(B) && view.has_open(C) && !view.has_open(A));
+    }
+}
+
+#[test]
+fn restart_skips_removed_conversations_even_when_the_first_is_gone() {
+    let (mut previous, _commands) = app();
+    previous.open(A.into());
+    previous.open_beside(B.into());
+    previous.open_beside(C.into());
+    let layout = previous.changed_layout_for_test().unwrap();
+    for missing in [1, 2] {
+        let (mut view, mut commands) = app();
+        view.return_later(Some(layout.clone()));
+        view.restore_last_thread();
+        for id in [A, B].into_iter().take(missing) {
+            assert_eq!(view.selected, id);
+            while commands.try_recv().is_ok() {}
+            view.deliver(Update::ThreadFailed(
+                view.generation,
+                "not_found".into(),
+                "gone".into(),
+            ));
+            view.return_split();
+        }
+        assert_eq!(answer_opens(&mut view, &mut commands), 1);
+        view.return_split();
+        assert_eq!(answer_opens(&mut view, &mut commands), 2 - missing);
+        assert_eq!(view.selected, if missing == 1 { B } else { C });
+        assert!(view.is_open(C) && !view.is_open(A));
+        assert_eq!(view.split.grid.is_empty(), missing == 2);
+    }
 }
 
 #[test]
@@ -729,4 +882,404 @@ fn a_real_core_fills_both_halves() {
     app.each_pane(Conversation::reopen);
     wait(&mut app, "reopen", &|app| app.snapshot_ready);
     assert_eq!(texts(&app), ["Question 2"]);
+}
+
+/// Answers what the panel beside a conversation asked for.
+fn answer_panel(app: &mut Conversation, commands: &mut UnboundedReceiver<Command>, thread: &str) {
+    let mut asked = None;
+    while let Ok(command) = commands.try_recv() {
+        if let Command::Rpc(id, "threads.open", _) = command {
+            asked = Some(id);
+        }
+    }
+    let at = app.product.catalogue.ids[thread];
+    let open = ThreadOpenResult {
+        thread: app.catalog[at].clone(),
+        items: vec![message(1, &thread[6..])],
+        has_more: false,
+        seq: 41,
+        options: vec![],
+        commands: vec![],
+        usage: Default::default(),
+        queue: vec![],
+        pending_requests: vec![],
+    };
+    app.deliver(Update::Reply(asked.unwrap(), json!(open)));
+    app.each_pane(Conversation::finish_history_for_test);
+}
+
+#[test]
+fn the_first_pane_and_the_child_panel_give_one_request_distinct_controls() {
+    let (mut d, mut commands) = open_two((1700., 900.));
+    let app = &mut d.app.0;
+    app.open_child(A.into(), None);
+    answer_panel(app, &mut commands, A);
+    let item = serde_json::from_value(json!({
+        "id": "permission", "ordinal": 2, "type": "request", "requestId": "request",
+        "title": "Child permission", "resolution": null,
+        "body": {"type": "permission", "options": [
+            {"id": "allow", "label": "Allow child", "kind": "allow_once"}
+        ]}
+    }))
+    .unwrap();
+    app.deliver(Update::event(ServerEvent::Thread {
+        thread_id: A.into(),
+        seq: 42,
+        event: ThreadEvent::ItemAdded { item },
+    }));
+    settle(&mut d);
+    let controls: Vec<_> = d
+        .nodes()
+        .into_iter()
+        .filter(|(_, node)| node.role() == Role::Button && node.label() == Some("Allow child"))
+        .map(|(id, _)| id)
+        .collect();
+    assert_eq!(controls.len(), 2);
+    assert_ne!(controls[0], controls[1]);
+}
+
+#[test]
+fn shared_items_reach_a_parked_pane_and_replay_in_the_opening_child() {
+    let (mut driver, mut commands) = open_two((1300., 800.));
+    let app = &mut driver.app.0;
+    app.open_child(A.into(), None);
+    let added = Arc::new(ServerEvent::Thread {
+        thread_id: A.into(),
+        seq: 42,
+        event: ThreadEvent::ItemAdded {
+            item: message(2, "added"),
+        },
+    });
+    app.deliver(Update::Event(added.clone()));
+    assert_eq!(in_pane(app, A, |view| texts(view)), ["a", "added"]);
+    answer_panel(app, &mut commands, A);
+    assert_eq!(app.child_history_seq(), 42);
+    assert_eq!(app.child_history_timeline().last_text(), "added");
+
+    let updated = Arc::new(ServerEvent::Thread {
+        thread_id: A.into(),
+        seq: 43,
+        event: ThreadEvent::ItemUpdated {
+            item: message(2, "updated"),
+        },
+    });
+    app.deliver(Update::Event(updated.clone()));
+    assert_eq!(in_pane(app, A, |view| texts(view)), ["a", "updated"]);
+    assert_eq!(app.child_history_timeline().last_text(), "updated");
+    assert_eq!(texts(app), ["b"]);
+}
+
+/// B stands in the panel beside A and in a pane. The pane goes, and the panel alone hears of the
+/// rest.
+#[test]
+fn what_only_the_panel_heard_of_is_there_when_the_conversation_opens_again() {
+    let item = || {
+        Update::event(ServerEvent::Thread {
+            thread_id: B.into(),
+            seq: 42,
+            event: ThreadEvent::ItemAdded {
+                item: message(42, "the final answer"),
+            },
+        })
+    };
+    let text = || {
+        Update::Deltas(crate::backend::Deltas {
+            thread: B.into(),
+            item: "item-1".into(),
+            first: 42,
+            text: "the final answer".into(),
+            ends: vec![16],
+        })
+    };
+    let read = [(true, item()), (false, item()), (true, text())].map(|(close, update)| {
+        let (mut app, mut commands) = app();
+        app.open(A.into());
+        let mut d = Driver::with_size(Page(app), 1700., 800.);
+        let app = &mut d.app.0;
+        answer_opens(app, &mut commands);
+        app.open_child(B.into(), None);
+        answer_panel(app, &mut commands, B);
+        app.open_beside(B.into());
+        answer_opens(app, &mut commands);
+        if close {
+            app.close_split_of(B);
+        } else {
+            app.open(C.into());
+            answer_opens(app, &mut commands);
+        }
+        app.deliver(update);
+        while commands.try_recv().is_ok() {}
+        app.go_to_open(A);
+        app.open(B.into());
+        let mut sent = std::iter::from_fn(|| commands.try_recv().ok());
+        sent.any(|command| matches!(command, Command::Open(_, id) if id == B))
+    });
+    assert_eq!(read, [true; 3]);
+}
+
+#[test]
+fn files_reach_a_conversation_in_the_place_of_a_closed_one() {
+    let (mut d, mut commands) = open_two((1300., 800.));
+    let cross = closes(&d);
+    d.click_node(&cross[1]);
+    settle(&mut d);
+    d.app.0.open_beside(C.into());
+    answer_opens(&mut d.app.0, &mut commands);
+    settle(&mut d);
+    let boxes = inputs(&d);
+    d.ctx.input.pointer = Some(center(&boxes[1]));
+    d.ctx.input.dropped.push("C:/fixture/notes.md".into());
+    settle(&mut d);
+    let draft = d.app.0.drafts.get(C).cloned().unwrap_or_default();
+    assert!(draft.contains("notes.md"), "{draft:?}");
+}
+
+/// The page of a new child is not that of a new conversation.
+#[test]
+fn a_new_conversation_beside_a_new_child_replaces_nothing() {
+    let (mut d, mut commands) = open_two((1700., 1000.));
+    let app = &mut d.app.0;
+    let cwd = app.product.thread.as_ref().unwrap().cwd.clone().unwrap();
+    app.new_child(B, cwd);
+    app.go_to_open(A);
+    app.start_beside();
+    answer_opens(app, &mut commands);
+    assert!(app.is_open(A));
+    assert_eq!(app.split.ids().len(), 3);
+}
+
+/// Leads the keyboard to a control of the conversation on the left, while the one on the right has
+/// the focus, and presses Enter.
+fn press_on_the_left(d: &mut Driver<Page>, label: &str) {
+    let found = (0..160).any(|_| {
+        d.key(Key::Tab);
+        focused(d).is_some_and(|node| {
+            let left = node.bounds().is_some_and(|at| at.x0 < 960.);
+            left && node.label() == Some(label)
+        })
+    });
+    assert!(found, "no {label}");
+    assert_eq!(d.app.0.selected, B);
+    d.key(Key::Enter);
+    settle(d);
+}
+
+fn focused(d: &Driver<Page>) -> Option<cpui::accesskit::Node> {
+    let tree = d.ctx.accessibility();
+    let found = tree.nodes.into_iter().find(|(id, _)| *id == tree.focus);
+    found.map(|(_, node)| node)
+}
+
+/// The title of the dialog over the window.
+fn dialog(d: &Driver<Page>) -> Option<String> {
+    let mut nodes = d.nodes().into_iter().map(|(_, node)| node);
+    let dialog = nodes.find(|node| node.role() == Role::Dialog)?;
+    dialog.label().map(str::to_owned)
+}
+
+#[test]
+fn the_keyboard_opens_the_raw_log_of_the_other_conversation() {
+    let (mut d, mut commands) = open_two((1700., 1000.));
+    press_on_the_left(&mut d, assets::t("thread.more"));
+    let log = Some(assets::t("thread.rawLog"));
+    for _ in 0..12 {
+        if focused(&d).is_some_and(|node| node.label() == log) {
+            break;
+        }
+        d.key(Key::Down);
+        d.frame();
+    }
+    d.key(Key::Enter);
+    settle(&mut d);
+    assert_eq!(dialog(&d).as_deref(), Some(assets::t("raw.title")));
+    let mut sent = std::iter::from_fn(|| commands.try_recv().ok());
+    assert!(sent.any(|command| {
+        matches!(command, Command::Rpc(_, "threads.raw", params) if params["threadId"] == A)
+    }));
+}
+
+#[test]
+fn the_keyboard_edits_a_message_of_the_other_conversation() {
+    let (mut d, _commands) = open_two((1700., 1000.));
+    let edit = &mut d.app.0.product.agents[0].capabilities.history_edit;
+    edit.rollback_conversation = true;
+    in_pane(&mut d.app.0, A, |view| {
+        let thread = view.product.thread.as_mut().unwrap();
+        (thread.status, thread.resumable) = (arco_proto::ThreadStatus::Idle, true);
+        let mut item = message(1, "a");
+        item.turn_id = Some("turn".into());
+        view.timeline.set(item);
+    });
+    settle(&mut d);
+    press_on_the_left(&mut d, assets::t("history.rollback"));
+    assert_eq!(d.app.0.selected, A);
+    let title = assets::t("history.rollbackTitle");
+    assert_eq!(dialog(&d).as_deref(), Some(title));
+    // A conversation that is opened now keeps the focus.
+    d.app.0.go_to_open(B);
+    settle(&mut d);
+    assert_eq!(d.app.0.selected, B);
+}
+
+/// The question stands over the window, and its answer is for the conversation that asks it.
+#[test]
+fn the_keyboard_stops_the_other_conversation_to_send() {
+    let (mut d, mut commands) = open_two((1700., 1000.));
+    d.app.0.product.agents[0].capabilities.mid_turn_input = false;
+    in_pane(&mut d.app.0, A, |view| {
+        let thread = view.product.thread.as_mut().unwrap();
+        thread.status = arco_proto::ThreadStatus::Running;
+        (thread.live, thread.resumable) = (true, true);
+        let text = "follow up".into();
+        view.product.queue = vec![arco_proto::QueuedMessage {
+            id: "next".into(),
+            content: vec![arco_proto::ContentBlock::Text { text }].into(),
+        }];
+    });
+    settle(&mut d);
+    let label = if assets::current_language().starts_with("zh") {
+        "停止并发送"
+    } else {
+        "Stop and send"
+    };
+    press_on_the_left(&mut d, label);
+    d.click(Role::Button, assets::t("common.confirm"));
+    settle(&mut d);
+    let mut sent = std::iter::from_fn(|| commands.try_recv().ok());
+    assert!(sent.any(|command| {
+        matches!(command, Command::Rpc(_, "threads.steerQueued", params)
+            if params["threadId"] == A && params["stopAndSend"] == true)
+    }));
+}
+
+/// The card with the comment is only kept while its own conversation is in the view.
+#[test]
+fn the_keyboard_changes_a_comment_of_the_other_conversation() {
+    let (mut d, _commands) = open_two((1700., 1000.));
+    let comment = crate::review::Draft::Web {
+        id: "note".into(),
+        page: "https://docs.example.test/page".into(),
+        quote: crate::review::WebQuote::Text("a quote".into()),
+        text: "look here".into(),
+    };
+    let reviews = &mut d.app.0.product.composer.reviews;
+    reviews.insert(A.into(), vec![comment]);
+    settle(&mut d);
+    press_on_the_left(&mut d, "look here");
+    assert_eq!(d.app.0.selected, A);
+    assert!(d.app.0.web_comment.is_some());
+}
+
+/// A conversation that takes no messages has nothing to put the keyboard in.
+#[test]
+fn a_conversation_without_a_message_box_does_not_hold_the_keyboard() {
+    let (mut d, _commands) = open_two((1300., 800.));
+    in_pane(&mut d.app.0, A, |view| {
+        let thread = view.product.thread.as_mut().unwrap();
+        (thread.live, thread.resumable) = (false, false);
+    });
+    d.ctx.input.shortcuts.push(Shortcut::command('1'));
+    settle(&mut d);
+    assert_eq!(d.app.0.selected, A);
+    for _ in 0..60 {
+        d.key(Key::Tab);
+        if d.app.0.selected == B {
+            break;
+        }
+    }
+    assert_eq!(d.app.0.selected, B);
+}
+
+#[test]
+fn a_screen_reader_tells_the_conversations_apart() {
+    let (mut d, _commands) = open_two((1700., 900.));
+    let about = |d: &Driver<Page>, role, key| {
+        let nodes = d.nodes().into_iter().map(|(_, node)| node);
+        let same = nodes.filter(|node| node.role() == role && node.label() == Some(assets::t(key)));
+        same.map(|node| node.description().map(str::to_owned))
+            .collect::<Vec<_>>()
+    };
+    let titles = ["Alpha", "Beta"].map(|title| Some(title.to_owned()));
+    let message = (Role::MultilineTextInput, "native.messageLabel");
+    for (role, key) in [message, (Role::Button, "split.close")] {
+        assert_eq!(about(&d, role, key), titles);
+    }
+    d.app.0.close_split_of(B);
+    settle(&mut d);
+    assert_eq!(about(&d, message.0, message.1), [None]);
+}
+
+/// The window has one microphone, and one set of models for it.
+#[test]
+fn a_download_of_a_speech_model_belongs_to_no_conversation() {
+    let (mut d, _commands) = open_two((1300., 800.));
+    let app = &mut d.app.0;
+    app.deliver(Update::event(ServerEvent::VoiceProgress {
+        stage: "download".into(),
+        downloaded_bytes: 1,
+        total_bytes: 2,
+        done: false,
+        error: Some("The disk is full".into()),
+    }));
+    app.go_to_open(A);
+    app.product.settings_page = Some("voice".into());
+    settle(&mut d);
+    let mut nodes = d.nodes().into_iter();
+    assert!(nodes.any(|(_, node)| node.value() == Some("The disk is full")));
+}
+
+/// Two conversations ask for the state of the models at once, so the first answer can be old.
+#[test]
+fn the_speech_models_are_read_again_after_an_answer_that_was_too_early() {
+    let (mut d, mut commands) = open_two((1300., 800.));
+    let app = &mut d.app.0;
+    let asks =
+        |pending: &application::Pending| matches!(pending, application::Pending::Data("voice", ..));
+    app.product.pending.retain(|_, pending| !asks(pending));
+    app.refresh_voice();
+    let asked = app.product.next;
+    app.go_to_open(A);
+    app.refresh_voice();
+    while commands.try_recv().is_ok() {}
+    app.deliver(Update::Reply(asked, json!({"mode": "local"})));
+    let mut sent = std::iter::from_fn(|| commands.try_recv().ok());
+    assert!(sent.any(|command| matches!(command, Command::Rpc(_, "voice.status", _))));
+}
+
+#[test]
+fn a_reader_of_an_earlier_model_stays_beside_another_conversation() {
+    let (mut d, _commands) = open_two((1300., 700.));
+    let rows: Vec<_> = (0..40)
+        .map(|n| json!({"role":"User", "text":format!("Earlier message {n}")}))
+        .collect();
+    in_pane(&mut d.app.0, A, |view| {
+        (2..12).for_each(|n| view.timeline.set(message(n, "a line to scroll by")));
+        view.request_past();
+        let request = view.product.next;
+        view.receive_reply(
+            request,
+            json!({"root":"claude:first", "revision":2, "first":0, "model":"opus", "next":null,
+                "page":{"threadId":"claude:first", "segment":1, "before":null, "rows":rows}}),
+        );
+    });
+    settle(&mut d);
+    let left = inputs(&d)[0].bounds().unwrap();
+    d.ctx.input.pointer = Some((left.x0 as f32 + 20., 300.));
+    d.ctx.input.scroll = -1100.;
+    settle(&mut d);
+    let place = d.app.0.bookmarks[A];
+    assert!(place.is_past(), "{place:?}");
+    d.app
+        .0
+        .update_model(Update::event(ServerEvent::AppResync {}));
+    settle(&mut d);
+    assert_eq!(d.app.0.bookmarks[A], place);
+    in_pane(&mut d.app.0, A, |view| {
+        let page = page(view, A, (1..14).map(|n| message(n, "again")).collect());
+        view.update_model(Update::Opened(view.generation, page));
+        view.finish_history_for_test();
+        assert_eq!(view.product.continuity.past.len(), 40);
+    });
+    settle(&mut d);
+    assert_eq!(d.app.0.bookmarks[A], place);
 }

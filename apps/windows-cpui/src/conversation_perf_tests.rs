@@ -126,7 +126,8 @@ fn perf_reading_long_replies() {
             bench.wheel(-36., 16, &mut scroll);
             bench.wheel(36., 16, &mut scroll);
         }
-        results.push(json!({"kind":kind,"parse_ms":stats(&parse),"first_ms":stats(&first),"scroll":report(&scroll)}));
+        results.push(json!({"kind":kind,"parse_ms":stats(&parse),"first_ms":stats(&first),
+            "scroll":report(&scroll),"frames_ms":scroll.frames,"declared_area":scroll.declared_area}));
     }
     emit("reading_long_replies", json!(results));
 }
@@ -436,6 +437,7 @@ struct Bench {
 struct Samples {
     frames: Vec<f64>,
     phases: Vec<FrameTimes>,
+    declared_area: Vec<f32>,
 }
 impl Samples {
     fn push(&mut self, elapsed: Duration, phases: FrameTimes) {
@@ -514,7 +516,6 @@ impl Bench {
         let conversation = self.conversation();
         conversation.generation += 1;
         conversation.restore = None;
-        conversation.pinned = None;
         conversation.bookmarks.clear();
         self.ctx.input.pointer = None;
     }
@@ -563,10 +564,12 @@ impl Bench {
     }
     fn wheel(&mut self, delta: f32, frames: usize, samples: &mut Samples) {
         self.ctx.input.pointer = Some(self.chat_center());
+        samples.declared_area.reserve(frames);
         for _ in 0..frames {
             self.ctx.input.scroll = delta;
             self.ctx.input.scroll_notches = true;
-            let (elapsed, phases, _) = self.frame();
+            let (elapsed, phases, output) = self.frame();
+            samples.declared_area.push(output.damaged);
             samples.push(elapsed, phases);
         }
     }

@@ -75,6 +75,162 @@ fn an_old_active_snapshot_cannot_override_a_change_or_removal() {
     assert_eq!(app.catalog[0].title, "Current");
     assert_eq!(app.catalog[0].status, ThreadStatus::Idle);
 }
+/// The connection was gone, or events were lost, while the filter shows only what Arco started.
+fn away(threads: Vec<ThreadSummary>) -> (Conversation, Vec<(u64, String, serde_json::Value)>) {
+    let mut app = Conversation::default();
+    let (backend, mut commands) = crate::backend::Backend::recording();
+    app.backend = Some(backend);
+    app.product.connected = true;
+    app.product.catalogue.loaded = true;
+    app.product.prefs = json!({"filters":{"sources":["arco"]}});
+    app.upsert(threads);
+    app.refresh_active();
+    let mut asked = Vec::new();
+    while let Ok(command) = commands.try_recv() {
+        if let crate::backend::Command::Rpc(id, method, params) = command {
+            asked.push((id, method.to_owned(), params));
+        }
+    }
+    (app, asked)
+}
+fn child(id: &str, status: ThreadStatus) -> ThreadSummary {
+    let mut child = summary(id, status);
+    child.parent = Some(arco_proto::ThreadParent::delegated("parent".into()));
+    child
+}
+#[test]
+fn what_seemed_to_work_is_asked_for_by_its_id_because_no_list_may_have_it() {
+    use ThreadStatus::{AwaitingInput, Idle, Running};
+    let (mut app, asked) = away(vec![
+        summary("stopped", Running),
+        summary("deleted", AwaitingInput),
+        summary("open", Running),
+        summary("again", Running),
+        summary("idle", Idle),
+        child("child", Running),
+    ]);
+    app.selected = "open".into();
+    let lookup = asked
+        .iter()
+        .find(|(_, method, _)| method == "threads.lookup");
+    let (id, _, params) = lookup.expect("nobody asked");
+    let working = ["stopped", "deleted", "open", "again", "child"];
+    assert_eq!(params["threadIds"], json!(working));
+
+    // It works again by the time the answer is here.
+    app.upsert(vec![summary("again", AwaitingInput)]);
+    let mut stopped = summary("stopped", Idle);
+    stopped.last_turn = Some(arco_proto::LastTurn {
+        stop_reason: arco_proto::StopReason::Cancelled,
+        ended_at: 2,
+        error: None,
+        for_user: false,
+    });
+    let now = [stopped, summary("again", Idle), child("child", Idle)];
+    app.receive_reply(*id, json!({"threads":now,"nextCursor":null}));
+    let status = |id: &str| {
+        let at = app.product.catalogue.ids.get(id)?;
+        Some(app.catalog[*at].status)
+    };
+    let shown = working.map(status);
+    let kept = Some(Running);
+    assert_eq!(
+        shown,
+        [Some(Idle), None, kept, Some(AwaitingInput), Some(Idle)]
+    );
+    // Only the end of a turn that the host confirms makes it one that is done.
+    assert!(app.product.prefs["unreadCompleted"].is_null());
+}
+
+#[test]
+fn resync_recovers_a_missed_child_completion_even_if_the_old_lookup_arrives_first() {
+    let running = child("child", ThreadStatus::Running);
+    let (mut app, asked) = away(vec![running.clone()]);
+    let old = asked
+        .iter()
+        .find(|(_, method, _)| method == "threads.lookup")
+        .unwrap()
+        .0;
+    app.server_event(arco_proto::rpc::ServerEvent::AppResync {});
+    app.receive_reply(old, json!({"threads":[running],"nextCursor":null}));
+    let (&current, _) = app
+        .product
+        .pending
+        .iter()
+        .find(|(_, p)| matches!(p, Pending::Catalogue(CatalogueRequest::Working { .. })))
+        .unwrap();
+    app.receive_reply(
+        current,
+        json!({"threads":[child("child", ThreadStatus::Idle)],"nextCursor":null}),
+    );
+    let index = app.product.catalogue.ids["child"];
+    assert_eq!(app.catalog[index].status, ThreadStatus::Idle);
+}
+
+#[test]
+fn a_lookup_omission_keeps_the_open_child_and_unread_work_until_removal() {
+    let mut app = Conversation::default();
+    app.product.connected = true;
+    app.selected = "parent".into();
+    app.product.prefs = json!({"unreadCompleted":{"unread":true}});
+    app.upsert(vec![
+        child("beside", ThreadStatus::Running),
+        child("unread", ThreadStatus::Running),
+        child("gone", ThreadStatus::Running),
+    ]);
+    app.open_child("beside".into(), None);
+    app.refresh_active();
+    let (&request, _) = app
+        .product
+        .pending
+        .iter()
+        .find(|(_, p)| matches!(p, Pending::Catalogue(CatalogueRequest::Working { .. })))
+        .unwrap();
+    app.receive_reply(request, json!({"threads":[], "nextCursor":null}));
+    assert_eq!(app.child.id, "beside");
+    assert_eq!(app.product.prefs["unreadCompleted"]["unread"], true);
+    assert!(!app.product.catalogue.ids.contains_key("gone"));
+
+    app.server_event(arco_proto::rpc::ServerEvent::ThreadsRemoved {
+        thread_ids: vec!["beside".into(), "unread".into()],
+    });
+    assert!(app.child.id.is_empty());
+    assert_ne!(app.product.prefs["unreadCompleted"]["unread"], true);
+    assert!(app.catalog.is_empty());
+}
+
+#[test]
+fn working_lookups_request_each_session_once_across_batches() {
+    use arco_proto::rpc::THREAD_LOOKUP_LIMIT;
+    let threads = (0..=THREAD_LOOKUP_LIMIT)
+        .map(|n| summary(&n.to_string(), ThreadStatus::Running))
+        .collect();
+    let (_, asked) = away(threads);
+    let mut missing: HashSet<_> = (0..=THREAD_LOOKUP_LIMIT).map(|n| n.to_string()).collect();
+    for (_, method, params) in asked {
+        if method == "threads.lookup" {
+            let ids = params["threadIds"].as_array().unwrap();
+            assert!((1..=THREAD_LOOKUP_LIMIT).contains(&ids.len()));
+            for id in ids {
+                assert!(missing.remove(id.as_str().unwrap()));
+            }
+        }
+    }
+    assert!(missing.is_empty());
+}
+
+#[test]
+fn an_older_host_that_does_not_look_ids_up_leaves_what_works_as_it_was() {
+    let (mut app, asked) = away(vec![summary("works", ThreadStatus::Running)]);
+    for (id, method, _) in asked {
+        if method == "threads.lookup" {
+            let refused = "Local authentication required".to_owned();
+            app.reject_reply(id, "unauthorized".into(), refused);
+        }
+    }
+    assert_eq!(app.catalog[0].status, ThreadStatus::Running);
+    assert_eq!(app.status, "", "the user can do nothing about it");
+}
 #[test]
 fn rebuilt_project_pages_do_not_reuse_request_identity() {
     let mut app = Conversation::default();

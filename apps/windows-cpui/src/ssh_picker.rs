@@ -19,6 +19,7 @@ impl Terminals {
         self.picker.error.clear();
         self.picker.focus = true;
         self.picker.book = Book::read(prefs);
+        self.host_rows = None;
         self.password.clear();
         let epoch = self.picker.epoch;
         let tx = self.tx.clone();
@@ -33,6 +34,17 @@ impl Terminals {
             Event::Hosts(epoch, hosts) if epoch == self.picker.epoch => {
                 self.picker.hosts = hosts;
                 self.picker.loaded = true;
+                if let Some(previous) = self.host_rows.take() {
+                    let found = self.matching_hosts();
+                    // Config details can insert matches above a keyboard selection.
+                    if let Some(active) = previous.get(self.picker.active)
+                        && let Some(index) =
+                            found.iter().position(|row| row.target == active.target)
+                    {
+                        self.picker.active = index;
+                    }
+                    self.host_rows = Some(found);
+                }
             }
             Event::Identity(epoch, identity) if epoch == self.picker.epoch => {
                 self.picker.native_pending = false;
@@ -48,62 +60,63 @@ impl Terminals {
                     Err(error) => self.picker.error = error,
                 }
             }
-            Event::Forgotten(epoch, Err(error)) if epoch == self.picker.epoch => {
-                self.picker.error = error
+            Event::Forgotten(epoch, target, result) if epoch == self.picker.epoch => {
+                self.picker.native_pending = false;
+                self.picker.focus = true;
+                match result {
+                    Ok(()) => {
+                        self.picker.book.forget(&target);
+                        self.host_rows = None;
+                        self.preferences.extend(self.picker.book.patch());
+                    }
+                    Err(error) => self.picker.error = error,
+                }
             }
             _ => {}
         }
-    }
-    fn form(&mut self, target: String) {
-        let login = self
-            .picker
-            .book
-            .login(&target)
-            .cloned()
-            .unwrap_or(Login::Key(None));
-        self.password_auth = matches!(login, Login::Password(_));
-        self.remember = login.remember();
-        self.identity = login.identity().unwrap_or("").into();
-        self.password.clear();
-        self.picker.error.clear();
-        self.picker.form = Some(target);
-        self.picker.focus = true;
     }
     pub(super) fn choose(&mut self, ui: &mut Ui<'_>, target: String, edit: bool) {
         if self.pending.is_some() || self.picker.native_pending {
             return;
         }
-        if let Some(login) = self
-            .picker
-            .book
-            .login(&target)
-            .filter(|login| login.direct() && !edit)
-            .cloned()
-        {
-            // A failed saved-key start must reopen the same choices for correction.
-            self.form(target.clone());
-            self.start(ui, target, login, None);
+        // Keep the same form available for correction if a direct start fails.
+        let saved = self.picker.book.login(&target);
+        self.password_auth = matches!(saved, Some(Login::Password(_)));
+        self.remember = saved.is_some_and(Login::remember);
+        self.identity = saved.and_then(Login::identity).unwrap_or("").into();
+        self.password.clear();
+        self.picker.error.clear();
+        self.picker.focus = true;
+        if let Some(login) = saved.filter(|login| login.direct() && !edit) {
+            self.picker.form = Some(target.clone());
+            self.start(ui, target, login.clone(), None);
         } else {
-            self.form(target);
+            self.picker.form = Some(target);
         }
     }
-    fn start(&mut self, ui: &mut Ui<'_>, target: String, login: Login, password: Option<String>) {
-        if self.pending.is_some() || self.tabs.len() >= 8 {
-            return;
+    fn begin_connection(&mut self, target: &str) -> Option<u64> {
+        if self.pending.is_some() || self.picker.native_pending || self.tabs.len() >= 8 {
+            return None;
         }
         self.next = self.next.wrapping_add(1);
         let id = self.next;
-        let bg = self.background;
         self.tabs.push(Tab {
             id,
-            title: target.clone(),
-            login: Some(login.clone()),
-            ordinal: self.free_ordinal(&target),
+            title: target.to_owned(),
+            return_to: self.tabs.get(self.selected).map(|tab| tab.id),
+            ordinal: self.free_ordinal(target),
             ..Default::default()
         });
         self.selected = self.tabs.len() - 1;
         self.pending = Some(id);
         self.picker.error.clear();
+        Some(id)
+    }
+    fn start(&mut self, ui: &mut Ui<'_>, target: String, login: Login, password: Option<String>) {
+        let Some(id) = self.begin_connection(&target) else {
+            return;
+        };
+        let bg = self.background;
         let tx = self.tx.clone();
         let waker = ui.waker();
         std::thread::spawn(move || {
@@ -121,21 +134,20 @@ impl Terminals {
                 let wake = waker.clone();
                 session.on_output(Arc::new(move || wake.wake()));
             }
-            let _ = tx.send(Event::Connected(id, result));
+            let _ = tx.send(Event::Connected(id, result.map(|session| (session, login))));
             waker.wake();
         });
     }
     fn forget(&mut self, ui: &mut Ui<'_>, target: String) {
-        self.picker.book.forget(&target);
-        self.preferences.extend(self.picker.book.patch());
+        // Keep the row available for retry until Windows confirms removal.
+        self.picker.native_pending = true;
+        self.picker.error.clear();
         let tx = self.tx.clone();
         let epoch = self.picker.epoch;
         let waker = ui.waker();
         std::thread::spawn(move || {
-            let _ = tx.send(Event::Forgotten(
-                epoch,
-                arco_ssh_terminal::forget_passwords(&target).map_err(|error| error.to_string()),
-            ));
+            let result = arco_ssh_terminal::forget_passwords(&target).map_err(|e| e.to_string());
+            let _ = tx.send(Event::Forgotten(epoch, target, result));
             waker.wake();
         });
     }
@@ -187,6 +199,7 @@ impl Terminals {
         self.picker.open = open;
         if !open {
             self.password.clear();
+            self.host_rows = None;
         }
     }
 }

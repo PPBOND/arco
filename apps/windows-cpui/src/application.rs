@@ -9,15 +9,15 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 mod asked;
 mod find;
-mod model_refresh;
 pub(crate) use asked::{Asked, Refusal, answer};
 pub(crate) use find::FindResults;
 
+/// What a switch asks the core for before the message goes out.
 pub enum PreviewStep {
-    Initial,
+    Preview,
+    /// The list of models is outdated.
     Options,
     Targets,
-    Refreshed,
 }
 
 pub enum Pending {
@@ -144,13 +144,16 @@ pub enum SettingsRequest {
 
 pub enum SuggestionsRequest {
     Preload(preload::Request),
-    MenuModels(u64, String),
-    Models(u64),
+    MenuModels(Box<preload::MenuRead>),
     ConversationPage(String, u64),
-    LoadTargets(u64),
     SlashCatalog(u64),
-    SwitchTargets(u64),
-    PrepareSwitch(u64),
+    SwitchTargets,
+    /// What an agent offers for a task, by itself or with one of its models.
+    Offer {
+        epoch: u64,
+        agent: String,
+        model: Option<String>,
+    },
     Completion {
         epoch: u64,
         request: u64,
@@ -173,6 +176,10 @@ pub enum CatalogueRequest {
     Active {
         started: u64,
         request: u64,
+    },
+    Working {
+        requested: Vec<String>,
+        started: u64,
     },
     Page {
         scope: crate::catalogue::Scope,
@@ -224,6 +231,7 @@ pub(crate) use pane::{Pane, Revisions};
 pub(crate) use state::StopRequest;
 pub struct Product {
     pub(crate) preload: preload::Preload,
+    pub(crate) option_read: Option<Box<preload::OptionRead>>,
     pub(crate) composer: state::Composer,
     pub(crate) continuity: state::Continuity,
     pub(crate) finder: state::MessageFinder,
@@ -241,6 +249,8 @@ pub struct Product {
     pub prefs: Value,
     pub settings: Value,
     pub(crate) settings_loaded: bool,
+    /// They changed since they were last asked for.
+    pub(crate) settings_changed: bool,
     /// Whether conversations may start children, as the core last confirmed it.
     pub(crate) child_sessions: Option<bool>,
     pub agents: Vec<AgentInfo>,
@@ -298,6 +308,7 @@ impl Default for Product {
             prefs: json!({}),
             settings: json!({}),
             settings_loaded: false,
+            settings_changed: false,
             child_sessions: None,
             agents: Vec::new(),
             focused: false,
@@ -314,6 +325,7 @@ impl Default for Product {
             cwd: String::new(),
             new_options: Default::default(),
             preload: Default::default(),
+            option_read: None,
             new_thread_open: false,
             new_draft_key: String::new(),
             ordinary_agent: None,
@@ -379,7 +391,9 @@ mod failures;
 mod preferences;
 mod responses;
 mod submission;
+mod switching;
 pub(crate) use submission::FirstSend;
+pub(crate) use switching::Switching;
 mod threads;
 
 #[cfg(test)]

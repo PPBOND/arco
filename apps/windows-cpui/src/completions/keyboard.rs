@@ -55,21 +55,6 @@ impl Conversation {
         })
     }
 
-    pub(crate) fn unresolved_model(&self) -> bool {
-        let state = &self.product.completions;
-        state.trigger.as_ref().is_some_and(|trigger| {
-            !trigger.command
-                && !trigger.query.is_empty()
-                && Some(trigger) != state.dismissed.as_ref()
-                && Some(trigger) != state.pasted.as_ref()
-                && (state
-                    .choices
-                    .iter()
-                    .any(|c| matches!(c.kind, Entry::Model(_)))
-                    || (state.epoch_models.is_some() && state.models.is_none()))
-        }) && state.owner.as_ref() == Some(&self.completion_owner())
-    }
-
     pub(crate) fn composer_owns_keys(&self, ui: &Ui<'_>) -> bool {
         let state = &self.product.completions;
         state
@@ -80,15 +65,23 @@ impl Conversation {
     }
 
     pub(crate) fn completion_keys(&mut self, ui: &mut Ui<'_>) {
-        let state = &self.product.completions;
-        if state.trigger.is_none()
-            || state.trigger == state.dismissed
-            || !ui.input().preedit.is_empty()
-            || !self.composer_owns_keys(ui)
-        {
+        let in_message = self.composer_owns_keys(ui);
+        let state = &mut self.product.completions;
+        if state.trigger == state.dismissed || !ui.input().preedit.is_empty() {
             return;
         }
-        let state = &mut self.product.completions;
+        let Some(trigger) = &state.trigger else {
+            return;
+        };
+        if let Some(call) = &trigger.call {
+            if state.panel.keys(ui, call, in_message) {
+                state.dismissed = Some(trigger.clone());
+            }
+            return;
+        }
+        if !in_message {
+            return;
+        }
         if ui.take_key(Key::Escape) {
             state.dismissed = state.trigger.clone();
             return;

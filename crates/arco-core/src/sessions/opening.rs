@@ -32,9 +32,23 @@ impl Core {
         limit: Option<u32>,
         output: impl Into<ToolOutput>,
     ) -> Result<(ThreadOpenResult, Arc<Thread>)> {
+        let (snapshot, thread, _watch) = self.open_for_subscription(id, limit, output).await?;
+        Ok((snapshot, thread))
+    }
+
+    pub(crate) async fn open_for_subscription(
+        self: &Arc<Self>,
+        id: &str,
+        limit: Option<u32>,
+        output: impl Into<ToolOutput>,
+    ) -> Result<(
+        ThreadOpenResult,
+        Arc<Thread>,
+        Option<super::follow::ChildWatch>,
+    )> {
         self.check_thread_visible(id)?;
         let output = output.into();
-        self.follow_child(id).await;
+        let watch = self.follow_child(id).await;
         let (snapshot, thread) = if let Some(paged) = self.open_paged(id, limit, output).await? {
             paged
         } else {
@@ -59,7 +73,7 @@ impl Core {
                 activity.apply_input(&mut state.summary);
             }
         }
-        Ok((snapshot, thread))
+        Ok((snapshot, thread, watch))
     }
 
     /// A history-only actor can predate agent detection or start with just a
@@ -514,12 +528,117 @@ impl Core {
             }
             return Ok(page);
         }
+        if self.sessions.get(&params.thread_id).is_none() {
+            let limit = page_limit(params.limit, 200, 2000);
+            let page = self.closed_page(&params.thread_id, params.before, limit, output);
+            if let Some(page) = page.await? {
+                return Ok(page);
+            }
+        }
         self.shown_thread(&params.thread_id).await?.items(
             params.before,
             params.limit,
             params.snapshot_seq,
             output,
         )
+    }
+
+    /// Reads a page of a conversation that is not open without opening it. Nothing comes back if
+    /// only a whole read tells.
+    async fn closed_page(
+        self: &Arc<Self>,
+        id: &str,
+        before: u64,
+        limit: usize,
+        output: ToolOutput,
+    ) -> Result<Option<ThreadItemsResult>> {
+        if !Self::supports_paging(id) {
+            return Ok(None);
+        }
+        let core = self.clone();
+        let key = id.to_owned();
+        // Only Arco's own data tells which conversations came from this one.
+        let state = tokio::task::spawn_blocking(move || {
+            let Some(summary) = core.store.get_catalog(&key)? else {
+                return Ok(None);
+            };
+            let mut state = Timeline::new(summary);
+            core.introduce(&mut state);
+            state.set_children(core.store.children(&key)?);
+            Ok::<_, AgentError>(Some(state))
+        });
+        let Some(state) = state.await.map_err(internal)?? else {
+            return Ok(None);
+        };
+        self.registry().get(&state.summary.agent_id)?;
+        let defer = output != ToolOutput::Full;
+        let page = self.read_closed_page(&state.summary, before, limit, defer);
+        let Some(mut page) = page.await else {
+            return Ok(None);
+        };
+        for item in &mut page.items {
+            state.decorate(&mut item.kind);
+        }
+        if output == ToolOutput::Summary {
+            summarize_tools(&mut page.items);
+        }
+        Ok(Some(page))
+    }
+
+    /// A page of a conversation that is not open, from the record that its agent keeps on disk. No
+    /// agent starts for it. Nothing comes back if there is no such record, or if that numbers the
+    /// items differently from the session that Arco had.
+    pub(crate) async fn stored_page(
+        self: &Arc<Self>,
+        id: &str,
+        before: u64,
+        limit: usize,
+    ) -> Result<Option<ThreadItemsResult>> {
+        self.check_thread_visible(id)?;
+        let Some(thread) = self.stored_thread(id).await? else {
+            return Ok(None);
+        };
+        if let Some(page) = thread.read_page(before, limit, None, true).await? {
+            return Ok(Some(page));
+        }
+        // All of it is here, unless its file changed since it was opened.
+        thread.materialize_history().await?;
+        thread
+            .items(before, Some(limit as u32), None, true)
+            .map(Some)
+    }
+
+    async fn stored_thread(self: &Arc<Self>, id: &str) -> Result<Option<Arc<Thread>>> {
+        if crate::history::is_claude(split_id(id)?.0)
+            && let Some((_, thread)) = self.open_paged(id, Some(1), ToolOutput::Deferred).await?
+        {
+            return Ok(Some(thread));
+        }
+        let (store, key) = (self.store.clone(), id.to_owned());
+        let indexed = tokio::task::spawn_blocking(move || store.get_catalog(&key));
+        let Some(mut summary) = indexed.await.map_err(internal)?? else {
+            return Ok(None);
+        };
+        let registry = self.registry();
+        let agent = registry.get(&summary.agent_id)?;
+        let transcript = self
+            .user_agent_call_on(&registry, &summary.agent_id, || {
+                self.read_for_index(&agent, &summary, false)
+            })
+            .await?;
+        let whole = |found: &arco_agent_api::Transcript| {
+            !found.items.is_empty() && !found.store_ids && !found.brief
+        };
+        let Some(transcript) = transcript.filter(whole) else {
+            return Ok(None);
+        };
+        if crate::history::stopped_by_refusal(&summary, &transcript) {
+            summary.status = ThreadStatus::Error;
+        }
+        let core = self.clone();
+        let state = tokio::task::spawn_blocking(move || core.stored_timeline(summary, transcript));
+        let thread = Arc::new(Thread::new(self, state.await.map_err(internal)??));
+        Ok(Some(self.sessions.insert(thread)))
     }
 
     /// An image that a page left out, in the size the client shows it.

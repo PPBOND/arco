@@ -1,33 +1,45 @@
 use super::*;
-use crate::application::SettingsRequest;
+use crate::application::{Product, SettingsRequest};
+
+fn voice_queue_full(product: &Product) -> bool {
+    product
+        .pending
+        .values()
+        .filter(|p| matches!(p, Pending::Settings(SettingsRequest::Voice { .. })))
+        .nth(1)
+        .is_some()
+}
 
 impl Conversation {
+    fn voice_source(&self) -> (&str, &str) {
+        let thread = self.product.thread.as_ref();
+        let agent = thread.map_or(self.product.agent.as_str(), |t| t.agent_id.as_str());
+        let cwd = thread
+            .and_then(|t| t.cwd.as_deref())
+            .unwrap_or(&self.product.cwd);
+        (agent, cwd)
+    }
+
     pub(super) fn voice_target(&self) -> Target {
+        let (agent, cwd) = self.voice_source();
         Target {
             generation: self.generation,
             thread: self.draft_owner().to_owned(),
-            agent: self
-                .product
-                .thread
-                .as_ref()
-                .map(|t| t.agent_id.clone())
-                .unwrap_or_else(|| self.product.agent.clone()),
-            cwd: self
-                .product
-                .thread
-                .as_ref()
-                .and_then(|t| t.cwd.clone())
-                .unwrap_or_else(|| self.product.cwd.clone()),
+            agent: agent.to_owned(),
+            cwd: cwd.to_owned(),
         }
     }
 
     pub(super) fn voice_valid(&self) -> bool {
-        self.voice
-            .session
-            .as_ref()
-            .is_some_and(|s| s.target == self.voice_target())
-            && self.product.connected
+        self.product.connected
             && self.product.settings_page.is_none()
+            && self.voice.session.as_ref().is_some_and(|s| {
+                let (agent, cwd) = self.voice_source();
+                s.target.generation == self.generation
+                    && s.target.thread == self.draft_owner()
+                    && s.target.agent == agent
+                    && s.target.cwd == cwd
+            })
     }
 
     pub(crate) fn cancel_voice(&mut self) {
@@ -41,7 +53,9 @@ impl Conversation {
     }
 
     pub(crate) fn voice_model(&mut self, id: &str, install: bool) {
-        self.voice.progress = json!({});
+        // The model change returns its own status. A previous read may arrive after it.
+        self.supersede_fetch("voice");
+        self.product.host.voice_progress = json!({});
         self.rpc(
             if install {
                 "voice.install"
@@ -57,18 +71,28 @@ impl Conversation {
     }
 
     pub(crate) fn refresh_voice(&mut self) {
+        let current = self.product.revisions.get("voice");
         if self
             .product
             .pending
             .values()
-            .any(|p| matches!(p, Pending::Data("voice", ..)))
+            .any(|p| matches!(p, Pending::Data("voice", _, revision) if Some(revision) == current))
         {
-            self.voice.refresh_again = true;
+            self.product.host.voice_again = true;
             return;
         }
-        self.voice.refresh_again = false;
+        self.product.host.voice_again = false;
         if self.product.connected {
             self.fetch("voice.status", json!({}), "voice");
+        }
+    }
+
+    pub(super) fn take_microphone(&mut self) {
+        // Only the microphone is shared. A stopped recording still owns its transcript.
+        for pane in self.split.others_mut() {
+            if pane.voice.session.as_ref().is_some_and(|s| !s.stopping) {
+                pane.voice.cancel();
+            }
         }
     }
 
@@ -84,21 +108,11 @@ impl Conversation {
             self.refresh_voice();
             return;
         }
-        if self
-            .product
-            .pending
-            .values()
-            .filter(|p| matches!(p, Pending::Settings(SettingsRequest::Voice { .. })))
-            .count()
-            >= 2
-        {
+        if voice_queue_full(&self.product) {
             self.status = assets::t("voice.transcribing").into();
             return;
         }
-        // There is one microphone.
-        if self.split.others().any(|pane| pane.voice.in_use()) {
-            self.each_other_pane(Self::cancel_voice);
-        }
+        self.take_microphone();
         let target = self.voice_target();
         let (mut output, audio) = capture::channel();
         let waker = ui.waker();
@@ -166,13 +180,10 @@ impl Conversation {
     }
 
     pub(crate) fn voice_tick(&mut self, ui: &mut Ui<'_>) {
-        self.voice.reap_recorders();
         if self.voice.session.is_some() && !self.voice_valid() {
             self.cancel_voice();
         }
-        if !self.voice.retired.is_empty() {
-            ui.request_repaint_after(Duration::from_millis(50));
-        }
+        self.voice.reap(ui);
         let Some(s) = &mut self.voice.session else {
             return;
         };
@@ -201,46 +212,40 @@ impl Conversation {
         let Some(s) = &mut self.voice.session else {
             return;
         };
-        if self
-            .product
-            .pending
-            .values()
-            .filter(|p| matches!(p, Pending::Settings(SettingsRequest::Voice { .. })))
-            .count()
-            >= 2
-        {
+        if s.audio.is_empty() {
+            if s.audio.ended
+                && s.recorder
+                    .as_ref()
+                    .is_none_or(|recorder| recorder.is_finished())
+            {
+                if !s.inserted && !s.had_error {
+                    self.status = assets::t("voice.empty").into();
+                }
+                self.voice.session = None;
+                self.voice.hold = None;
+            }
+            return;
+        }
+        if voice_queue_full(&self.product) {
             ui.request_repaint_after(Duration::from_millis(100));
             return;
         }
-        match s.audio.next_segment() {
-            Some(audio) => {
-                s.stage = Some(Stage::Transcribe);
-                let epoch = s.epoch;
-                s.operation += 1;
-                let operation = s.operation;
-                self.rpc(
-                    "voice.transcribe",
-                    json!({"audioBase64":audio}),
-                    Pending::Settings(SettingsRequest::Voice {
-                        epoch,
-                        operation,
-                        cleanup: false,
-                    }),
-                );
-            }
-            None => {
-                if s.audio.ended
-                    && s.recorder
-                        .as_ref()
-                        .is_none_or(|recorder| recorder.is_finished())
-                {
-                    if !s.inserted && !s.had_error {
-                        self.status = assets::t("voice.empty").into();
-                    }
-                    self.voice.session = None;
-                    self.voice.hold = None;
-                }
-            }
+        if let Some(audio) = s.audio.next_segment() {
+            s.stage = Some(Stage::Transcribe);
+            let epoch = s.epoch;
+            s.operation += 1;
+            let operation = s.operation;
+            let mut params = json!({});
+            params["audioBase64"] = Value::String(audio);
+            self.rpc(
+                "voice.transcribe",
+                params,
+                Pending::Settings(SettingsRequest::Voice {
+                    epoch,
+                    operation,
+                    cleanup: false,
+                }),
+            );
         }
     }
 
@@ -284,10 +289,11 @@ impl Conversation {
             if self.product.host.voice["cleanup"] == true {
                 s.operation += 1;
                 let operation = s.operation;
-                s.stage = Some(Stage::Cleanup(text.clone()));
+                let params = json!({"text":text});
+                s.stage = Some(Stage::Cleanup(text));
                 self.rpc(
                     "voice.cleanup",
-                    json!({"text":text}),
+                    params,
                     Pending::Settings(SettingsRequest::Voice {
                         epoch,
                         operation,
@@ -362,7 +368,7 @@ impl Conversation {
     /// The voice controls; a transcription names its stage only with `status`, when the composer
     /// has room for it.
     pub(crate) fn voice_controls(&mut self, ui: &mut Ui<'_>, enabled: bool, status: bool) {
-        if self.product.host.voice.is_null() {
+        if self.product.host.voice.is_null() && !self.awaits(&["voice"]) {
             self.refresh_voice();
         }
         let active = self.voice.session.is_some();

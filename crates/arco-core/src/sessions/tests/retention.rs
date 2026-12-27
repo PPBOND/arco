@@ -288,7 +288,7 @@ fn retention_cases() -> [UnsavedCase; 7] {
         ("queued", |state| {
             state.queue.push_back(QueuedMessage {
                 id: "q1".into(),
-                content: Vec::new(),
+                content: Default::default(),
             });
         }),
         ("steering", |state| state.steering_queue = Some("q1".into())),
@@ -340,7 +340,7 @@ fn changing_cli_waits_for_own_turn_requests_and_queued_messages() {
     thread.state.lock().unwrap().status = ThreadStatus::Idle;
     thread.state.lock().unwrap().queue.push_back(QueuedMessage {
         id: "held".into(),
-        content: vec![],
+        content: Default::default(),
     });
     assert!(sessions.agent_busy("codex"));
     thread.state.lock().unwrap().queue.clear();
@@ -392,7 +392,7 @@ fn quit_ignores_detached_history_but_preserves_unsent_work() {
         state.queue_held = true;
         state.queue.push_back(QueuedMessage {
             id: "queued".into(),
-            content: vec![],
+            content: Default::default(),
         });
     }
     assert!(matches!(
@@ -543,4 +543,128 @@ async fn an_image_left_out_of_a_page_reads_on_its_own_in_the_size_shown() {
             ErrorCode::NotFound
         );
     }
+}
+
+/// Whether these are the same messages, and not copies that hold their pictures once more.
+fn shares<'a>(
+    one: impl IntoIterator<Item = &'a QueuedMessage>,
+    other: impl IntoIterator<Item = &'a QueuedMessage>,
+) -> bool {
+    let content = |message: &'a QueuedMessage| Arc::as_ptr(&message.content);
+    one.into_iter()
+        .map(content)
+        .eq(other.into_iter().map(content))
+}
+
+#[tokio::test]
+async fn every_view_of_the_queue_shares_its_messages() {
+    let root = tempfile::tempdir().unwrap();
+    let home = crate::home::Home::open(root.path().join(".arco"), root.path().into()).unwrap();
+    let agent: Arc<dyn arco_agent_api::Agent> = Arc::new(QueueAgent);
+    let core = Core::new(home, crate::registry::Registry::new([agent]).unwrap());
+    let mut state = Timeline::new(new_summary("queue-fixture", "queued", "Q".into(), None));
+    state.session = Some(Arc::new(RefusingSession));
+    state.summary.live = true;
+    let body = |text: &str| vec![ContentBlock::Text { text: text.into() }];
+    for text in ["first", "second", "third"] {
+        state.enqueue(&core, body(text), None).unwrap();
+    }
+    let thread = Arc::new(Thread::new(&core, state));
+    let queue = || thread.state.lock().unwrap().queue.clone();
+    let opened = thread.snapshot(None).queue;
+    assert!(shares(&opened, &queue()));
+    let events = thread.events_after(0).unwrap();
+    assert_eq!(events.len(), 3);
+    for (at, event) in events.iter().enumerate() {
+        let ServerEvent::Thread {
+            event: ThreadEvent::Queue { messages },
+            ..
+        } = &**event
+        else {
+            panic!("{event:?}")
+        };
+        assert!(shares(messages, &opened[..=at]));
+    }
+
+    // The agent gets a copy of its own, and the message that it refused is still the same one.
+    thread.send_queued().await;
+    assert!(thread.queue_blocked());
+    assert!(shares(&opened, &queue()));
+
+    // Taking one back changes neither the others nor what a client already has.
+    assert!(thread.cancel_queued("q:2").await.unwrap());
+    assert!(shares([&opened[0], &opened[2]], &queue()));
+    assert_eq!(*opened[1].content, body("second"));
+}
+
+/// Every change of the queue tells clients the whole queue. Without a limit, 32 messages with a
+/// picture of 1 MiB each would count as 528 MiB, and the pictures would stay after they were sent.
+#[tokio::test]
+async fn what_clients_can_catch_up_on_does_not_grow_with_the_pictures_in_the_queue() {
+    let root = tempfile::tempdir().unwrap();
+    let home = crate::home::Home::open(root.path().join(".arco"), root.path().into()).unwrap();
+    let agent: Arc<dyn arco_agent_api::Agent> = Arc::new(QueueAgent);
+    let core = Core::new(home, crate::registry::Registry::new([agent]).unwrap());
+    for count in [8, 16, 32] {
+        let mut state = Timeline::new(new_summary("queue-fixture", "live", "T".into(), None));
+        let contents: Vec<_> = (0..count)
+            .map(|at| {
+                vec![ContentBlock::Image {
+                    mime_type: "image/png".into(),
+                    data: Some(char::from(b'A' + at).to_string().repeat(1 << 20)),
+                    uri: None,
+                }]
+            })
+            .collect();
+        for content in &contents {
+            state.enqueue(&core, content.clone(), None).unwrap();
+            assert!(state.events.bytes() <= RETAINED_EVENT_BYTES);
+        }
+        let thread = Arc::new(Thread::new(&core, state));
+        // A client that is behind opens the conversation again and has every picture then.
+        assert!(thread.events_after(0).is_none());
+        let opened = thread.snapshot(None);
+        let whole = opened.queue.iter().map(|q| &*q.content).eq(&contents);
+        assert!(whole, "{count} messages");
+        assert!(shares(&opened.queue, &thread.state.lock().unwrap().queue));
+        assert!(thread.events_after(opened.seq).unwrap().is_empty());
+        let usage = ThreadUsage::default();
+        let event = ThreadEvent::Usage { usage };
+        thread.state.lock().unwrap().emit(&core, event);
+        assert_eq!(thread.events_after(opened.seq).unwrap().len(), 1);
+        assert!(thread.events_after(opened.seq - 1).is_none());
+
+        // The user takes one back while a client opens the conversation. That client catches up if
+        // the rest is small enough, and opens it again otherwise.
+        let known = thread.snapshot(None);
+        assert!(thread.cancel_queued("q:1").await.unwrap());
+        let missed = thread.events_after(known.seq);
+        assert_eq!(missed.map(|events| events.len()), (count == 8).then_some(1));
+        assert!(thread.state.lock().unwrap().events.bytes() <= RETAINED_EVENT_BYTES);
+        assert!(shares(&thread.snapshot(None).queue, &known.queue[1..]));
+        assert!(*known.queue[0].content == contents[0]);
+    }
+}
+
+#[tokio::test]
+async fn small_events_stay_up_to_their_number() {
+    let root = tempfile::tempdir().unwrap();
+    let home = crate::home::Home::open(root.path().join(".arco"), root.path().into()).unwrap();
+    let agent: Arc<dyn arco_agent_api::Agent> = Arc::new(QueueAgent);
+    let core = Core::new(home, crate::registry::Registry::new([agent]).unwrap());
+    let mut state = Timeline::new(new_summary("queue-fixture", "live", "T".into(), None));
+    for _ in 0..RETAINED_EVENTS + 44 {
+        let usage = ThreadUsage::default();
+        state.emit(&core, ThreadEvent::Usage { usage });
+    }
+    let latest = state.seq;
+    let thread = Thread::new(&core, state);
+    let oldest = latest - RETAINED_EVENTS as u64;
+    let events = thread.events_after(oldest).unwrap();
+    let seqs = events.iter().map(|event| match &**event {
+        ServerEvent::Thread { seq, .. } => *seq,
+        other => panic!("{other:?}"),
+    });
+    assert!(seqs.eq(oldest + 1..=latest));
+    assert!(thread.events_after(oldest - 1).is_none());
 }

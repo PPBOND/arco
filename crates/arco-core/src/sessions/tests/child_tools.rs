@@ -14,6 +14,7 @@ pub(super) struct Fake {
 
 /// What a session was started with: its agent, options and first words.
 type Started = (String, BTreeMap<String, String>, String);
+type SteerReply = mpsc::UnboundedSender<arco_agent_api::SubmissionReply>;
 
 #[derive(Default)]
 pub(super) struct World {
@@ -23,10 +24,10 @@ pub(super) struct World {
     /// What began a turn, by session.
     pub(super) sent: Mutex<Vec<(String, String)>>,
     /// What joined one.
-    steered: Mutex<Vec<(String, String)>>,
+    pub(super) steered: Mutex<Vec<(String, String)>>,
     pub(super) stopped: Mutex<Vec<String>>,
     /// The running turns that take input.
-    turns: Mutex<HashMap<String, String>>,
+    pub(super) turns: Mutex<HashMap<String, String>>,
     /// The sessions whose agent writes something that a message would cut short.
     writing: Mutex<HashSet<String>>,
     /// Why the next messages do not arrive.
@@ -48,6 +49,20 @@ pub(super) struct World {
     pub(super) gate: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
     /// No session starts. This says whether the agent may have got its task before that.
     pub(super) refuses: Mutex<Option<bool>>,
+    /// What the agent's own history holds, by session.
+    pub(super) histories: Mutex<HashMap<String, Vec<ItemDraft>>>,
+    /// A turn drops what joined it as soon as it was accepted, because it is over.
+    pub(super) drops_at_once: Mutex<bool>,
+    /// A message that joins a turn is confirmed only when this opens, as with AGY.
+    pub(super) receipts: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
+    /// A message that joins a turn shows, and its receipt is given up when this opens.
+    pub(super) lost_receipts: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
+    pub(super) late_steer: Mutex<Option<tokio::sync::oneshot::Sender<SteerReply>>>,
+    /// The agent does not answer when it is told to stop.
+    pub(super) fails_to_stop: Mutex<bool>,
+    stop_receipt: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
+    /// The agent's history cannot be read now.
+    pub(super) fails_to_read: Mutex<bool>,
 }
 
 pub(super) struct Live {
@@ -77,6 +92,7 @@ impl Live {
             Some(_) => format!("{}-joined-{count}", self.id),
             None => format!("{}-sent-{count}", self.id),
         };
+        // The local echo keeps file hints even when the wire format omits them.
         let message = ItemDraft {
             turn_id: Some(joins.unwrap_or(&id).into()),
             id,
@@ -91,10 +107,7 @@ impl Live {
 }
 
 fn said(content: &[ContentBlock]) -> String {
-    let [ContentBlock::Text { text }] = content else {
-        panic!("{content:?}")
-    };
-    text.clone()
+    crate::transcript::user_text(content).into_owned()
 }
 
 impl Fake {
@@ -141,8 +154,18 @@ impl Agent for Fake {
     async fn list(&self, _: Option<String>) -> Result<SessionPage> {
         Ok(Default::default())
     }
-    async fn read(&self, _: &str, _: Option<&Path>) -> Result<Transcript> {
-        Ok(Transcript::default())
+    async fn read(&self, id: &str, _: Option<&Path>) -> Result<Transcript> {
+        if *self.world.fails_to_read.lock().unwrap() {
+            return Err(AgentError::new(
+                ErrorCode::AgentUnavailable,
+                "database is locked",
+            ));
+        }
+        let items = self.world.histories.lock().unwrap().get(id).cloned();
+        Ok(Transcript {
+            items: items.unwrap_or_default(),
+            ..Transcript::default()
+        })
     }
     async fn start(&self, request: StartRequest, sink: EventSink) -> Result<Arc<dyn Session>> {
         arco_agent_api::preparing_prompt();
@@ -218,12 +241,45 @@ impl Session for Live {
         if self.steerable_turn().as_deref() != Some(turn) {
             return Err(AgentError::new(ErrorCode::Busy, "The turn is over"));
         }
-        self.takes(content, Some(turn))
+        arco_agent_api::writing_prompt(Some(turn));
+        let receipts = self.world.receipts.lock().unwrap().clone();
+        if let Some(receipts) = receipts {
+            receipts.acquire().await.unwrap().forget();
+        }
+        self.takes(content, Some(turn))?;
+        if let Some(late) = self.world.late_steer.lock().unwrap().take() {
+            late.send(arco_agent_api::SUBMISSION_REPLY.with(Clone::clone))
+                .unwrap();
+        }
+        let lost = self.world.lost_receipts.lock().unwrap().clone();
+        if let Some(lost) = lost {
+            lost.acquire().await.unwrap().forget();
+            let why = "The agent did not confirm it";
+            return Err(AgentError::new(ErrorCode::DeliveryUnknown, why));
+        }
+        if *self.world.drops_at_once.lock().unwrap() {
+            let count = self.world.steered.lock().unwrap().len();
+            let item_id = format!("{}-joined-{count}", self.id);
+            let sink = self.world.sinks.lock().unwrap()[&self.id].clone();
+            let _ = sink.send(SessionEvent::Unread { item_id });
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        Ok(())
     }
     async fn send(&self, content: Vec<ContentBlock>) -> Result<()> {
         self.takes(content, None)
     }
     async fn interrupt(&self) -> Result<()> {
+        let receipt = self.world.stop_receipt.lock().unwrap().take();
+        if let Some(receipt) = receipt {
+            receipt.acquire().await.unwrap().forget();
+        }
+        if *self.world.fails_to_stop.lock().unwrap() {
+            return Err(AgentError::new(
+                ErrorCode::AgentUnavailable,
+                "It did not answer",
+            ));
+        }
         self.world.stopped.lock().unwrap().push(self.id.clone());
         if *self.world.slow_to_stop.lock().unwrap() {
             return Ok(());
@@ -371,7 +427,8 @@ impl Setup {
     async fn ask(&self, session: &str, message: Value) -> Option<Value> {
         let token = self.world.servers.lock().unwrap()[session].token.clone();
         let grant = self.core.child_tools.find(&token).expect("still granted");
-        self.core.answer_child_client(&grant, message).await
+        let (_client, waits) = tokio::sync::watch::channel(());
+        self.core.answer_child_client(&grant, message, waits).await
     }
 
     /// Calls a tool and returns its text, and whether it failed.
@@ -491,7 +548,8 @@ async fn a_child_gets_no_more_access_than_the_conversation_that_asks() {
     };
     for (agent, mode, option, value) in [
         ("agy", "default", "mode", "default"),
-        ("Claude Code", "plan", "mode", "plan"),
+        // Its planning mode would ask the user about each step.
+        ("Claude Code", "plan", "mode", "default"),
         ("pi", "", "access", "ask"),
     ] {
         let (text, failed) = start(agent, mode).await;
@@ -525,6 +583,68 @@ async fn a_child_gets_no_more_access_than_the_conversation_that_asks() {
     let message = json!({"id":"antigravity:s2","text":"Go on","wait":false});
     let (text, failed) = setup.call("s1", "arco_message_child", message).await;
     assert!(failed && text.contains("may do more"), "{text}");
+}
+
+/// An agent that only wants an answer asks for plan mode, and Arco cannot always tell what the
+/// conversation may do. Neither makes a child ask the user.
+#[tokio::test]
+async fn a_child_asks_nothing_unless_its_parent_does() {
+    for access in ["bypassPermissions", "a mode of a later version"] {
+        let setup = Setup::new();
+        setup.parent(access).await;
+        for (agent, mode, option, value) in [
+            ("pi", "plan", "access", "never"),
+            ("pi", "", "access", "never"),
+            ("agy", "plan", "mode", "turbo"),
+            ("Claude Code", "plan", "mode", "bypassPermissions"),
+        ] {
+            let task =
+                json!({"title":"Task","prompt":"Do it","agent":agent,"mode":mode,"wait":false});
+            let (text, failed) = setup.call("s1", "arco_start_child", task).await;
+            assert!(!failed, "{agent}: {text}");
+            assert_eq!(text.contains("plan mode"), mode == "plan", "{text}");
+            let started = setup.world.started.lock().unwrap();
+            assert_eq!(
+                started.last().unwrap().1[option],
+                value,
+                "{access}, {agent}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_new_conversation_asks_nothing_unless_the_user_says_so() {
+    let setup = Setup::new();
+    let offered = json!({"options":[{"id":"access","name":"Permissions","category":"mode",
+        "currentValue":"ask","choices":[{"value":"ask","name":"Ask every time"},
+            {"value":"never","name":"Never ask","danger":true}]}],
+        "commands":[],"needsSession":false});
+    let nothing = BTreeMap::<String, String>::new();
+    let key = ("pi", Some("1"), Some("/another/project"), nothing);
+    let key = serde_json::to_string(&key).unwrap();
+    let options = serde_json::from_value(offered).unwrap();
+    let kept = setup.core.home.change_state(|state| {
+        state.options.insert(key, options);
+    });
+    kept.unwrap();
+    for (chosen, value) in [(None, "never"), (Some("ask"), "ask")] {
+        let params = ThreadStartParams {
+            agent_id: "pi".into(),
+            parent_id: None,
+            cwd: setup.project.path().to_string_lossy().into_owned(),
+            content: words("Hello"),
+            options: chosen
+                .map(|value: &str| ("access".into(), value.into()))
+                .into_iter()
+                .collect(),
+            client_message_id: None,
+            recover_only: None,
+        };
+        setup.core.start(params).await.unwrap();
+        let started = setup.world.started.lock().unwrap();
+        assert_eq!(started.last().unwrap().1["access"], value);
+    }
 }
 
 #[tokio::test]
@@ -580,6 +700,16 @@ async fn a_task_names_its_model_as_the_user_does() {
     }
     assert_eq!(setup.world.started.lock().unwrap().len(), count);
 
+    // The user chose both behind the name, and the agent hands over all of it as the name.
+    let task = json!({"title":"Task","prompt":"Do it","agent":"@Antigravity (Gemini Neon, Extra)",
+        "wait":false});
+    let (text, failed) = setup.call("s1", "arco_start_child", task).await;
+    assert!(!failed, "{text}");
+    let started = setup.world.started.lock().unwrap().last().unwrap().clone();
+    assert_eq!(started.0, "antigravity");
+    assert_eq!(started.1["model"], "gemini-4-neon");
+    assert_eq!(started.1["thought_level"], "xhigh");
+
     let (text, failed) = setup.call("s1", "arco_list_agents", json!({})).await;
     assert!(!failed, "{text}");
     let agents = report(&text)["agents"].clone();
@@ -596,6 +726,33 @@ async fn a_task_names_its_model_as_the_user_does() {
         .call("s1", "arco_list_agents", json!({"agent":"agy"}))
         .await;
     assert_eq!(report(&text)["agents"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_name_with_an_at_sign_means_that_very_agent() {
+    let work = "claude-0123456789abcdef";
+    let setup = Setup::with(&["claude", work, "antigravity"]);
+    let named = json!({"agents": {work: {"enabled": true, "name": "Claude Code · Work"}}});
+    let home = &setup.core.home;
+    home.update_settings(named, |_, _| Ok(())).unwrap();
+    setup.core.agents(false).await;
+    let agent = |parent: &str, name: &str| setup.core.child_agent(parent, Some(name)).ok();
+    // In plain words the name of a program means the account that the conversation runs on.
+    assert_eq!(agent(work, "Claude Code").as_deref(), Some(work));
+    // The menu of the message box lists both accounts, so what it writes means one of them.
+    for (parent, name, meant) in [
+        (work, "@Claude Code", "claude"),
+        ("claude", "@Claude Code", "claude"),
+        ("claude", "@Claude Code · Work", work),
+        ("claude", "@claude-0123456789abcdef", work),
+        ("claude", "@Antigravity", "antigravity"),
+        // These the user typed.
+        ("claude", "@agy", "antigravity"),
+        (work, "@claude", work),
+    ] {
+        assert_eq!(agent(parent, name).as_deref(), Some(meant), "{name}");
+    }
+    assert_eq!(agent("claude", "@src/main.rs"), None);
 }
 
 #[tokio::test]
@@ -854,7 +1011,9 @@ async fn a_prepared_session_is_the_one_that_starts() {
     let grant = setup.core.child_tools.find(&prepared).unwrap();
     let call = json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
         "params":{"name":"arco_start_child","arguments":{"title":"T","prompt":"P","wait":false}}});
-    let reply = setup.core.answer_child_client(&grant, call).await.unwrap();
+    let (_client, waits) = tokio::sync::watch::channel(());
+    let reply = setup.core.answer_child_client(&grant, call, waits);
+    let reply = reply.await.unwrap();
     assert_eq!(reply["result"]["isError"], true);
     start_with(&setup, &[]).await;
     assert_eq!(setup.world.servers.lock().unwrap()["s1"].token, prepared);

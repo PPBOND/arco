@@ -18,7 +18,6 @@ struct Frame {
 #[derive(Clone)]
 struct Code {
     language: String,
-    start: usize,
     fence: (u8, usize),
 }
 
@@ -41,7 +40,6 @@ pub(crate) struct Context {
 pub(crate) struct Capture {
     frames: Vec<Frame>,
     code: Option<Code>,
-    header: Option<String>,
     pub(crate) context: Context,
     real: bool,
     pending: bool,
@@ -136,35 +134,34 @@ impl Capture {
             self.frames.pop();
         }
     }
-    pub(super) fn code(&mut self, text: &str, start: usize, language: &str) {
-        let line = text[start..].split('\n').next().unwrap_or("").trim_start();
-        self.code = super::container_fence(line).map(|(kind, count, _)| Code {
-            language: language.into(),
-            start,
-            fence: (kind, count),
+    pub(super) fn code(&mut self, text: &str, start: usize, language: Option<&str>) {
+        self.indented = language.is_none();
+        self.code = language.and_then(|language| {
+            let line = text[start..].split('\n').next()?;
+            let (kind, count, _) = super::container_fence(line)?;
+            Some(Code {
+                language: language.into(),
+                fence: (kind, count),
+            })
         });
-        self.indented = self.code.is_none();
     }
-    pub(super) fn end_code(&mut self, text: &str, range: &Range<usize>) {
-        if self
-            .code
-            .as_ref()
-            .is_some_and(|code| super::fence_closed(text, &(code.start..range.end)))
-        {
+    pub(super) fn end_code(&mut self, closed: bool) {
+        if closed {
             self.code = None;
         }
     }
     pub(super) fn table(&mut self, text: &str, start: usize) {
-        let begin = text[..start].rfind('\n').map_or(0, |index| index + 1);
-        let mut header = String::new();
-        for line in text[begin..].split_inclusive('\n').take(2) {
-            if header.len() + line.len() > MAX_HEADER {
-                self.header = None;
-                return;
-            }
-            header.push_str(line);
+        if self.overflow != 0 {
+            return;
         }
-        self.header = Some(header);
+        // The table end event spans the whole table, including its header.
+        let begin = text[..start].rfind('\n').map_or(0, |index| index + 1);
+        let len: usize = text[begin..]
+            .split_inclusive('\n')
+            .take(2)
+            .map(str::len)
+            .sum();
+        self.context.header = (len <= MAX_HEADER).then(|| text[begin..begin + len].to_owned());
     }
     pub(super) fn record<I>(&mut self, path: &[Indent], block: &Block<I>) {
         self.last_paragraph_start = matches!(block, Block::Paragraph(..))
@@ -182,30 +179,21 @@ impl Capture {
             self.context = Context::default();
             return;
         }
-        self.context = Context {
-            path: path.to_vec(),
-            frames: self.frames.clone(),
-            code: self.code.clone(),
-            header: matches!(block, Block::Table(..))
-                .then(|| self.header.clone())
-                .flatten(),
-            table: None,
-            candidate: None,
-            next_id: path
-                .iter()
-                .map(|entry| match entry {
-                    Indent::Quote { id } | Indent::List { id, .. } => *id,
-                })
-                .max()
-                .unwrap_or(0),
-            blank: false,
-            indented: self.indented
-                && matches!(
-                    block,
-                    Block::CodeHeader(..) | Block::Highlighted(..) | Block::CodeEnd
-                ),
-            below: super::heading_room(block).map(|(_, below)| below),
-        };
+        // Frame IDs are unique within a parse. Rows in the same container share its prefix.
+        if self.context.frames.last().map(|f| f.id) != self.frames.last().map(|f| f.id) {
+            self.context.frames.clone_from(&self.frames);
+        }
+        path.clone_into(&mut self.context.path);
+        if self.code.is_none() || matches!(block, Block::CodeHeader(..)) {
+            self.context.code.clone_from(&self.code);
+        }
+        self.context.header = None;
+        self.context.indented = self.indented
+            && matches!(
+                block,
+                Block::CodeHeader(..) | Block::Highlighted(..) | Block::CodeEnd
+            );
+        self.context.below = super::heading_room(block).map(|(_, below)| below);
     }
     pub(crate) fn finish(mut self, blocks: &[Block]) -> Context {
         self.context.table = self
@@ -217,19 +205,21 @@ impl Capture {
         self.context
     }
     pub(super) fn seed_tail(&mut self, text: &str, blocks: &[Block]) {
-        let raw = text
-            .trim_end_matches(['\n', '\r'])
-            .rsplit('\n')
-            .next()
-            .unwrap_or("");
-        self.context.blank = text.ends_with("\n\n") || super::container_blank(raw);
-        let raw_start = text.trim_end_matches(['\n', '\r']).len() - raw.len();
+        let last = text.strip_suffix('\n').unwrap_or(text);
+        let last = last.strip_suffix('\r').unwrap_or(last);
+        let raw = last.rsplit('\n').next().unwrap_or("");
+        self.context.blank = super::container_blank(raw);
+        if self.context.blank {
+            self.context.header = None;
+            return;
+        }
+        let raw_start = last.len() - raw.len();
         let single_line = self
             .last_paragraph_start
             .is_some_and(|start| text[..start].rfind('\n').map_or(0, |at| at + 1) == raw_start);
         if self.context.header.is_none()
             && self.context.code.is_none()
-            && raw.len() <= 4096
+            && raw.len() < 4096
             && raw.contains('|')
             && single_line
             && blocks

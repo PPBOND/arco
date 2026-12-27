@@ -114,8 +114,12 @@ fn weight(update: &Update) -> usize {
 #[derive(Default)]
 struct State {
     entries: VecDeque<(Update, usize)>,
+    disconnects: usize,
     page_queued: bool,
     bytes: usize,
+    /// How much of it is text that arrives in pieces, and its bytes. Only that can be dropped, so
+    /// the large output of a tool must not count against it.
+    text: (usize, usize),
     resync: bool,
     closed: bool,
 }
@@ -158,8 +162,8 @@ impl Sender {
             if state.resync {
                 return Some(false);
             }
-            if state.entries.len() >= MAX_ENTRIES - CONTROL_ENTRIES
-                || state.bytes.saturating_add(cost) > MAX_BYTES - CONTROL_BYTES
+            if state.text.0 >= MAX_ENTRIES - CONTROL_ENTRIES
+                || state.text.1.saturating_add(cost) > MAX_BYTES - CONTROL_BYTES
             {
                 state.resync = true;
                 state
@@ -175,18 +179,24 @@ impl Sender {
                 let extra = delta.len() + std::mem::size_of::<usize>();
                 *charge += extra;
                 state.bytes += extra;
+                state.text.1 += extra;
                 return Some(true);
             }
             let Some(Update::Event(event)) = update.take() else {
                 unreachable!()
             };
             Self::queue_thread_event(event, &mut state, cost);
+            state.text.0 += 1;
+            state.text.1 += cost;
         } else {
             // Reserve one marker slot even when all queued events are reliable.
             if state.entries.len() >= MAX_ENTRIES - 1
                 || (!state.entries.is_empty() && state.bytes.saturating_add(cost) > MAX_BYTES)
             {
                 return None;
+            }
+            if matches!(update, Some(Update::Disconnected(_))) {
+                state.disconnects += 1;
             }
             state.entries.push_back((update.take().unwrap(), cost));
         }
@@ -239,6 +249,21 @@ impl Sender {
             room.await;
         }
     }
+
+    // A window behind on updates can still issue commands for the previous connection.
+    pub(super) async fn wait_for_disconnect(&self) {
+        loop {
+            let room = self.0.room.notified();
+            {
+                let state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+                if state.closed || state.disconnects == 0 {
+                    return;
+                }
+            }
+            room.await;
+        }
+    }
+
     pub(super) fn startup_error(&self, error: String) -> bool {
         let update = Update::Stopped(error);
         let cost = weight(&update);
@@ -248,6 +273,9 @@ impl Sender {
     #[cfg(test)]
     pub(super) fn prime(&self, update: Update) {
         let mut state = self.0.state.lock().unwrap();
+        if matches!(update, Update::Disconnected(_)) {
+            state.disconnects += 1;
+        }
         state.entries.push_back((update, 0));
         self.0.readable.store(true, Ordering::Release);
     }
@@ -262,8 +290,15 @@ impl Receiver {
             return Err(mpsc::TryRecvError::Empty);
         };
         state.bytes -= cost;
+        if matches!(update, Update::Deltas(_)) {
+            state.text.0 -= 1;
+            state.text.1 -= cost;
+        }
         if matches!(update, Update::Opened(..) | Update::Earlier(..)) {
             state.page_queued = false;
+        }
+        if matches!(update, Update::Disconnected(_)) {
+            state.disconnects -= 1;
         }
         if state.entries.is_empty() {
             self.0.readable.store(false, Ordering::Release);
@@ -315,7 +350,7 @@ mod tests {
     fn perf_native_secondary_page() {
         use crate::backend::HistoryReply;
         use arco_proto::{Item, ItemKind, rpc::ThreadItemsResult};
-        let page=ThreadItemsResult{has_more:true,items:(0..200).map(|ordinal|Item{
+        let page=ThreadItemsResult{seq:None,has_more:true,items:(0..200).map(|ordinal|Item{
             ordinal,id:ordinal.to_string(),ts:None,turn_id:Some("turn".into()),
             kind:ItemKind::ToolCall(serde_json::from_value(serde_json::json!({"callId":"tool","kind":"execute","title":"exec","status":"completed","content":[{"type":"terminal","output":"a".repeat(512)}],"locations":[],"childThreadIds":[]})).unwrap())
         }).collect()};
@@ -350,6 +385,7 @@ mod tests {
         use arco_proto::{ContentBlock, Item, ItemKind, rpc::ThreadItemsResult};
         let mut seed = 7u32;
         let mut page = ThreadItemsResult {
+            seq: None,
             items: vec![],
             has_more: true,
         };
@@ -457,6 +493,7 @@ mod tests {
             Update::Earlier(
                 id,
                 ThreadItemsResult {
+                    seq: None,
                     items: vec![],
                     has_more: true,
                 },
@@ -504,6 +541,41 @@ mod tests {
             Ok(Update::Event(event)) if matches!(event.as_ref(), ServerEvent::Thread { seq: 100, .. })
         ));
     }
+    #[tokio::test]
+    async fn the_large_output_of_a_tool_does_not_drop_the_text_after_it() {
+        let (tx, rx) = channel();
+        let output = serde_json::json!("x".repeat(MAX_BYTES - CONTROL_BYTES));
+        assert!(tx.send(Update::Reply(1, output)).await);
+        assert!(tx.send(delta(1, "text")).await);
+        assert!(matches!(rx.try_recv(), Ok(Update::Reply(1, _))));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Update::Event(event)) if matches!(event.as_ref(), ServerEvent::Thread { seq: 1, .. })
+        ));
+        assert_eq!(tx.0.state.lock().unwrap().text, (0, 0));
+    }
+    #[tokio::test]
+    async fn reconnect_waits_for_the_last_disconnect_or_mailbox_close() {
+        let (tx, rx) = channel();
+        for _ in 0..2 {
+            assert!(tx.send(Update::Disconnected("lost".into())).await);
+        }
+        let ready = tx.wait_for_disconnect();
+        tokio::pin!(ready);
+        assert!(futures_util::poll!(&mut ready).is_pending());
+        assert!(matches!(rx.try_recv(), Ok(Update::Disconnected(_))));
+        assert!(futures_util::poll!(&mut ready).is_pending());
+        assert!(matches!(rx.try_recv(), Ok(Update::Disconnected(_))));
+        assert!(futures_util::poll!(&mut ready).is_ready());
+
+        assert!(tx.send(Update::Disconnected("lost".into())).await);
+        let waiting = tx.wait_for_disconnect();
+        tokio::pin!(waiting);
+        assert!(futures_util::poll!(&mut waiting).is_pending());
+        rx.close();
+        assert!(futures_util::poll!(&mut waiting).is_ready());
+    }
+
     #[tokio::test]
     async fn full_reliable_queue_wakes_async_sender_and_shutdown_releases_it() {
         use std::time::Duration;

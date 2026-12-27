@@ -85,6 +85,7 @@ struct ChangeNode {
 #[derive(Default)]
 struct Changes {
     files: Vec<GitFileChange>,
+    deleted: HashSet<String>,
     nodes: Vec<ChangeNode>,
     open: BTreeSet<String>,
     rows: Vec<Row>,
@@ -105,19 +106,29 @@ enum ChangeFrame {
     File(usize, usize),
 }
 impl Changes {
-    fn receive(&mut self, value: Value) -> Result<(), String> {
-        let status: GitStatusResult =
-            serde_json::from_value(value).map_err(|error| error.to_string())?;
-        self.files = status.files;
+    fn receive(&mut self, value: &Value) -> Result<(), String> {
+        let status = <GitStatusResult as serde::Deserialize>::deserialize(value)
+            .map_err(|error| error.to_string())?;
         self.is_repo = status.is_repo;
         self.branch = status.branch;
         self.ready = true;
         self.pending = false;
         self.error.clear();
+        if self.files == status.files {
+            return Ok(());
+        }
+        self.files = status.files;
+        self.deleted.clear();
         self.nodes = vec![ChangeNode::default()];
         for (index, file) in self.files.iter().enumerate() {
-            let path = slash(&file.path);
-            let mut parts = path.split('/').filter(|part| !part.is_empty()).peekable();
+            if file.status == "deleted" {
+                self.deleted.insert(file.path.clone());
+            }
+            let mut parts = file
+                .path
+                .split(['/', '\\'])
+                .filter(|part| !part.is_empty())
+                .peekable();
             let mut node = 0;
             while let Some(part) = parts.next() {
                 if parts.peek().is_none() {

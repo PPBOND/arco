@@ -113,6 +113,26 @@ fn json_filter_never_drops_an_actual_case_folded_match() {
 }
 
 #[test]
+fn late_answer_text_replaces_the_closed_stream_on_all_clients() {
+    let mut state = Timeline::new(new_summary("codex", "test", "Test".into(), None));
+    let mut draft = assistant("a", Some("t1"), "first");
+    if let ItemKind::AgentMessage { streaming, .. } = &mut draft.kind {
+        *streaming = true;
+    }
+    state.item(draft);
+    assert!(matches!(
+        state.delta("a".into(), " part".into()),
+        Some(ThreadEvent::TextDelta { .. })
+    ));
+    state.item(assistant("a", Some("t1"), "first part"));
+    let Some(ThreadEvent::ItemUpdated { item }) = state.delta("a".into(), " 末尾".into()) else {
+        panic!("clients have discarded the streaming parser");
+    };
+    assert_eq!(item, state.items[0]);
+    assert_eq!(message_text(&item.kind).unwrap(), "first part 末尾");
+}
+
+#[test]
 fn fork_snapshot_keeps_its_original_tail_across_delta_and_reload() {
     let actor = dormant("fork", 10, Instant::now());
     let mut state = actor.state.lock().unwrap();

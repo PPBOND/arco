@@ -79,12 +79,6 @@ pub(crate) fn line(size: f32, font: FontKind, runs: &[Run]) -> f32 {
     if runs.iter().any(|run| run.heading) {
         return size * HEADING_LEADING;
     }
-    if let Some(first) = runs.first() {
-        let bytes = first.text.as_bytes();
-        if (bytes.len() >= 128 || runs.len() == 1) && bytes[..bytes.len().min(128)].is_ascii() {
-            return size * LATIN_LEADING;
-        }
-    }
     prose(size, font, runs.iter().map(|run| run.text.as_str()))
 }
 
@@ -103,19 +97,39 @@ pub(crate) fn bubble(size: f32, text: &str) -> f32 {
 
 /// Whether a paragraph is mostly CJK, judged from its first 128 characters so a long one costs
 /// no more: a CJK character counts as two Latin letters, as it is about two wide.
-fn mostly_cjk<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
-    let (mut cjk, mut latin) = (0u32, 0u32);
-    for c in texts.flat_map(str::chars).take(128) {
-        if matches!(c as u32,
-            0x1100..=0x11FF | 0x2E80..=0x9FFF | 0xA960..=0xA97F | 0xAC00..=0xD7AF
-                | 0xF900..=0xFAFF | 0xFE30..=0xFE4F | 0xFF00..=0xFFEF | 0x20000..=0x3FFFF)
+fn mostly_cjk<'a>(mut texts: impl Iterator<Item = &'a str>) -> bool {
+    const SAMPLE: usize = 128;
+    let mut left = SAMPLE;
+    let mut score = 0isize;
+    while let Some(text) = texts.next() {
+        let last = texts.size_hint().1 == Some(0);
+        if left == SAMPLE
+            && (last || text.len() >= SAMPLE)
+            && text.as_bytes()[..text.len().min(SAMPLE)].is_ascii()
         {
-            cjk += 2;
-        } else if c.is_alphanumeric() {
-            latin += 1;
+            return false;
+        }
+        let mut chars = text.chars();
+        while let Some(c) = chars.next() {
+            left -= 1;
+            if matches!(c as u32,
+                0x1100..=0x11FF | 0x2E80..=0x9FFF | 0xA960..=0xA97F | 0xAC00..=0xD7AF
+                    | 0xF900..=0xFAFF | 0xFE30..=0xFE4F | 0xFF00..=0xFFEF | 0x20000..=0x3FFFF)
+            {
+                score += 2;
+                // Even an all-ASCII suffix can subtract at most one per remaining byte.
+                if score > left as isize || (last && score > chars.as_str().len() as isize) {
+                    return true;
+                }
+            } else if c.is_alphanumeric() {
+                score -= 1;
+            }
+            if left == 0 {
+                return score > 0;
+            }
         }
     }
-    cjk > latin
+    score > 0
 }
 
 #[cfg(test)]
@@ -142,11 +156,31 @@ mod tests {
     }
 
     #[test]
+    fn script_detection_keeps_ties_late_headings_and_the_character_limit() {
+        assert!(!mostly_cjk(["字ab"].into_iter()));
+        assert!(!mostly_cjk(["字", "ab"].into_iter()));
+        assert!(mostly_cjk(["字", "a"].into_iter()));
+        let prefix = "🙂".repeat(127);
+        assert!(mostly_cjk([prefix.as_str(), "語a"].into_iter()));
+        assert!(!mostly_cjk([prefix.as_str(), "a語"].into_iter()));
+
+        let mut runs = [Run::default(), Run::default()];
+        runs[0].text = "한".repeat(43);
+        runs[1].text = "a".repeat(86);
+        assert_eq!(line(14., FontKind::Ui, &runs), 14. * 1.75);
+        assert_eq!(line(14., FontKind::Mono, &runs), 14. * LATIN_LEADING);
+        runs[0].text.pop();
+        assert_eq!(line(14., FontKind::Ui, &runs), 14. * LATIN_LEADING);
+        runs[1].heading = true;
+        assert_eq!(line(14., FontKind::Mono, &runs), 14. * HEADING_LEADING);
+    }
+
+    #[test]
     fn script_detection_is_bounded_and_body_metrics_survive_stream_completion() {
         let mut inspected = 0;
         let chunks = std::iter::repeat_n("字", 4096).inspect(|_| inspected += 1);
         assert!(mostly_cjk(chunks));
-        assert_eq!(inspected, 128);
+        assert_eq!(inspected, 43);
         for text in ["The same wrap", "中文排版", "저장된 파일", "文字 ABC"] {
             let run = Run {
                 text: text.into(),

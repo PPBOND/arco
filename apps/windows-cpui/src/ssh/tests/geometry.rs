@@ -131,18 +131,64 @@ fn terminal_geometry_keeps_original_header_actions_and_screen_insets() {
     assert!((d.app.0.ssh.tabs[0].viewport.unwrap().h - 232.).abs() < 0.1);
 }
 
-#[test]
-fn a_terminal_context_menu_blocks_text_wheel_and_the_escape_that_dismisses_it() {
-    use cpui::{App, accesskit::Role};
-    struct Page(Terminals);
-    impl App for Page {
-        fn ui(&mut self, ui: &mut Ui<'_>) {
-            self.0.show(ui, &serde_json::json!({}));
-        }
+struct TerminalPage(Terminals);
+impl cpui::App for TerminalPage {
+    fn ui(&mut self, ui: &mut Ui<'_>) {
+        self.0.show(ui, &serde_json::json!({}));
     }
+}
+
+#[test]
+fn terminal_paints_frame_background_underline_and_strikeout() {
+    let mut terminals = Terminals::default();
+    let mut terminal = tab(1);
+    terminal.frame_background = Some(0x102030);
+    terminal.lines = vec![vec![
+        Span(0, 6, 0xffffff, 0x102030, 12, "      ".into()),
+        Span(6, 12, 0xffffff, 0x304050, 0, "            ".into()),
+    ]];
+    terminals.tabs.push(terminal);
+    let mut d = crate::test_driver::Driver::with_size(TerminalPage(terminals), 700., 500.);
+    d.frame();
+    let rect = d.app.0.tabs[0].viewport.unwrap();
+    let image = d.r.snapshot();
+    let pixel = |x: usize, y: usize| {
+        image.pixels[(rect.y as usize + y) * image.width as usize + rect.x as usize + x] & 0xffffff
+    };
+    assert_eq!(pixel(250, 4), 0x102030);
+    assert_eq!(pixel(10, 4), 0x102030);
+    assert!((20..200).any(|x| pixel(x, 4) == 0x304050));
+    for y in [9, 16] {
+        assert!((y - 1..=y).any(|row| pixel(10, row) != 0x102030));
+    }
+}
+
+#[test]
+fn rejected_paste_suppresses_a_same_frame_enter_and_preserves_resize_errors() {
     let mut terminals = Terminals::default();
     terminals.tabs.push(tab(1));
-    let mut d = crate::test_driver::Driver::with_size(Page(terminals), 700., 500.);
+    terminals.tabs[0].focus_on_show = true;
+    let mut d = crate::test_driver::Driver::with_size(TerminalPage(terminals), 700., 500.);
+    d.frame();
+    d.app.0.tabs[0].resize_error = Some("resize".into());
+    d.app.0.tabs[0].reject_input = Some(std::io::Error::other("queue full"));
+    d.ctx.input.push_shortcut(cpui::Shortcut::new('v').ctrl());
+    d.ctx.input.text = "paste".into();
+    d.ctx.input.push_shortcut(cpui::Shortcut::new(Key::Enter));
+    d.frame();
+    assert_eq!(d.app.0.tabs[0].inputs, [("paste".into(), true)]);
+    assert_eq!(d.app.0.tabs[0].error, "queue full");
+    d.type_text("next");
+    assert!(d.app.0.tabs[0].error.is_empty());
+    assert_eq!(d.app.0.tabs[0].resize_error.as_deref(), Some("resize"));
+}
+
+#[test]
+fn a_terminal_context_menu_blocks_text_wheel_and_the_escape_that_dismisses_it() {
+    use cpui::accesskit::Role;
+    let mut terminals = Terminals::default();
+    terminals.tabs.push(tab(1));
+    let mut d = crate::test_driver::Driver::with_size(TerminalPage(terminals), 700., 500.);
     let terminal = d
         .nodes()
         .into_iter()
@@ -178,16 +224,9 @@ fn a_terminal_context_menu_blocks_text_wheel_and_the_escape_that_dismisses_it() 
 
 #[test]
 fn text_and_interrupt_in_the_same_frame_ignore_an_old_selection_flag() {
-    use cpui::App;
-    struct Page(Terminals);
-    impl App for Page {
-        fn ui(&mut self, ui: &mut Ui<'_>) {
-            self.0.show(ui, &serde_json::json!({}));
-        }
-    }
     let mut terminals = Terminals::default();
     terminals.tabs.push(tab(1));
-    let mut d = crate::test_driver::Driver::with_size(Page(terminals), 700., 500.);
+    let mut d = crate::test_driver::Driver::with_size(TerminalPage(terminals), 700., 500.);
     let terminal = d
         .nodes()
         .into_iter()

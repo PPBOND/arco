@@ -1,6 +1,9 @@
 use super::*;
+use crate::conversation::permissions::Carried;
 use crate::{home::Home, registry::Registry};
-use arco_agent_api::{Agent, AgentOptions, EventSink, SessionPage, WireLog, async_trait};
+use arco_agent_api::{
+    Agent, AgentOptions, EventSink, SessionPage, TARGET_ACCESS_WIDER, WireLog, async_trait,
+};
 use std::path::PathBuf;
 
 // Match session creation and the option cache even when the runner's temp
@@ -291,7 +294,7 @@ impl Agent for OptionAgent {
     async fn start(&self, req: StartRequest, sink: EventSink) -> Result<Arc<dyn Session>> {
         arco_agent_api::preparing_prompt();
         *self.0.selected.lock().unwrap() = req.options;
-        arco_agent_api::verify_reviewed_access(self.0.as_ref())?;
+        arco_agent_api::settle_access(self.0.as_ref()).await?;
         arco_agent_api::claim_prompt(self.0.as_ref())?;
         arco_agent_api::writing_prompt(None);
         self.0.send(req.content).await?;
@@ -314,23 +317,42 @@ impl Agent for OptionAgent {
     }
 }
 
+/// Only an agent that did everything without asking has a counterpart in Goose that does so too.
 #[tokio::test]
-async fn codex_to_goose_preserves_only_explicit_full_access_and_never() {
+async fn codex_to_goose_asks_unless_codex_had_full_access_and_never_asked() {
     for (profile, approval, expected) in [
         ("", "", "approve"),
         (":workspace", "never", "approve"),
         (":danger-full-access", "on-request", "approve"),
         (":danger-full-access", "never", "auto"),
     ] {
-        check_codex_switch("goose", profile, approval, None, expected).await;
+        check_codex_switch("goose", profile, approval, Client::Current, expected).await;
     }
 }
 
 #[tokio::test]
-async fn codex_to_dario_checks_native_mode_before_sending_once() {
-    check_codex_switch("dario", "", "", None, "default").await;
-    check_codex_switch("dario", ":read-only", "", None, "plan").await;
-    check_codex_switch("dario", ":danger-full-access", "never", None, "default").await;
+async fn codex_to_dario_takes_the_nearest_mode_that_allows_no_more() {
+    for (profile, approval, expected, older) in [
+        ("", "", "default", "default"),
+        (":read-only", "never", "plan", "plan"),
+        (":read-only", "on-request", "default", "default"),
+        (":workspace", "never", "acceptEdits", "default"),
+        // An older desktop would ask about any other mode, and then refuse to send.
+        (
+            ":danger-full-access",
+            "never",
+            "bypassPermissions",
+            "default",
+        ),
+    ] {
+        check_codex_switch("dario", profile, approval, Client::Current, expected).await;
+        check_codex_switch("dario", profile, approval, Client::Older, older).await;
+    }
+}
+
+/// The menu for that is gone from newer desktops.
+#[tokio::test]
+async fn an_older_desktop_can_still_choose_the_mode_of_dario() {
     for mode in [
         "default",
         "plan",
@@ -338,17 +360,28 @@ async fn codex_to_dario_checks_native_mode_before_sending_once() {
         "auto",
         "bypassPermissions",
     ] {
-        check_codex_switch("dario", "", "", Some(mode), mode).await;
+        check_codex_switch("dario", "", "", Client::Picks(mode), mode).await;
     }
+}
+
+#[derive(Clone, Copy)]
+enum Client {
+    Current,
+    Older,
+    Picks(&'static str),
 }
 
 async fn check_codex_switch(
     destination: &'static str,
     profile: &str,
     approval: &str,
-    explicit: Option<&str>,
+    client: Client,
     expected: &str,
 ) {
+    let explicit = match client {
+        Client::Picks(mode) => Some(mode),
+        Client::Current | Client::Older => None,
+    };
     let root = tempfile::tempdir().unwrap();
     let home = Home::open(root.path().join("arco"), root.path().into()).unwrap();
     let mode = |key: &str, current: &str, values: &[&str]| -> ConfigOption {
@@ -399,7 +432,7 @@ async fn check_codex_switch(
         mode(
             "permissions",
             profile,
-            &[":workspace", ":danger-full-access"],
+            &[":read-only", ":workspace", ":danger-full-access"],
         ),
         mode("approvalPolicy", approval, &["never", "on-request"]),
     ]);
@@ -423,7 +456,8 @@ async fn check_codex_switch(
         .target;
     let mut intent: arco_proto::conversation::Intent = serde_json::from_value(serde_json::json!({
         "threadId":"codex:source","target":target,"clientMessageId":"once","currentSourceOnly":true,
-        "content":[{"type":"text","text":"继续优化"}],"allowAccessChange":true
+        "content":[{"type":"text","text":"继续优化"}],"allowAccessChange":true,
+        "carryAccess":matches!(client, Client::Current)
     }))
     .unwrap();
     if destination == "dario" {
@@ -462,8 +496,9 @@ async fn check_codex_switch(
     session.detach().await;
 }
 
+/// The catalogue is from before the agent had one more option. That is no reason to ask again.
 #[tokio::test]
-async fn takeover_inherits_access_and_requires_fresh_consent_on_live_drift() {
+async fn a_new_session_may_have_more_options_than_the_preview_knew() {
     let option = |id: &str, current: &str, choices: &[&str]| -> ConfigOption {
         serde_json::from_value(serde_json::json!({
             "id":id, "name":id, "category":"mode", "currentValue":current,
@@ -473,9 +508,10 @@ async fn takeover_inherits_access_and_requires_fresh_consent_on_live_drift() {
     for drift in [false, true] {
         let root = tempfile::tempdir().unwrap();
         let home = Home::open(root.path().join(".arco"), root.path().into()).unwrap();
+        let profiles = [":read-only", ":workspace", ":danger-full-access"];
         let mut access = vec![
             option("mode", "default", &["default", "plan"]),
-            option("permissions", ":read-only", &[":read-only", ":workspace"]),
+            option("permissions", ":read-only", &profiles),
             option("approvalPolicy", "on-request", &["on-request", "never"]),
         ];
         if drift {
@@ -520,28 +556,19 @@ async fn takeover_inherits_access_and_requires_fresh_consent_on_live_drift() {
             }))
             .unwrap();
         let preview = core.preview(intent.clone()).await.unwrap();
-        assert!(
-            preview
-                .access
-                .contains(&"Target inherited · approvalPolicy=never (elevated)".into())
-        );
-        intent.approval = Some(preview.digest);
-        if drift {
-            let error = core.takeover(intent.clone()).await.unwrap_err();
-            assert_eq!(error.message, arco_agent_api::TARGET_ACCESS_CHANGED);
-            assert!(session.sent.lock().unwrap().as_ref().unwrap().is_empty());
-            intent.client_message_id = "second".into();
-            let old = intent.approval.take();
-            let refreshed = core.preview(intent.clone()).await.unwrap();
+        assert!(preview.access_checked);
+        for expected in [
+            "Target inherited · approvalPolicy=never (elevated)",
+            "Target inherited · mode=default",
+            "Target inherited · permissions=:danger-full-access (elevated)",
+        ] {
             assert!(
-                refreshed
-                    .access
-                    .contains(&"Target updated · access=restricted".into())
+                preview.access.iter().any(|label| label == expected),
+                "{:?}",
+                preview.access
             );
-            intent.approval = old;
-            assert!(core.takeover(intent.clone()).await.is_err());
-            intent.approval = Some(refreshed.digest);
         }
+        intent.approval = Some(preview.digest);
         core.takeover(intent.clone()).await.unwrap();
         core.takeover(intent.clone()).await.unwrap();
         assert_eq!(
@@ -549,7 +576,7 @@ async fn takeover_inherits_access_and_requires_fresh_consent_on_live_drift() {
             &[intent.content]
         );
         let applied = session.selected.lock().unwrap().clone();
-        assert_eq!(applied["permissions"], ":workspace");
+        assert_eq!(applied["permissions"], ":danger-full-access");
         assert_eq!(applied["approvalPolicy"], "never");
         session.detach().await;
     }
@@ -650,7 +677,6 @@ async fn ordinary_model_change_preserves_permissions_before_recording_the_guard(
         .unwrap();
     let guard: arco_agent_api::WriteTarget = serde_json::from_str(&settings).unwrap();
     guard.verify(session.as_ref()).unwrap();
-    assert_eq!(guard.access, Some(vec!["mode=plan".into()]));
     assert_eq!(core.home.saved_thread_options(&id)["mode"], "plan");
     thread.detach(false).await.unwrap();
     session.selected.lock().unwrap().clear();
@@ -798,23 +824,31 @@ async fn exercise_saved_approval(approval: Option<&str>, uncertain_delivery: boo
         "content":[{"type":"text","text":"Continue."}]
     }))
     .unwrap();
-    let inherited = BTreeMap::from([
-        ("approvalPolicy".into(), "never".into()),
-        ("mode".into(), "plan".into()),
-    ]);
+    let mut wanted = session.options().split_off(2);
+    for (option, value) in wanted.iter_mut().zip(["plan", "never"]) {
+        option.current_value = value.into();
+    }
+    let carried = Carried::new("option-fixture", Some(wanted));
     let error = {
         let _gate = thread.route_gate.write().await;
-        core.resume_target(&id, &intent, &inherited)
-            .await
-            .unwrap_err()
+        core.resume_target(&id, &intent, carried).await.unwrap_err()
     };
     let (model, approval) = if uncertain_delivery {
         assert_eq!(error.code, ErrorCode::DeliveryUnknown);
-        saved.extend(inherited);
-        saved.insert("model".into(), "standard-model".into());
+        for (id, value) in [
+            ("approvalPolicy", "never"),
+            ("mode", "plan"),
+            ("model", "standard-model"),
+        ] {
+            saved.insert(id.into(), value.into());
+        }
         ("standard-model", "never")
     } else {
-        assert_eq!(error.message, "Fixture refused Plan");
+        assert!(
+            error.message.starts_with(TARGET_ACCESS_WIDER)
+                && error.message.ends_with("Mode: Default"),
+            "{error}"
+        );
         ("fast-model", "on-request")
     };
     let live = session.options();
@@ -1103,7 +1137,7 @@ async fn exercise_dormant_send(selection: Option<&str>, failure: Option<SwitchFa
             assert!(session.sent.lock().unwrap().as_ref().unwrap().is_empty());
             assert_eq!(core.home.saved_thread_options(&id), saved);
             if failure == SwitchFailure::TakeoverDormantUnreported {
-                assert_eq!(error.message, arco_agent_api::TARGET_ACCESS_CHANGED);
+                assert_eq!(error.message, "Model no longer available");
                 assert_eq!(session.options()[0].current_value, "fast-model");
                 assert_eq!(session.options()[2].current_value, "plan");
                 assert!(session.calls.lock().unwrap().is_empty());
@@ -1123,7 +1157,7 @@ async fn exercise_dormant_send(selection: Option<&str>, failure: Option<SwitchFa
                 assert_eq!(error.code, ErrorCode::AgentUnavailable);
                 assert!(error.message.contains("Destination settings failed"));
             } else {
-                assert_eq!(error.message, "Fixture refused Plan");
+                assert!(error.message.starts_with(TARGET_ACCESS_WIDER), "{error}");
             }
             let restored = core.open_thread(&id, Some(1)).await.unwrap();
             assert_eq!(restored.options[0].current_value, "fast-model");
@@ -1132,7 +1166,8 @@ async fn exercise_dormant_send(selection: Option<&str>, failure: Option<SwitchFa
             assert_eq!(session.options()[2].current_value, "plan");
             let mut expected = vec![("model".into(), "standard-model".into())];
             if failure == SwitchFailure::Plan {
-                expected.push(("mode".into(), "plan".into()));
+                // It is told once more before Arco gives up.
+                expected.extend(vec![("mode".into(), "plan".into()); 2]);
             }
             expected.extend([
                 ("model".into(), "fast-model".into()),
@@ -1279,11 +1314,11 @@ async fn delayed_cold_catalogue_preserves_prepared_choices() {
 }
 
 #[tokio::test]
-async fn dormant_catalogue_cannot_supply_rollback_permissions() {
+async fn the_defaults_of_a_catalogue_are_not_the_access_of_a_conversation() {
     let dir = tempfile::tempdir().unwrap();
     let home = Home::open(dir.path().join(".arco"), dir.path().into()).unwrap();
     let session = Arc::new(OptionSession {
-        missing_fast_model: true,
+        sent: Mutex::new(Some(vec![])),
         access: vec![serde_json::from_value(serde_json::json!({
             "id":"approvalPolicy","name":"Approval","category":"mode","currentValue":"on-request",
             "choices":[{"value":"on-request","name":"On request"},{"value":"never","name":"Never"}]
@@ -1299,9 +1334,6 @@ async fn dormant_catalogue_cannot_supply_rollback_permissions() {
         .insert(Arc::new(Thread::new(&core, Timeline::new(summary))));
     core.agents(false).await;
     let mut catalogue = session.options();
-    let mut withdrawn = catalogue[0].choices[0].clone();
-    withdrawn.value = "fast-model".into();
-    catalogue[0].choices.push(withdrawn);
     catalogue[2].current_value = "never".into();
     core.remember_initial_options(
         "codex",
@@ -1330,19 +1362,19 @@ async fn dormant_catalogue_cannot_supply_rollback_permissions() {
     intent.approval = Some(preview.digest);
     intent.client_message_id = "send".into();
     intent.handoff = Some(preview.text);
-    let error = core.takeover(intent).await.unwrap_err();
-    assert_eq!(error.message, arco_agent_api::TARGET_ACCESS_CHANGED);
-    assert!(session.calls.lock().unwrap().is_empty());
+    core.takeover(intent).await.unwrap();
+    assert_eq!(session.options()[0].current_value, "fast-model");
     assert_eq!(session.options()[2].current_value, "on-request");
-    assert!(core.home.read_state(|s| {
-        s.threads
-            .get(&id)
-            .is_none_or(|t| !t.options.contains_key("approvalPolicy"))
-    }));
+    let calls = session.calls.lock().unwrap().clone();
+    assert!(
+        !calls.iter().any(|(id, _)| id == "approvalPolicy"),
+        "{calls:?}"
+    );
+    assert_eq!(session.sent.lock().unwrap().as_ref().unwrap().len(), 1);
 }
 
 #[tokio::test]
-async fn rejected_access_restore_after_model_change_rolls_back_all_settings() {
+async fn access_that_the_agent_refuses_at_first_is_set_once_more() {
     exercise_route_scenario(Some("standard-model"), Scenario::RejectAccess).await;
 }
 
@@ -1568,16 +1600,23 @@ async fn exercise_route_scenario(selection: Option<&str>, scenario: Scenario) {
             session
                 .reject_plan_once
                 .store(true, std::sync::atomic::Ordering::SeqCst);
-            let error = core.takeover(intent).await.unwrap_err();
-            if scenario == Scenario::ResidualAccess {
-                assert!(error.message.contains("restor"), "{}", error.message);
-                assert_eq!(session.selected.lock().unwrap()["approvalPolicy"], "never");
-            }
+            let sent = core.takeover(intent).await;
             assert!(
                 !session
                     .reject_plan_once
                     .load(std::sync::atomic::Ordering::SeqCst)
             );
+            if scenario == Scenario::RejectAccess {
+                sent.unwrap();
+                assert_eq!(session.sent.lock().unwrap().as_ref().unwrap(), &[body]);
+                assert_eq!(session.options()[0].current_value, "standard-model");
+                assert_eq!(session.options()[2].current_value, "plan");
+                session.detach().await;
+                return;
+            }
+            let error = sent.unwrap_err();
+            assert!(error.message.contains("restor"), "{}", error.message);
+            assert_eq!(session.selected.lock().unwrap()["approvalPolicy"], "never");
             assert!(session.sent.lock().unwrap().as_ref().unwrap().is_empty());
             assert_eq!(session.options()[0].current_value, "fast-model");
             assert_eq!(session.options()[2].current_value, "plan");

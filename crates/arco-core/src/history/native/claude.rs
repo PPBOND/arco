@@ -124,10 +124,10 @@ pub(super) fn record(path: &Path, id: String) -> Result<Option<SessionRecord>> {
     loop {
         arco_agent_api::blocking::check()?;
         line.clear();
-        let read = match reader.read_until(b'\n', &mut line) {
-            Ok(0) | Err(_) => break,
-            Ok(read) => read,
-        };
+        let read = reader.read_until(b'\n', &mut line).map_err(internal)?;
+        if read == 0 {
+            break;
+        }
         if line.last() != Some(&b'\n') {
             // Claude Code may still be writing this line; it is read again from its start.
             partial = Some(std::mem::take(&mut line));
@@ -157,13 +157,19 @@ pub(super) fn record(path: &Path, id: String) -> Result<Option<SessionRecord>> {
 
 fn anchors(file: &mut File, end: u64) -> io::Result<(u64, u64)> {
     let length = end.min(ANCHOR_BYTES);
+    let mut bytes = vec![0; length as usize];
     let mut digest = |start: u64| -> io::Result<u64> {
-        let mut bytes = vec![0; usize::try_from(length).unwrap_or(0)];
         file.seek(SeekFrom::Start(start))?;
         file.read_exact(&mut bytes)?;
         Ok(SCANS.0.hash_one(&bytes))
     };
-    Ok((digest(0)?, digest(end - length)?))
+    let head = digest(0)?;
+    let tail = if end == length {
+        head
+    } else {
+        digest(end - length)?
+    };
+    Ok((head, tail))
 }
 
 fn take(path: &Path) -> Option<Scan> {
@@ -211,6 +217,12 @@ mod tests {
     fn whole(path: &Path) -> Option<SessionRecord> {
         take(path);
         record(path, "s".into()).unwrap()
+    }
+
+    #[test]
+    fn a_read_error_is_not_an_empty_transcript() {
+        let root = tempfile::tempdir().unwrap();
+        assert!(record(root.path(), "s".into()).is_err());
     }
 
     #[test]

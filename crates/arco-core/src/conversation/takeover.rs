@@ -1,14 +1,13 @@
 use super::{
     AgentError, Arc, AuthState, ContentBlock, Core, ErrorCode, Intent, Reservation, Result,
-    ThreadStartParams, ThreadSummary, TransactionBehavior, access, align_segments,
-    approved_anchors, bad_request, bind_source, blocks, body_bytes, busy, check_model,
-    check_pending_delivery, command, digest, ensure_idle, estimate, handoff_capacity, internal,
-    latch_dispatch_warning, occupancy, params, promote_target, proven_rejection, redact,
-    remember_prefix, repair_pending, require_route_choice, reserve, retry_record, route,
-    save_history, stage_body, target_capacity,
+    ThreadStartParams, ThreadSummary, TransactionBehavior, align_segments, approved_anchors,
+    bad_request, bind_source, blocks, body_bytes, busy, check_model, check_pending_delivery,
+    command, digest, ensure_idle, estimate, handoff_capacity, internal, latch_dispatch_warning,
+    occupancy, params, promote_target, proven_rejection, redact, remember_prefix, repair_pending,
+    require_route_choice, reserve, retry_record, route, save_history, stage_body, target_capacity,
 };
 
-use super::{Preview, Route, ThreadOpenResult};
+use super::{Preview, Route, ThreadOpenResult, permissions::Carried, preview::free_route};
 use crate::sessions::Thread;
 use arco_agent_api::{SubmissionReply, SubmissionTrace, WriteTarget};
 use rusqlite::{Connection, Transaction};
@@ -16,6 +15,7 @@ use std::sync::atomic::Ordering;
 use tokio::sync::{mpsc::UnboundedReceiver, watch};
 mod admission;
 mod delivery;
+pub(super) use delivery::check_with;
 mod settlement;
 
 // Opt-in diagnostics. No message, thread, account or model identifiers.
@@ -36,8 +36,7 @@ struct DispatchPlan {
     intent: Intent,
     destination: Option<String>,
     expected: WriteTarget,
-    reviewed: Vec<String>,
-    inherited: std::collections::BTreeMap<String, String>,
+    carried: Carried,
     launch_cwd: Option<String>,
     writer_wait: u128,
     admission: u128,
@@ -76,7 +75,7 @@ impl Core {
         }
         let _lifecycle = self.ledger_store.lifecycle.try_read().map_err(|_| busy())?;
         let owner = self.preview_owner(&intent.thread_id).await?;
-        let _gate = owner.route_gate.try_write().map_err(|_| busy())?;
+        let _gate = free_route(&owner).await?;
         let mut stop = owner.cancel_route.subscribe();
         owner.reservation.store(1, Ordering::Release);
         let _reservation = Reservation(&owner.reservation);
@@ -86,16 +85,29 @@ impl Core {
             Some(id) if id != &transfer.intent.thread_id => Some(self.thread(id).await?),
             _ => None,
         };
-        let _dest_gate = destination
-            .as_ref()
-            .map(|d| d.route_gate.try_write().map_err(|_| busy()))
-            .transpose()?;
+        let _dest_gate = match &destination {
+            Some(destination) => Some(free_route(destination).await?),
+            None => None,
+        };
         let (plan, context) = self
             .admit_transfer(transfer, destination.as_ref(), &stop, fingerprint)
             .await?;
         self.prepare_member(&plan).await?;
         let delivery = self.dispatch_transfer(plan, &owner, &stop).await;
-        self.record_transfer(context, delivery).await
+        let target = self.record_transfer(context, delivery).await?;
+        // The first message can arrive before the route commits. Refresh both open views
+        // after the commit without forcing unrelated conversations to reopen.
+        let previous = owner.header().thread;
+        if previous.id != target.id {
+            let current = self
+                .sessions
+                .get(&target.id)
+                .map_or_else(|| target.clone(), |thread| thread.header().thread);
+            self.publish(arco_proto::rpc::ServerEvent::ThreadsUpserted {
+                threads: vec![previous, current],
+            });
+        }
+        Ok(target)
     }
 
     async fn review_transfer(
@@ -153,7 +165,9 @@ impl Core {
             ..
         } = transfer;
         ensure_idle(current)?;
-        if access(&current.options) != access(&transfer.source.options) {
+        if *cross
+            && !(self.carried(&current.thread, &current.options).await).is_like(&route.carried)
+        {
             return Err(AgentError::new(
                 ErrorCode::Busy,
                 "Review refreshed context before sending",
@@ -203,17 +217,6 @@ impl Core {
         preview: &Preview,
         text: &str,
     ) -> Result<()> {
-        let mut expected = access(&current.options)
-            .into_iter()
-            .map(|v| format!("Source · {v}"))
-            .collect::<Vec<_>>();
-        Route::default().review_permissions(
-            current,
-            &intent.target,
-            &dest.options,
-            &mut expected,
-            false,
-        );
         let (window, used) = target_capacity(dest, &intent.target.model);
         let capacity_now =
             handoff_capacity(preview.available, window, used, blocks(&intent.content)).0;
@@ -223,7 +226,7 @@ impl Core {
                 "Review refreshed context before sending",
             ));
         }
-        if !preview.access.starts_with(&expected) || dest.thread.cwd != current.thread.cwd {
+        if dest.thread.cwd != current.thread.cwd {
             return Err(busy());
         }
         Ok(())

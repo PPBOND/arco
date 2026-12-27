@@ -13,7 +13,11 @@ impl Conversation {
     ) {
         let busy = panel.busy();
         let theme = ui.theme();
-        let border = if panel.input_focused {
+        let focused = panel
+            .input
+            .as_ref()
+            .is_some_and(|input| ui.is_focused(input));
+        let border = if focused {
             theme.foreground.alpha(0.23)
         } else {
             theme.border
@@ -36,7 +40,7 @@ impl Conversation {
                     .border(1, border)
                     .bg(theme.surface)
                     .children(|ui| {
-                        let submit = self.side_editor(ui, panel, labels, actions);
+                        let submit = self.side_editor(ui, panel, labels, actions, focused);
                         let can_ask = enabled && !busy && !panel.draft.trim().is_empty();
                         let send = self.side_toolbar(ui, panel, labels, codex, enabled, can_ask);
                         actions.ask = can_ask && (submit || send);
@@ -104,9 +108,9 @@ impl Conversation {
         panel: &mut Panel,
         labels: &Words,
         actions: &Actions,
+        focused: bool,
     ) -> bool {
-        let accepts_keys =
-            panel.input_focused && !ui.has_overlay() && ui.input().preedit.is_empty();
+        let accepts_keys = focused && !ui.has_overlay() && ui.input().preedit.is_empty();
         let enter = accepts_keys && !ui.input().shift && ui.take_key(cpui::Key::Enter);
         let escape = accepts_keys && ui.take_key(cpui::Key::Escape);
         let placeholder = if panel.entries.is_empty() {
@@ -129,11 +133,11 @@ impl Conversation {
             ui.focus(&field);
             panel.focus = false;
         }
-        panel.input_focused = field.focused() && !escape;
+        panel.input = Some(field);
         if escape {
             self.product.composer.request_focus = true;
             ui.request_repaint();
         }
-        enter || field.submitted()
+        enter
     }
 }

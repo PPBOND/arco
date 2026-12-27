@@ -1,6 +1,30 @@
 use super::*;
 
 #[tokio::test]
+async fn known_snapshot_keeps_row_truncation() {
+    let temp = tempfile::tempdir().unwrap();
+    let cwd = temp.path();
+    git(cwd, &["init", "-q"]);
+    let repo = Repository::discover(cwd).await.unwrap().unwrap();
+    // One hunk header plus the added lines, well below the byte limit.
+    for lines in [11_999, 12_000] {
+        fs::write(cwd.join("short.txt"), "x\n".repeat(lines)).unwrap();
+        git(cwd, &["add", "short.txt"]);
+        let fresh = repo.clone().review("short.txt", None).await.unwrap();
+        assert_eq!(fresh.rows.len(), 12_000);
+        assert_eq!(fresh.truncated, lines == 12_000);
+        let cached = repo
+            .clone()
+            .review_since("short.txt", None, Some(&fresh.snapshot))
+            .await
+            .unwrap();
+        assert_eq!(cached.snapshot, fresh.snapshot);
+        assert_eq!(cached.truncated, fresh.truncated);
+        assert!(cached.rows.is_empty() && cached.gaps.is_empty());
+    }
+}
+
+#[tokio::test]
 async fn cached_roots_follow_nested_and_removed_repositories() {
     let temp = tempfile::tempdir().unwrap();
     let outer = files::normalize(temp.path());

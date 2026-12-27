@@ -9,6 +9,9 @@ struct NoteActions {
 impl Conversation {
     /// Web GitReview's stale-snapshot notice and the saved-comment bar that sit above the code.
     pub(crate) fn review_notes_bar(&mut self, ui: &mut Ui<'_>) {
+        if !self.workspace.parked_notes.is_empty() {
+            self.review_drafts(ui);
+        }
         let Some(review) = self.note_review() else {
             return;
         };
@@ -38,6 +41,89 @@ impl Conversation {
         }
         if let Some(note) = jump {
             self.jump_to_note(note);
+        }
+    }
+
+    // A removed file or an obsolete snapshot may never be opened again.
+    fn review_drafts(&mut self, ui: &mut Ui<'_>) {
+        let zh = assets::current_language().starts_with("zh");
+        let title = if zh { "批注草稿" } else { "Comment drafts" };
+        let drafts = &self.workspace.parked_notes;
+        let open = &mut self.workspace.drafts_open;
+        if ui
+            .button(format!("{title} ({})", drafts.len()))
+            .ghost()
+            .small()
+            .expanded(*open)
+            .clicked()
+        {
+            *open = !*open;
+        }
+        if !*open {
+            return;
+        }
+        self.parked_note_cards(ui, zh);
+    }
+
+    fn parked_note_cards(&mut self, ui: &mut Ui<'_>, zh: bool) {
+        let drafts = &self.workspace.parked_notes;
+        let mut remove = None;
+        ui.scroll().w_fill().max_h(160).children(|ui| {
+            ui.column().w_fill().px(10).gap(6).children(|ui| {
+                for (index, draft) in drafts.iter().enumerate() {
+                    let pending = draft
+                        .request
+                        .is_some_and(|id| self.product.pending.contains_key(&id));
+                    let key = (
+                        &draft.thread,
+                        &draft.cwd,
+                        &draft.path,
+                        &draft.origin,
+                        &draft.snapshot,
+                        draft.detail.commit_id(),
+                        &draft.selection,
+                    );
+                    ui.key(key, |ui| {
+                        let target = match draft.detail {
+                            Detail::File { .. } => draft.origin.as_deref().unwrap_or(&draft.path),
+                            _ => draft.path.as_str(),
+                        };
+                        let label = match &draft.selection {
+                            Some((_, a, b)) => format!("{}:{}–{}", draft.path, a.min(b), a.max(b)),
+                            None => draft.path.clone(),
+                        };
+                        ui.row().w_fill().items_center().gap(4).children(|ui| {
+                            ui.text(label)
+                                .text_sm()
+                                .truncate()
+                                .w_fill()
+                                .tooltip(crate::review::path(&draft.cwd, target));
+                            if ui
+                                .button(assets::t("common.copy"))
+                                .small()
+                                .ghost()
+                                .clicked()
+                            {
+                                ui.copy_text(draft.text.clone());
+                            }
+                            if ui
+                                .button(if zh { "移除草稿" } else { "Remove draft" })
+                                .small()
+                                .ghost()
+                                .disabled(pending)
+                                .clicked()
+                            {
+                                remove = Some(index);
+                            }
+                        });
+                        ui.text(&draft.text).text_sm().w_fill().selectable();
+                        ui.separator();
+                    });
+                }
+            });
+        });
+        if let Some(index) = remove {
+            self.workspace.parked_notes.remove(index);
         }
     }
 
@@ -205,7 +291,7 @@ impl Conversation {
 
     pub(super) fn dismiss_review_selection(&mut self, ui: &mut Ui<'_>) {
         self.workspace.selection = None;
-        ui.clear_document_selection(("workspace-markdown", self.workspace.detail_revision));
+        ui.clear_document_selection(("workspace-markdown", self.workspace.selection_generation()));
     }
 
     pub(super) fn review_form(&mut self, ui: &mut Ui<'_>) {
@@ -225,11 +311,12 @@ impl Conversation {
             .unwrap_or_default();
         Self::review_title(ui, file, &side, start, end);
         let pending = self.note_pending();
+        let blocked = self.workspace.note_blocked || self.workspace.file_unsettled();
         match Self::comment_editor(
             ui,
             &mut self.workspace.note,
             crate::review::Destination::File { pending },
-            self.workspace.note_blocked,
+            blocked,
         ) {
             Some(crate::review::Edit::Cancel) => self.dismiss_review_selection(ui),
             Some(crate::review::Edit::Save) => self.save_note(),

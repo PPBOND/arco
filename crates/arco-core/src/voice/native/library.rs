@@ -12,10 +12,10 @@ pub(crate) fn find_c_api_lib(runtime: &super::super::Runtime) -> Option<PathBuf>
         };
         for entry in entries.flatten() {
             let path = entry.path();
-            if path.is_file()
-                && path
-                    .file_name()
-                    .is_some_and(|name| name.eq_ignore_ascii_case(&target))
+            if path
+                .file_name()
+                .is_some_and(|name| name.eq_ignore_ascii_case(&target))
+                && path.is_file()
             {
                 return Some(path);
             }

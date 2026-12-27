@@ -3,6 +3,10 @@ use super::*;
 use arco_proto::{ChildTurn, ChildTurnResult, MessageSource};
 use std::sync::atomic::AtomicUsize;
 
+mod replacement;
+mod rests;
+mod turns;
+
 /// Longer than news are gathered for one message.
 const QUIET: Duration = Duration::from_millis(1400);
 
@@ -158,6 +162,46 @@ impl Pair {
         state.items.iter().filter_map(from).collect()
     }
 
+    /// An agent that the child runs inside its own session begins or ends.
+    fn inner(&self, status: ThreadStatus) {
+        let state = arco_agent_api::ChildThreadState {
+            status: Some(status),
+            ..Default::default()
+        };
+        let native_id = "inner".to_owned();
+        self.setup
+            .emit("s2", SessionEvent::ChildState { native_id, state });
+    }
+
+    /// Which turns of the child its parent has not read.
+    fn unread(&self) -> Vec<u32> {
+        let state = self.child.state.lock().unwrap();
+        state.asks.unread.iter().copied().collect()
+    }
+
+    /// The child leaves the memory and is opened again. Its agent has kept this of it.
+    async fn read_again(self, kept: Vec<ItemDraft>) -> Self {
+        let id = self.id();
+        let Self {
+            setup,
+            parent,
+            child,
+            calls,
+        } = self;
+        let histories = &setup.world.histories;
+        histories.lock().unwrap().insert("s2".into(), kept);
+        let read = |child: &crate::home::ChildRecord| child.unread.is_empty();
+        until(|| read(&saved(&setup.core).1)).await;
+        leaves_memory(&setup.core, child).await;
+        let child = setup.core.thread(&id).await.unwrap();
+        Self {
+            setup,
+            parent,
+            child,
+            calls,
+        }
+    }
+
     fn turn(&self, turn: u32) -> MessageSource {
         MessageSource::Arco {
             children: vec![ChildTurn {
@@ -167,6 +211,33 @@ impl Pair {
             }],
         }
     }
+}
+
+async fn idle(thread: &Thread) {
+    until(|| !thread.state.lock().unwrap().active()).await;
+}
+
+/// Ends the session of a conversation that nobody shows, and forgets it as the maintenance does
+/// some time later.
+async fn leaves_memory(core: &Core, thread: Arc<Thread>) {
+    let id = thread.state.lock().unwrap().summary.id.clone();
+    thread.release(false, Some(Duration::ZERO)).await.unwrap();
+    thread.flush_index(true).unwrap();
+    drop(thread);
+    let gone = || {
+        let later = std::time::Instant::now() + Duration::from_secs(100);
+        let evicted = {
+            let mut threads = core.sessions.0.lock().unwrap();
+            Sessions::trim(&mut threads, later, &HashSet::new())
+        };
+        drop(evicted);
+        core.sessions.get(&id).is_none()
+    };
+    until(gone).await;
+}
+
+fn ended(turn: &str) -> ItemDraft {
+    ItemDraft::turn_end(turn, StopReason::EndTurn, None, None, None)
 }
 
 #[tokio::test]
@@ -302,6 +373,70 @@ async fn what_a_parent_writes_joins_the_turn_of_its_child() {
     // The task is the parent's as well. Only what waits in the queue is the user's.
     until(|| Pair::sources(&pair.child) == [parent.clone(), parent.clone()]).await;
     assert_eq!(pair.child.state.lock().unwrap().queue.len(), 1);
+}
+
+#[tokio::test]
+async fn a_queued_parent_message_does_not_block_a_live_correction() {
+    let pair = Pair::new().await;
+    let next = "  Check the docs\n第二步  ";
+    let result = pair.message(next, json!({"now":false})).await;
+    assert_eq!(result["message"], "queued");
+    assert!(pair.steered("s2").is_empty() && pair.sent("s2").is_empty());
+    assert!(pair.child.state.lock().unwrap().queue.is_empty());
+
+    let change = json!({"id":pair.id(),"text":"Use the current branch","now":true});
+    let (reply, failed) = pair.call("arco_message_child", change).await;
+    assert!(!failed, "{reply}");
+    assert_eq!(report(&reply)["message"], "joined_running_turn");
+    assert_eq!(pair.steered("s2"), ["Use the current branch"]);
+    pair.answers("s2", "c1", "First answer");
+    until(|| !pair.sent("s2").is_empty()).await;
+    assert_eq!(pair.sent("s2"), [next]);
+    pair.answers("s2", "s2-sent-1", "Second answer");
+    until(|| pair.unread().contains(&2)).await;
+    assert_eq!(pair.read(json!({"turn":2})).await["reply"], "Second answer");
+    assert_eq!(pair.sent("s2"), [next]);
+}
+
+#[tokio::test]
+async fn a_one_way_update_leaves_its_reply_readable_without_an_extra_wake() {
+    let pair = Pair::new().await;
+    pair.answers("s2", "c1", "Initial answer");
+    until(|| pair.steered("s1").len() == 1).await;
+    assert_eq!(pair.read(json!({})).await["reply"], "Initial answer");
+
+    let result = pair
+        .message("Update the notes", json!({"report":false}))
+        .await;
+    assert_eq!(result["message"], "started_new_turn");
+    assert!(!result.to_string().contains("Arco wakes"));
+    let record = pair.child.state.lock().unwrap().child_record().unwrap();
+    assert!(
+        !record.asked,
+        "a silent turn should not become news on restart"
+    );
+    pair.answers("s2", "s2-sent-1", "Updated");
+    until(|| pair.unread() == [2]).await;
+    tokio::time::sleep(QUIET).await;
+    assert_eq!(pair.steered("s1").len(), 1);
+    assert!(pair.sent("s1").is_empty());
+    assert_eq!(pair.read(json!({})).await["reply"], "Updated");
+}
+
+#[tokio::test]
+async fn an_interrupt_precedes_work_reserved_for_the_next_turn() {
+    let pair = Pair::new().await;
+    assert_eq!(
+        pair.message("Later", json!({"now":false})).await["message"],
+        "queued"
+    );
+    *pair.setup.world.slow_to_confirm.lock().unwrap() = true;
+    let result = pair.message("First", json!({"interrupt":true})).await;
+    assert_eq!(result["message"], "started_new_turn");
+    assert_eq!(pair.sent("s2"), ["First"]);
+    pair.answers("s2", "s2-sent-1", "Done");
+    until(|| pair.sent("s2").len() == 2).await;
+    assert_eq!(pair.sent("s2"), ["First", "Later"]);
 }
 
 #[tokio::test]
@@ -687,9 +822,10 @@ async fn restart(pair: Pair, in_order: bool) -> (Arc<Core>, Arc<World>, tempfile
 /// The news for the parent in the file, and what the file knows of the child.
 fn saved(core: &Core) -> (Vec<ChildNews>, crate::home::ChildRecord) {
     core.home.read_state(|state| {
-        let news = &state.threads["claude:s1"].child_news;
+        let news = state.threads["claude:s1"].child_news.iter();
         let child = &state.threads["antigravity:s2"].child;
-        (news.clone(), child.clone().unwrap_or_default())
+        let news = news.map(|kept| kept.news.clone()).collect();
+        (news, child.clone().unwrap_or_default())
     })
 }
 

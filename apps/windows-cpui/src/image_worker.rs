@@ -7,6 +7,7 @@ use std::sync::{
 };
 
 const QUEUED: usize = 4;
+const MAX_THUMBNAILS: usize = 32;
 
 /// One target size per static picture. Keep displaying the native bitmap while
 /// the decode worker prepares the higher quality sample.
@@ -91,19 +92,29 @@ fn resample(source: &Bitmap, (width, height): (u32, u32)) -> Option<Bitmap> {
     Bitmap::from_rgba(width, height, output.into_raw())
 }
 
-/// Keep small first frames only for the displayed draft. A text edit never
-/// hashes, decodes or copies the original image. Queue one thumbnail at a time.
+struct Thumbnail {
+    owner: String,
+    index: usize,
+    shown: std::time::Duration,
+    bitmap: Option<Bitmap>,
+}
+
+/// All visible composers share one decode slot and the same 32-preview budget.
 #[derive(Default)]
 pub(crate) struct Thumbnails {
-    owner: String,
-    ready: Vec<Option<Bitmap>>,
-    pending: Option<Pending>,
+    ready: Vec<Thumbnail>,
+    pending: Option<(Thumbnail, Pending)>,
+    busy_frame: Option<std::time::Duration>,
 }
 
 impl Thumbnails {
     pub(crate) fn invalidate(&mut self, key: &str) {
-        if self.owner == key {
-            self.ready.clear();
+        self.ready.retain(|entry| entry.owner != key);
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|(entry, _)| entry.owner == key)
+        {
             self.pending = None;
         }
     }
@@ -116,38 +127,62 @@ impl Thumbnails {
         mime: &str,
         data: &str,
     ) -> Option<Bitmap> {
-        if self.owner != owner {
-            *self = Self {
-                owner: owner.to_owned(),
-                ..Self::default()
-            };
+        if index >= MAX_THUMBNAILS {
+            return None;
         }
-        if index == self.ready.len() && index < 32 {
-            if let Some(job) = &self.pending {
-                if let Poll::Ready(result) = job.take() {
-                    self.pending = None;
-                    self.ready.push(match result {
-                        Some(Decoded::Still(bitmap)) => Some(bitmap),
-                        _ => None,
-                    });
-                }
-            } else if data.len() > 32 * 1024 * 1024 || data.is_empty() {
-                self.ready.push(None);
-            } else {
-                let work = Work::Thumbnail {
-                    mime: mime.to_owned(),
-                    data: data.to_owned(),
-                };
-                match submit(work, ui.waker()) {
-                    Ok(pending) => self.pending = Some(pending),
-                    Err(Rejected::Busy(_)) => {
-                        ui.request_repaint_after(std::time::Duration::from_millis(60))
-                    }
-                    Err(Rejected::Stopped) => self.ready.push(None),
-                }
+        // Another pane may be drawn first, or the originating pane may have closed.
+        if let Some((_, job)) = &self.pending
+            && let Poll::Ready(result) = job.take()
+        {
+            let (mut entry, _) = self.pending.take().unwrap();
+            if let Some(Decoded::Still(bitmap)) = result {
+                entry.bitmap = Some(bitmap);
             }
+            self.ready.push(entry);
         }
-        self.ready.get(index).cloned().flatten()
+        let shown = ui.elapsed();
+        if let Some(entry) = self
+            .ready
+            .iter_mut()
+            .find(|e| e.index == index && e.owner == owner)
+        {
+            entry.shown = shown;
+            return entry.bitmap.clone();
+        }
+        if self.pending.is_some() || self.busy_frame == Some(shown) {
+            return None;
+        }
+        if self.ready.len() == MAX_THUMBNAILS {
+            let (oldest, entry) = self.ready.iter().enumerate().min_by_key(|(_, e)| e.shown)?;
+            if entry.shown == shown {
+                return None;
+            }
+            self.ready.swap_remove(oldest);
+        }
+        let entry = Thumbnail {
+            owner: owner.to_owned(),
+            index,
+            shown,
+            bitmap: None,
+        };
+        if data.len() > 32 * 1024 * 1024 || data.is_empty() {
+            self.ready.push(entry);
+            return None;
+        }
+        let work = Work::Thumbnail {
+            mime: mime.to_owned(),
+            data: data.to_owned(),
+        };
+        match submit(work, ui.waker()) {
+            Ok(job) => self.pending = Some((entry, job)),
+            Err(Rejected::Busy(_)) => {
+                // Do not copy the other attachments into the same full queue this frame.
+                self.busy_frame = Some(shown);
+                ui.request_repaint_after(std::time::Duration::from_millis(60))
+            }
+            Err(Rejected::Stopped) => self.ready.push(entry),
+        }
+        None
     }
 }
 
@@ -399,6 +434,49 @@ mod tests {
             mime: "fixture".into(),
             data: label.into(),
         }
+    }
+
+    #[test]
+    fn split_drafts_keep_their_own_thumbnails_and_share_one_budget() {
+        #[derive(Default)]
+        struct Drafts {
+            cache: Thumbnails,
+            data: [String; 2],
+            sizes: [Option<(u32, u32)>; 2],
+        }
+        impl cpui::App for Drafts {
+            fn ui(&mut self, ui: &mut cpui::Ui<'_>) {
+                for (i, owner) in ["left", "right"].into_iter().enumerate() {
+                    self.sizes[i] = self
+                        .cache
+                        .get(ui, owner, 0, "image/png", &self.data[i])
+                        .map(|bitmap| bitmap.size());
+                }
+                if self.sizes.iter().all(Option::is_some) {
+                    for index in 1..=MAX_THUMBNAILS {
+                        assert!(self.cache.get(ui, "left", index, "image/png", "").is_none());
+                    }
+                }
+            }
+        }
+        let mut driver = crate::test_driver::Driver::new(Drafts {
+            data: [
+                STANDARD.encode(include_bytes!("../../desktop/icons/32x32.png")),
+                STANDARD.encode(include_bytes!("../../desktop/icons/64x64.png")),
+            ],
+            ..Default::default()
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while driver.app.sizes.iter().any(Option::is_none) {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(2));
+            driver.frame();
+        }
+        assert_eq!(driver.app.sizes, [Some((32, 32)), Some((64, 64))]);
+        assert_eq!(driver.app.cache.ready.len(), MAX_THUMBNAILS);
+        driver.app.cache.invalidate("left");
+        assert_eq!(driver.app.cache.ready.len(), 1);
+        assert_eq!(driver.app.cache.ready[0].owner, "right");
     }
 
     #[test]

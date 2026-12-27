@@ -1,12 +1,14 @@
 //! Children that an agent starts for itself, inside the session of their parent. The user can say
 //! something to them and stop them, and their parent hears when they are done.
+use super::child_activity::turn_result;
 use super::child_news::ChildNews;
 use super::{
     AgentError, Arc, ChildTurnResult, ContentBlock, Core, ErrorCode, ItemDraft, ItemKind,
     NoticeLevel, Result, Thread, ThreadRespondParams, ThreadStatus, ThreadSummary, Timeline,
-    Transcript, bad_request, now,
+    Transcript, bad_request, internal, now,
 };
 use crate::workflows::Lang;
+use arco_proto::rpc::RelayInterruptParams;
 
 impl Thread {
     /// The user's words for a child that its parent leads. It reads them before its next step.
@@ -64,9 +66,12 @@ impl Thread {
             .await
     }
 
-    /// Stops a child in its parent's session. `turn` names the turn that another device saw.
-    /// Returns false for a conversation with a session of its own.
-    pub(super) async fn stop_native_child(&self, turn: Option<&str>) -> Result<bool> {
+    /// Stops a child in its parent's session. `seen` names the session and the turn in it that
+    /// another device saw. Returns false for a conversation with a session of its own.
+    pub(super) async fn stop_native_child(
+        &self,
+        seen: Option<&RelayInterruptParams>,
+    ) -> Result<bool> {
         let core = self.core();
         let summary = {
             let state = self.state.lock().unwrap();
@@ -78,29 +83,64 @@ impl Thread {
         let Some(owner) = core.child_owner(&summary) else {
             return Ok(false);
         };
-        let Some(session) = owner.session() else {
-            return Ok(false);
+        let (session, generation) = {
+            let state = owner.state.lock().unwrap();
+            let Some(session) = state.session.clone() else {
+                return Ok(false);
+            };
+            (session, state.generation)
         };
-        let child = core.inspect_child(&summary).await;
-        if let Some(turn) = turn
-            && child.as_ref().and_then(|child| child.turn()).as_deref() != Some(turn)
-        {
-            return Err(bad_request("Stale turn"));
-        }
-        if child.is_some_and(|child| !child.works()) {
-            return Ok(true);
-        }
-        // Codex tells a parent nothing about a child that was stopped, so it would wait in vain.
-        // One whose turn is over does not wait.
-        let waits = {
+        core.inspect_child(&summary).await;
+        let turn = seen.and_then(|_| session.child_turn_id(&summary.native_id));
+        let (asked, waits, parent) = {
             let mut state = owner.state.lock().unwrap();
-            state.expect_stop(&summary.native_id) && state.active()
+            // The parent can have got another session since. Its children count their turns from
+            // one again there, so the turn alone does not tell them apart.
+            let same = state.generation == generation
+                && (state.session.as_ref()).is_some_and(|now| Arc::ptr_eq(now, &session));
+            let child = state.native_child(&summary.native_id);
+            let is_past = |seen: &RelayInterruptParams| {
+                state.relay.incarnation().as_ref() != Some(&seen.incarnation)
+                    || child
+                        .and_then(|child| child.turn(turn.as_deref()?))
+                        .as_ref()
+                        != Some(&seen.turn_id)
+            };
+            if !same || seen.is_some_and(is_past) {
+                return Err(bad_request("Stale turn"));
+            }
+            if child.is_some_and(|child| !child.works()) {
+                return Ok(true);
+            }
+            // Codex tells a parent nothing about a child that was stopped, so it would wait in
+            // vain. One whose turn is over does not wait.
+            let waits = state.active();
+            let asked = state.ask_stop(&summary.native_id);
+            (asked, waits, state.summary.id.clone())
         };
-        session.interrupt_child(&summary.native_id).await?;
-        if waits {
-            let parent = owner.state.lock().unwrap().summary.id.clone();
-            core.tell_parent(&parent, own_news(summary.id, ChildTurnResult::Stopped));
-        }
+        // The answer counts also when the client that asked for it has left.
+        let stopping = tokio::spawn(async move {
+            let stopped = match turn {
+                Some(turn) => {
+                    session
+                        .interrupt_child_turn(&summary.native_id, &turn)
+                        .await
+                }
+                None => session.interrupt_child(&summary.native_id).await,
+            };
+            let news = {
+                let mut state = owner.state.lock().unwrap();
+                state.answer_stop(&asked, stopped.is_ok())
+            };
+            if news && waits {
+                let news = own_news(summary.id, ChildTurnResult::Stopped);
+                core.tell_parent(&parent, news, false);
+            }
+            // A child whose Stop was refused can have ended by itself in the meantime.
+            owner.tell_of_native_children();
+            stopped
+        });
+        stopping.await.map_err(internal)??;
         Ok(true)
     }
 
@@ -109,18 +149,17 @@ impl Thread {
         let core = self.core.upgrade()?;
         let summary = self.state.lock().unwrap().summary.clone();
         let owner = core.child_owner(&summary)?;
-        let turn = core.child_activity(&summary)?.turn();
         let state = owner.state.lock().unwrap();
+        let child = state.native_child(&summary.native_id)?;
+        let turn = state.session.as_ref()?.child_turn_id(&summary.native_id);
+        let turn = turn.and_then(|turn| child.turn(&turn));
         Some((state.relay.incarnation(), turn))
     }
 
     /// A child ended its turn. Codex leaves the result in the mailbox of the parent, which reads it
     /// before its next step but is not woken for it.
     pub(super) fn native_child_ended(self: &Arc<Self>, child: String, status: ThreadStatus) {
-        let result = match status {
-            ThreadStatus::Error => ChildTurnResult::Failed,
-            _ => ChildTurnResult::Ended,
-        };
+        let result = turn_result(status);
         {
             let mut state = self.state.lock().unwrap();
             let read = state.items.len();
@@ -147,7 +186,7 @@ impl Thread {
             (state.summary.id.clone(), unread)
         };
         for (child, result, _) in unread {
-            core.tell_parent(&parent, own_news(child, result));
+            core.tell_parent(&parent, own_news(child, result), false);
         }
     }
 }

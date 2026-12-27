@@ -111,13 +111,13 @@ impl Core {
     pub(crate) async fn preview(self: &Arc<Self>, p: Intent) -> Result<Preview> {
         let _lifecycle = self.ledger_store.lifecycle.try_read().map_err(|_| busy())?;
         let owner = self.preview_owner(&p.thread_id).await?;
-        let _gate = owner.route_gate.try_write().map_err(|_| busy())?;
+        let _gate = free_route(&owner).await?;
         let mut stop = owner.cancel_route.subscribe();
         owner
             .reservation
             .store(1, std::sync::atomic::Ordering::Release);
         let _reservation = Reservation(&owner.reservation);
-        // Never ask for transfer consent until the source has finished.
+        // The history goes along as it is once the source has finished.
         self.wait_for_turn(&owner, &mut stop, &p).await?;
         let (p, content_key) = tokio::task::spawn_blocking(move || {
             let key = digest(&p.content)?;
@@ -127,10 +127,19 @@ impl Core {
         .map_err(internal)??;
         let preview = self.prepare_route(&p, &content_key).await?.2;
         if stop.has_changed().unwrap_or(true) {
-            return Err(busy());
+            return Err(AgentError::new(ErrorCode::Busy, "Takeover cancelled"));
         }
         Ok(preview)
     }
+}
+
+/// Something else can be on its way through a conversation for a moment, such as a message of Arco.
+/// That is no reason to turn the user away.
+pub(super) async fn free_route(
+    thread: &crate::sessions::Thread,
+) -> Result<tokio::sync::RwLockWriteGuard<'_, ()>> {
+    let free = tokio::time::timeout(std::time::Duration::from_secs(5), thread.route_gate.write());
+    free.await.map_err(|_| busy())
 }
 #[cfg(test)]
 mod wake_tests {

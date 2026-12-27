@@ -1,55 +1,67 @@
 use super::*;
 use crate::instance::ScopedKey;
 
+/// As wide as the message, within the window.
+pub(in crate::completions) fn width(ui: &Ui<'_>, input: &Response) -> f32 {
+    let room = ui.window_size().0 - 32.;
+    input.rect().w.min(room).clamp(190., 420.)
+}
+
+/// Shows something above the message. Returns whether it stays open.
+pub(in crate::completions) fn popup<'a>(
+    ui: &mut Ui<'a>,
+    input: &Response,
+    width: f32,
+    label: &str,
+    content: impl FnOnce(&mut Ui<'a>),
+) -> bool {
+    let mut open = true;
+    ui.scoped_key("composer-completion-popup", |ui| {
+        ui.popover(input)
+            .open(&mut open)
+            .side(cpui::Side::Top)
+            .align(cpui::Align::Start)
+            .w(width)
+            .compact()
+            .dialog(label)
+            .children(content);
+    });
+    open
+}
+
 impl Suggestions<'_> {
-    pub(super) fn show(&self, ui: &mut Ui<'_>, state: &mut State) -> (Option<usize>, bool, bool) {
-        let Self {
-            trigger,
-            model_query,
-            input,
-            ..
-        } = *self;
-        let mut load_commands = false;
-        let mut picked = state.accept.then_some(state.active);
+    pub(super) fn show(&self, ui: &mut Ui<'_>, state: &mut State) -> Shown {
+        let Self { trigger, input, .. } = *self;
+        let mut shown = Shown {
+            picked: state.accept.then_some(state.active),
+            ..Default::default()
+        };
         state.accept = false;
-        let mut open = true;
-        let width = input
-            .rect()
-            .w
-            .min(ui.window_size().0 - 32.)
-            .clamp(190., 420.);
+        let width = width(ui, input);
         let max_height = (ui.window_size().1 - 190.).clamp(92., 276.);
         let loading = state.targets_pending
             || state.fetching_commands
-            || (!trigger.command
-                && (state.files_pending
-                    || state.file_due.is_some()
-                    || model_query && state.models.is_none()));
-        ui.scoped_key("composer-completion-popup", |ui| {
-            ui.popover(input)
-                .open(&mut open)
-                .side(cpui::Side::Top)
-                .align(cpui::Align::Start)
-                .w(width)
-                .compact()
-                .dialog(assets::t("composer.commands"))
-                .children(|ui| {
-                    ui.column().w_fill().p(6).gap(5).children(|ui| {
-                        self.tabs(ui, state, loading);
-                        ui.separator();
-                        if !state.choices.is_empty() {
-                            if let Some(index) = self.list(ui, state, max_height) {
-                                picked = Some(index);
-                            }
-                        } else if !loading {
-                            self.empty(ui, state);
-                        }
-                        load_commands = self.load_button(ui, state, loading);
-                        self.footer(ui, state);
-                    });
-                });
+            || (!trigger.command && (state.files_pending || state.file_due.is_some()));
+        let open = popup(ui, input, width, assets::t("composer.commands"), |ui| {
+            ui.column().w_fill().p(6).gap(5).children(|ui| {
+                self.tabs(ui, state, loading);
+                ui.separator();
+                if state.calls_off {
+                    shown.allow_calls = calls_off(ui);
+                }
+                if !state.choices.is_empty() {
+                    if let Some(index) = self.list(ui, state, max_height) {
+                        shown.picked = Some(index);
+                    }
+                } else if !loading && !state.calls_off {
+                    self.empty(ui, state);
+                }
+                shown.load_commands = self.load_button(ui, state, loading);
+                self.footer(ui, state);
+            });
         });
-        (picked, open, load_commands)
+        shown.closed = !open;
+        shown
     }
 
     fn tabs(&self, ui: &mut Ui<'_>, state: &mut State, loading: bool) {
@@ -67,13 +79,16 @@ impl Suggestions<'_> {
         } else {
             &[
                 (0, tr("全部", "All")),
-                (1, tr("模型", "Models")),
+                (1, assets::t("settings.agents")),
                 (2, tr("文件", "Files")),
                 (3, tr("技能", "Skills")),
             ]
         };
         ui.row().w_fill().gap(2).items_center().children(|ui| {
             for &(tab, label) in tabs {
+                if tab == 1 && state.calls == Calls::Never {
+                    continue;
+                }
                 let button = ui.button(label).small();
                 let clicked = if state.tab == tab {
                     button.clicked()
@@ -170,8 +185,7 @@ impl Suggestions<'_> {
         let zh = self.zh;
         let tr = |cn: &'static str, en: &'static str| if zh { cn } else { en };
         match &choice.kind {
-            Entry::Model(t) => (t.agent_id.as_str(), true, tr("模型", "Model")),
-            Entry::Load(id) => (id.as_str(), true, tr("智能体", "Agent")),
+            Entry::Agent(id) => (id.as_str(), true, assets::t("composer.agent")),
             Entry::Skill => ("sparkles", false, tr("技能", "Skill")),
             Entry::Command => ("square-terminal", false, tr("命令", "Command")),
             Entry::File(_) => (
@@ -237,22 +251,19 @@ impl Suggestions<'_> {
         }
         load_commands
     }
-    fn footer(&self, ui: &mut Ui<'_>, state: &mut State) {
+    fn footer(&self, ui: &mut Ui<'_>, state: &State) {
         let Self {
             agent_name,
-            model_query,
             trigger,
-            input,
             zh,
             ..
         } = *self;
         let tr = |cn: &'static str, en: &'static str| if zh { cn } else { en };
-        if !state.error.is_empty() || !state.error_commands.is_empty() {
-            let error = if !state.error_commands.is_empty() {
-                &state.error_commands
-            } else {
-                &state.error
-            };
+        let active = state.choices.get(state.active);
+        let error = [&state.error_commands, &state.error, &state.file_error]
+            .into_iter()
+            .find(|error| !error.is_empty());
+        if let Some(error) = error {
             ui.text(error).text_size(11.).muted().truncate().w_fill();
         }
         ui.separator();
@@ -265,16 +276,11 @@ impl Suggestions<'_> {
             .children(|ui| {
                 if trigger.command || state.tab == 3 {
                     ui.text(agent_name).text_size(11.).muted().truncate();
-                } else if model_query
-                    && !trigger.query.is_empty()
-                    && ui
-                        .button(tr("保留原文", "Keep literal"))
-                        .ghost()
-                        .small()
-                        .clicked()
-                {
-                    state.dismissed = Some(trigger.clone());
-                    ui.focus(input);
+                } else if active.is_some_and(|choice| matches!(choice.kind, Entry::Agent(_))) {
+                    ui.text(assets::t("composer.agentsHint"))
+                        .text_size(11.)
+                        .muted()
+                        .truncate();
                 }
                 ui.spacer();
                 ui.text(tr(
@@ -285,6 +291,27 @@ impl Suggestions<'_> {
                 .muted();
             });
     }
+}
+/// Stands in for the agents where the user switched child sessions off.
+pub(crate) fn calls_off(ui: &mut Ui<'_>) -> bool {
+    let mut allow = false;
+    ui.row()
+        .w_fill()
+        .px(10)
+        .py(6)
+        .gap(8)
+        .items_center()
+        .children(|ui| {
+            ui.text(assets::t("composer.agentsOff"))
+                .text_sm()
+                .muted()
+                .w_fill();
+            allow = ui
+                .button(assets::t("option.childSessionsOn"))
+                .small()
+                .clicked();
+        });
+    allow
 }
 fn choice_label(ui: &mut Ui<'_>, choice: &Choice, ink: cpui::Color) {
     ui.column().w_fill().gap(1).children(|ui| {

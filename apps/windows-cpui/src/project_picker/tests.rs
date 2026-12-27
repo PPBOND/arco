@@ -144,4 +144,31 @@ fn three_hundred_projects_filter_in_one_pass_over_cached_lowercase_text() {
     );
     assert_eq!(tilde("C:\\Users\\A\\x", "c:\\users\\a"), "~\\x");
     assert_eq!(tilde("D:/x", "C:/Users/a"), "D:/x");
+    assert_eq!(tilde("C:/Users/amy/x", "C:/Users/a"), "C:/Users/amy/x");
+    assert_eq!(tilde("C:/Users/a/x", "C:/Users/a/"), "~/x");
+}
+
+#[cfg(windows)]
+#[test]
+fn enter_chooses_the_project_matching_text_from_the_same_frame() {
+    use cpui::{App, accesskit::Role};
+    struct Page(Conversation);
+    impl App for Page {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            self.0.project_picker(ui, 480.);
+        }
+    }
+    let mut app = Conversation::default();
+    app.product.catalogue.projects = vec![
+        project("D:/work/alpha", 0, None),
+        project("D:/work/alpha-docs", 0, None),
+    ];
+    let mut d = crate::test_driver::Driver::with_size(Page(app), 640., 480.);
+    d.click(Role::Button, assets::t("composer.project"));
+    d.frame();
+    d.type_text("alpha");
+    d.frame();
+    d.ctx.input.text.push_str("-docs");
+    d.key(Key::Enter);
+    assert_eq!(d.app.0.product.cwd, "D:/work/alpha-docs");
 }

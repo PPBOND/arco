@@ -137,6 +137,8 @@ impl Computers {
                 .filter(|shown| shown.id == h.id)
                 .cloned(),
         };
+        // Whether the drafts of a closed computer could not be saved, while they are not.
+        let unsaved = self.leaving.get(&h.id).map(|l| l.error().is_some());
         let link = state.as_ref().map_or(Link::Closed, |s| match s.failure {
             _ if s.connected => Link::Online,
             Some(arco_mobile::Failure::UntrustedKey)
@@ -145,6 +147,11 @@ impl Computers {
             Some(_) => Link::Retrying,
             None => Link::Connecting,
         });
+        let link = match unsaved {
+            Some(true) => Link::Failed,
+            Some(false) => Link::Connecting,
+            None => link,
+        };
         let attention = state.as_ref().is_some_and(|s| s.waiting);
         let title = if locked {
             tr("已锁定", "Locked")
@@ -152,6 +159,8 @@ impl Computers {
             &h.title
         };
         let status = match link {
+            _ if unsaved == Some(true) => tr("草稿未保存", "Drafts not saved"),
+            _ if unsaved == Some(false) => tr("正在保存草稿", "Saving drafts"),
             _ if locked => tr("重新配对", "Pair again"),
             _ if pending => tr("待配对", "Pending"),
             Link::Online => tr("在线", "Online"),
@@ -185,6 +194,13 @@ impl Computers {
         };
         let mut revoke = false;
         ui.dropdown_menu(&trigger).children(|ui| {
+            if unsaved == Some(true)
+                && ui
+                    .menu_item(tr("重试保存草稿", "Retry saving drafts"))
+                    .clicked()
+            {
+                self.retry_leaving(&h.id);
+            }
             if self.opened(&h.id) {
                 if ui.menu_item(tr("断开连接", "Disconnect")).clicked() {
                     self.disconnect(&h.id);
@@ -196,7 +212,10 @@ impl Computers {
                 {
                     revoke = true;
                 }
-            } else if !self.directory.loading() && self.directory.view.origin.is_empty() {
+            } else if !self.removing(&h.id)
+                && !self.directory.loading()
+                && self.directory.view.origin.is_empty()
+            {
                 if !locked && ui.menu_item(tr("重命名", "Rename")).clicked() {
                     self.add();
                     self.directory.rename = Some((h.id.clone(), h.title.clone()));

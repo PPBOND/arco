@@ -34,6 +34,7 @@ struct Script {
     sent: Vec<String>,
     sessions: usize,
     interrupts: usize,
+    slow_stop: bool,
     child_results: Vec<Result<String>>,
     child_caller: Option<EventSink>,
     /// What a "Create a hosted worker" session asks for instead of the default child.
@@ -46,6 +47,9 @@ struct Script {
     /// The mode that Antigravity sessions report.
     agy_mode: Option<&'static str>,
     start_gate: Option<Arc<tokio::sync::Notify>>,
+    /// Holds back the answer to the next message in a session that has already taken it.
+    send_gate: Option<Arc<tokio::sync::Notify>>,
+    refuse_next: Option<Arc<tokio::sync::Notify>>,
 }
 
 impl Script {
@@ -298,12 +302,24 @@ impl Session for ScriptSession {
         self.script.lock().unwrap().child_results.push(result);
     }
     async fn send(&self, content: Vec<ContentBlock>) -> Result<()> {
+        let refuse = self.script.lock().unwrap().refuse_next.take();
+        if let Some(gate) = refuse {
+            gate.notified().await;
+            return Err(crate::bad_request("Input refused"));
+        }
         self.turn(&content);
+        let gate = self.script.lock().unwrap().send_gate.take();
+        if let Some(gate) = gate {
+            gate.notified().await;
+        }
         Ok(())
     }
     async fn interrupt(&self) -> Result<()> {
-        self.script.lock().unwrap().interrupts += 1;
-        let _ = self.sink.send(SessionEvent::Status(ThreadStatus::Idle));
+        let mut script = self.script.lock().unwrap();
+        script.interrupts += 1;
+        if !script.slow_stop {
+            let _ = self.sink.send(SessionEvent::Status(ThreadStatus::Idle));
+        }
         Ok(())
     }
     async fn set_option(&self, _: &str, _: &str) -> Result<Vec<ConfigOption>> {
@@ -838,10 +854,207 @@ async fn stopping_workflow_holds_an_accepted_followup_for_the_user() {
     assert!(thread.queue_blocked());
     let queued = thread.snapshot(Some(1)).queue;
     assert_eq!(queued.len(), 1);
-    assert_eq!(queued[0].content, content);
+    assert_eq!(*queued[0].content, content);
     assert_eq!(f.received("Design").len(), 1);
     thread.cancel_queued(&queued[0].id).await.unwrap();
     assert!(thread.snapshot(Some(1)).queue.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn workflow_stop_and_turn_end_preserve_the_winning_queue_decision() {
+    for stop_first in [true, false] {
+        let f = fixture(&[("Design", &[None])]);
+        let mut template = parallel_review(3);
+        template.steps = vec![agent("design", "Design", &[])];
+        let run = f.start(template).await;
+        let run = f
+            .wait(&run.id, |r| state(r, "design").thread_id.is_some())
+            .await;
+        let id = state(&run, "design").thread_id.as_deref().unwrap();
+        let thread = f.core.thread(id).await.unwrap();
+        let native = thread.snapshot(Some(1)).thread.native_id;
+        let sink = f.script.lock().unwrap().sinks[&native].clone();
+        let words = |s: &str| vec![ContentBlock::Text { text: s.into() }];
+        thread
+            .send(words("followup"), Some(ThreadSendMode::Queue), None)
+            .await
+            .unwrap();
+        // Both the interrupt and automatic drain wait for the same pending operation.
+        let operation = thread.operations.lock().await;
+        if stop_first {
+            f.core.stop_workflow(&run.id).unwrap();
+        }
+        end_turn(&sink, &format!("{native}-1"), "finished");
+        f.wait(&run.id, |_| {
+            thread.snapshot(Some(1)).thread.status == ThreadStatus::Idle
+        })
+        .await;
+        if !stop_first {
+            f.core.stop_workflow(&run.id).unwrap();
+        }
+        drop(operation);
+        f.wait(&run.id, |_| {
+            thread.queue_blocked() || !f.received("").is_empty()
+        })
+        .await;
+        assert_eq!(thread.queue_blocked(), stop_first);
+        if stop_first {
+            assert!(f.received("").is_empty());
+            thread.resume_stopped().await.unwrap();
+        }
+        f.wait(&run.id, |_| !f.received("").is_empty()).await;
+        assert_eq!(f.received(""), ["followup"]);
+        assert!(thread.snapshot(None).queue.is_empty());
+        assert_eq!(f.script.lock().unwrap().interrupts, 0);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stopping_again_holds_input_queued_while_the_workflow_was_stopping() {
+    let f = fixture(&[("Design", &[None])]);
+    f.script.lock().unwrap().slow_stop = true;
+    let run = f.start(parallel_review(3)).await;
+    let run = f
+        .wait(&run.id, |r| state(r, "design").thread_id.is_some())
+        .await;
+    let id = state(&run, "design").thread_id.as_deref().unwrap();
+    let thread = f.core.thread(id).await.unwrap();
+    f.core.stop_workflow(&run.id).unwrap();
+    f.wait(&run.id, |_| f.script.lock().unwrap().interrupts == 1)
+        .await;
+    let input = vec![ContentBlock::Text {
+        text: "followup".into(),
+    }];
+    thread
+        .send(input, Some(ThreadSendMode::Queue), None)
+        .await
+        .unwrap();
+    f.script.lock().unwrap().slow_stop = false;
+    thread.interrupt().await.unwrap();
+    f.wait(&run.id, |_| {
+        thread.snapshot(Some(1)).thread.status == ThreadStatus::Idle
+    })
+    .await;
+    assert!(thread.queue_blocked());
+    assert!(f.received("").is_empty());
+    thread.resume_stopped().await.unwrap();
+    assert_eq!(f.received(""), ["followup"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stopped_workflow_holds_late_unread_guidance_until_resume() {
+    for queued in [false, true] {
+        let f = fixture(&[("Design", &[None])]);
+        let run = f.start(parallel_review(3)).await;
+        let run = f
+            .wait(&run.id, |r| state(r, "design").thread_id.is_some())
+            .await;
+        let id = state(&run, "design").thread_id.as_deref().unwrap();
+        let thread = f.core.thread(id).await.unwrap();
+        let native = thread.snapshot(Some(1)).thread.native_id;
+        let sink = f.script.lock().unwrap().sinks[&native].clone();
+        let turn = format!("{native}-1");
+        let words = |s: &str| vec![ContentBlock::Text { text: s.into() }];
+        let item = draft("guide", &turn, ItemKind::user(words("guidance")));
+        sink.send(SessionEvent::Item(item)).unwrap();
+        if queued {
+            thread
+                .send(words("later"), Some(ThreadSendMode::Queue), None)
+                .await
+                .unwrap();
+        }
+        f.core.stop_workflow(&run.id).unwrap();
+        f.wait(&run.id, |_| f.script.lock().unwrap().interrupts == 1)
+            .await;
+        let end = ItemDraft::turn_end(&turn, StopReason::Cancelled, None, None, None);
+        sink.send(SessionEvent::Item(end)).unwrap();
+        sink.send(SessionEvent::Unread {
+            item_id: "guide".into(),
+        })
+        .unwrap();
+        f.wait(&run.id, |_| {
+            thread.snapshot(Some(1)).queue.len() > usize::from(queued) || !f.received("").is_empty()
+        })
+        .await;
+        assert!(thread.queue_blocked());
+        assert!(f.received("").is_empty());
+        assert_eq!(
+            thread
+                .send(words("next"), None, None)
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::Busy
+        );
+        thread.resume_stopped().await.unwrap();
+        assert_eq!(f.received(""), ["guidance"]);
+        let remaining = thread.snapshot(Some(1)).queue;
+        assert_eq!(remaining.len(), usize::from(queued));
+        if queued {
+            assert_eq!(*remaining[0].content, words("later"));
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_send_after_stop_keeps_late_guidance_on_hold() {
+    for during in [true, false] {
+        let f = fixture(&[("Design", &[None])]);
+        let mut template = parallel_review(3);
+        template.steps = vec![agent("design", "Design", &[])];
+        let run = f.start(template).await;
+        let run = f
+            .wait(&run.id, |r| state(r, "design").thread_id.is_some())
+            .await;
+        let id = state(&run, "design").thread_id.as_deref().unwrap();
+        let thread = f.core.thread(id).await.unwrap();
+        let native = thread.snapshot(Some(1)).thread.native_id;
+        let sink = f.script.lock().unwrap().sinks[&native].clone();
+        let words = |text: &str| vec![ContentBlock::Text { text: text.into() }];
+        let item = draft(
+            "guide",
+            &format!("{native}-1"),
+            ItemKind::user(words("guidance")),
+        );
+        sink.send(SessionEvent::Item(item)).unwrap();
+        f.core.stop_workflow(&run.id).unwrap();
+        f.wait(&run.id, |_| {
+            f.script.lock().unwrap().interrupts == 1
+                && thread.snapshot(Some(1)).thread.status == ThreadStatus::Idle
+        })
+        .await;
+
+        let gate = Arc::new(tokio::sync::Notify::new());
+        f.script.lock().unwrap().refuse_next = Some(gate.clone());
+        let target = thread.clone();
+        let send = tokio::spawn(async move { target.send(words("next"), None, None).await });
+        f.wait(&run.id, |_| f.script.lock().unwrap().refuse_next.is_none())
+            .await;
+        let unread = || {
+            sink.send(SessionEvent::Unread {
+                item_id: "guide".into(),
+            })
+            .unwrap()
+        };
+        if during {
+            unread();
+            f.wait(&run.id, |_| !thread.snapshot(Some(1)).queue.is_empty())
+                .await;
+        }
+        gate.notify_one();
+        assert_eq!(send.await.unwrap().unwrap_err().code, ErrorCode::BadRequest);
+        if !during {
+            unread();
+            f.wait(&run.id, |_| {
+                thread.queue_blocked() || !f.received("").is_empty()
+            })
+            .await;
+        }
+        assert!(thread.queue_blocked());
+        assert!(f.received("").is_empty());
+        thread.resume_stopped().await.unwrap();
+        assert_eq!(f.received(""), ["guidance"]);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1102,6 +1315,19 @@ fn stopped_decisions_and_invalid_steps_never_dispatch() {
 }
 
 #[test]
+fn explicit_starts_must_cover_all_roots() {
+    let mut t = parallel_review(3);
+    t.steps.remove(0);
+    check_shape(&t).unwrap();
+    t.start = vec!["proto".into(), "proto".into()];
+    assert!(check_shape(&t).is_err());
+    t.start = vec!["proto".into(), "code".into()];
+    check_shape(&t).unwrap();
+    t.start.push("review".into());
+    assert!(check_shape(&t).is_err());
+}
+
+#[test]
 fn validate_edges_and_isolate_nested_branches() {
     let mut t = parallel_review(3);
     t.start = vec!["design".into(), "review".into()];
@@ -1285,5 +1511,200 @@ async fn failed_write_never_dispatches_a_turn() {
     std::fs::create_dir(&file).unwrap();
     assert!(f.core.commit_run(&mut book, copy, effects).is_err());
     assert!(book.jobs.is_empty());
+    assert_eq!(f.script.lock().unwrap().sessions, 0);
+}
+
+/// Puts a directory in the place of a file, which no save can replace.
+fn block(file: &Path) {
+    std::fs::rename(file, file.with_extension("kept")).unwrap();
+    std::fs::create_dir(file).unwrap();
+}
+
+/// Brings the file back as it was before the saves failed.
+fn unblock(file: &Path) {
+    std::fs::remove_dir(file).unwrap();
+    std::fs::rename(file.with_extension("kept"), file).unwrap();
+}
+
+impl Fixture {
+    fn run_file(&self, run: &str) -> std::path::PathBuf {
+        let runs = self.core.home.workflows_dir(store::RUNS).unwrap();
+        runs.join(format!("{run}.json"))
+    }
+
+    /// Waits until no driver holds a session of the run any more.
+    async fn settled(&self) {
+        for _ in 0..250 {
+            if self.core.workflows.book.lock().unwrap().jobs.is_empty() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("a driver did not end");
+    }
+}
+
+fn build_and_ship() -> WorkflowTemplate {
+    WorkflowTemplate {
+        id: "ship".into(),
+        name: "Ship".into(),
+        start: Vec::new(),
+        steps: vec![
+            agent("build", "Build", &["ship"]),
+            agent("ship", "Ship", &[]),
+        ],
+        updated_at: 0,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_started_session_that_was_not_saved_is_continued_and_not_started_again() {
+    for only_link in [false, true] {
+        let f = fixture(&[
+            ("Build", &[None, Some("built")]),
+            ("Ship", &[Some("shipped")]),
+        ]);
+        let gate = Arc::new(tokio::sync::Notify::new());
+        f.script.lock().unwrap().start_gate = Some(gate.clone());
+        let run = f.start(build_and_ship()).await;
+        f.wait(&run.id, |_| f.received("Build").len() == 1).await;
+        // The agent has the task. Only now saving begins to fail.
+        let file = if only_link {
+            f._home.path().join("arco").join("state.json")
+        } else {
+            f.run_file(&run.id)
+        };
+        block(&file);
+        gate.notify_one();
+        let paused = f.wait(&run.id, |r| !r.attention.is_empty()).await;
+        assert_eq!(paused.attention[0].remedy, WorkflowRemedy::Continue);
+        let thread = state(&paused, "build").thread_id.clone();
+        assert!(thread.is_some(), "the session that has the task is known");
+        assert_eq!(state(&paused, "ship").status, WorkflowStepStatus::Pending);
+        f.settled().await;
+        let params = WorkflowStepParams {
+            run_id: run.id.clone(),
+            step_id: "build".into(),
+        };
+        if only_link {
+            let saved: WorkflowRun = store::load(&f.core.home, store::RUNS, &run.id)
+                .unwrap()
+                .unwrap();
+            assert_eq!(state(&saved, "build").thread_id, thread);
+        } else {
+            assert!(f.core.resume_workflow_step(params.clone()).is_err());
+            assert_eq!(f.received("Build").len(), 1, "nothing goes out unsaved");
+        }
+        unblock(&file);
+        f.core.resume_workflow_step(params).unwrap();
+        let done = f.wait(&run.id, is(WorkflowRunStatus::Done)).await;
+        assert_eq!(state(&done, "build").thread_id, thread);
+        let received = f.received("Build");
+        assert_eq!(received.len(), 2);
+        assert!(received[0].contains("Do Build"));
+        assert!(received[1].contains("Please continue and finish this step."));
+        assert_eq!(f.received("Ship").len(), 1);
+        assert_eq!(f.script.lock().unwrap().sessions, 2);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn feedback_that_was_sent_but_not_saved_is_not_sent_again() {
+    let (fail, pass) = (
+        verdict(false, &[("build", "Fix the typo")]),
+        verdict(true, &[]),
+    );
+    let f = fixture(&[
+        ("Build", &[Some("v1"), None, Some("v2")]),
+        ("Review", &[Some(&fail), Some(&pass)]),
+    ]);
+    let gate = Arc::new(tokio::sync::Notify::new());
+    f.script.lock().unwrap().send_gate = Some(gate.clone());
+    let template = WorkflowTemplate {
+        steps: vec![
+            agent("build", "Build", &["review"]),
+            review("review", "Review", &["build"], 3),
+        ],
+        ..build_and_ship()
+    };
+    let run = f.start(template).await;
+    f.wait(&run.id, |_| f.received("Build").len() == 2).await;
+    let file = f.run_file(&run.id);
+    block(&file);
+    gate.notify_one();
+    let paused = f.wait(&run.id, |r| !r.attention.is_empty()).await;
+    assert_eq!(state(&paused, "build").pending_message, None);
+    f.settled().await;
+    unblock(&file);
+    f.core
+        .resume_workflow_step(WorkflowStepParams {
+            run_id: run.id.clone(),
+            step_id: "build".into(),
+        })
+        .unwrap();
+    f.wait(&run.id, is(WorkflowRunStatus::Done)).await;
+    let received = f.received("Build");
+    assert_eq!(received.len(), 3);
+    let with_feedback = received.iter().filter(|text| text.contains("Fix the typo"));
+    assert_eq!(with_feedback.count(), 1);
+    assert!(received[2].contains("Please continue and finish this step."));
+    assert_eq!(f.script.lock().unwrap().sessions, 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_late_start_that_was_not_saved_after_a_stop_is_not_repeated() {
+    let f = fixture(&[
+        ("Build", &[None, Some("built")]),
+        ("Ship", &[Some("shipped")]),
+    ]);
+    let gate = Arc::new(tokio::sync::Notify::new());
+    f.script.lock().unwrap().start_gate = Some(gate.clone());
+    let run = f.start(build_and_ship()).await;
+    f.wait(&run.id, |_| f.received("Build").len() == 1).await;
+    let params = WorkflowStepParams {
+        run_id: run.id.clone(),
+        step_id: "build".into(),
+    };
+    f.core.stop_workflow_step(params.clone()).unwrap();
+    let file = f.run_file(&run.id);
+    block(&file);
+    gate.notify_one();
+    f.settled().await;
+    unblock(&file);
+    let resumed = f.core.resume_workflow_step(params).unwrap();
+    assert!(state(&resumed, "build").thread_id.is_some());
+    f.wait(&run.id, is(WorkflowRunStatus::Done)).await;
+    assert_eq!(f.received("Build").len(), 2);
+    assert_eq!(f.script.lock().unwrap().sessions, 2);
+}
+
+#[tokio::test]
+async fn a_restart_finds_the_session_that_only_its_link_names() {
+    let f = fixture(&[]);
+    let mut t = parallel_review(3);
+    t.steps[0].kind = WorkflowStepKind::Human;
+    let mut saved = f.start(t).await;
+    saved.steps[1].status = WorkflowStepStatus::Queued;
+    store::save(&f.core.home, store::RUNS, &saved.id, &saved).unwrap();
+    f.core
+        .link_step(&saved.id, "code", "script:session-1")
+        .unwrap();
+    let restored = f.core.workflow_run(&saved.id).unwrap();
+    assert_eq!(
+        state(&restored, "code").status,
+        WorkflowStepStatus::NeedsAttention
+    );
+    let resumed = f
+        .core
+        .resume_workflow_step(WorkflowStepParams {
+            run_id: saved.id,
+            step_id: "code".into(),
+        })
+        .unwrap();
+    assert_eq!(
+        state(&resumed, "code").thread_id.as_deref(),
+        Some("script:session-1")
+    );
+    f.settled().await;
     assert_eq!(f.script.lock().unwrap().sessions, 0);
 }

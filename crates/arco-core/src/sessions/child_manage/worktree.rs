@@ -1,8 +1,8 @@
 //! A folder of its own for a child that edits while others do. It is a worktree of the repository
 //! that its parent works in, and by default it has what is not committed there.
-use super::super::child_access::{Access, Caller};
+use super::super::child_access::Caller;
 use super::super::{Core, Path, Result, bad_request, internal};
-use crate::{files, workspace};
+use crate::{access::Access, files, workspace};
 use arco_agent_api::{AgentError, children::WORKTREE};
 use arco_proto::rpc::ErrorCode;
 use serde::{Deserialize, Serialize};

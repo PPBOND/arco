@@ -32,6 +32,21 @@ fn raw_receipts_and_failures_stay_with_their_thread() {
     assert_ne!(app.status, "old failure");
 }
 #[test]
+fn new_composer_drops_the_old_snapshot_and_search_once() {
+    for agent in ["", "codex"] {
+        let mut app = crate::render_tests::conversation_fixture();
+        app.product.agent = agent.into();
+        app.product.finder.open = true;
+        app.search_jump = Some(("answer".into(), "needle".into()));
+        let before = app.product.options_snapshot_revision;
+        app.new_thread(None);
+        assert_eq!(app.product.options_snapshot_revision, before + 1);
+        assert!(app.product.options.is_empty());
+        assert!(!app.product.finder.open && app.search_jump.is_none());
+    }
+}
+
+#[test]
 fn a_send_receipt_removes_only_the_attachments_it_carried() {
     let image = |data: &str| ContentBlock::Image {
         mime_type: "image/png".into(),
@@ -131,6 +146,7 @@ fn check_question_state(app: &mut Conversation, ingress: i32) {
         1 => app.update_model(crate::backend::Update::Earlier(
             app.generation,
             arco_proto::rpc::ThreadItemsResult {
+                seq: None,
                 items: vec![item],
                 has_more: false,
             },
@@ -196,7 +212,7 @@ fn default_selection_skips_an_installed_agent_with_a_detection_error() {
     assert_eq!(app.product.usable_agents().count(), 1);
 }
 #[test]
-fn dario_mention_keeps_access_metadata_and_sends_the_new_composers_mode() {
+fn a_mention_of_dario_sends_the_mode_of_the_new_composer() {
     let mut app = Conversation::default();
     let (backend, _rx) = crate::backend::Backend::recording();
     app.backend = Some(backend);
@@ -212,32 +228,14 @@ fn dario_mention_keeps_access_metadata_and_sends_the_new_composers_mode() {
     app.receive_reply(app.product.next,json!({"options":[
         {"id":"model","name":"Model","category":"model","currentValue":"opus","choices":[{"name":"Opus","value":"opus"}]},mode
     ],"commands":[],"needsSession":false}));
-    let epoch = app.product.completions.epoch;
-    app.rpc(
-        "conversations.targets",
-        json!({}),
-        Pending::Suggestions(SuggestionsRequest::Models(epoch)),
-    );
-    app.receive_reply(app.product.next,json!([{"agentId":"dario","optionId":"model","model":"opus","label":"Opus","version":"fixture","accessMode":mode}]));
-    let rows = app.product.completions.models.as_ref().unwrap();
-    assert_eq!(rows[0].access_mode.as_ref().unwrap().id, "mode");
-    let selection = crate::completions::Selection::new(rows[0].target.clone(), 0, "@Opus".into());
+    let target = json!({"agentId":"dario","optionId":"model","model":"opus","label":"Opus","version":"fixture"});
+    let selection = crate::completions::Selection::new(serde_json::from_value(target).unwrap());
     app.product
         .continuity
         .routes
         .insert(String::new(), selection);
     assert!(app.native_dario_selection(""));
     app.drafts.insert(String::new(), "hello".into());
-    app.product
-        .continuity
-        .routes
-        .get_mut("")
-        .unwrap()
-        .target
-        .permission_mode = Some("plan".into());
-    app.send_draft();
-    assert!(app.product.pending_sends.is_empty());
-    assert_eq!(app.drafts[""], "hello");
     app.change_option("mode", "plan");
     app.send_draft();
     let options = app

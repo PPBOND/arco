@@ -394,6 +394,7 @@ fn a_short_first_page_fills_the_viewport_without_waiting_for_a_wheel_event() {
     app.begin_history_earlier(
         generation,
         arco_proto::rpc::ThreadItemsResult {
+            seq: None,
             items: (100..300).map(message).collect(),
             has_more: true,
         },
@@ -439,7 +440,7 @@ fn latest_page_stays_at_the_end_and_older_history_waits_for_an_upward_scroll() {
         .app
         .conversation
         .bookmarks
-        .insert(original.clone(), (100, 0, -4.));
+        .insert(original.clone(), crate::reading::Place::item(100, 0, -4.));
     let mut other = driver.app.conversation.product.thread.clone().unwrap();
     other.id = "codex:other-latest-page".into();
     driver.app.conversation.upsert(vec![other.clone()]);

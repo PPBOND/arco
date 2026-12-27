@@ -5,6 +5,37 @@ use crate::{
 use cpui::{App, Context, Offscreen, Ui};
 use std::time::{Duration, Instant};
 
+#[test]
+fn a_cached_summary_does_not_look_up_tool_names_again() {
+    struct Group {
+        revision: u64,
+        lookups: std::cell::Cell<usize>,
+    }
+    impl App for Group {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            let stats = Totals {
+                items: 2,
+                read: 1,
+                thoughts: 1,
+                ..Default::default()
+            };
+            work_log::group(ui, false, false, stats, self.revision, |_| {
+                self.lookups.set(self.lookups.get() + 1);
+                Some("Read file".to_owned())
+            });
+        }
+    }
+    let mut d = Driver::new(Group {
+        revision: 1,
+        lookups: Default::default(),
+    });
+    d.frame();
+    assert_eq!(d.app.lookups.get(), 1);
+    d.app.revision += 1;
+    d.frame();
+    assert_eq!(d.app.lookups.get(), 2);
+}
+
 struct Activity {
     thought: Thought,
     math: Math,
@@ -45,7 +76,7 @@ impl App for Activity {
                 ),
             ];
             for (stats, text) in summaries {
-                work_log::group(ui, false, false, stats, |_| None);
+                work_log::group(ui, false, false, stats, 0, |_| None);
                 ui.text(text).w_fill().text_size(14.).line_height(23.);
             }
             work_log::group(
@@ -56,6 +87,7 @@ impl App for Activity {
                     items: 13,
                     ..Default::default()
                 },
+                0,
                 |_| None,
             );
             if self.waiting {
@@ -71,7 +103,7 @@ impl App for Activity {
                     &mut self.math,
                     &mut self.images,
                     "",
-                    ("test", 1),
+                    (crate::timeline_view::main_document("test"), 1),
                     crate::reasoning::Place {
                         current: true,
                         step: false,
@@ -221,6 +253,7 @@ fn perf_activity_rows() {
         let start = Instant::now();
         let mut times = Vec::with_capacity(120);
         let mut ticks = Vec::with_capacity(120);
+        let mut phases = Vec::with_capacity(120);
         for i in 0..132 {
             d.ctx.input.time = Some(start + Duration::from_millis(i * 17));
             if !d.app.waiting {
@@ -234,6 +267,7 @@ fn perf_activity_rows() {
             if i >= 12 {
                 times.push(elapsed);
                 ticks.push(used);
+                phases.push(d.ctx.frame_times());
             }
         }
         times.sort_unstable();
@@ -241,6 +275,17 @@ fn perf_activity_rows() {
         println!(
             "activity {state} us={} p95={} cycles={}",
             times[60], times[113], ticks[60]
+        );
+        let median = |pick: fn(&cpui::FrameTimes) -> Duration| {
+            let mut values: Vec<_> = phases.iter().map(pick).collect();
+            values.select_nth_unstable(60).1.as_micros()
+        };
+        println!(
+            "activity {state} build={} layout={} prepare={} draw={}",
+            median(|p| p.build),
+            median(|p| p.layout),
+            median(|p| p.prepare),
+            median(|p| p.draw),
         );
     }
 }

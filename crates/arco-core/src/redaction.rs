@@ -36,8 +36,19 @@ pub(crate) fn safe_log_tail(text: &str, limit: usize) -> String {
     if clean.len() <= limit {
         return clean.into_owned();
     }
-    let start = clean.ceil_char_boundary(clean.len() - limit);
+    // Include the preceding newline when the first complete line fits exactly.
+    let start = clean.floor_char_boundary(clean.len() - limit - 1);
     clean[start..]
         .split_once('\n')
         .map_or_else(|| "[long output omitted]".into(), |(_, s)| s.into())
+}
+
+#[test]
+fn log_tail_keeps_lines_that_fit_exactly() {
+    let last = "错".repeat(1536 / 3);
+    let tail = format!("{}\r\n{last}", "x".repeat(4096 - 2 - last.len()));
+    let projected = safe_log_tail(&format!("header\n{tail}"), 4096);
+    assert_eq!(projected, tail);
+    assert_eq!(safe_log_tail(&projected, 1536), last);
+    assert_eq!(safe_log_tail(&projected, 1535), "[long output omitted]");
 }

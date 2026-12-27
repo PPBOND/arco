@@ -32,9 +32,7 @@ fn perf_native_context() {
             } else {
                 let mut review: GitReviewResult = serde_json::from_value(base.clone()).unwrap();
                 let add: Vec<GitReviewRow> = serde_json::from_value(extra).unwrap();
-                workspace
-                    .code
-                    .inserted(add.iter().map(|r| r.text.clone()).collect());
+                workspace.code.inserted(&add);
                 expand_context(&mut review, at, at, 100, add).unwrap();
                 workspace.review = json!(review);
                 workspace.index_gaps();
@@ -177,6 +175,39 @@ fn reopening_a_diff_shows_the_recent_result_and_reuses_rows_for_its_snapshot() {
         json!({"path":"a.rs","snapshot":"s2","rows":changed,"gaps":[]}),
     );
     assert_eq!(json!(app.workspace.patch.rows), changed);
+}
+
+#[test]
+fn reopening_a_folded_context_keeps_the_first_saves_other_line() {
+    for (side, line, other) in [("old", 41, 48), ("new", 48, 41)] {
+        let mut app = Conversation::default();
+        app.read_diff("a".into(), None, None);
+        let patch = json!({"path":"a","snapshot":"s","binary":false,"truncated":false,"notes":[],
+            "rows":[{"kind":"context","text":"base","oldLine":42,"newLine":49}],
+            "gaps":[{"beforeRow":0,"oldLine":41,"newLine":48,"count":1}]});
+        app.receive_reply(app.product.next, patch);
+        app.workspace
+            .insert_context(
+                41,
+                48,
+                1,
+                json!([
+                    {"kind":"context","text":"expanded","oldLine":41,"newLine":48}
+                ]),
+            )
+            .unwrap();
+        app.workspace.selection = Some((side.into(), line, line));
+        app.workspace.note = "unsent".into();
+        app.read_file("other".into());
+        app.read_diff("a".into(), None, None);
+        assert_eq!(app.workspace.context_rows, 0);
+        assert_eq!(app.workspace.patch.rows.len(), 1);
+        assert!(app.workspace.note_attempt.is_none());
+        app.save_note();
+        let params = &app.workspace.note_attempt.as_ref().unwrap().0;
+        assert_eq!(params["contextLine"], other);
+        assert_eq!(params["startLine"], line);
+    }
 }
 
 #[test]
@@ -341,6 +372,7 @@ fn unchanged_refresh_preserves_expanded_rows_and_changed_snapshot_resets_them() 
     );
     app.workspace.context_rows = 12;
     app.workspace.set_review(json!({"snapshot":"old","rows":[{"kind":"context","text":"expanded"}],"gaps":[],"notes":[]}));
+    let selection = app.workspace.selection_generation();
     app.refresh_git();
     app.receive_reply(
         app.product.next,
@@ -348,6 +380,8 @@ fn unchanged_refresh_preserves_expanded_rows_and_changed_snapshot_resets_them() 
     );
     assert_eq!(app.workspace.patch.rows[0].text, "expanded");
     assert_eq!(app.workspace.context_rows, 12);
+    assert_eq!(app.workspace.selection_generation(), selection);
+    app.workspace.note_jump = Some(("new".into(), 12));
     app.refresh_open_workspace();
     app.receive_reply(
         app.product.next,
@@ -355,6 +389,8 @@ fn unchanged_refresh_preserves_expanded_rows_and_changed_snapshot_resets_them() 
     );
     assert_eq!(app.workspace.context_rows, 0);
     assert!(app.workspace.patch.rows.is_empty());
+    assert_ne!(app.workspace.selection_generation(), selection);
+    assert!(app.workspace.note_jump.is_none());
 }
 
 #[test]
@@ -409,6 +445,9 @@ fn external_refresh_retains_the_note_and_blocks_a_stale_anchor_only_on_change() 
     assert_eq!(app.workspace.note, "keep this");
     assert_eq!(app.workspace.selection, Some(("source".into(), 1, 1)));
     assert!(app.workspace.note_blocked);
+    assert_eq!(app.workspace.prepared, 1);
+    app.save_note();
+    assert!(!app.note_pending());
 }
 
 #[test]

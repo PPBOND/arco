@@ -263,9 +263,75 @@ async fn replied(driver: &ChannelDriver, expected: u64) {
     }
 }
 
+async fn subscribed_relay() -> ChannelDriver {
+    let mut driver = ChannelDriver::relay();
+    driver.subscriptions(&["thread-1"]);
+    driver
+        .commands
+        .send(Command::Rpc(0, "app.ping", json!({})))
+        .unwrap();
+    let ping = driver.request().await;
+    driver.reply(ping["id"].as_u64().unwrap(), json!({}));
+    replied(&driver, 0).await;
+    driver
+}
+
+#[tokio::test]
+async fn a_closed_relay_subscription_ignores_late_events_and_guard_reads() {
+    let mut driver = subscribed_relay().await;
+    driver
+        .replies
+        .send(thread_event("thread-1", 3, summary("running")))
+        .unwrap();
+    let old = driver.request().await;
+    assert_eq!(old["method"], "threads.relayActions");
+    assert!(matches!(driver.update().await, Update::Event(_)));
+    driver.subscriptions(&[]);
+    assert_eq!(driver.request().await["method"], "threads.close");
+    driver
+        .replies
+        .send(thread_event("thread-1", 4, approval("request-1")))
+        .unwrap();
+    assert!(matches!(driver.update().await, Update::Event(_)));
+    driver.subscriptions(&["thread-1"]);
+    driver
+        .commands
+        .send(Command::Open(1, "thread-1".into()))
+        .unwrap();
+    let open = driver.request().await;
+    assert_eq!(open["method"], "threads.open");
+    let mut snapshot = open_snapshot("thread-1");
+    snapshot["incarnation"] = json!("current");
+    snapshot["turnId"] = json!("new-turn");
+    snapshot["pendingActions"] = json!([]);
+    driver.reply(open["id"].as_u64().unwrap(), snapshot);
+    assert!(matches!(driver.update().await, Update::Opened(1, _)));
+    driver.reply(
+        old["id"].as_u64().unwrap(),
+        guards(Some("old-turn"), None, false),
+    );
+    driver
+        .replies
+        .send(thread_event("thread-1", 5, summary("running")))
+        .unwrap();
+    assert!(matches!(driver.update().await, Update::Event(_)));
+    driver
+        .commands
+        .send(Command::Rpc(
+            2,
+            "threads.interrupt",
+            json!({"threadId":"thread-1"}),
+        ))
+        .unwrap();
+    let stop = driver.request().await;
+    assert_eq!(stop["method"], "threads.interrupt");
+    assert_eq!(stop["params"]["turnId"], "new-turn");
+    driver.finish().await;
+}
+
 #[tokio::test]
 async fn relay_answers_leave_in_one_round_trip_once_the_approval_is_read_ahead() {
-    let mut driver = ChannelDriver::relay();
+    let mut driver = subscribed_relay().await;
     driver
         .replies
         .send(thread_event("thread-1", 3, approval("request-1")))
@@ -312,7 +378,7 @@ async fn relay_never_rebinds_a_refused_approval_or_stop() {
         ("threads.interrupt", "incarnation"),
         ("threads.interrupt", "turnId"),
     ] {
-        let mut driver = ChannelDriver::relay();
+        let mut driver = subscribed_relay().await;
         driver
             .replies
             .send(thread_event("thread-1", 3, summary("running")))
@@ -412,7 +478,7 @@ async fn relay_never_rebinds_a_refused_approval_or_stop() {
 
 #[tokio::test]
 async fn relay_reads_guards_ahead_only_when_a_turn_starts_or_ends() {
-    let mut driver = ChannelDriver::relay();
+    let mut driver = subscribed_relay().await;
     driver
         .replies
         .send(thread_event("thread-1", 3, summary("running")))

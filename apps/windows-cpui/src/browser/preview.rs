@@ -52,6 +52,11 @@ pub(super) fn names_preview(text: &str) -> bool {
     text.contains(HOST)
 }
 
+/// Only the origin matters for a canonical URL. A normal page can mention a preview in its path.
+pub(super) fn preview_address(url: &str) -> bool {
+    url.starts_with("https://arco-preview.")
+}
+
 /// A file on a conversation's host, which may run Windows or a POSIX system.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct HostFile {
@@ -307,7 +312,7 @@ fn failure(code: &str, message: &str) -> Response<Body> {
 /// A request a tab's page made, waiting for the UI thread.
 pub(super) struct Incoming {
     tab: u64,
-    request: Request<Vec<u8>>,
+    request: Request<()>,
     reply: Reply,
 }
 
@@ -322,10 +327,11 @@ pub(super) struct Inbox {
 impl Inbox {
     /// Queues a request. True when the inbox was empty, so the app needs waking.
     fn push(&self, incoming: Incoming) -> bool {
-        self.requests
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(incoming);
+        let mut requests = self.requests.lock().unwrap_or_else(PoisonError::into_inner);
+        if requests.len() >= WAITING {
+            return false;
+        }
+        requests.push(incoming);
         !self.ready.swap(true, Ordering::AcqRel)
     }
 
@@ -350,7 +356,7 @@ pub(super) fn handler(
         let reply = Reply::new(move |response| responder.respond(response));
         let incoming = Incoming {
             tab,
-            request,
+            request: request.map(drop),
             reply,
         };
         if inbox.push(incoming) {
@@ -471,7 +477,6 @@ pub(super) struct Previews {
     pages: Vec<Page>,
     waiting: VecDeque<Job>,
     reading: HashMap<u64, Job>,
-    next: u64,
     /// A loop sends reads, so a read refused inside it does not start another.
     sending: bool,
 }
@@ -507,6 +512,9 @@ impl Previews {
 
     /// The host file a preview address shows.
     pub(super) fn shown(&self, url: &str) -> Option<Shown> {
+        if !preview_address(url) {
+            return None;
+        }
         let url = Url::parse(url).ok()?;
         let host = url.host_str()?.strip_prefix(HOST)?;
         let (token, path) = target(host, url.path())?;
@@ -584,32 +592,33 @@ impl Previews {
     }
 
     /// The next waiting request to read, while fewer than `READS` reads are in flight.
-    fn next_read(&mut self) -> Option<(u64, Value)> {
+    fn next_read(&mut self, id: u64) -> Option<Value> {
         if self.reading.len() >= READS {
             return None;
         }
         let job = self.waiting.pop_front()?;
-        self.next += 1;
         let read = job.read();
-        self.reading.insert(self.next, job);
-        Some((self.next, read))
+        self.reading.insert(id, job);
+        Some(read)
     }
 
     /// Takes the result of `id`'s read. The next read of the same request, or None once it is
     /// answered and its slot is free.
     fn receive(&mut self, id: u64, result: Result<Asset, (String, String)>) -> Option<Value> {
         let mut job = self.reading.remove(&id)?;
+        if job.closed {
+            return None;
+        }
         let step = match result {
             Ok(value) => job.take(value),
             Err((code, message)) => Step::Answer(failure(&code, &message)),
         };
         match step {
-            Step::More if !job.closed => {
+            Step::More => {
                 let read = job.read();
                 self.reading.insert(id, job);
                 Some(read)
             }
-            Step::More => None,
             Step::Answer(response) => {
                 job.reply.send(response);
                 None
@@ -619,9 +628,21 @@ impl Previews {
 
     /// A closed tab's waiting requests end now, and its reads with the chunk in flight.
     pub(super) fn close_tab(&mut self, tab: u64) {
+        // Answer outside the lock: the responder calls back into WebView2.
+        let closed = self
+            .inbox
+            .requests
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .extract_if(.., |request| request.tab == tab)
+            .collect::<Vec<_>>();
+        drop(closed);
         self.waiting.retain(|job| job.tab != tab);
         for job in self.reading.values_mut() {
-            job.closed |= job.tab == tab;
+            if job.tab == tab {
+                job.closed = true;
+                job.body = Vec::new();
+            }
         }
     }
 }
@@ -657,7 +678,7 @@ impl Tab {
         if let Some(shown) = previews.shown(url) {
             self.address.clone_from(&shown.path);
             self.page = Some(shown);
-        } else if !names_preview(url) {
+        } else if !preview_address(url) {
             url.clone_into(&mut self.address);
             self.page = None;
         }
@@ -726,11 +747,12 @@ impl Conversation {
         if std::mem::replace(&mut browser.previews.sending, true) {
             return;
         }
-        while let Some((job, read)) = self
-            .browser
-            .as_deref_mut()
-            .and_then(|browser| browser.previews.next_read())
-        {
+        while let Some(browser) = self.browser.as_deref_mut() {
+            // The first RPC id stays unique even if the browser closes and reopens mid-read.
+            let job = self.product.next + 1;
+            let Some(read) = browser.previews.next_read(job) else {
+                break;
+            };
             self.rpc("workspace.readAsset", read, Pending::Asset(job));
         }
         if let Some(browser) = self.browser.as_deref_mut() {
@@ -750,7 +772,7 @@ impl Conversation {
         let result = serde_json::from_value::<Chunk>(value)
             .ok()
             .and_then(|chunk| {
-                let data = if read.head {
+                let data = if read.head || read.closed {
                     Vec::new()
                 } else if read.range.is_some() {
                     // An undecodable range is unsatisfiable, like an empty range.

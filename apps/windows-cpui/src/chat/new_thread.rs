@@ -113,13 +113,11 @@ impl Conversation {
                 });
             return;
         }
-        let project = self
-            .product
-            .catalogue
-            .projects
-            .iter()
-            .find(|project| project.path == self.product.cwd)
-            .filter(|_| !self.product.cwd.is_empty());
+        let project = if self.product.cwd.is_empty() {
+            None
+        } else {
+            self.project_by_key(&crate::sidebar::path_key(&self.product.cwd))
+        };
         let exists = project.map(|project| project.exists);
         let title = project.map_or_else(
             || assets::t("new.ask").to_owned(),
@@ -306,9 +304,9 @@ impl Conversation {
             return;
         };
         if arco_proto::harness_of(&thread.agent_id) == "codex"
-            && let Some(link) = thread.parent.as_ref().filter(|link| !link.delegated)
+            && thread.parent.as_ref().is_some_and(|link| !link.delegated)
+            && let Some(parent) = crate::child::parent_session(thread).map(str::to_owned)
         {
-            let parent = link.thread_id.clone();
             return self.child_footer(ui, inset, &parent);
         }
         let name = self
@@ -451,9 +449,6 @@ impl Conversation {
         let sending = self.product.pending_sends.contains(owner)
             || (self.native_dario_selection(owner) && self.product.option_edits.keys().any(|(id,_)| id == owner))
             || self.product.recovery.contains_key(owner)
-            || self.product.continuity.routes.get(owner)
-                .and_then(|route| route.preview.as_ref())
-                .is_some_and(|(_, preview)| preview.tokens > preview.available)
             || self.product.pending.values().any(|pending| {
                 matches!(pending, Pending::Attachment { thread, .. } | Pending::RoutePreview(thread, ..)
                     if thread == owner)
@@ -469,7 +464,7 @@ impl Conversation {
         };
         self.product.connected
             && !self.opening
-            && !(self.selected.is_empty() && self.product.worktrees.draft.creating)
+            && !(self.selected.is_empty() && self.product.worktrees.draft.creating.is_some())
             && !self.drafts_send_blocked(owner)
             && !sending
             && target_can_send

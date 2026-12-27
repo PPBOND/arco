@@ -6,13 +6,7 @@ pub(super) const PRIVATE_FILE: &str = "This file stays private to the host";
 
 /// A file as `raw` names it: by its place, or inside `cwd`.
 pub(crate) fn read_file(cwd: Option<&Path>, raw: &str) -> Result<WorkspaceFileResult> {
-    preview(cwd, raw, None)
-}
-
-/// An image at no more than `edge` pixels on its longest side. Other files read as they do without
-/// a size.
-pub(crate) fn read_scaled(cwd: Option<&Path>, raw: &str, edge: u32) -> Result<WorkspaceFileResult> {
-    preview(cwd, raw, Some(edge))
+    read_preview(cwd, raw, None, None)
 }
 
 /// What the scripts of a previewed page never read, although its user may: Arco's own state, which
@@ -65,7 +59,12 @@ pub(crate) fn inside(cwd: &Path, raw: &str) -> Option<String> {
     (!relative.as_os_str().is_empty()).then(|| preview_relative(relative))
 }
 
-fn preview(cwd: Option<&Path>, raw: &str, edge: Option<u32>) -> Result<WorkspaceFileResult> {
+pub(crate) fn read_preview(
+    cwd: Option<&Path>,
+    raw: &str,
+    edge: Option<u32>,
+    known_snapshot: Option<&str>,
+) -> Result<WorkspaceFileResult> {
     let path = expand_tilde(raw)?;
     if !valid_preview_path(&path) {
         return Err(bad_request("Invalid file preview path"));
@@ -91,15 +90,29 @@ fn preview(cwd: Option<&Path>, raw: &str, edge: Option<u32>) -> Result<Workspace
             .map_err(internal)?;
     }
     let size_bytes = metadata.len().max(data.len() as u64);
-    let content = if let Some(format) = image {
-        match edge {
+    let (content, review) = if let Some(format) = image {
+        let content = match edge {
             Some(edge) => scaled_image(&data, size_bytes, format, edge),
             None => local_image_content(&data, size_bytes, format),
-        }
+        };
+        (content, None)
+    } else if let Some((text, truncated)) = text_preview(&data) {
+        // Fingerprint the validated slice before allocating a copy for the reply.
+        let mut review = review::file_snapshot(text, truncated);
+        review.text_omitted = !text.is_empty() && known_snapshot == Some(review.snapshot.as_str());
+        let content = FilePreviewContent::Text {
+            text: if review.text_omitted {
+                String::new()
+            } else {
+                text.to_owned()
+            },
+            language: language(&extension),
+            truncated,
+        };
+        (content, Some(review))
     } else {
-        text_preview(&data, &extension)
+        (unsupported("Binary file cannot be previewed"), None)
     };
-    let review = review::file_snapshot(&content);
     Ok(WorkspaceFileResult {
         path: raw.into(),
         resolved_path: resolved.to_string_lossy().into_owned(),
@@ -403,7 +416,7 @@ pub fn embedded_size(mime: &str, data: &[u8]) -> Option<(u32, u32)> {
     header_size(data, mime, false)
 }
 
-/// The width and height that `inline_image`, or `read_scaled` for a client that shows `copies`,
+/// The width and height that `inline_image`, or `read_preview` for a client that shows `copies`,
 /// shows a picture in. Reads no more of the file than it takes.
 pub(crate) fn image_size(cwd: &Path, raw: &str, copies: bool) -> Option<(u32, u32)> {
     let (mut file, (mime, _), size) = if copies {
@@ -723,27 +736,30 @@ pub(super) fn opened_file_path(_file: &fs::File) -> io::Result<PathBuf> {
     ))
 }
 
-pub(super) fn text_preview(data: &[u8], extension: &str) -> FilePreviewContent {
-    let binary = || unsupported("Binary file cannot be previewed");
+pub(super) fn text_preview(data: &[u8]) -> Option<(&str, bool)> {
     let truncated = data.len() > TEXT_LIMIT;
     if data
         .iter()
         .any(|byte| *byte < b' ' && !matches!(byte, b'\n' | b'\r' | b'\t' | 0x0c))
     {
-        return binary();
+        return None;
     }
     let text = match std::str::from_utf8(data) {
         Ok(text) => text,
         Err(error) if truncated && error.error_len().is_none() => {
             std::str::from_utf8(&data[..error.valid_up_to()]).expect("validated UTF-8 prefix")
         }
-        Err(_) => return binary(),
+        Err(_) => return None,
     };
     let mut end = text.len().min(TEXT_LIMIT);
     while !text.is_char_boundary(end) {
         end -= 1;
     }
-    let language = match extension {
+    Some((&text[..end], truncated))
+}
+
+fn language(extension: &str) -> Option<String> {
+    match extension {
         "rs" => Some("rust"),
         "ts" | "tsx" | "mts" | "cts" => Some("typescript"),
         "js" | "jsx" | "mjs" | "cjs" => Some("javascript"),
@@ -762,12 +778,8 @@ pub(super) fn text_preview(data: &[u8], extension: &str) -> FilePreviewContent {
         "c" | "h" => Some("c"),
         "cc" | "cpp" | "hpp" => Some("cpp"),
         _ => None,
-    };
-    FilePreviewContent::Text {
-        text: text[..end].into(),
-        language: language.map(str::to_owned),
-        truncated,
     }
+    .map(str::to_owned)
 }
 
 pub(super) fn unsupported(reason: &str) -> FilePreviewContent {

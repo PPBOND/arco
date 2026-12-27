@@ -4,7 +4,7 @@
 //! checks them before it acts, so a refused value changed nothing and is read once more.
 use super::*;
 use arco_proto::{ItemKind, ThreadEvent, ThreadStatus, rpc::RelayActions};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 pub(super) struct Relay {
     /// The paired device this circuit authenticated as. Revoking itself names it.
@@ -56,7 +56,11 @@ impl Relay {
 
     /// The thread whose guard values an event may have changed: a new approval, or a turn that
     /// started or ended. A new title or a later timestamp leaves them as they are.
-    pub(super) fn changed(&mut self, event: &ServerEvent) -> Option<String> {
+    pub(super) fn changed(
+        &mut self,
+        event: &ServerEvent,
+        desired: &BTreeSet<String>,
+    ) -> Option<String> {
         let ServerEvent::Thread {
             thread_id, event, ..
         } = event
@@ -64,8 +68,10 @@ impl Relay {
             return None;
         };
         let changed = match event {
-            ThreadEvent::ItemAdded { item } => matches!(item.kind, ItemKind::Request(_)),
-            ThreadEvent::Summary { thread } => {
+            ThreadEvent::ItemAdded { item } => {
+                matches!(item.kind, ItemKind::Request(_)) && desired.contains(thread_id)
+            }
+            ThreadEvent::Summary { thread } if desired.contains(thread_id) => {
                 let before = self.statuses.insert(thread_id.clone(), thread.status);
                 before.is_some_and(|before| before != thread.status)
                     || (before.is_none() && !self.known.contains_key(thread_id))
@@ -118,10 +124,19 @@ impl Relay {
         self.known.remove(thread);
         self.statuses.remove(thread);
         self.outdated.remove(thread);
+        // A late read must not replace the guards of a later open of the same thread.
+        self.ahead
+            .retain(|_, (waiting, _)| waiting.as_str() != thread);
     }
 
     pub(super) fn expire(&mut self, now: Instant) {
-        self.ahead.retain(|_, (_, deadline)| *deadline > now);
+        self.ahead.retain(|_, (thread, deadline)| {
+            if *deadline <= now {
+                self.outdated.remove(thread.as_str());
+                return false;
+            }
+            true
+        });
     }
 }
 
@@ -185,6 +200,17 @@ pub(super) fn guard(method: &str, params: &Value, actions: &RelayActions) -> Opt
     guarded["incarnation"] = json!(incarnation);
     guarded["actionId"] = json!(action.action_id);
     Some(guarded)
+}
+
+#[test]
+fn an_expired_guard_read_does_not_repeat_its_replacement() {
+    let mut relay = Relay::new("desktop".into());
+    assert_eq!(relay.read_ahead("A".into(), 1), Some(1));
+    assert_eq!(relay.read_ahead("A".into(), 2), None);
+    let deadline = relay.ahead[&1].1;
+    relay.expire(deadline);
+    assert_eq!(relay.read_ahead("A".into(), 3), Some(3));
+    assert_eq!(relay.read(3, None), None);
 }
 
 #[test]

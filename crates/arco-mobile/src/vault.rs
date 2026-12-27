@@ -1,4 +1,4 @@
-use crate::{Failure, Result};
+use crate::{ConfirmedDraft, Failure, Result};
 use arco_relay_client::{Invitation, Target, generate_key};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -39,6 +39,32 @@ pub struct Attempt {
     pub id: String,
     pub method: String,
     pub params: serde_json::Value,
+    /// The host has the message. The entry stays until the client has cleared the draft, which it
+    /// may do only after the app was in the background and got another controller.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub confirmed: bool,
+}
+
+impl Attempt {
+    /// The draft that a send came from.
+    pub fn draft(&self) -> Option<ConfirmedDraft> {
+        if !matches!(self.method.as_str(), "threads.start" | "threads.send") {
+            return None;
+        }
+        let project = if self.project.is_empty() {
+            self.params["cwd"].as_str()?
+        } else {
+            &self.project
+        };
+        Some(ConfirmedDraft {
+            project: project.to_owned(),
+            thread: self.params["threadId"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
+            text: self.params["content"][0]["text"].as_str()?.to_owned(),
+        })
+    }
 }
 
 impl Card {
@@ -99,6 +125,24 @@ impl Card {
         self.journal.push(attempt);
         if let Err(e) = self.save(vault) {
             self.journal.pop();
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// Notes that the host has the message. What came from no draft is forgotten at once.
+    pub fn confirm(&mut self, vault: &dyn Vault, id: &str) -> Result<()> {
+        let index = self
+            .journal
+            .iter()
+            .position(|a| a.id == id)
+            .ok_or(Failure::StaleView)?;
+        if self.journal[index].draft().is_none() {
+            return self.clear(vault, id);
+        }
+        self.journal[index].confirmed = true;
+        if let Err(e) = self.save(vault) {
+            self.journal[index].confirmed = false;
             return Err(e);
         }
         Ok(())

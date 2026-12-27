@@ -44,8 +44,7 @@ impl Core {
             intent,
             destination,
             expected,
-            reviewed,
-            inherited,
+            carried,
             launch_cwd,
             writer_wait,
             admission,
@@ -55,36 +54,19 @@ impl Core {
         let trace = Arc::new(arco_agent_api::SubmissionTrace::default());
         let _ = trace.reservation.set(owner.reservation.clone());
         let _ = trace.target.set(expected);
-        let fresh = destination
-            .is_none()
-            .then(|| (intent.target.clone(), launch_cwd.clone(), inherited.clone()));
         if *TIMING {
             let _ = trace.adapter_started.set(std::time::Instant::now());
         }
         let result = arco_agent_api::SUBMISSION_TRACE
             .scope(
                 trace.clone(),
-                arco_agent_api::REVIEWED_ACCESS.scope(
-                    reviewed,
-                    arco_agent_api::SUBMISSION_REPLY.scope(
-                        reply_tx,
-                        self.deliver_intent(cancelled, destination, launch_cwd, intent, inherited),
-                    ),
+                arco_agent_api::SUBMISSION_REPLY.scope(
+                    reply_tx,
+                    self.deliver_intent(cancelled, destination, launch_cwd, intent, carried),
                 ),
             )
             .await;
         report_timing(&trace, writer_wait, admission);
-        // A new session has no destination snapshot to consult on the next preview.
-        if let Some((target, cwd, inherited)) = fresh {
-            *owner.changed_access.lock().unwrap() = trace.changed_access.get().map(|access| {
-                Box::new(super::super::ChangedAccess {
-                    target,
-                    cwd,
-                    inherited,
-                    access: access.clone(),
-                })
-            });
-        }
         let cancelled =
             cancelled || owner.reservation.load(std::sync::atomic::Ordering::Acquire) == 5;
         if stop.has_changed().unwrap_or(true)
@@ -107,15 +89,19 @@ impl Core {
         destination: Option<String>,
         launch_cwd: Option<String>,
         intent: Intent,
-        inherited: std::collections::BTreeMap<String, String>,
+        carried: Carried,
     ) -> Result<ThreadSummary> {
         if cancelled {
             Err(AgentError::new(ErrorCode::Busy, "Takeover cancelled"))
         } else if let Some(id) = destination.as_deref() {
-            self.resume_target(id, &intent, &inherited).await
+            self.resume_target(id, &intent, carried).await
         } else {
+            let agent = &intent.target.agent_id;
+            let usual = self.usual_options(launch_cwd.clone(), &intent.target);
+            let access = carried.settings(agent, &usual, &usual);
+            check_with(carried.rule(agent.clone(), usual));
             let mut options = intent.target.inference;
-            options.extend(inherited);
+            options.extend(access);
             options.insert(intent.target.option_id, intent.target.model);
             self.start_with_delivery(
                 ThreadStartParams {
@@ -133,6 +119,11 @@ impl Core {
             .map(|(summary, _)| summary)
         }
     }
+}
+
+/// The agent looks at this right before it gets the message.
+pub(in crate::conversation) fn check_with(rule: arco_agent_api::AccessRule) {
+    let _ = arco_agent_api::SUBMISSION_TRACE.try_with(|trace| trace.access.set(rule));
 }
 
 fn report_timing(trace: &SubmissionTrace, writer_wait: u128, admission: u128) {

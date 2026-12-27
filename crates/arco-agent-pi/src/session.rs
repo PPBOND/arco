@@ -8,8 +8,8 @@ use std::{
 };
 
 use arco_agent_api::{
-    AgentError, AgentOptions, EventSink, ItemDraft, Result, Session, SessionEvent, WireLog,
-    async_trait,
+    AgentError, AgentOptions, EventSink, ItemDraft, Result, Session, SessionEvent, SubmissionReply,
+    WireLog, async_trait,
     children::{self, ToolServer},
     output_speed,
     process::SpawnSpec,
@@ -21,7 +21,7 @@ use arco_proto::{
     TokenUsage, ToolStatus, rpc::ErrorCode,
 };
 use serde_json::{Value, json};
-use tokio::sync::{Mutex as AsyncMutex, mpsc};
+use tokio::sync::{Mutex as AsyncMutex, RwLock, mpsc};
 
 use crate::{
     access::{self, Access, Call},
@@ -37,6 +37,8 @@ const SETTING: Duration = Duration::from_secs(15);
 /// A prompt that an extension takes over can answer only after a dialog. The message counts as
 /// sent by then, and a later refusal ends the turn.
 const ACCEPT: Duration = Duration::from_secs(10);
+/// A missing steer reply must not keep a waiter and the message text for the session's lifetime.
+const LATE_STEER: Duration = Duration::from_secs(60);
 
 pub(crate) enum Launch {
     New,
@@ -53,6 +55,8 @@ pub(crate) struct PiSession {
     state: Mutex<State>,
     /// One message or setting at a time.
     writes: AsyncMutex<()>,
+    /// The core stops listening at Closed. Finish outstanding receipts before that event.
+    receipts: Arc<RwLock<()>>,
 }
 
 #[derive(Default)]
@@ -79,10 +83,25 @@ struct State {
     calls: Calls,
     dialogs: HashMap<String, Dialog>,
     /// Messages Pi has not shown back yet, oldest first.
-    sent: VecDeque<String>,
+    sent: VecDeque<Sent>,
     notes: usize,
     usage: ThreadUsage,
     closed: Option<String>,
+}
+
+struct Sent {
+    id: String,
+    /// Pi names cleared steering messages by their wire text, without IDs or images.
+    steering: Option<String>,
+    receipt: Receipt,
+}
+
+#[derive(PartialEq, Eq)]
+enum Receipt {
+    Pending,
+    Queued,
+    /// Stop overtook the prompt reply. Wait for proof before returning this message.
+    Cleared,
 }
 
 struct Turn {
@@ -94,6 +113,12 @@ struct Turn {
     interrupted: bool,
     /// Pi began to work on it.
     running: bool,
+}
+
+enum End {
+    Settled,
+    Aborted,
+    LocalFailure,
 }
 
 struct Reply {
@@ -238,6 +263,7 @@ impl PiSession {
             sink: Mutex::new(sink),
             state: Mutex::new(state),
             writes: AsyncMutex::new(()),
+            receipts: Arc::default(),
         });
         tokio::spawn(Self::receive(Arc::downgrade(&session), early, reports));
         // The model decides which thinking levels there are.
@@ -319,7 +345,11 @@ impl PiSession {
                     Some(call) => session.weigh(&record, call).await,
                     None => session.accept(&record),
                 },
-                Report::Closed(reason) => session.close(reason),
+                Report::Closed(reason) => {
+                    // Rpc has already resolved every reply, including the ones that timed out.
+                    let _closed = session.receipts.write().await;
+                    session.close(reason);
+                }
             }
         }
     }
@@ -440,6 +470,7 @@ impl PiSession {
         let (text, images) = prompt(&content)?;
         let item = format!("user:{}", uuid()?);
         let _writes = self.writes.lock().await;
+        let receipt = self.receipts.clone().read_owned().await;
         arco_agent_api::claim_prompt(self)?;
         let (turn, active) = {
             let mut state = self.state.lock().unwrap();
@@ -452,7 +483,11 @@ impl PiSession {
             }
             let active = current.is_some();
             let turn = current.unwrap_or_else(|| state.begin(item.clone()));
-            state.sent.push_back(item.clone());
+            state.sent.push_back(Sent {
+                id: item.clone(),
+                steering: active.then(|| text.clone()),
+                receipt: Receipt::Pending,
+            });
             state.usage.output_speed = None;
             let draft = ItemDraft {
                 id: item.clone(),
@@ -473,11 +508,13 @@ impl PiSession {
         self.rpc.process.begin_user_work();
         arco_agent_api::writing_prompt(Some(&turn));
         let compact = options::compact_instructions(&text).filter(|_| !active);
+        let compacts = compact.is_some();
         let command = match compact {
             Some("") => json!({"type":"compact"}),
             Some(instructions) => json!({"type":"compact","customInstructions":instructions}),
             None => {
-                let mut command = json!({"type":"prompt","message":text});
+                let mut command = json!({"type":"prompt"});
+                command["message"] = text.into();
                 if !images.is_empty() {
                     command["images"] = images.into();
                 }
@@ -487,33 +524,58 @@ impl PiSession {
                 command
             }
         };
-        let compacts = compact.is_some();
         let mut reply = match self.rpc.send(command).await {
             Ok(reply) => reply,
             Err(error) => {
-                self.refused(&item, &turn, active, &error);
+                self.refused(&item, &turn, active, &error, false);
                 return Err(error);
             }
         };
-        match tokio::time::timeout(ACCEPT, reply.get()).await {
+        match tokio::time::timeout(ACCEPT, reply.prompt()).await {
             Ok(Ok(data)) => {
                 self.accepted(&item, &turn, active, compacts, &data);
                 Ok(())
             }
             Ok(Err(error)) => {
-                self.refused(&item, &turn, active, &error);
+                self.refused(&item, &turn, active, &error, false);
                 Err(error)
             }
             Err(_) => {
                 let weak = self.weak.clone();
+                let sink = arco_agent_api::SUBMISSION_REPLY.try_with(Clone::clone).ok();
                 tokio::spawn(async move {
-                    let result = reply.get().await;
+                    let _receipt = receipt;
+                    let result = if active {
+                        match tokio::time::timeout(LATE_STEER, reply.prompt()).await {
+                            Ok(result) => result,
+                            Err(_) => {
+                                if let Some(session) = weak.upgrade() {
+                                    session.rpc.forget(reply);
+                                }
+                                Err(AgentError::new(
+                                    ErrorCode::DeliveryUnknown,
+                                    "Pi did not confirm delivery. Check the session before retrying.",
+                                ))
+                            }
+                        }
+                    } else {
+                        reply.prompt().await
+                    };
+                    if let Some(sink) = sink {
+                        let _ = sink.send(match &result {
+                            Ok(_) => SubmissionReply::Received,
+                            Err(e) if e.code == ErrorCode::DeliveryUnknown => {
+                                SubmissionReply::Unknown
+                            }
+                            Err(_) => SubmissionReply::Rejected,
+                        });
+                    }
                     let Some(session) = weak.upgrade() else {
                         return;
                     };
                     match result {
                         Ok(data) => session.accepted(&item, &turn, active, compacts, &data),
-                        Err(error) => session.refused(&item, &turn, active, &error),
+                        Err(error) => session.refused(&item, &turn, active, &error, true),
                     }
                 });
                 Ok(())
@@ -521,35 +583,63 @@ impl PiSession {
         }
     }
 
-    /// A message that no run follows, such as a command of an extension, ends its turn itself.
     fn accepted(&self, item: &str, turn: &str, active: bool, compacts: bool, data: &Value) {
+        if active && data["disposition"] == "queued" {
+            let mut state = self.state.lock().unwrap();
+            if let Some(index) = state.sent.iter().rposition(|sent| sent.id == item) {
+                let sent = &mut state.sent[index];
+                if sent.receipt == Receipt::Cleared {
+                    state.sent.remove(index);
+                    self.emit(SessionEvent::Unread {
+                        item_id: item.to_owned(),
+                    });
+                } else {
+                    sent.receipt = Receipt::Queued;
+                }
+            }
+            return;
+        }
+        // A message that no run follows, such as a command of an extension, ends its turn itself.
         if !(compacts || data["disposition"] == "handled") {
             return;
         }
         let mut state = self.state.lock().unwrap();
-        state.sent.retain(|sent| sent != item);
+        state.sent.retain(|sent| sent.id != item);
         let waits = state
             .turn
             .as_ref()
             .is_some_and(|current| current.id == turn && !current.running);
         if waits && !active {
             let mut events = Vec::new();
-            state.end_turn(false, &mut events);
+            state.end_turn(End::Settled, &mut events);
             for event in events {
                 self.emit(event);
             }
         }
     }
 
-    fn refused(&self, item: &str, turn: &str, active: bool, error: &AgentError) {
+    /// `late` says that whoever sent the message was told by then that Pi has it.
+    fn refused(&self, item: &str, turn: &str, active: bool, error: &AgentError, late: bool) {
         let mut state = self.state.lock().unwrap();
-        state.sent.retain(|sent| sent != item);
+        let pending = state.sent.iter().position(|sent| sent.id == item);
+        if let Some(index) = pending {
+            state.sent.remove(index);
+        }
         let mut events = Vec::new();
-        if active {
-            // It is on screen, and a new try shows it again.
-            events.push(SessionEvent::Unread {
-                item_id: item.to_owned(),
-            });
+        if active && late && pending.is_some() {
+            if error.code == ErrorCode::DeliveryUnknown {
+                state.note(
+                    None,
+                    NoticeLevel::Warning,
+                    &error.message,
+                    None,
+                    &mut events,
+                );
+            } else {
+                events.push(SessionEvent::Unread {
+                    item_id: item.to_owned(),
+                });
+            }
         }
         if !active
             && state
@@ -560,7 +650,7 @@ impl PiSession {
             if let Some(turn) = &mut state.turn {
                 turn.error = Some(error.message.clone());
             }
-            state.end_turn(false, &mut events);
+            state.end_turn(End::LocalFailure, &mut events);
         } else if error.code == ErrorCode::AuthRequired {
             events.push(SessionEvent::AuthRequired);
         }
@@ -730,7 +820,12 @@ impl State {
             Some("agent_settled") => {
                 self.finish_reply(None, events);
                 if self.turn.is_some() {
-                    self.end_turn(record["aborted"] == true, events);
+                    let end = if record["aborted"] == true {
+                        End::Aborted
+                    } else {
+                        End::Settled
+                    };
+                    self.end_turn(end, events);
                 }
             }
             Some("compaction_start") => {
@@ -821,7 +916,20 @@ impl State {
             }
             Some("user") => {
                 let native_id = items::user_id(message);
-                if let Some(item_id) = self.sent.pop_front() {
+                // A later prompt can show before the previous steer has its receipt.
+                let mut text = None;
+                let next = self.sent.iter().position(|sent| {
+                    if sent.receipt == Receipt::Cleared {
+                        return false;
+                    }
+                    sent.receipt == Receipt::Queued
+                        || sent.steering.as_deref().is_none_or(|wire| {
+                            let shown =
+                                text.get_or_insert_with(|| items::text_of(&message["content"]));
+                            wire == shown.as_str()
+                        })
+                });
+                if let Some(Sent { id: item_id, .. }) = next.and_then(|i| self.sent.remove(i)) {
                     events.push(SessionEvent::UserMessageAlias { item_id, native_id });
                     return;
                 }
@@ -978,7 +1086,7 @@ impl State {
         }
     }
 
-    fn end_turn(&mut self, aborted: bool, events: &mut Vec<SessionEvent>) {
+    fn end_turn(&mut self, end: End, events: &mut Vec<SessionEvent>) {
         let Some(turn) = self.turn.take() else {
             return;
         };
@@ -986,7 +1094,7 @@ impl State {
             events.push(SessionEvent::Item(call));
         }
         self.dismiss_all(events);
-        let reason = if turn.interrupted || aborted {
+        let reason = if turn.interrupted || matches!(end, End::Aborted) {
             StopReason::Cancelled
         } else if turn.error.is_some() {
             StopReason::Error
@@ -1006,10 +1114,13 @@ impl State {
         }
         let took = u64::try_from(turn.started.elapsed().as_millis()).ok();
         let usage = (turn.usage != TokenUsage::default()).then_some(turn.usage);
-        let end = ItemDraft::turn_end(&turn.id, reason, None, took, usage);
-        let end_item_id = end.id.clone();
-        events.push(SessionEvent::Item(end));
-        events.push(SessionEvent::TurnConfirmed { end_item_id });
+        let terminal = ItemDraft::turn_end(&turn.id, reason, None, took, usage);
+        let end_item_id = terminal.id.clone();
+        events.push(SessionEvent::Item(terminal));
+        // A local echo and a failed write cannot prove delivery to the usage ledger.
+        if !matches!(end, End::LocalFailure) {
+            events.push(SessionEvent::TurnConfirmed { end_item_id });
+        }
         events.push(SessionEvent::Status(if reason == StopReason::Error {
             ThreadStatus::Error
         } else {
@@ -1180,14 +1291,41 @@ impl Session for PiSession {
         if let Some(turn) = &mut self.state.lock().unwrap().turn {
             turn.interrupted = true;
         }
-        // Pi would go on with the messages that wait in its queue.
-        if let Ok(cleared) = self.rpc.call(json!({"type":"clear_queue"}), SETTING).await {
-            let count = |kind: &str| cleared[kind].as_array().map_or(0, Vec::len);
-            let dropped = count("steering") + count("followUp");
+        // Arco submits steering only. Follow-ups can belong to an extension.
+        if let Ok(cleared) = self.rpc.call(json!({"type":"clear_queue"}), SETTING).await
+            && let Some(steering) = cleared["steering"].as_array().filter(|q| !q.is_empty())
+        {
+            let mut dropped = HashMap::new();
+            for text in steering.iter().filter_map(Value::as_str) {
+                *dropped.entry(text).or_insert(0usize) += 1;
+            }
             let mut state = self.state.lock().unwrap();
-            let read = state.sent.len().saturating_sub(dropped);
-            for item_id in state.sent.split_off(read) {
-                self.emit(SessionEvent::Unread { item_id });
+            // A later prompt may still be awaiting its reply. Match confirmed entries first.
+            for receipt in [Receipt::Queued, Receipt::Pending] {
+                state.sent.retain_mut(|sent| {
+                    if sent.receipt != receipt {
+                        return true;
+                    }
+                    let Some(count) = sent
+                        .steering
+                        .as_deref()
+                        .and_then(|text| dropped.get_mut(text))
+                    else {
+                        return true;
+                    };
+                    if *count == 0 {
+                        return true;
+                    }
+                    *count -= 1;
+                    if receipt == Receipt::Pending {
+                        sent.receipt = Receipt::Cleared;
+                        return true;
+                    }
+                    self.emit(SessionEvent::Unread {
+                        item_id: sent.id.clone(),
+                    });
+                    false
+                });
             }
         }
         let stopped = self.rpc.call(json!({"type":"abort"}), SETTING).await;

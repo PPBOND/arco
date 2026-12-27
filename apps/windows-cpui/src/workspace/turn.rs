@@ -178,7 +178,9 @@ impl Conversation {
             open: true,
             tab: "turn".into(),
             cwd: review.cwd.clone(),
+            preview_thread: review.thread.clone(),
             turn: Some(review),
+            parked_notes: self.workspace.take_notes(),
             ..Default::default()
         };
         self.choose_turn_edit(selected, 0);
@@ -196,6 +198,7 @@ impl Conversation {
         let file = &old.files[old.selected];
         let identity = file.edits[old.edit];
         if !self.timeline.projection.contains(old.end) {
+            self.workspace.park_note();
             self.workspace.open = false;
             self.workspace.turn = None;
             return;
@@ -208,6 +211,7 @@ impl Conversation {
             old.end,
         );
         if files.is_empty() {
+            self.workspace.park_note();
             self.workspace.open = false;
             self.workspace.turn = None;
             return;
@@ -274,7 +278,6 @@ impl Conversation {
                 _ => false,
             });
         self.workspace.begin_detail(Detail::Empty, path, None);
-        self.workspace.note.clear();
         let Some(content) = content else {
             self.workspace.error = if assets::current_language().starts_with("zh") {
                 "本轮记录已变动，请重新打开查看。"
@@ -286,6 +289,7 @@ impl Conversation {
         };
         self.workspace.review = json!({"snapshot":snapshot});
         self.workspace.patch = super::Patch::new(rows(content));
+        self.workspace.restore_note();
         self.sync_turn_notes();
     }
 

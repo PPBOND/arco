@@ -52,7 +52,7 @@ async fn check_materialization(core: Arc<crate::service::Core>) {
         })
         .await
         .unwrap();
-    assert_eq!(found.matches[0].ordinal, 20);
+    assert_eq!(found.matches[0].ordinal, 2);
 
     let actor = core.thread(&summary.id).await.unwrap();
     let snapshot = actor.snapshot(None);
@@ -100,7 +100,7 @@ async fn open_indexed_history(
             .iter()
             .map(|item| item.ordinal)
             .collect::<Vec<_>>(),
-        [30, 40]
+        [3, 4]
     );
     assert!(opened.has_more);
     let older = core
@@ -120,7 +120,7 @@ async fn open_indexed_history(
             .iter()
             .map(|item| item.ordinal)
             .collect::<Vec<_>>(),
-        [10, 20]
+        [1, 2]
     );
     assert!(!older.has_more);
     opened

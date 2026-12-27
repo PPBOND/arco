@@ -131,7 +131,7 @@ struct Renderer<'a, I> {
     italic: bool,
     heading: bool,
     strike: bool,
-    code: bool,
+    code_body_end: Option<usize>,
     link: Option<String>,
     link_start: usize,
     image: Option<(String, String, Run)>,
@@ -139,8 +139,6 @@ struct Renderer<'a, I> {
     comment: bool,
     html_code: bool,
     hidden_tag: Option<html5ever::LocalName>,
-    syntax: crate::syntax::Code,
-    code_header: Option<usize>,
     folded_history: bool,
     table_start: Option<(usize, Vec<pulldown_cmark::Alignment>)>,
     table_ranges: Vec<(std::ops::Range<usize>, Vec<pulldown_cmark::Alignment>)>,
@@ -164,7 +162,7 @@ impl<'a, I> Renderer<'a, I> {
             italic: false,
             heading: false,
             strike: false,
-            code: false,
+            code_body_end: None,
             link: None,
             link_start: 0,
             image: None,
@@ -172,8 +170,6 @@ impl<'a, I> Renderer<'a, I> {
             comment: false,
             html_code: false,
             hidden_tag: None,
-            syntax: crate::syntax::Code::new(""),
-            code_header: None,
             folded_history: false,
             table_start: None,
             table_ranges: Vec::new(),
@@ -223,7 +219,7 @@ impl<'a, I> Renderer<'a, I> {
                 self.image = Some((
                     dest_url.into_string(),
                     String::new(),
-                    self.text_run(String::new(), self.code),
+                    self.text_run(String::new(), false),
                 ))
             }
             Event::End(TagEnd::Image) => self.end_image(),
@@ -259,18 +255,15 @@ impl<'a, I> Renderer<'a, I> {
                 TagEnd::Table | TagEnd::TableCell | TagEnd::TableHead | TagEnd::TableRow,
             ) => self.table(event, text, offset.start),
             Event::Start(Tag::CodeBlock(kind)) => self.start_code(kind, text, offset.start),
-            Event::End(TagEnd::CodeBlock) => {
-                self.code = false;
-                if let Some(capture) = &mut self.structure.capture {
-                    capture.end_code(text, &offset);
-                }
-                if !self.settle_diagram(text, &offset) {
-                    if self.folded_history {
-                        self.finish_history_code();
-                    }
-                    self.out.push(self.structure.wrap(Block::CodeEnd));
+            Event::Text(s) if self.code_body_end.is_some() => {
+                self.code_body_end = Some(offset.end);
+                if let Some(Block::CodeHeader(_, source)) =
+                    self.out.last_mut().map(Block::content_mut)
+                {
+                    source.push_str(&s);
                 }
             }
+            Event::End(TagEnd::CodeBlock) => self.finish_code(text, offset),
             Event::End(TagEnd::Heading(_) | TagEnd::Paragraph | TagEnd::Item) => {
                 self.end_paragraph(matches!(event, Event::End(TagEnd::Paragraph)))
             }
@@ -394,13 +387,13 @@ impl<'a, I> Renderer<'a, I> {
                     self.flush();
                 }
                 self.table_start = Some((self.out.len(), align));
-                if let Some(capture) = &mut self.structure.capture {
-                    capture.table(text, start_offset);
-                }
             }
             Event::End(TagEnd::Table) => {
                 if let Some((start, align)) = self.table_start.take() {
                     self.table_ranges.push((start..self.out.len(), align));
+                }
+                if let Some(capture) = &mut self.structure.capture {
+                    capture.table(text, start_offset);
                 }
             }
             Event::Start(Tag::TableHead) => self.header = true,
@@ -417,76 +410,68 @@ impl<'a, I> Renderer<'a, I> {
         }
     }
 
-    // Keep the full source for copying and expansion. Only the visible
-    // prefix needs highlighting before a history page can be displayed.
-    fn finish_history_code(&mut self) {
-        let Some(header) = self.code_header else {
+    fn start_code(&mut self, kind: pulldown_cmark::CodeBlockKind<'_>, text: &str, start: usize) {
+        if self.has_text() {
+            self.flush();
+        }
+        self.code_body_end = Some(start);
+        let language = match kind {
+            pulldown_cmark::CodeBlockKind::Fenced(info) => {
+                Some(info.split_whitespace().next().unwrap_or("").to_owned())
+            }
+            pulldown_cmark::CodeBlockKind::Indented => None,
+        };
+        if let Some(capture) = &mut self.structure.capture {
+            capture.code(text, start, language.as_deref());
+        }
+        self.out.push(self.structure.wrap(Block::CodeHeader(
+            language.unwrap_or_default(),
+            String::new(),
+        )));
+    }
+
+    // CRLF and partially consumed tabs can split a single code line across text events.
+    // Highlight the same complete source that copy and expansion use.
+    fn finish_code(&mut self, text: &str, range: std::ops::Range<usize>) {
+        let body_end = self.code_body_end.take();
+        let Some(header) = self.out.last_mut().map(Block::content_mut) else {
             return;
         };
-        let Block::CodeHeader(_, source) = self.out[header].content() else {
+        let Block::CodeHeader(language, source) = header else {
             return;
         };
-        let lines = source.lines().count();
+        // A fence-looking line consumed as code (e.g. after four spaces) cannot close it.
+        let closed =
+            || body_end.is_some_and(|end| end < range.end) && super::fence_closed(text, &range);
+        if let Some(capture) = &mut self.structure.capture {
+            capture.end_code(range.end < text.len() || closed());
+        } else if !self.review
+            && language.eq_ignore_ascii_case("mermaid")
+            && source.len() <= crate::diagrams::MAX_SOURCE
+            && !source.trim().is_empty()
+            && closed()
+        {
+            *header = Block::Diagram(std::mem::take(source));
+            return;
+        }
+        let lines = if self.folded_history {
+            source.lines().count()
+        } else {
+            0
+        };
         let (visible, hidden) = if lines > CODE_FOLD {
             let end = source.match_indices('\n').nth(CODE_SHOWN - 1).unwrap().0 + 1;
             (&source[..end], lines - CODE_SHOWN)
         } else {
             (source.as_str(), 0)
         };
-        let blocks = self.syntax.lines_as(visible);
+        let blocks = crate::syntax::Code::new(language).lines_as(visible);
         self.out
             .extend(blocks.into_iter().map(|block| self.structure.wrap(block)));
         if hidden > 0 {
             self.out.push(self.structure.wrap(Block::CodeFold(hidden)));
         }
-    }
-
-    fn start_code(&mut self, kind: pulldown_cmark::CodeBlockKind<'_>, text: &str, start: usize) {
-        if self.has_text() {
-            self.flush();
-        }
-        self.code = true;
-        let language = match kind {
-            pulldown_cmark::CodeBlockKind::Fenced(info) => {
-                info.split_whitespace().next().unwrap_or("").to_owned()
-            }
-            _ => String::new(),
-        };
-        self.syntax = crate::syntax::Code::new(&language);
-        if let Some(capture) = &mut self.structure.capture {
-            capture.code(text, start, &language);
-        }
-        self.code_header = Some(self.out.len());
-        self.out.push(
-            self.structure
-                .wrap(Block::CodeHeader(language, String::new())),
-        );
-    }
-    /// Replaces the rows of a closed ```mermaid fence with one diagram, keeping the container
-    /// layout of its header. A streaming reply and a reviewed document keep the code: the first
-    /// would redraw on every chunk, and the second maps each source line to a row.
-    fn settle_diagram(&mut self, text: &str, range: &std::ops::Range<usize>) -> bool {
-        if self.review || self.structure.capture.is_some() {
-            return false;
-        }
-        let Some(header) = self.code_header else {
-            return false;
-        };
-        let Some(Block::CodeHeader(language, source)) = self.out.get(header).map(Block::content)
-        else {
-            return false;
-        };
-        if !language.eq_ignore_ascii_case("mermaid")
-            || source.trim().is_empty()
-            || source.len() > crate::diagrams::MAX_SOURCE
-            || !super::fence_closed(text, range)
-        {
-            return false;
-        }
-        let source = source.clone();
-        self.out.truncate(header + 1);
-        *self.out[header].content_mut() = Block::Diagram(source);
-        true
+        self.out.push(self.structure.wrap(Block::CodeEnd));
     }
     fn end_paragraph(&mut self, paragraph: bool) {
         if self.review
@@ -512,24 +497,6 @@ impl<'a, I> Renderer<'a, I> {
 
     fn content(&mut self, event: Event<'_>) {
         match event {
-            Event::Text(s) if self.code => {
-                if let Some(Block::CodeHeader(_, text)) = self
-                    .code_header
-                    .and_then(|i| self.out.get_mut(i))
-                    .map(Block::content_mut)
-                {
-                    text.push_str(&s);
-                }
-                if self.folded_history {
-                    return;
-                }
-                self.out.extend(
-                    self.syntax
-                        .lines_as(&s)
-                        .into_iter()
-                        .map(|block| self.structure.wrap(block)),
-                );
-            }
             Event::Code(s) => self.runs.push(self.text_run(s.into_string(), true)),
             Event::Html(s) | Event::InlineHtml(s)
                 if self.comment || s.trim_start().starts_with("<!--") =>

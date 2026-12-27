@@ -134,7 +134,7 @@ impl Conversation {
             .map(|center| center.reconcile(&value))
             .unwrap_or_default();
         if self.product.settings["agents"] != value["agents"] {
-            self.product.preload = Default::default();
+            self.invalidate_model_lists();
         }
         // The options of a new conversation show this choice as it was when they were loaded.
         let child_sessions = value["childSessions"].as_bool();
@@ -168,10 +168,12 @@ impl Conversation {
         let mut value = value;
         let sign_ins = serde_json::from_value(value["signIns"].take()).unwrap_or_default();
         self.product.accounts.replace_sign_ins(sign_ins);
-        self.product.agents =
-            serde_json::from_value(take_field(value, "agents")).unwrap_or_default();
+        self.replace_agent_list(
+            serde_json::from_value(take_field(value, "agents")).unwrap_or_default(),
+        );
         self.product.sidebar.dirty = true;
         self.each_pane(Self::restore_new_target);
+        self.each_pane(Self::invalidate_completions);
     }
 
     fn apply_search_results(&mut self, value: Value) {
@@ -223,7 +225,7 @@ impl Conversation {
     fn voice_status(&mut self, value: Value) {
         self.product.host.voice = value;
         #[cfg(windows)]
-        if self.voice.refresh_again {
+        if self.product.host.voice_again {
             self.refresh_voice();
         }
     }

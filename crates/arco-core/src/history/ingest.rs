@@ -322,7 +322,7 @@ impl Core {
             .iter()
             .map(|(thread, _, transcript)| {
                 let open = !transcript.brief && self.sessions.get(&thread.id).is_some();
-                (self.overlay(thread.clone()).title, open)
+                (self.index_title(thread).into_owned(), open)
             })
             .collect();
         let store = self.store.clone();

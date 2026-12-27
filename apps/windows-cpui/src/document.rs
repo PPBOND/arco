@@ -477,6 +477,11 @@ pub(crate) fn markdown_with_ranges(text: &str) -> (Vec<Block>, Vec<(u32, u32)>) 
     markdown_impl(text, true, None)
 }
 
+/// As [`markdown_with_ranges`], with blocks that a worker can hand over.
+pub(crate) fn prepare_with_ranges(text: &str) -> (Vec<PreparedBlock>, Vec<(u32, u32)>) {
+    markdown_impl(text, true, None)
+}
+
 pub(crate) fn markdown_stream(text: &str) -> (Vec<Block>, stream::Capture) {
     let mut capture = stream::Capture::default();
     let mut blocks = markdown_impl(text, false, Some(&mut capture)).0;
@@ -519,7 +524,7 @@ pub(crate) use preparation::resolved_request;
 pub(crate) use preparation::{prepare, prepare_answer, prepare_history_user};
 #[path = "document/unfinished.rs"]
 mod unfinished;
-pub(crate) use unfinished::{closed, table_rule, unfinished, unfinished_row};
+pub(crate) use unfinished::{close_marks, closed, table_rule, unfinished, unfinished_row};
 #[path = "document/markdown_parser.rs"]
 mod markdown_parser;
 pub(crate) use markdown_parser::history_markdown;

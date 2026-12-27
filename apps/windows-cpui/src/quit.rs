@@ -3,31 +3,43 @@ use crate::{Conversation, assets};
 use arco_core::ExitWork;
 use cpui::Ui;
 use serde_json::{Value, json};
-use std::sync::mpsc;
+use std::{cell::Cell, sync::mpsc};
 
 #[derive(Default)]
 pub(super) enum Check {
     #[default]
     Idle,
     Requested,
-    Waiting(mpsc::Receiver<Vec<ExitWork>>),
+    Waiting {
+        rx: mpsc::Receiver<Vec<ExitWork>>,
+        saw_send: Cell<bool>,
+    },
+    SavingPreferences {
+        deadline: std::time::Instant,
+        retried: bool,
+    },
 }
 
 impl Conversation {
     pub(super) fn check_quit(&mut self) {
-        if matches!(self.quit_check, Check::Idle) {
+        if matches!(self.quit_check, Check::Idle)
+            && !matches!(self.product.dialogs.confirm, Some(("quit", ..)))
+        {
             self.quit_check = Check::Requested;
         }
     }
 
     pub(super) fn poll_quit(&mut self, ui: &mut Ui<'_>) -> bool {
         let result = match &self.quit_check {
-            Check::Idle => return false,
+            Check::Idle | Check::SavingPreferences { .. } => return false,
             Check::Requested => {
                 if let Some(core) = self.core.upgrade() {
                     let (tx, rx) = mpsc::channel();
                     let wake = ui.waker();
-                    self.quit_check = Check::Waiting(rx);
+                    self.quit_check = Check::Waiting {
+                        rx,
+                        saw_send: Cell::new(!self.product.pending_sends.is_empty()),
+                    };
                     // A process query must not wait behind long history indexing jobs.
                     let started =
                         std::thread::Builder::new()
@@ -50,7 +62,17 @@ impl Conversation {
                     Some(Vec::new())
                 }
             }
-            Check::Waiting(rx) => match rx.try_recv() {
+            Check::Waiting { rx, saw_send } => match rx.try_recv() {
+                // The send receipt can arrive after the core took an empty snapshot.
+                Ok(work)
+                    if work.is_empty()
+                        && saw_send.get()
+                        && self.product.pending_sends.is_empty() =>
+                {
+                    self.quit_check = Check::Requested;
+                    ui.request_repaint();
+                    return false;
+                }
                 Ok(work) => Some(work),
                 Err(mpsc::TryRecvError::Disconnected) => None,
                 Err(mpsc::TryRecvError::Empty) => {
@@ -244,11 +266,44 @@ mod tests {
         crate::render_tests::save(&d.r, "quit-detail");
         let confirm = d.node(Role::Button, "仍要退出").bounds().unwrap();
         assert!(confirm.x1 < 1060. && confirm.y1 < 680.);
+        d.app.0.check_quit();
         d.click(Role::Button, "取消");
         d.frame();
+        assert!(matches!(d.app.0.quit_check, Check::Idle));
         assert!(!d.app.0.shutting_down() && d.app.0.product.dialogs.confirm.is_none());
         assert!(d.app.0.finish_quit_check(Some(Vec::new())));
         assert!(d.app.0.shutting_down());
+    }
+
+    #[test]
+    fn a_send_confirmed_during_an_empty_quit_check_requires_a_fresh_check() {
+        let mut app = Conversation::default();
+        let (backend, _commands) = crate::backend::Backend::recording();
+        app.backend = Some(backend);
+        app.product.connected = true;
+        let (tx, rx) = mpsc::channel();
+        app.quit_check = Check::Waiting {
+            rx,
+            saw_send: Cell::new(false),
+        };
+        tx.send(Vec::new()).unwrap();
+        app.send_workflow_text("thread".into(), "continue".into(), "queue");
+        assert!(app.pending_delivery());
+        app.receive_reply(app.product.next, json!({}));
+        assert!(!app.pending_delivery());
+        // A frame can run multiple layout passes. Observe the transition before the next
+        // pass starts another check against the fixture's absent core.
+        struct CheckOnce(Conversation);
+        impl App for CheckOnce {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                if matches!(self.0.quit_check, Check::Waiting { .. }) {
+                    assert!(!self.0.poll_quit(ui));
+                }
+            }
+        }
+        let d = Driver::new(CheckOnce(app));
+        assert!(matches!(d.app.0.quit_check, Check::Requested));
+        assert!(!d.app.0.shutting_down());
     }
 
     #[test]
@@ -337,7 +392,8 @@ mod tests {
                 id: "next".into(),
                 content: vec![arco_proto::ContentBlock::Text {
                     text: "继续检查这部分代码".into(),
-                }],
+                }]
+                .into(),
             });
             d.app.0.product.composer.request_focus = true;
             for _ in 0..5 {

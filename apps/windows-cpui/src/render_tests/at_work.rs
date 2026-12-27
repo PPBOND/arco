@@ -728,7 +728,7 @@ fn a_child_that_runs_moves_only_where_its_parent_does_not() {
     let mut scene = draw(app, 1180., 800., "at-work-child");
     assert_eq!(moving(&mut scene), (1, 1));
 
-    // The parent has ended its turn, and the card above the composer stands for the child.
+    // The parent has ended its turn, and the card of the child has the mark.
     rest(&mut scene.app.0);
     let mut scene = draw(scene.app, 1180., 800., "at-rest-child");
     assert_eq!(moving(&mut scene), (1, 1));
@@ -870,4 +870,62 @@ fn a_child_led_by_its_parent_shows_how_to_reach_it() {
         rest(&mut scene.app.0);
         draw(scene.app, 1180., 800., &format!("child-led-done-{theme}"));
     }
+}
+
+/// Nothing runs, and nobody touches the window.
+#[test]
+fn the_ages_of_a_quiet_window_move_on() {
+    let mut app = fixture();
+    let c = &mut app.0;
+    c.product.catalogue.projects = vec![project(HERE, 2)];
+    let mut open = c.product.thread.clone().unwrap();
+    open.status = ThreadStatus::Idle;
+    c.upsert(vec![
+        open,
+        thread("codex:fresh", "刚动过的会话", HERE, "idle", 0),
+    ]);
+    c.product.prefs["projectExpanded"] = json!({HERE:true});
+    c.product.sidebar.dirty = true;
+    let mut scene = draw(app, 1180., 800., "sidebar-quiet");
+    scene.frames(20);
+    let output = scene.context.frame(&mut scene.target, &mut scene.app);
+    let minute = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    assert!(output.repaint || output.wake.is_some_and(|at| at <= minute));
+}
+
+#[test]
+fn a_click_after_dragging_the_scroll_bar_opens_the_row() {
+    use std::time::Duration;
+    let mut app = several("light");
+    let many = (0..40).map(|n| {
+        let (id, title) = (format!("codex:many{n}"), format!("会话 {n}"));
+        let mut one = thread(&id, &title, HERE, "idle", 100 + n);
+        one.pinned = true;
+        one
+    });
+    app.0.upsert(many.collect());
+    app.0.product.sidebar.dirty = true;
+    let mut scene = draw(app, 1180., 860., "sidebar-long");
+    let top = rows(&scene, "会话 0")[0].1;
+    // The bar stands at the edge of the list, and its thumb begins at the top.
+    let (x, y) = (296., top - 200.);
+    scene.context.input.pointer = Some((x, y));
+    scene.frames(2);
+    (scene.context.input.pressed, scene.context.input.down) = (true, true);
+    scene.frames(1);
+    for step in 1..=14 {
+        std::thread::sleep(Duration::from_millis(50));
+        scene.context.input.pointer = Some((x, y + 8. * step as f32));
+        scene.frames(1);
+    }
+    (scene.context.input.released, scene.context.input.down) = (true, false);
+    scene.frames(1);
+    std::thread::sleep(Duration::from_millis(150));
+    let row = rows(&scene, "会话 8")[0];
+    assert!(
+        (row.1 - top - 8. * 34.).abs() > 20.,
+        "the list has scrolled"
+    );
+    click(&mut scene, row);
+    assert_eq!(scene.app.0.selected, "codex:many8");
 }

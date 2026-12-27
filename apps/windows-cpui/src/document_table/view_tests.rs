@@ -91,6 +91,86 @@ fn one_header_action_copies_body_rows_not_present_in_the_view() {
 }
 
 #[test]
+fn columns_measure_visible_file_labels_line_numbers_and_code_padding() {
+    let mut d = Driver::with_size(
+        Page {
+            blocks: crate::document::markdown(
+                "| A | B | C | D | E | F | G |\n| --- | --- | --- | --- | --- | --- | --- |\n\
+                 | [a/very/long/path/source.rs](source.rs) | [source.rs](source.rs) \
+                 | [source.rs](source.rs#L12345-L23456) \
+                 | `long_identifier_name` | [`long_identifier_name`](source.rs) \
+                 | [Dockerfile:24-27](Dockerfile#L24-L27) | [Dockerfile](Dockerfile#L24-L27) |\n",
+            ),
+            math: Math::default(),
+            images: inline_images::Images::default(),
+            paint_rows: 1,
+            virtualized: false,
+            top: None,
+        },
+        1000.,
+        100.,
+    );
+    let table = layout(&d.app.blocks[0]).unwrap();
+    for _ in 0..12 {
+        d.frame();
+        let state = table.table.state.lock().unwrap();
+        let measured = state.measured.as_ref().unwrap();
+        if measured.next_row == 2 {
+            let widths = &measured.widths;
+            assert_eq!(widths[0], widths[1]);
+            assert!(widths[2] > widths[1]);
+            assert_eq!(widths[3] - widths[4], 8.);
+            assert_eq!(widths[5], widths[6]);
+            return;
+        }
+    }
+    panic!("The table did not finish measuring");
+}
+
+#[test]
+fn horizontal_input_survives_replacing_and_committing_a_streaming_row() {
+    let header = "| First | Second |\n| --- | --- |\n";
+    let mut blocks = crate::document::markdown(header);
+    let table = layout(&blocks[0]).unwrap();
+    blocks.push(crate::document::unfinished_row(header, "| Body").unwrap());
+    provisional(&table, &mut blocks[1..]);
+    let mut d = Driver::with_size(
+        Page {
+            blocks,
+            math: Math::default(),
+            images: inline_images::Images::default(),
+            paint_rows: 2,
+            virtualized: false,
+            top: None,
+        },
+        150.,
+        180.,
+    );
+    let body = bounds(&d, "Body");
+    d.ctx.input.pointer = Some((40., ((body.y0 + body.y1) / 2.) as f32));
+    for (line, expected) in [("| Body | X", 20.), ("| Body | XY |", 40.)] {
+        d.ctx.input.scroll_x = 20.;
+        d.app.blocks[1] = crate::document::unfinished_row(header, line).unwrap();
+        if line.ends_with('|') {
+            append(&table, &mut d.app.blocks[1..]);
+        } else {
+            provisional(&table, &mut d.app.blocks[1..]);
+        }
+        d.frame();
+        d.frame();
+        let offset = f32::from_bits(table.table.offset.load(Ordering::Relaxed));
+        assert!((offset - expected).abs() < 0.1, "{line}: {offset}");
+        assert!((bounds(&d, "First").x0 - bounds(&d, "Body").x0).abs() < 0.5);
+    }
+    // The same widget positions can be reused after a conversation switch.
+    d.ctx.input.scroll_x = -10.;
+    d.app.blocks = crate::document::markdown("| New | Table |\n| --- | --- |\n| Other | Row |\n");
+    d.frame();
+    d.frame();
+    assert!((bounds(&d, "Other").x0 - body.x0).abs() < 0.5);
+}
+
+#[test]
 fn table_rows_keep_shared_columns_and_horizontal_scroll_across_font_changes_without_unbounded_first_frame_measurement()
  {
     for (width, dpi, zoom, dark) in [
@@ -142,34 +222,45 @@ fn table_rows_keep_shared_columns_and_horizontal_scroll_across_font_changes_with
 
 fn verify_wheel_offset(mut d: crate::test_driver::Driver<crate::document_table::view_tests::Page>) {
     let table = layout(&d.app.blocks[0]).unwrap();
-    assert!(
-        table
-            .table
-            .state
-            .lock()
-            .unwrap()
-            .measured
-            .as_ref()
-            .unwrap()
-            .next
-            <= 128
-    );
+    let unscrolled = bounds(&d, "Name");
+    {
+        let state = table.table.state.lock().unwrap();
+        let measured = state.measured.as_ref().unwrap();
+        assert_eq!((measured.next_row, measured.next_column), (0, 0));
+    }
+    // Widen the logical viewport without replacing the font system or table.
+    d.ctx.set_zoom(0.5);
+    d.frame();
+    {
+        let state = table.table.state.lock().unwrap();
+        let measured = state.measured.as_ref().unwrap();
+        assert!((1..=128).contains(&(measured.next_row * 2 + measured.next_column)));
+    }
     for _ in 0..2048 {
         d.frame();
         let state = table.table.state.lock().unwrap();
-        if state.measured.as_ref().unwrap().next == state.cells.len() {
+        if state.measured.as_ref().unwrap().next_row == state.rows.len() {
             break;
         }
     }
     {
         let state = table.table.state.lock().unwrap();
-        assert_eq!(state.measured.as_ref().unwrap().next, state.cells.len());
+        let measured = state.measured.as_ref().unwrap();
+        assert_eq!(
+            (measured.next_row, measured.next_column),
+            (state.rows.len(), 0)
+        );
         table.table.offset.store(30f32.to_bits(), Ordering::Relaxed);
     }
+    d.ctx.set_zoom(1.);
     for _ in 0..3 {
         d.frame();
     }
     let initial = bounds(&d, "Name");
+    assert!(
+        (unscrolled.x0 - initial.x0 - 30.).abs() < 0.5,
+        "The restored offset must apply before leaving the viewport"
+    );
     d.app.top = Some(100);
     for _ in 0..3 {
         d.frame();
@@ -212,6 +303,14 @@ fn check_scaled_columns(
             "Horizontal input did not scroll the table: {before:?}, {after:?}"
         );
         assert!((after.x0 - bounds(&d, "A longer first cell").x0).abs() < 0.5);
+        // Once all columns fit, no row may retain the old horizontal displacement.
+        d.r = Offscreen::new(1000., 600., dpi).unwrap();
+        for _ in 0..3 {
+            d.frame();
+        }
+        let left = bounds(&d, "First").x0;
+        assert!((left - before.x0).abs() < 0.5, "header at {left}");
+        assert!((left - bounds(&d, "A longer first cell").x0).abs() < 0.5);
     }
     let initial = layout(&d.app.blocks[0]).unwrap();
     let revision = initial

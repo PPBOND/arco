@@ -82,8 +82,7 @@ pub(super) fn diff(
     let mut diff = Diff::compute(algorithm, &input);
     diff.postprocess_lines(&input);
     let hunks: Vec<Hunk> = diff.hunks().collect();
-    let lines = (split(&old), split(&new));
-    result.truncated = !rows(&hunks, &lines, &mut result.rows);
+    result.truncated = append_rows(&hunks, &input, &mut result.rows).is_none();
     Ok(result)
 }
 
@@ -134,26 +133,19 @@ fn text(side: Side) -> Vec<u8> {
     }
 }
 
-/// Lines as `byte_lines` counts them, without their line endings.
-fn split(data: &[u8]) -> Vec<String> {
-    data.split_inclusive(|&byte| byte == b'\n')
-        .map(|line| {
-            let line = line.strip_suffix(b"\n").unwrap_or(line);
-            let line = line.strip_suffix(b"\r").unwrap_or(line);
-            line.to_str_lossy().into_owned()
-        })
-        .collect()
-}
-
-/// Unified diff rows for `hunks`, merging changes whose context would touch; `false` once the row
-/// limit cuts them off.
-fn rows(
+/// Merge changes whose context would touch. Return `None` only if a row had to be omitted.
+fn append_rows(
     hunks: &[Hunk],
-    (old, new): &(Vec<String>, Vec<String>),
+    input: &InternedInput<&[u8]>,
     rows: &mut Vec<GitReviewRow>,
-) -> bool {
+) -> Option<()> {
+    use GitReviewRowKind::{Added, Context, Removed};
+
     let mut first = 0;
     while first < hunks.len() {
+        if rows.len() == ROW_LIMIT {
+            return None;
+        }
         let mut last = first;
         while last + 1 < hunks.len()
             && hunks[last + 1].before.start - hunks[last].before.end <= 2 * CONTEXT
@@ -165,59 +157,46 @@ fn rows(
             hunks[first].before.start - lead,
             hunks[first].after.start - lead,
         );
-        let tail = (old.len() as u32 - hunks[last].before.end).min(CONTEXT);
+        let tail = (input.before.len() as u32 - hunks[last].before.end).min(CONTEXT);
         let (old_end, new_end) = (hunks[last].before.end + tail, hunks[last].after.end + tail);
         rows.push(hunk_header(old_start, old_end, new_start, new_end));
+        let mut push = |kind, token, old: Option<u32>, new: Option<u32>| {
+            if rows.len() == ROW_LIMIT {
+                return None;
+            }
+            let line = input.interner[token];
+            let line = line.strip_suffix(b"\n").unwrap_or(line);
+            let line = line.strip_suffix(b"\r").unwrap_or(line);
+            rows.push(GitReviewRow {
+                kind,
+                text: line.to_str_lossy().into_owned(),
+                old_line: old.map(|line| line + 1),
+                new_line: new.map(|line| line + 1),
+            });
+            Some(())
+        };
         let (mut o, mut n) = (old_start, new_start);
         for hunk in &hunks[first..=last] {
             while o < hunk.before.start {
-                rows.push(row(
-                    GitReviewRowKind::Context,
-                    &old[o as usize],
-                    Some(o),
-                    Some(n),
-                ));
+                push(Context, input.before[o as usize], Some(o), Some(n))?;
                 (o, n) = (o + 1, n + 1);
             }
-            append_changes(rows, hunk, old, new);
-            (o, n) = (hunk.before.end, hunk.after.end);
-            if rows.len() >= ROW_LIMIT {
-                rows.truncate(ROW_LIMIT);
-                return false;
+            for line in hunk.before.clone() {
+                push(Removed, input.before[line as usize], Some(line), None)?;
             }
+            for line in hunk.after.clone() {
+                push(Added, input.after[line as usize], None, Some(line))?;
+            }
+            (o, n) = (hunk.before.end, hunk.after.end);
         }
         while o < old_end {
-            rows.push(row(
-                GitReviewRowKind::Context,
-                &old[o as usize],
-                Some(o),
-                Some(n),
-            ));
+            push(Context, input.before[o as usize], Some(o), Some(n))?;
             (o, n) = (o + 1, n + 1);
         }
         debug_assert_eq!(n, new_end);
         first = last + 1;
     }
-    true
-}
-
-fn append_changes(rows: &mut Vec<GitReviewRow>, hunk: &Hunk, old: &[String], new: &[String]) {
-    for line in hunk.before.clone() {
-        rows.push(row(
-            GitReviewRowKind::Removed,
-            &old[line as usize],
-            Some(line),
-            None,
-        ));
-    }
-    for line in hunk.after.clone() {
-        rows.push(row(
-            GitReviewRowKind::Added,
-            &new[line as usize],
-            None,
-            Some(line),
-        ));
-    }
+    Some(())
 }
 
 fn hunk_header(old_start: u32, old_end: u32, new_start: u32, new_end: u32) -> GitReviewRow {
@@ -240,14 +219,5 @@ fn range(start: u32, end: u32) -> String {
         0 => format!("{start},0"),
         1 => format!("{}", start + 1),
         count => format!("{},{count}", start + 1),
-    }
-}
-
-fn row(kind: GitReviewRowKind, text: &str, old: Option<u32>, new: Option<u32>) -> GitReviewRow {
-    GitReviewRow {
-        kind,
-        text: text.to_owned(),
-        old_line: old.map(|line| line + 1),
-        new_line: new.map(|line| line + 1),
     }
 }

@@ -196,7 +196,7 @@ impl Conversation {
     }
 
     pub(crate) fn project_location(&mut self, ui: &mut Ui<'_>) {
-        if self.guest.is_some() || self.choosing_on_host() {
+        if self.choosing_on_host() {
             self.computer_project_dialog(ui);
             return;
         }

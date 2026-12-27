@@ -1,8 +1,22 @@
 use super::*;
 
+/// The model in use, as the agent calls it.
+fn current_model(options: &[ConfigOption]) -> Option<String> {
+    let option = options
+        .iter()
+        .find(|option| option.category == ConfigCategory::Model)?;
+    let mut choices = option.choices.iter();
+    let name = choices.find(|choice| choice.value == option.current_value);
+    Some(
+        name.map_or(&option.current_value, |choice| &choice.name)
+            .clone(),
+    )
+}
+
 impl Session {
     pub(super) fn reset_thread(&mut self) {
         self.reset_connection();
+        self.removed = false;
         self.thread_agent.clear();
         self.thread_accepts_input = false;
         self.observed_worker_steer = false;
@@ -14,6 +28,8 @@ impl Session {
         self.view.image.clear();
         self.view.older = false;
         self.before = 0;
+        self.own_more = false;
+        self.past = Default::default();
     }
 
     async fn leave(&mut self) -> Result<()> {
@@ -27,6 +43,7 @@ impl Session {
 
     pub(super) async fn execute(&mut self, op: Operation) -> Result<()> {
         use Operation::*;
+        self.settle();
         match op {
             Hosts => return self.catalog(),
             Inspect { offer } => {
@@ -89,27 +106,7 @@ impl Session {
                 self.view.thread = id;
                 self.refresh().await?
             }
-            Earlier if self.view.older => {
-                let response=self.rpc::<ThreadItemsResult>("threads.items",json!({"threadId":self.view.thread,
-                    "before":self.before,"snapshotSeq":self.snapshot_seq,"limit":40,"deferTerminalOutput":true,
-                    "deferImages":true})).await;
-                let page = match response {
-                    Ok(page) => page,
-                    Err(Failure::StaleView) => return self.refresh().await,
-                    Err(e) => return Err(e),
-                };
-                self.view.older = page.has_more;
-                self.before = page.items.first().map_or(0, |i| i.ordinal);
-                let known: std::collections::HashSet<_> =
-                    self.view.items.iter().map(|i| i.id.as_str()).collect();
-                let older = page
-                    .items
-                    .into_iter()
-                    .filter(|i| !known.contains(i.id.as_str()))
-                    .filter_map(row)
-                    .collect::<Vec<_>>();
-                self.view.items.splice(0..0, older);
-            }
+            Earlier if self.view.older => self.earlier().await?,
             Start { agent, text }
                 if self.view.thread.is_empty()
                     && !self.view.project.is_empty()
@@ -243,6 +240,7 @@ impl Session {
                 id: id.clone(),
                 method: method.into(),
                 params: stored,
+                confirmed: false,
             },
             self.others,
         )?;
@@ -257,7 +255,6 @@ impl Session {
         recovery: bool,
     ) -> Result<()> {
         let response = self.rpc::<Value>(&method, params).await;
-        let sending = matches!(method.as_str(), "threads.start" | "threads.send");
         let result = match response {
             Ok(result) => result,
             Err(error) => {
@@ -286,32 +283,14 @@ impl Session {
             None
         };
         let card = self.card.as_mut().ok_or(Failure::Locked)?;
-        let confirmed = card
-            .journal
-            .iter()
-            .find(|a| a.id == id && sending)
-            .and_then(|a| {
-                let project = if a.project.is_empty() {
-                    a.params["cwd"].as_str()?
-                } else {
-                    &a.project
-                };
-                Some(ConfirmedDraft {
-                    project: project.to_owned(),
-                    thread: a.params["threadId"].as_str().unwrap_or_default().to_owned(),
-                    text: a.params["content"][0]["text"].as_str()?.to_owned(),
-                })
-            });
-        card.clear(&*self.vault, &id)?;
-        self.view.confirmed = confirmed;
+        let draft = card.journal.iter().find(|a| a.id == id);
+        let project = draft.and_then(Attempt::draft).map(|draft| draft.project);
+        // Reading the thread takes a while, and the app can go to the background in it. So this is
+        // stored until the client has cleared the draft. `publish` tells it to.
+        card.confirm(&*self.vault, &id)?;
         if let Some(thread) = destination
             && (!recovery
-                || (self.view.thread.is_empty()
-                    && self
-                        .view
-                        .confirmed
-                        .as_ref()
-                        .is_some_and(|d| d.project == self.view.project)))
+                || (self.view.thread.is_empty() && project.as_ref() == Some(&self.view.project)))
         {
             self.reset_thread();
             self.view.thread = thread;
@@ -326,20 +305,30 @@ impl Session {
 
     pub(super) async fn refresh(&mut self) -> Result<()> {
         self.dirty = false;
-        if self.view.thread.is_empty() {
+        if self.view.thread.is_empty() || self.removed {
             return Ok(());
         }
         // An image in a message shows as a word here, so its data stays on the host.
-        let RelayThreadOpenResult {
-            snapshot: page,
-            actions,
-        } = self
+        let opened: Result<RelayThreadOpenResult> = self
             .rpc(
                 "threads.open",
                 json!({"threadId":self.view.thread,"limit":40,"deferTerminalOutput":true,
                     "deferImages":true}),
             )
-            .await?;
+            .await;
+        if matches!(opened, Err(Failure::StaleView)) && self.refusal == "not_found" {
+            // It was deleted while nobody was connected, or just before it was opened.
+            self.removed = true;
+            self.view.failure = Some(Failure::StaleView);
+        }
+        // A reply that was on its way when the thread was deleted shows nothing any more.
+        if self.removed && !matches!(opened, Err(Failure::TransportClosed)) {
+            return Ok(());
+        }
+        let RelayThreadOpenResult {
+            snapshot: page,
+            actions,
+        } = opened?;
         if page.thread.id != self.view.thread
             || page.thread.cwd.as_deref() != Some(&self.view.project)
         {
@@ -350,12 +339,23 @@ impl Session {
         self.actions(actions);
         self.dirty = self.observed > page.seq;
         self.view.title = page.thread.title;
-        self.view.older = page.has_more;
-        self.before = page.items.first().map_or(0, |i| i.ordinal);
-        self.view.items = page.items.into_iter().filter_map(row).collect();
+        self.thread_model = current_model(&page.options)
+            .or(page.thread.model)
+            .unwrap_or_default();
         self.view.seq = page.seq;
         self.snapshot_seq = page.seq;
         self.view.queue = queued(page.queue);
+        self.try_past().await?;
+        let mut items = page.items;
+        let read = items.len();
+        // The thread can hold earlier parts of the conversation as well.
+        items.retain(|item| item.ordinal >= self.past.first);
+        let before = match items.first() {
+            Some(first) if items.len() == read => first.ordinal,
+            _ => self.past.first,
+        };
+        let rows = items.into_iter().flat_map(|item| self.rows(item)).collect();
+        self.keep_rows(rows, page.has_more, before);
         Ok(())
     }
 
@@ -371,13 +371,13 @@ impl Session {
 
     pub(super) fn actions(&mut self, guards: RelayActions) {
         self.incarnation = guards.incarnation.unwrap_or_default();
-        self.view.turn = guards.turn_id.unwrap_or_default();
-        self.view.steer = self.thread_accepts_input
-            && (self.observed_worker_steer || !self.view.turn.is_empty())
+        let turn = guards.turn_id.unwrap_or_default();
+        let steer = self.thread_accepts_input
+            && (self.observed_worker_steer || !turn.is_empty())
             && guards.pending_actions.is_empty()
             && self.mid_turn.contains(&self.thread_agent);
         self.requests.clear();
-        self.view.approvals.clear();
+        let mut approvals = vec![];
         for action in guards.pending_actions {
             if action.uncertain
                 || action.request.resolution.is_some()
@@ -389,10 +389,13 @@ impl Session {
             }
             self.requests
                 .insert(action.action_id.clone(), action.request_id);
-            self.view
-                .approvals
-                .push(Approval::from_request(action.action_id, action.request));
+            approvals.push(Approval::from_request(action.action_id, action.request));
         }
+        let view = &mut self.view;
+        self.unseen |= view.turn != turn || view.steer != steer || view.approvals != approvals;
+        view.turn = turn;
+        view.steer = steer;
+        view.approvals = approvals;
     }
 
     pub(super) async fn event(&mut self, event: Result<ServerEvent>) -> Result<()> {
@@ -401,106 +404,114 @@ impl Session {
                 thread_id,
                 seq,
                 event,
-            }) if self.view.thread == thread_id && seq > self.view.seq => {
+            }) => {
+                if self.view.thread != thread_id || seq <= self.view.seq {
+                    return Ok(());
+                }
                 if seq != self.view.seq + 1 {
                     self.dirty = true;
                     return Ok(());
                 }
                 self.view.seq = seq;
-                let mut guards = false;
-                match event {
-                    ThreadEvent::TextDelta { item_id, delta } => {
-                        if let Some(item) =
-                            self.view.items.iter_mut().rev().find(|i| i.id == item_id)
-                        {
-                            // Tool rows show summaries. Advance the sequence in the same
-                            // batch as prose without transmitting hidden terminal output.
-                            let delta = match item.title.as_str() {
-                                "Agent" | "Reasoning" => delta,
-                                "Tool" => String::new(),
-                                _ => {
-                                    self.dirty = true;
-                                    return Ok(());
-                                }
-                            };
-                            item.detail.push_str(&delta);
-                            if self.delta.as_ref().is_some_and(|(_, b)| {
-                                b.item != item_id
-                                    || b.generation != self.view.generation
-                                    || b.last_seq + 1 != seq
-                                    || b.delta.len() + delta.len() > 32768
-                            }) {
-                                self.flush().await?;
-                            }
-                            let (_, batch) = self.delta.get_or_insert_with(|| {
-                                (
-                                    Instant::now() + Duration::from_millis(16),
-                                    Batch {
-                                        generation: self.view.generation,
-                                        first_seq: seq,
-                                        last_seq: seq,
-                                        snapshot: None,
-                                        item: item_id,
-                                        delta: String::new(),
-                                        completed: false,
-                                    },
-                                )
-                            });
-                            batch.delta.push_str(&delta);
-                            batch.last_seq = seq;
-                            if batch.delta.len() >= 32768 {
-                                self.flush().await?
-                            }
-                            return Ok(());
-                        }
-                        // A command that still runs can be older than the loaded page.
-                        self.dirty |= !self.view.older;
-                        return Ok(());
+                self.thread_event(event).await?
+            }
+            Ok(event) => self.notice(event),
+            Err(_) => self.dirty = true,
+        }
+        // A snapshot copies every loaded row, so what changes nothing on screen sends none. The
+        // next batch takes its number in.
+        if self.unseen && !self.dirty && !self.resync {
+            self.publish(false).await?
+        }
+        Ok(())
+    }
+
+    async fn thread_event(&mut self, event: ThreadEvent) -> Result<()> {
+        let mut guards = false;
+        match event {
+            ThreadEvent::TextDelta { item_id, delta } => return self.text(item_id, delta).await,
+            ThreadEvent::ItemAdded { item } | ThreadEvent::ItemUpdated { item } => {
+                guards = matches!(
+                    item.kind,
+                    ItemKind::Request(_) | ItemKind::TurnEnd { .. } | ItemKind::UserMessage { .. }
+                );
+                let visible = item.ordinal >= self.before;
+                for entry in self.rows(item) {
+                    let old = self.view.items.iter_mut().rev().find(|v| v.id == entry.id);
+                    if let Some(old) = old {
+                        self.unseen |= *old != entry;
+                        *old = entry;
+                    } else if visible {
+                        self.unseen = true;
+                        self.view.items.push(entry);
                     }
-                    ThreadEvent::ItemAdded { item } | ThreadEvent::ItemUpdated { item } => {
-                        guards = matches!(
-                            item.kind,
-                            ItemKind::Request(_)
-                                | ItemKind::TurnEnd { .. }
-                                | ItemKind::UserMessage { .. }
-                        );
-                        let visible = item.ordinal >= self.before;
-                        if let Some(entry) = row(item) {
-                            if let Some(old) =
-                                self.view.items.iter_mut().rev().find(|v| v.id == entry.id)
-                            {
-                                *old = entry;
-                            } else if visible {
-                                self.view.items.push(entry);
-                            }
-                        }
-                    }
-                    ThreadEvent::Summary { thread } => {
-                        self.update_input_capability(&thread);
-                        self.view.title = thread.title;
-                        guards = true
-                    }
-                    ThreadEvent::Queue { messages } => self.view.queue = queued(messages),
-                    _ => (),
-                }
-                self.flush().await?;
-                if guards {
-                    let actions = self
-                        .rpc("threads.relayActions", json!({"threadId":self.view.thread}))
-                        .await?;
-                    self.actions(actions)
-                }
-                if !self.dirty && !self.resync {
-                    self.publish(false).await?
                 }
             }
-            Ok(
-                ServerEvent::AppResync {}
-                | ServerEvent::ProjectsUpdated { .. }
-                | ServerEvent::AgentsUpdated { .. },
-            ) => self.resync = true,
-            Err(_) => self.dirty = true,
+            ThreadEvent::Summary { thread } => {
+                self.update_input_capability(&thread);
+                self.unseen |= self.view.title != thread.title;
+                self.view.title = thread.title;
+                guards = true
+            }
+            ThreadEvent::Queue { messages } => {
+                let queue = queued(messages);
+                self.unseen |= self.view.queue != queue;
+                self.view.queue = queue
+            }
             _ => (),
+        }
+        if guards {
+            self.flush().await?;
+            let actions = self
+                .rpc("threads.relayActions", json!({"threadId":self.view.thread}))
+                .await?;
+            self.actions(actions)
+        }
+        Ok(())
+    }
+
+    async fn text(&mut self, item_id: String, delta: String) -> Result<()> {
+        let Some(item) = self.view.items.iter_mut().rev().find(|i| i.id == item_id) else {
+            // A command that still runs can be older than the loaded page.
+            self.dirty |= !self.own_more && self.past.first == 0;
+            return Ok(());
+        };
+        match item.title.as_str() {
+            "Agent" | "Reasoning" => item.detail.push_str(&delta),
+            // Tool rows show summaries, so their output stays hidden.
+            "Tool" => return Ok(()),
+            _ => {
+                self.dirty = true;
+                return Ok(());
+            }
+        }
+        if self.delta.as_ref().is_some_and(|(_, b)| {
+            b.item != item_id
+                || b.generation != self.view.generation
+                || b.delta.len() + delta.len() > 32768
+        }) {
+            self.flush().await?;
+        }
+        let (_, batch) = self.delta.get_or_insert_with(|| {
+            (
+                Instant::now() + Duration::from_millis(16),
+                Batch {
+                    generation: self.view.generation,
+                    // Hidden events since the last batch come with this one. Without them the
+                    // client would miss a number and pass over all text until a snapshot.
+                    first_seq: self.shown + 1,
+                    last_seq: 0,
+                    snapshot: None,
+                    item: item_id,
+                    delta: String::new(),
+                    completed: false,
+                },
+            )
+        });
+        batch.delta.push_str(&delta);
+        batch.last_seq = self.view.seq;
+        if batch.delta.len() >= 32768 {
+            self.flush().await?
         }
         Ok(())
     }

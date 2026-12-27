@@ -233,7 +233,7 @@ pub(crate) const ACP_BUILTINS: &[AcpBuiltin] = &[
 ];
 
 /// The folder that the harness's own agent uses. Added agents name theirs in the settings.
-#[cfg(any(feature = "codex", feature = "claude"))]
+#[cfg(feature = "codex")]
 pub(crate) fn own_folder(settings: &Settings, harness: &str, home: &std::path::Path) -> PathBuf {
     accounts::harness(harness)
         .map(|harness| harness.own_folder(settings, home))

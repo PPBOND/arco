@@ -326,6 +326,7 @@ impl Stream {
         };
         state.last_completed = Some(id.to_owned());
         state.failed = turn["status"] == "failed";
+        state.interrupted = turn["status"] == "interrupted";
         if state.failed
             && let Some(message) = turn["error"]["message"].as_str()
         {
@@ -361,12 +362,42 @@ impl Stream {
         self.emit(SessionEvent::Status(status(state, &Value::Null)));
     }
 
-    /// Codex forgets what it had accepted and not taken up when a turn is stopped.
+    /// Reports the messages that Codex forgot with the turn that has just ended.
     pub(super) fn drop_steered(&self, state: &mut State) {
-        for item_id in std::mem::take(&mut state.steered) {
-            state.pending_users.retain(|id| *id != item_id);
+        for item_id in state.forgotten() {
             self.emit(SessionEvent::Unread { item_id });
         }
+    }
+}
+
+impl State {
+    /// The messages that Codex had accepted for the last turn and not taken up, if somebody stopped
+    /// that. After any other end Codex can have them all the same, so nobody may send them again.
+    fn forgotten(&mut self) -> Vec<String> {
+        let steered = std::mem::take(&mut self.steered);
+        self.pending_users.retain(|id| !steered.contains(id));
+        if self.interrupted {
+            steered
+        } else {
+            Vec::new()
+        }
+    }
+}
+
+#[test]
+fn only_a_turn_that_was_stopped_leaves_messages_unread() {
+    for interrupted in [true, false] {
+        let mut state = State {
+            interrupted,
+            steered: vec!["one".into(), "two".into()],
+            pending_users: ["one", "two", "next"].map(str::to_owned).into(),
+            ..State::default()
+        };
+        let forgotten = state.forgotten();
+        assert_eq!(forgotten.len(), if interrupted { 2 } else { 0 });
+        // The next message of the user is not taken for one of these.
+        assert_eq!(state.pending_users, ["next"]);
+        assert!(state.forgotten().is_empty());
     }
 }
 

@@ -182,8 +182,7 @@ pub async fn release_notes(version: &str) -> Option<String> {
 /// blocks, nested download sections and "Full Changelog" lines are dropped; fenced code is
 /// kept as written.
 pub fn release_highlights(body: &str) -> Option<String> {
-    let heading = |line: &str| {
-        let trimmed = line.trim_start();
+    let heading = |trimmed: &str| {
         let level = trimmed.chars().take_while(|&c| c == '#').count();
         ((1..=6).contains(&level) && trimmed[level..].starts_with(' ')).then(|| {
             let title = trimmed[level..]
@@ -194,61 +193,29 @@ pub fn release_highlights(body: &str) -> Option<String> {
             (level, title.replace(['\'', '’'], ""))
         })
     };
-    let mut lines = Vec::new();
+    let starts_with_ignore_case = |text: &str, prefix: &str| {
+        text.get(..prefix.len())
+            .is_some_and(|s| s.eq_ignore_ascii_case(prefix))
+    };
+    let mut notes = String::new();
+    let mut section_level = 0;
+    let mut downloads = false;
     let mut fence: Option<&str> = None;
     let mut details = false;
     for text in body.lines() {
         let trimmed = text.trim_start();
         if let Some(marker) = fence {
-            if trimmed.starts_with(marker) {
+            let delimiter = marker.as_bytes()[0];
+            if trimmed.starts_with(marker) && trimmed.trim_end().bytes().all(|b| b == delimiter) {
                 fence = None;
             }
-            if !details {
-                lines.push(ReleaseLine {
-                    text,
-                    heading: None,
-                });
-            }
+        } else if details && trimmed.to_ascii_lowercase().contains("</details>") {
+            details = false;
             continue;
-        }
-        let parsed = heading(text);
-        if details {
-            if trimmed.to_ascii_lowercase().contains("</details>") {
-                details = false;
-            } else if parsed.is_some() {
-                details = false;
-                lines.push(ReleaseLine {
-                    text,
-                    heading: parsed,
-                });
-            }
-            continue;
-        }
-        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-            fence = Some(&trimmed[..3]);
-        } else if trimmed.to_ascii_lowercase().starts_with("<details") {
-            details = !trimmed.to_ascii_lowercase().contains("</details>");
-            continue;
-        }
-        lines.push(ReleaseLine {
-            text,
-            heading: parsed,
-        });
-    }
-    highlights_section(lines)
-}
-
-fn highlights_section(lines: Vec<ReleaseLine<'_>>) -> Option<String> {
-    let is_downloads = |title: &str| {
-        title.starts_with("download")
-            || title.starts_with("install")
-            || matches!(title, "assets" | "下载")
-    };
-    let section = lines.iter().enumerate().find_map(|(index, line)| {
-        line.heading
-            .as_ref()
-            .filter(|(_, title)| {
-                matches!(
+        } else if let Some((level, title)) = heading(trimmed) {
+            details = false;
+            if section_level == 0
+                && matches!(
                     title.as_str(),
                     "whats changed"
                         | "whats new"
@@ -257,38 +224,51 @@ fn highlights_section(lines: Vec<ReleaseLine<'_>>) -> Option<String> {
                         | "changelog"
                         | "更新内容"
                 )
-            })
-            .map(|(level, _)| (index, *level))
-    });
-    let (start, level) = section.map_or((0, 0), |(index, level)| (index + 1, level));
-    let end = lines[start..]
-        .iter()
-        .position(|line| {
-            line.heading
-                .as_ref()
-                .is_some_and(|(next, title)| (level > 0 && *next <= level) || is_downloads(title))
-        })
-        .map_or(lines.len(), |offset| start + offset);
-    let notes = lines[start..end]
-        .iter()
-        .filter(|line| {
-            let trimmed = line.text.trim();
-            let plain = trimmed
-                .trim_start_matches(['*', '_', ' ', '-'])
-                .to_lowercase();
-            !plain.starts_with("full changelog")
-                && !(trimmed.starts_with("<!--") && trimmed.ends_with("-->"))
-        })
-        .map(|line| line.text)
-        .collect::<Vec<_>>()
-        .join("\n");
-    let notes = notes.trim();
-    (!notes.is_empty()).then(|| notes.to_owned())
-}
-
-struct ReleaseLine<'a> {
-    text: &'a str,
-    heading: Option<(usize, String)>,
+            {
+                notes.clear();
+                section_level = level;
+                downloads = false;
+                continue;
+            }
+            if level <= section_level
+                || title.starts_with("download")
+                || title.starts_with("install")
+                || matches!(title.as_str(), "assets" | "下载")
+            {
+                if section_level > 0 {
+                    break;
+                }
+                // A later explicit changes section still takes precedence over the intro.
+                downloads = true;
+            }
+        } else if details {
+            continue;
+        } else if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            let marker = trimmed.as_bytes()[0];
+            let len = trimmed.bytes().take_while(|&b| b == marker).count();
+            fence = Some(&trimmed[..len]);
+        } else if starts_with_ignore_case(trimmed, "<details") {
+            details = !trimmed.to_ascii_lowercase().contains("</details>");
+            continue;
+        } else if starts_with_ignore_case(
+            trimmed.trim_start_matches(['*', '_', ' ', '-']),
+            "full changelog",
+        ) || (trimmed.starts_with("<!--") && trimmed.trim_end().ends_with("-->"))
+        {
+            continue;
+        }
+        if downloads {
+            continue;
+        }
+        if notes.is_empty() {
+            notes.push_str(trimmed);
+        } else {
+            notes.push('\n');
+            notes.push_str(text);
+        }
+    }
+    notes.truncate(notes.trim_end().len());
+    (!notes.is_empty()).then_some(notes)
 }
 
 pub fn normalize_version(version: &str) -> &str {
@@ -379,6 +359,13 @@ mod tests {
     }
 
     #[test]
+    fn release_highlights_preserve_fenced_examples() {
+        let example = "````md\n```\n## Downloads\n<!-- example -->\nFull Changelog\n```\n````";
+        let body = format!("## Changes\n{example}\n**Full Changelog**: link\n## Downloads\nfile");
+        assert_eq!(release_highlights(&body).as_deref(), Some(example));
+    }
+
+    #[test]
     fn release_highlights_keep_the_changes_and_drop_downloads() {
         let published = "## What's changed\n\n- Keep the timeline pinned.\n- Add **find** in `thread`.\n\n## Downloads\n\n| Platform | Download |\n|---|---|\n| **Windows** | [setup.exe](https://example.com) |\n\n<details>\n<summary>CLI</summary>\n\n- **Windows CLI:** [cli.exe](https://example.com)\n\n</details>\n";
         assert_eq!(
@@ -393,6 +380,10 @@ mod tests {
         assert_eq!(
             release_highlights("Fixed a crash.\n\n## Downloads\n| a | b |").as_deref(),
             Some("Fixed a crash.")
+        );
+        assert_eq!(
+            release_highlights("Intro\n## Downloads\nfile\n## Changes\n- fixed").as_deref(),
+            Some("- fixed")
         );
         assert_eq!(
             release_highlights("## Downloads\n| a | b |\n<details>x</details>"),

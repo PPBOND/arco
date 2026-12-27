@@ -125,16 +125,18 @@ async fn registered(state: &Arc<HttpState>, profile: &Profile, generation: &Arc<
             let Some(id) = lookup(&state, &generation, &peer) else {
                 return link.write(channel.auth(&Auth::Error {})?).await;
             };
+            let budget = state.auth.relay.memory.device(&id);
             let client = auth::Client::Relay(Principal {
                 generation,
                 id: id.clone(),
                 peer,
+                budget: budget.clone(),
             });
             ensure!(client.valid(&state), "revoked");
             link.write(channel.auth(&Auth::Accepted(Auth::device_bytes(&id)?))?)
                 .await?;
             let mut rpc = Connection::new(link, channel, id);
-            rpc.budget = Some(state.auth.relay.memory.device(rpc.device_id()));
+            rpc.budget = Some(budget);
             let mut socket = Socket::Relay(Box::new(rpc));
             let connection =
                 timeout(Duration::from_secs(4), hello(&mut socket, &state, &client)).await??;

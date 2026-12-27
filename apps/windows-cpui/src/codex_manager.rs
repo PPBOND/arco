@@ -9,9 +9,8 @@ use arco_core::service::codex_cli::{Change, Snapshot, auto_change};
 use arco_proto::rpc::CodexLatestResult;
 use cpui::Ui;
 use serde_json::json;
-use std::path::Path;
 use std::{
-    collections::BTreeMap,
+    path::Path,
     time::{Duration, Instant},
 };
 #[path = "codex_manager/view.rs"]
@@ -21,15 +20,14 @@ fn build_label(path: &Path, managed: bool, zh: bool) -> String {
     if managed {
         return "Arco".into();
     }
-    if let Some(parent) = path.parent()
-        && parent
-            .parent()
+    if let Some(build) = path.ancestors().skip(1).take(2).find(|dir| {
+        dir.parent()
             .and_then(|p| p.file_name())
             .is_some_and(|p| p.eq_ignore_ascii_case("codex-runtimes"))
-    {
+    }) {
         return format!(
             "CXPalm · {}",
-            parent.file_name().unwrap_or_default().to_string_lossy()
+            build.file_name().unwrap_or_default().to_string_lossy()
         );
     }
     if path
@@ -43,10 +41,11 @@ fn build_label(path: &Path, managed: bool, zh: bool) -> String {
 
 #[derive(Default)]
 pub(crate) struct Manager {
-    profiles: BTreeMap<String, Panel>,
+    // The harness RPCs always address the host's main Codex installation.
+    panel: Panel,
     next_scan: Option<Instant>,
     next_poll: Option<Instant>,
-    running: Option<(String, Running)>,
+    running: Option<Running>,
 }
 
 #[derive(Default)]
@@ -61,7 +60,6 @@ struct Panel {
     skipped: Option<std::path::PathBuf>,
 }
 
-#[derive(Clone)]
 enum Task {
     Scan,
     Online,
@@ -70,9 +68,12 @@ enum Task {
 enum Outcome {
     Scan(Snapshot),
     Latest(String),
-    Changed(Snapshot),
+    Changed {
+        snapshot: Snapshot,
+        models_saved: bool,
+    },
     Waiting(Change),
-    Failed(String),
+    Failed(Refusal),
 }
 
 /// A request to the host.
@@ -83,11 +84,13 @@ enum Running {
 }
 
 impl Running {
-    fn start(app: &mut Conversation, task: Task, expected: Option<String>) -> Self {
+    fn start(app: &mut Conversation, task: Task) -> Self {
         match task {
             Task::Scan => Self::Scan(app.ask("harnesses.codex", json!({}))),
             Task::Online => Self::Online(app.ask("harnesses.codexLatest", json!({}))),
             Task::Apply(change) => {
+                let snapshot = app.codex_manager.panel.snapshot.as_ref();
+                let expected = snapshot.and_then(|s| s.configured.as_deref());
                 let params = json!({"expected": expected, "change": change});
                 Self::Change(change, app.ask("harnesses.changeCodex", params))
             }
@@ -102,10 +105,13 @@ impl Running {
                 Err(Refusal { code, .. }) if matches!(&*code, "busy" | "background_work") => {
                     Ok(Outcome::Waiting(change.clone()))
                 }
-                answer => answer.map(Outcome::Changed),
+                answer => answer.map(|snapshot| Outcome::Changed {
+                    snapshot,
+                    models_saved: matches!(change, Change::Models(_)),
+                }),
             },
         };
-        Some(outcome.unwrap_or_else(|refusal| Outcome::Failed(refusal.message)))
+        Some(outcome.unwrap_or_else(Outcome::Failed))
     }
 }
 
@@ -123,25 +129,30 @@ impl Manager {
         zh: bool,
     ) {
         let tr = |cn, en| if zh { cn } else { en };
-        let busy = self.running.as_ref().is_some_and(|(id, _)| id == &agent.id);
-        let panel = self.profiles.entry(agent.id.clone()).or_default();
+        let busy = self.running.is_some();
+        let panel = &mut self.panel;
+        let locked = disabled || busy || panel.retry.is_some();
         let mut task = None;
         ui.column().w_fill().px(16).py(12).gap(9).children(|ui| {
-            view::toolbar(ui, busy, disabled, zh, &mut task);
+            view::toolbar(ui, busy, locked, zh, &mut task);
             view::status(ui, panel, zh);
-            let locked = disabled || busy || panel.retry.is_some();
-            view::release(ui, panel, agent, locked, zh, &mut task);
+            let version = panel
+                .snapshot
+                .as_ref()
+                .and_then(|s| s.version.as_deref())
+                .or(agent.version.as_deref());
+            view::release(ui, panel, version, locked, zh, &mut task);
             let Some(snapshot) = &panel.snapshot else {
                 return;
             };
-            view::current(ui, snapshot, agent, locked, zh, &mut task);
+            view::current(ui, snapshot, version.unwrap_or("—"), locked, zh, &mut task);
             view::advanced(ui, snapshot, &mut panel.manual, locked, zh, &mut task);
         });
-        if let Some(task) = task
-            && panel.retry.is_none()
-        {
+        if let Some(task) = task {
             self.next_poll = None;
-            panel.skipped = None;
+            if matches!(task, Task::Apply(Change::Follow)) {
+                panel.skipped = None;
+            }
             panel.message = match task {
                 Task::Apply(Change::Install(_)) => tr(
                     "正在下载并校验官方安装包…",
@@ -159,6 +170,18 @@ impl Manager {
 }
 
 impl Panel {
+    fn skip_follow(&mut self) {
+        self.skipped = self.snapshot.as_ref().and_then(|s| s.automatic.clone());
+    }
+
+    fn set_snapshot(&mut self, snapshot: Snapshot, models_saved: bool) {
+        // Only the models action submits the text. A background refresh may arrive mid-edit.
+        if models_saved || self.manual.as_ref() == self.snapshot.as_ref().map(|s| &s.manual) {
+            self.manual = None;
+        }
+        self.snapshot = Some(snapshot);
+    }
+
     /// `own` is this computer's Codex. Only its own desktop changes it without being asked.
     fn finish(&mut self, outcome: Outcome, now: Instant, own: bool, zh: bool) -> bool {
         let panel = self;
@@ -171,14 +194,13 @@ impl Panel {
                 {
                     panel.task = Some(Task::Apply(change));
                 }
-                if panel.manual.as_ref() == panel.snapshot.as_ref().map(|s| &s.manual) {
-                    panel.manual = None;
-                }
-                panel.snapshot = Some(snapshot);
+                panel.set_snapshot(snapshot, false);
             }
-            Outcome::Changed(snapshot) => {
-                panel.manual = None;
-                panel.snapshot = Some(snapshot);
+            Outcome::Changed {
+                snapshot,
+                models_saved,
+            } => {
+                panel.set_snapshot(snapshot, models_saved);
                 panel.error = false;
                 panel.message = if zh {
                     "已验证 CLI 并刷新模型列表"
@@ -196,13 +218,16 @@ impl Panel {
             Outcome::Latest(version) => {
                 panel.latest = Some(version);
             }
-            Outcome::Failed(error) => {
+            Outcome::Failed(Refusal { code, message }) => {
                 panel.error = true;
-                panel.skipped = panel.snapshot.as_ref().and_then(|s| s.automatic.clone());
-                panel.message = if zh {
-                    format!("操作未完成，当前版本保持不变。{error}")
+                panel.message = if matches!(&*code, "delivery_unknown" | "invalid_response") {
+                    if zh {
+                        format!("操作结果未知，请重新检测版本。{message}")
+                    } else {
+                        format!("Outcome unknown. Scan again. {message}")
+                    }
                 } else {
-                    error
+                    message
                 };
             }
         }
@@ -210,39 +235,41 @@ impl Panel {
     }
 }
 impl Manager {
-    /// Pending while the host works. Otherwise the agent that has just changed, if one has.
-    fn poll_result(
-        &mut self,
-        now: Instant,
-        own: bool,
-        zh: bool,
-    ) -> std::task::Poll<Option<String>> {
-        let Some((_, running)) = &mut self.running else {
-            return std::task::Poll::Ready(None);
+    fn poll_result(&mut self, now: Instant, own: bool, zh: bool) -> std::task::Poll<bool> {
+        let Some(running) = &mut self.running else {
+            return std::task::Poll::Ready(false);
         };
         let Some(outcome) = running.poll() else {
             return std::task::Poll::Pending;
         };
-        let (id, _) = self.running.take().unwrap();
-        let panel = self.profiles.entry(id.clone()).or_default();
-        let changed = panel.finish(outcome, now, own, zh);
-        std::task::Poll::Ready(changed.then_some(id))
+        if matches!(running, Running::Change(Change::Follow, _))
+            && matches!(outcome, Outcome::Failed(_))
+        {
+            self.panel.skip_follow();
+        }
+        self.running = None;
+        std::task::Poll::Ready(self.panel.finish(outcome, now, own, zh))
     }
-}
-impl Manager {
-    fn schedule_scans(&mut self, now: Instant, agents: &[arco_proto::AgentInfo]) {
+
+    fn next_task(&mut self, now: Instant, enabled: bool) -> Option<Task> {
         if self.next_scan.is_none_or(|next| now >= next) {
-            for agent in agents {
-                // Added agents run on the same program and change with it.
-                if agent.id == "codex" {
-                    let p = self.profiles.entry(agent.id.clone()).or_default();
-                    if p.task.is_none() {
-                        p.task = Some(Task::Scan);
-                    }
-                }
-            }
+            self.panel.task.get_or_insert(Task::Scan);
             self.next_scan = Some(now + Duration::from_secs(120));
         }
+        self.next_poll = self.next_scan;
+        if let Some(at) = self.panel.retry
+            && now < at
+        {
+            self.next_poll = self.next_poll.min(Some(at));
+            return None;
+        }
+        self.panel.retry = None;
+        let task = self.panel.task.take()?;
+        if !enabled {
+            return None;
+        }
+        self.next_poll = None;
+        Some(task)
     }
 }
 impl Conversation {
@@ -254,70 +281,64 @@ impl Conversation {
             ui.request_repaint_after(at - now);
             return;
         }
-        // Another computer looks after its Codex by itself. From here it is asked only while the
-        // page is open.
         let own = !self.remote_files();
-        let page = self.product.settings_page.as_deref();
-        if !self.full_access() || !own && page != Some("harnesses/codex") {
+        let open = self.product.settings_page.as_deref() == Some("harnesses/codex");
+        if !self.full_access() || !own && !open && self.codex_manager.running.is_none() {
             return;
         }
         if !self.product.ready || !self.product.connected || self.product.agents.is_empty() {
             return;
         }
         let zh = assets::language(&self.product.prefs).starts_with("zh");
-        let manager = &mut self.codex_manager;
-        let std::task::Poll::Ready(updated) = manager.poll_result(now, own, zh) else {
+        let std::task::Poll::Ready(updated) = self.codex_manager.poll_result(now, own, zh) else {
             return;
         };
-        manager.schedule_scans(now, &self.product.agents);
-        let mut delay = manager.next_scan.unwrap().saturating_duration_since(now);
-        let mut next = None;
-        for (id, panel) in &mut manager.profiles {
-            if let Some(at) = panel.retry
-                && now < at
-            {
-                delay = delay.min(at - now);
-                continue;
-            }
-            let Some(task) = panel.task.take() else {
-                continue;
-            };
-            if !self.product.agents.iter().any(|a| a.id == *id)
-                || self.product.settings["agents"][id]["enabled"] == false
-            {
-                panel.retry = None;
-                continue;
-            }
-            panel.retry = None;
-            let expected = panel.snapshot.as_ref().and_then(|s| s.configured.clone());
-            next = Some((id.clone(), task, expected));
-            break;
+        if updated {
+            self.refresh_profile();
         }
-        manager.next_poll = next.is_none().then_some(now + delay);
-        if let Some((id, task, expected)) = next {
-            let running = Running::start(self, task, expected);
-            self.codex_manager.running = Some((id, running));
+        // Consume the reply even after navigation, but leave background scans to the host.
+        if !own && !open {
+            return;
         }
-        ui.request_repaint_after(delay);
-        if let Some(id) = updated {
-            self.refresh_profile(&id);
+        let enabled = self.product.settings["agents"]["codex"]["enabled"] != false
+            && self.product.agents.iter().any(|a| a.id == "codex");
+        if let Some(task) = self.codex_manager.next_task(now, enabled) {
+            self.codex_manager.running = Some(Running::start(self, task));
+        } else if let Some(at) = self.codex_manager.next_poll {
+            ui.request_repaint_after(at - now);
         }
     }
 
-    fn refresh_profile(&mut self, id: &str) {
-        let field = format!("agent:{id}:binary");
-        if self.product.dialogs.fields.get(&field).is_some_and(|v| {
-            v == self.product.settings["agents"][id]["binaryPath"]
-                .as_str()
-                .unwrap_or_default()
-        }) {
-            self.product.dialogs.fields.remove(&field);
-        }
+    fn refresh_profile(&mut self) {
         self.fetch("settings.get", json!({}), "settings");
         self.fetch("agents.list", json!({}), "agents");
-        if self.composer_agent().is_some_and(|a| a.id == id) {
-            self.load_options(true);
+        if matches!(
+            self.product.settings_page.as_deref(),
+            Some("harnesses" | "harnesses/codex")
+        ) {
+            self.fetch("harnesses.list", json!({}), "harnesses");
         }
+        // Match Core::agents_on_program. An added account can have its own binary.
+        let shares_program = |id: &str, settings: &serde_json::Value| {
+            id == "codex"
+                || arco_proto::harness_of(id) == "codex"
+                    && !settings["agents"][id]["binaryPath"].is_string()
+        };
+        self.invalidate_model_lists();
+        for agent in &self.product.agents {
+            if shares_program(&agent.id, &self.product.settings) {
+                self.recent.invalidate_agent(&agent.id);
+            }
+        }
+        self.each_pane(|view| {
+            if view.composer_agent().is_some_and(|agent| {
+                shares_program(&agent.id, &view.product.settings)
+                    && view.product.settings["agents"][&agent.id]["enabled"] != false
+            }) {
+                view.supersede_fetch("options");
+                view.load_options(true);
+            }
+        });
     }
 }
 
@@ -330,6 +351,7 @@ mod tests {
     impl App for Page {
         fn ui(&mut self, ui: &mut Ui<'_>) {
             assets::set_current(&self.0.product.prefs, false);
+            self.0.poll_codex_manager(ui);
             let agent = self.0.product.agents[0].clone();
             ui.column()
                 .fill()
@@ -337,41 +359,178 @@ mod tests {
                 .children(|ui| self.0.codex_manager.panel(ui, &agent, false, true));
         }
     }
+    fn fixture() -> Conversation {
+        let mut app = crate::render_tests::conversation_fixture();
+        app.product.agents = serde_json::from_value(json!([{
+            "id":"codex","name":"Codex","kind":"codex","installed":true,
+            "auth":{"state":"ok","methods":[]},
+            "capabilities":{"imageInput":true,"midTurnInput":true,"resume":true,"listSessions":true}
+        }]))
+        .unwrap();
+        app
+    }
+
+    #[test]
+    fn cxpalm_build_with_optional_bin() {
+        for suffix in ["codex.exe", "bin/codex.exe"] {
+            let path = Path::new("CXPalm/codex-runtimes/4242").join(suffix);
+            assert_eq!(build_label(&path, false, false), "CXPalm · 4242");
+        }
+    }
+
+    #[test]
+    fn refresh_preserves_unsaved_model_ids() {
+        let mut manager = Manager::default();
+        manager.panel.snapshot = Some(Snapshot::default());
+        manager.panel.manual = Some(" x, x ".into());
+        let mut answer = |change, manual: &str| {
+            let (reply, asked) = Asked::new();
+            manager.running = Some(Running::Change(change, asked));
+            let snapshot = Snapshot {
+                manual: manual.into(),
+                ..Default::default()
+            };
+            reply.send(Ok(json!(snapshot))).unwrap();
+            assert_eq!(
+                manager.poll_result(Instant::now(), true, false),
+                std::task::Poll::Ready(true)
+            );
+            manager.panel.manual.clone()
+        };
+        assert_eq!(answer(Change::Refresh, "").as_deref(), Some(" x, x "));
+        assert_eq!(answer(Change::Models(" x, x ".into()), "x"), None);
+        assert_eq!(manager.panel.snapshot.unwrap().manual, "x");
+    }
+
+    #[test]
+    fn scan_respects_cancelled_follow_and_lost_replies_do_not_retry() {
+        let mut app = fixture();
+        let now = Instant::now();
+        let snapshot = Snapshot {
+            follow: true,
+            automatic: Some("new".into()),
+            installed: vec![arco_core::service::codex_cli::Installation {
+                path: "new".into(),
+                version: Some("1.0.0".into()),
+                managed: true,
+            }],
+            ..Default::default()
+        };
+        let manager = &mut app.codex_manager;
+        manager.panel.snapshot = Some(snapshot.clone());
+        manager
+            .panel
+            .finish(Outcome::Waiting(Change::Follow), now, true, true);
+        assert!(manager.next_task(now, true).is_none());
+        assert_eq!(manager.next_poll, Some(now + Duration::from_secs(5)));
+        let mut d = Driver::with_size(Page(app), 540., 690.);
+        for label in ["检测版本", "检查更新"] {
+            assert!(d.node(Role::Button, label).is_disabled());
+        }
+        d.click(Role::Button, "取消等待");
+        d.frame();
+        d.click(Role::Button, "检测版本");
+        let manager = &mut d.app.0.codex_manager;
+        assert!(matches!(manager.next_task(now, true), Some(Task::Scan)));
+        manager
+            .panel
+            .finish(Outcome::Scan(snapshot), now, true, true);
+        assert!(manager.panel.task.is_none());
+        let (_, asked) = Asked::new();
+        manager.running = Some(Running::Change(Change::Rollback, asked));
+        assert_eq!(
+            manager.poll_result(now, true, true),
+            std::task::Poll::Ready(false)
+        );
+        assert!(manager.panel.message.contains("结果未知"));
+        assert!(manager.next_task(now, true).is_none());
+    }
+
+    #[test]
+    fn remote_change_finishes_after_leaving_codex() {
+        let mut app = fixture();
+        app.product.connected = true;
+        app.product.settings_page = Some("harnesses".into());
+        app.product.host.app_info = serde_json::from_value(json!({
+            "version":"1","protocolVersion":1,"platform":"windows","hostname":"Studio",
+            "homeDir":"","dataDir":"","remoteClient":true,"fullAccess":true
+        }))
+        .unwrap();
+        let (reply, asked) = Asked::new();
+        app.codex_manager.running = Some(Running::Change(Change::Refresh, asked));
+        reply.send(Ok(json!(Snapshot::default()))).unwrap();
+        let d = Driver::with_size(Page(app), 540., 690.);
+        assert!(d.app.0.awaits(&["harnesses"]));
+        assert!(d.app.0.codex_manager.running.is_none());
+    }
+
+    #[test]
+    fn refresh_updates_panes_sharing_the_codex_binary() {
+        use crate::backend::{Backend, Command};
+        let mut app = fixture();
+        let (backend, mut commands) = Backend::recording();
+        app.backend = Some(backend);
+        app.product.connected = true;
+        let mut added = app.product.agents[0].clone();
+        added.id = "codex-0123456789abcdef".into();
+        app.product.agents.push(added.clone());
+        app.start_beside();
+        app.product.agent = added.id.clone();
+        app.product.settings_page = Some("harnesses/codex".into());
+        while commands.try_recv().is_ok() {}
+        for pinned in [false, true] {
+            if pinned {
+                app.product.settings["agents"][&added.id]["binaryPath"] = json!("own.exe");
+            }
+            app.refresh_profile();
+            let mut agents = Vec::new();
+            let mut harnesses = 0;
+            while let Ok(command) = commands.try_recv() {
+                match command {
+                    Command::Rpc(_, "harnesses.list", _) => harnesses += 1,
+                    Command::Rpc(_, "agents.options", params) => {
+                        agents.push(params["agentId"].clone())
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!(harnesses, 1);
+            assert!(agents.contains(&json!("codex")));
+            assert_eq!(agents.contains(&json!(added.id)), !pinned);
+        }
+    }
+
     #[test]
     fn version_controls_use_per_profile_choices_without_an_automatic_download() {
         use arco_core::service::codex_cli::Installation;
-        let mut app = crate::render_tests::conversation_fixture();
-        app.product.agents=serde_json::from_value(json!([{"id":"codex","name":"Codex","kind":"codex","installed":true,"auth":{"state":"ok","methods":[]},"capabilities":{"imageInput":true,"midTurnInput":true,"resume":true,"listSessions":true}}])).unwrap();
+        let mut app = fixture();
         let active = std::path::PathBuf::from("C:/Arco/Codex/0.177.3/bin/codex.exe");
         let other = std::path::PathBuf::from("C:/Arco/Codex/0.177.4/bin/codex.exe");
-        app.codex_manager.profiles.insert(
-            "codex".into(),
-            Panel {
-                snapshot: Some(Snapshot {
-                    current: Some(active.clone()),
-                    version: Some("0.177.3".into()),
-                    previous: Some(other.clone()),
-                    installed: vec![
-                        Installation {
-                            path: other.clone(),
-                            version: Some("0.177.4".into()),
-                            managed: true,
-                        },
-                        Installation {
-                            path: active,
-                            version: Some("0.177.3".into()),
-                            managed: false,
-                        },
-                    ],
-                    automatic: Some(other.clone()),
-                    catalog: Some("C:/Codex/models.json".into()),
-                    catalog_issue: Some("older".into()),
-                    ..Default::default()
-                }),
-                latest: Some("0.177.4".into()),
+        app.codex_manager.panel = Panel {
+            snapshot: Some(Snapshot {
+                current: Some(active.clone()),
+                version: Some("0.177.3".into()),
+                previous: Some(other.clone()),
+                installed: vec![
+                    Installation {
+                        path: other.clone(),
+                        version: Some("0.177.4".into()),
+                        managed: true,
+                    },
+                    Installation {
+                        path: active,
+                        version: Some("0.177.3".into()),
+                        managed: false,
+                    },
+                ],
+                automatic: Some(other.clone()),
+                catalog: Some("C:/Codex/models.json".into()),
+                catalog_issue: Some("older".into()),
                 ..Default::default()
-            },
-        );
+            }),
+            latest: Some("0.177.4".into()),
+            ..Default::default()
+        };
         let mut d = Driver::with_size(Page(app), 540., 690.);
         d.frame();
         d.click(Role::Button, "切换版本与高级设置");
@@ -379,10 +538,10 @@ mod tests {
             d.frame();
         }
         crate::render_tests::save(&d.r, "cli-versions");
-        assert!(d.app.0.codex_manager.profiles["codex"].task.is_none());
+        assert!(d.app.0.codex_manager.panel.task.is_none());
         d.click(Role::Button, "切换");
         assert!(
-            matches!(&d.app.0.codex_manager.profiles["codex"].task,Some(Task::Apply(Change::Pin(p))) if p==&other)
+            matches!(&d.app.0.codex_manager.panel.task, Some(Task::Apply(Change::Pin(p))) if p == &other)
         );
     }
 }

@@ -6,7 +6,7 @@ use std::{
     fmt::Display,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, Weak},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use arco_agent_api::{
@@ -20,6 +20,7 @@ use arco_proto::{
 };
 use serde_json::Value;
 use tokio::sync::{OnceCell, mpsc, oneshot};
+use tokio::time::Instant;
 
 mod access;
 mod account;
@@ -31,7 +32,9 @@ mod rpc;
 mod services;
 mod session;
 
-pub use history::{Follower, agent_folder, record, session_files, session_id, sessions_folder};
+pub use history::{
+    Follower, agent_folder, read_file, record, session_files, session_id, sessions_folder,
+};
 use services::place;
 pub use services::{KeyOf, Services, addresses, is_built_in};
 use session::{Launch, PiSession};
@@ -58,6 +61,26 @@ impl Prepared {
             && &self.options == options
             && ToolServer::fits(self.tools.as_deref())
     }
+
+    async fn discard(slot: Option<Self>) {
+        if let Some(mut held) = slot {
+            // Close first so a concurrent launch either hands us the session or detaches it itself.
+            held.ready.close();
+            if let Ok((session, _)) = held.ready.try_recv() {
+                session.detach().await;
+            }
+        }
+    }
+}
+
+fn launch_options(options: &BTreeMap<String, String>) -> Result<(bool, BTreeMap<String, String>)> {
+    let (allowed, mut options) = tools::take(options)?;
+    // The core can fill in Pi's default access between warming a draft and sending it.
+    let key = arco_proto::ACCESS_OPTION;
+    if options.get(key).and_then(|v| access::Access::read(v)) == Some(access::Access::default()) {
+        options.remove(key);
+    }
+    Ok((allowed, options))
 }
 
 pub struct PiAgent {
@@ -141,19 +164,20 @@ impl PiAgent {
         options: &BTreeMap<String, String>,
     ) -> Result<Option<AgentOptions>> {
         let (send, ready) = oneshot::channel();
-        {
+        let previous = {
             let mut slot = self.prepared.lock().unwrap();
             if slot.as_ref().is_some_and(|held| held.fits(cwd, options)) {
                 return Ok(None);
             }
-            *slot = Some(Prepared {
+            slot.replace(Prepared {
                 created: Instant::now(),
                 cwd: cwd.into(),
                 options: options.clone(),
                 tools: ToolServer::offered().map(|server| server.token),
                 ready,
-            });
-        }
+            })
+        };
+        Prepared::discard(previous).await;
         let (sink, events) = mpsc::unbounded_channel();
         let session = self
             .launch(Some(cwd.into()), Launch::New, options, sink)
@@ -291,8 +315,9 @@ impl Agent for PiAgent {
     }
 
     async fn forget_account(&self) -> bool {
-        self.prepared.lock().unwrap().take();
+        let held = self.prepared.lock().unwrap().take();
         self.ready.lock().unwrap().take();
+        Prepared::discard(held).await;
         true
     }
 
@@ -306,7 +331,7 @@ impl Agent for PiAgent {
             .map(Path::to_owned)
             .or(home)
             .ok_or_else(|| bad_request("Pi needs a folder to start in"))?;
-        let (allowed, selected) = tools::take(selected)?;
+        let (allowed, selected) = launch_options(selected)?;
         let mut found = match self.prepare(&cwd, &selected).await? {
             Some(options) => options,
             // A process for this folder is starting. Its options would take a second one to read here.
@@ -365,7 +390,7 @@ impl Agent for PiAgent {
         native_id: Option<&str>,
         options: &BTreeMap<String, String>,
     ) -> Result<()> {
-        let (_, options) = tools::take(options)?;
+        let (_, options) = launch_options(options)?;
         if let Some(cwd) = cwd.filter(|_| native_id.is_none()) {
             self.prepare(cwd, &options).await?;
         }
@@ -374,11 +399,14 @@ impl Agent for PiAgent {
 
     async fn start(&self, req: StartRequest, sink: EventSink) -> Result<Arc<dyn Session>> {
         arco_agent_api::preparing_prompt();
-        let (_, options) = tools::take(&req.options)?;
+        let (_, options) = launch_options(&req.options)?;
         let held = self.prepared.lock().unwrap().take();
         let ready = match held {
             Some(held) if held.fits(&req.cwd, &options) => held.ready.await.ok(),
-            _ => None,
+            other => {
+                Prepared::discard(other).await;
+                None
+            }
         };
         let session = match ready.filter(|(session, _)| !session.closed()) {
             Some((session, events)) => {
@@ -390,7 +418,7 @@ impl Agent for PiAgent {
                     .await?
             }
         };
-        if let Err(error) = arco_agent_api::verify_reviewed_access(session.as_ref()) {
+        if let Err(error) = arco_agent_api::settle_access(session.as_ref()).await {
             session.detach().await;
             return Err(error);
         }
@@ -430,17 +458,17 @@ impl Agent for PiAgent {
     }
 
     async fn maintain(&self) {
-        let mut slot = self.prepared.lock().unwrap();
-        if slot
-            .as_ref()
-            .is_some_and(|held| held.created.elapsed() >= DRAFT)
-        {
-            *slot = None;
-        }
+        let expired = self
+            .prepared
+            .lock()
+            .unwrap()
+            .take_if(|held| held.created.elapsed() >= DRAFT);
+        Prepared::discard(expired).await;
     }
 
     async fn shutdown(&self) {
-        self.prepared.lock().unwrap().take();
+        let held = self.prepared.lock().unwrap().take();
+        Prepared::discard(held).await;
         let sessions = std::mem::take(&mut *self.sessions.lock().unwrap());
         for session in sessions.into_iter().filter_map(|session| session.upgrade()) {
             session.finish().await;

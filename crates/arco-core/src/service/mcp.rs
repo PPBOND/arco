@@ -62,7 +62,14 @@ impl Core {
 
     pub(crate) async fn check_mcp(&self, params: McpCheckParams) -> Result<McpCheckResult> {
         let _turn = RUNNING_CHECKS.acquire().await.map_err(internal)?;
-        Ok(probe::check(&params.server, self.home.root()).await)
+        // Whoever asks may name any program, and that one must not see the key of another.
+        let kept = crate::mcp::is_kept(&self.home.settings_snapshot(), &params.server);
+        let data = if kept {
+            self.home.root()
+        } else {
+            Path::new("")
+        };
+        Ok(probe::check(&params.server, data).await)
     }
 
     async fn mcp_access(&self, params: McpAccountParams) -> Result<Access> {

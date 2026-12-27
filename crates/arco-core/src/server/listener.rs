@@ -213,8 +213,11 @@ pub(super) async fn child_tools(
         return StatusCode::BAD_REQUEST.into_response();
     };
     let core = state.core.clone();
+    // Dropped with this request, which tells the call that nobody waits for its answer any more.
+    let (_client, hung_up) = tokio::sync::watch::channel(());
     // A client that gives up must not leave a child that was started only halfway.
-    let answer = tokio::spawn(async move { core.answer_child_client(&grant, message).await });
+    let answer =
+        tokio::spawn(async move { core.answer_child_client(&grant, message, hung_up).await });
     match answer.await {
         Ok(Some(answer)) => Json(answer).into_response(),
         Ok(None) => StatusCode::ACCEPTED.into_response(),

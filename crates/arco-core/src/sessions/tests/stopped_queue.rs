@@ -104,6 +104,49 @@ impl Chat {
     fn rests(&self) -> bool {
         self.thread.state.lock().unwrap().queue_rests
     }
+
+    /// The agent works in a turn that takes input, or in one that does not.
+    fn takes_input(&self, takes: bool) {
+        let mut turns = self.setup.world.turns.lock().unwrap();
+        turns.clear();
+        if takes {
+            turns.insert("s1".into(), "turn-1".into());
+        }
+    }
+
+    /// The items that show a message of the user.
+    fn users(&self) -> Vec<String> {
+        let state = self.thread.state.lock().unwrap();
+        let users = |item: &&Item| matches!(item.kind, ItemKind::UserMessage { .. });
+        let users = state.items.iter().filter(users);
+        users.map(|item| item.id.clone()).collect()
+    }
+
+    /// Says something during the running turn. Returns the item that shows it.
+    async fn guide(&self, content: Vec<ContentBlock>) -> String {
+        let before = self.users().len();
+        let steer = Some(ThreadSendMode::Steer);
+        self.thread.send(content, steer, None).await.unwrap();
+        until(|| self.users().len() == before + 1).await;
+        self.users().pop().unwrap()
+    }
+
+    /// The agent had accepted these messages and says that it never read them.
+    fn unread(&self, items: &[&String]) {
+        for item in items {
+            let item_id = (*item).clone();
+            self.setup.emit("s1", SessionEvent::Unread { item_id });
+        }
+    }
+
+    /// What the timeline says in the place of an item, if that is a notice.
+    fn notice(&self, id: &str) -> Option<String> {
+        let state = self.thread.state.lock().unwrap();
+        match &state.items[state.by_id[id]].kind {
+            ItemKind::Notice { text, .. } => Some(text.clone()),
+            _ => None,
+        }
+    }
 }
 
 fn text(content: &[ContentBlock]) -> String {
@@ -343,4 +386,520 @@ async fn the_answer_to_a_question_goes_before_what_was_queued() {
     assert_eq!(chat.got().len(), 1);
     assert!(chat.got()[0].contains("Restart"), "{:?}", chat.got());
     chat.goes_on_with(&["Run the tests"]).await;
+}
+
+/// An agent can accept what the user says during a turn and forget it when they stop that turn.
+#[tokio::test]
+async fn what_the_agent_never_read_waits_with_the_queue() {
+    for agent in ["claude", "codex"] {
+        let chat = Chat::with(agent).await;
+        chat.takes_input(true);
+        chat.queue("Use the old parser").await;
+        chat.queue("Then commit").await;
+        let task = chat.users();
+        let first = chat.id_of("Use the old parser");
+        assert!(chat.thread.steer_queued(&first).await.unwrap());
+        until(|| chat.users().len() == task.len() + 1).await;
+        let first = chat.users().pop().unwrap();
+        let second = chat.guide(words("Leave the API as it is")).await;
+        chat.thread.interrupt().await.unwrap();
+        until(|| !chat.thread.state.lock().unwrap().active()).await;
+        chat.takes_input(false);
+        chat.unread(&[&second, &first]);
+        let order = [
+            "Use the old parser",
+            "Leave the API as it is",
+            "Then commit",
+        ];
+        until(|| chat.waits().len() == order.len()).await;
+        assert_eq!(chat.waits(), order, "{agent}");
+        // The timeline says so in their place, and nothing goes out before the user goes on.
+        assert_eq!(chat.users(), task);
+        for (item, text) in [(&first, order[0]), (&second, order[1])] {
+            let notice = chat.notice(item).unwrap();
+            assert!(notice.contains(text), "{notice}");
+        }
+        chat.settle().await;
+        assert!(chat.rests() && chat.waits() == order);
+
+        // The session ends, and the history of the agent knows nothing of them.
+        chat.thread
+            .release(false, Some(Duration::ZERO))
+            .await
+            .unwrap();
+        chat.queue("Do it another way").await;
+        until(|| {
+            chat.got()
+                .last()
+                .is_some_and(|last| last == "Do it another way")
+        })
+        .await;
+        assert_eq!(chat.waits(), order);
+        assert!(!chat.users().contains(&first) && !chat.users().contains(&second));
+        chat.goes_on_with(&order).await;
+    }
+}
+
+#[tokio::test]
+async fn what_was_not_read_comes_after_what_the_user_wrote_since_the_stop() {
+    let chat = Chat::new().await;
+    *chat.setup.world.slow_to_stop.lock().unwrap() = true;
+    chat.queue("Then commit").await;
+    let item = chat.guide(words("Leave the API as it is")).await;
+    chat.thread.interrupt().await.unwrap();
+    chat.queue("Do it another way").await;
+    chat.queue("And write a summary").await;
+    chat.unread(&[&item]);
+    until(|| chat.waits().len() == 4).await;
+    let order = [
+        "Do it another way",
+        "Leave the API as it is",
+        "Then commit",
+        "And write a summary",
+    ];
+    assert_eq!(chat.waits(), order);
+    assert!(!chat.rests(), "the user has gone on");
+    chat.goes_on_with(&order).await;
+}
+
+#[tokio::test]
+async fn what_was_not_read_keeps_its_files_and_pictures() {
+    for agent in ["claude", "codex"] {
+        let chat = Chat::with(agent).await;
+        chat.takes_input(true);
+        let text = |text: &str| ContentBlock::Text { text: text.into() };
+        let file = |path: &str| ContentBlock::File {
+            path: path.into(),
+            name: None,
+        };
+        let picture = ContentBlock::Image {
+            mime_type: "image/png".into(),
+            data: Some("aGk=".into()),
+            uri: None,
+        };
+        // The agent has read the first one, which says the same.
+        let read = vec![file("old.rs"), text("Look at this")];
+        let unread = vec![file("new.rs"), text("Look at this"), picture];
+        chat.guide(read).await;
+        let item = chat.guide(unread.clone()).await;
+        chat.thread.interrupt().await.unwrap();
+        chat.unread(&[&item]);
+        let queue = || chat.thread.state.lock().unwrap().queue.clone();
+        until(|| !queue().is_empty()).await;
+        assert_eq!(*queue()[0].content, unread, "{agent}");
+    }
+}
+
+#[tokio::test]
+async fn unread_identical_messages_keep_their_own_files_in_submission_order() {
+    let chat = Chat::with("codex").await;
+    chat.takes_input(true);
+    let before = chat.users().len();
+    let with_file = |i| {
+        let mut content = words("Review this");
+        content.push(file(&format!("{i}.rs")));
+        content
+    };
+    let mut messages: Vec<_> = (0..16).map(with_file).collect();
+    for message in &messages {
+        chat.guide(message.clone()).await;
+    }
+    // A plain message only shows while the agent is accepting the seventeenth file.
+    let plain = words("Review this");
+    let last = with_file(16);
+    let receipts = Arc::new(tokio::sync::Semaphore::new(0));
+    *chat.setup.world.receipts.lock().unwrap() = Some(receipts.clone());
+    let send = chat
+        .thread
+        .send(last.clone(), Some(ThreadSendMode::Steer), None);
+    let echo = async {
+        until(|| Arc::strong_count(&receipts) == 3).await;
+        chat.setup.emit(
+            "s1",
+            SessionEvent::Item(ItemDraft {
+                id: "plain".into(),
+                ts: None,
+                turn_id: Some("turn-1".into()),
+                kind: ItemKind::user(plain.clone()),
+            }),
+        );
+        until(|| chat.users().len() == before + 17).await;
+        receipts.add_permits(1);
+    };
+    let (result, ()) = tokio::join!(send, echo);
+    result.unwrap();
+    messages.extend([plain, last]);
+    until(|| chat.users().len() == before + messages.len()).await;
+    let ids = chat.users();
+    chat.thread.interrupt().await.unwrap();
+    chat.unread(&ids[before..].iter().rev().collect::<Vec<_>>());
+    until(|| chat.thread.state.lock().unwrap().queue.len() == messages.len()).await;
+    let queued = chat.thread.snapshot(None).queue;
+    for (entry, expected) in queued.iter().zip(messages) {
+        assert_eq!(*entry.content, expected);
+    }
+}
+
+/// Pi can refuse a message late. Nobody has stopped this turn, so the queue goes on as after any
+/// other.
+#[tokio::test]
+async fn what_a_failed_turn_did_not_read_goes_out_next() {
+    let chat = Chat::with("pi").await;
+    chat.takes_input(true);
+    let item = chat.guide(words("Leave the API as it is")).await;
+    let end = ItemDraft::turn_end("turn-1", StopReason::Error, None, None, None);
+    chat.takes_input(false);
+    chat.setup.emit("s1", SessionEvent::Item(end));
+    chat.unread(&[&item]);
+    chat.setup
+        .emit("s1", SessionEvent::Status(ThreadStatus::Error));
+    // The first time it joined the turn that failed.
+    until(|| chat.got() == ["Leave the API as it is"; 2]).await;
+    assert!(chat.waits().is_empty() && !chat.rests());
+}
+
+/// Every message of a conversation with a budget has a receipt, so this one is not sent again.
+#[tokio::test]
+async fn what_was_not_read_stays_visible_in_a_conversation_with_a_budget() {
+    let chat = Chat::new().await;
+    let item = chat.guide(words("Leave the API as it is")).await;
+    chat.thread.state.lock().unwrap().managed = true;
+    let before = chat.notices();
+    chat.unread(&[&item]);
+    until(|| chat.notices() == before + 1).await;
+    assert!(chat.waits().is_empty() && chat.users().contains(&item));
+}
+
+/// The window shows a running turn for a moment longer, so what the user writes is meant for that.
+#[tokio::test]
+async fn a_message_for_a_turn_that_was_stopped_is_the_next_message() {
+    for agent in ["claude", "codex"] {
+        let steer = Some(ThreadSendMode::Steer);
+        let chat = Chat::with(agent).await;
+        chat.takes_input(true);
+        chat.queue("Then commit").await;
+        // The stop returns after the turn is over.
+        *chat.setup.world.slow_to_confirm.lock().unwrap() = true;
+        let thread = chat.thread.clone();
+        let stop = tokio::spawn(async move { thread.interrupt().await });
+        until(|| !chat.setup.world.stopped.lock().unwrap().is_empty()).await;
+        chat.takes_input(false);
+        let sent = chat.thread.send(words("Do it another way"), steer, None);
+        sent.await.unwrap();
+        stop.await.unwrap().unwrap();
+        until(|| chat.got() == ["Do it another way"]).await;
+        assert_eq!(chat.waits(), ["Then commit"], "{agent}");
+        chat.goes_on_with(&["Then commit"]).await;
+    }
+}
+
+/// Codex takes nothing more into a turn that it stops. The message waits for the end of that.
+#[tokio::test]
+async fn a_message_waits_until_the_agent_has_stopped() {
+    let steer = || Some(ThreadSendMode::Steer);
+    let chat = Chat::with("codex").await;
+    chat.takes_input(true);
+    *chat.setup.world.slow_to_stop.lock().unwrap() = true;
+    chat.queue("Then commit").await;
+    chat.thread.interrupt().await.unwrap();
+    chat.takes_input(false);
+    let sent = chat.thread.send(words("Do it another way"), steer(), None);
+    sent.await.unwrap();
+    let order = ["Do it another way", "Then commit"];
+    assert_eq!(chat.waits(), order);
+    assert!(chat.got().is_empty() && chat.setup.world.steered.lock().unwrap().is_empty());
+    chat.goes_on_with(&order).await;
+    // A turn that runs and takes no input, as while the user decides about something, is another
+    // matter: the message stays with the user.
+    let refused = chat.thread.send(words("Quick"), steer(), None).await;
+    assert_eq!(refused.unwrap_err().code, ErrorCode::Busy);
+}
+
+#[tokio::test]
+async fn a_message_for_a_turn_that_has_just_ended_begins_the_next_one() {
+    for agent in ["claude", "codex"] {
+        let chat = Chat::with(agent).await;
+        chat.end();
+        until(|| !chat.thread.state.lock().unwrap().active()).await;
+        let steer = Some(ThreadSendMode::Steer);
+        let sent = chat.thread.send(words("And the tests?"), steer, None);
+        sent.await.unwrap();
+        assert_eq!(chat.got(), ["And the tests?"], "{agent}");
+    }
+}
+
+fn file(path: &str) -> ContentBlock {
+    ContentBlock::File {
+        path: path.into(),
+        name: None,
+    }
+}
+
+fn picture(data: &str) -> ContentBlock {
+    ContentBlock::Image {
+        mime_type: "image/png".into(),
+        data: Some(data.into()),
+        uri: None,
+    }
+}
+
+/// Codex can refuse a message, or not say whether it has it. The next one may say the same about
+/// another file or picture, and the agent does not read that before the user stops the turn.
+#[tokio::test]
+async fn what_was_refused_does_not_come_back_with_another_message() {
+    let said = |path: &str, data: &str| {
+        let mut content = words("Look at this");
+        content.insert(0, file(path));
+        content.push(picture(data));
+        content
+    };
+    for code in [ErrorCode::Busy, ErrorCode::DeliveryUnknown] {
+        for wanted in [said("old.rs", "bmV3"), said("new.rs", "b2xk")] {
+            let chat = Chat::with("codex").await;
+            chat.takes_input(true);
+            let refusals = &chat.setup.world.refusals;
+            refusals.lock().unwrap().push_back(code);
+            let steer = Some(ThreadSendMode::Steer);
+            let refused = chat.thread.send(said("old.rs", "b2xk"), steer, None).await;
+            assert_eq!(refused.unwrap_err().code, code);
+
+            let item = chat.guide(wanted.clone()).await;
+            chat.thread.interrupt().await.unwrap();
+            chat.unread(&[&item]);
+            let queue = || chat.thread.state.lock().unwrap().queue.clone();
+            until(|| !queue().is_empty()).await;
+            let contents: Vec<_> = queue().iter().map(|entry| entry.content.to_vec()).collect();
+            assert_eq!(contents, [wanted]);
+        }
+    }
+}
+
+/// Codex can show a message and then not confirm it. If it did not read that before the stop, the
+/// message comes back with its own file, and so does the next one that says the same.
+#[tokio::test]
+async fn what_shows_without_a_receipt_keeps_its_files() {
+    let chat = Chat::with("codex").await;
+    chat.takes_input(true);
+    let said = |path: &str| {
+        let mut content = words("Look at this");
+        content.insert(0, file(path));
+        content
+    };
+    let lost = Arc::new(tokio::sync::Semaphore::new(0));
+    *chat.setup.world.lost_receipts.lock().unwrap() = Some(lost.clone());
+    let before = chat.users().len();
+    let thread = chat.thread.clone();
+    let content = said("first.rs");
+    let sent = tokio::spawn(async move {
+        let steer = Some(ThreadSendMode::Steer);
+        thread.send(content, steer, None).await
+    });
+    until(|| chat.users().len() == before + 1).await;
+    let first = chat.users().pop().unwrap();
+    lost.add_permits(1);
+    let unconfirmed = sent.await.unwrap().unwrap_err();
+    assert_eq!(unconfirmed.code, ErrorCode::DeliveryUnknown);
+    *chat.setup.world.lost_receipts.lock().unwrap() = None;
+
+    let second = chat.guide(said("second.rs")).await;
+    chat.thread.interrupt().await.unwrap();
+    chat.unread(&[&first, &second]);
+    let queue = || chat.thread.state.lock().unwrap().queue.clone();
+    until(|| queue().len() == 2).await;
+    let contents: Vec<_> = queue().iter().map(|entry| entry.content.to_vec()).collect();
+    assert_eq!(contents, [said("first.rs"), said("second.rs")]);
+}
+
+/// The user releases the agent's program while messages wait for it, or after one did not go out.
+#[tokio::test]
+async fn releasing_the_agent_does_not_drop_what_waits_for_it() {
+    for fails in [false, true] {
+        let chat = Chat::new().await;
+        let mut first = words("Run the tests");
+        first.insert(0, file("notes.md"));
+        first.push(picture("aGk="));
+        let messages = [first, words("Then commit")];
+        for content in &messages {
+            let queue = Some(ThreadSendMode::Queue);
+            let sent = chat.thread.send(content.clone(), queue, None);
+            sent.await.unwrap();
+        }
+        if fails {
+            let refusals = &chat.setup.world.refusals;
+            refusals.lock().unwrap().push_back(ErrorCode::BadRequest);
+            chat.end();
+            until(|| chat.thread.state.lock().unwrap().queue_held).await;
+        }
+        for force in [false, true] {
+            let refused = chat.thread.detach(force).await.unwrap_err();
+            assert_eq!(refused.code, ErrorCode::Busy);
+        }
+        // A message can come back to the queue after the first look at it.
+        let refused = chat.thread.release(false, None).await.unwrap_err();
+        assert_eq!(refused.code, ErrorCode::Busy);
+        assert!(chat.thread.session().is_some());
+        assert!(chat.setup.world.closed.lock().unwrap().is_empty());
+
+        // A client that connects again sees all of it.
+        let waits = chat.thread.snapshot(None).queue;
+        let contents: Vec<_> = waits.iter().map(|entry| entry.content.to_vec()).collect();
+        assert_eq!(contents, messages);
+        for entry in waits {
+            assert!(chat.thread.cancel_queued(&entry.id).await.unwrap());
+        }
+        chat.thread.detach(false).await.unwrap();
+        assert!(chat.thread.session().is_none());
+    }
+
+    // What rests since a stop goes out in the next session.
+    let chat = Chat::new().await.stopped(&["Run the tests"]).await;
+    chat.thread.detach(false).await.unwrap();
+    assert!(chat.thread.session().is_none());
+    assert_eq!(chat.waits(), ["Run the tests"]);
+    chat.queue("Do it another way").await;
+    assert_eq!(chat.got(), ["Do it another way"]);
+    chat.goes_on_with(&["Run the tests"]).await;
+}
+
+#[tokio::test]
+async fn managed_pi_steering_keeps_custody_until_a_correlated_reply() {
+    use arco_agent_api::SubmissionReply::{Received, Rejected, Unknown};
+
+    for (queued, reply, phase) in [
+        (false, Received, "settled"),
+        (true, Rejected, "rejected"),
+        (true, Unknown, "unknown"),
+        (false, Received, "superseded"),
+    ] {
+        let chat = Chat::with("pi").await;
+        let core = &chat.setup.core;
+        let id = chat.thread.header().thread.id;
+        chat.end();
+        until(|| !chat.thread.state.lock().unwrap().active()).await;
+        core.set_policy(arco_proto::conversation::Policy {
+            thread_id: id.clone(),
+            limit: Some(100_000_000),
+            warning: None,
+            reset: false,
+        })
+        .await
+        .unwrap();
+        let key = |key: &str| Some(("window".into(), key.to_owned()));
+        chat.thread
+            .send(words("Start"), None, key("start"))
+            .await
+            .unwrap();
+        chat.takes_input(true);
+        let (give, mut take) = tokio::sync::oneshot::channel();
+        *chat.setup.world.late_steer.lock().unwrap() = Some(give);
+        let body = words("Use the old parser");
+        let send = |mode| chat.thread.send(body.clone(), Some(mode), key("guide"));
+        let result = if queued {
+            send(ThreadSendMode::Queue).await.unwrap();
+            chat.thread.steer_queued(&chat.queued()[0].0).await
+        } else {
+            send(ThreadSendMode::Steer).await
+        };
+        assert_eq!(result.unwrap_err().code, ErrorCode::DeliveryUnknown);
+        assert!(chat.waits().is_empty());
+        let sink = take.try_recv().unwrap();
+        let seq = core
+            .conversation_usage(id.clone())
+            .await
+            .unwrap()
+            .unknown
+            .unwrap();
+        // A turn end can follow the local echo even though Pi never read the steering.
+        let end = ItemDraft::turn_end("turn-1", StopReason::EndTurn, None, None, None);
+        let end_id = end.id.clone();
+        chat.setup.emit("s1", SessionEvent::Item(end));
+        until(|| !chat.thread.state.lock().unwrap().active()).await;
+        core.native_confirmation(chat.thread.meter_snapshot(8, true).0, end_id)
+            .await
+            .unwrap();
+        assert_eq!(
+            core.conversation_usage(id.clone()).await.unwrap().unknown,
+            Some(seq)
+        );
+        if phase == "superseded" {
+            assert_eq!(
+                core.acknowledge_unknown(id.clone(), seq, id.clone(), true)
+                    .await
+                    .unwrap(),
+                body
+            );
+        }
+        sink.send(reply).unwrap();
+        until(|| sink.is_closed()).await;
+        let ledger =
+            rusqlite::Connection::open(core.home.root().join("conversations.sqlite3")).unwrap();
+        let row: (String, bool, bool) = ledger
+            .query_row(
+                "SELECT phase, EXISTS(SELECT 1 FROM custody WHERE seq=?1),
+                 EXISTS(SELECT 1 FROM awaiting WHERE seq=?1) FROM operation WHERE seq=?1",
+                [seq],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(row, (phase.into(), phase != "settled", false));
+        if matches!(phase, "rejected" | "superseded") {
+            assert_eq!(core.recover_entry(id, seq, false).await.unwrap(), body);
+        }
+        assert_eq!(chat.setup.world.steered.lock().unwrap().len(), 1);
+        assert!(chat.waits().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_lost_pi_receipt_does_not_replay_a_queued_command() {
+    let chat = Chat::with("pi").await;
+    chat.queue("Run once").await;
+    let refusals = &chat.setup.world.refusals;
+    refusals
+        .lock()
+        .unwrap()
+        .push_back(ErrorCode::DeliveryUnknown);
+    chat.end();
+    until(|| refusals.lock().unwrap().is_empty()).await;
+    chat.queue("Next task").await;
+    assert_eq!(chat.got(), ["Next task"]);
+    assert!(chat.waits().is_empty());
+}
+
+#[tokio::test]
+async fn sending_a_queued_message_tells_whether_it_arrived() {
+    let refuse = |chat: &Chat, code| {
+        let refusals = &chat.setup.world.refusals;
+        refusals.lock().unwrap().push_back(code);
+    };
+    let unknown = ErrorCode::DeliveryUnknown;
+    for agent in ["claude", "codex"] {
+        for code in [None, Some(ErrorCode::BadRequest), Some(unknown)] {
+            let queued = ["Run the tests", "Then commit"];
+            let chat = Chat::with(agent).await.stopped(&queued).await;
+            if let Some(code) = code {
+                refuse(&chat, code);
+            }
+            let commit = chat.id_of("Then commit");
+            let sent = chat.thread.steer_queued(&commit).await;
+            assert_eq!(sent.map_err(|error| error.code), code.map_or(Ok(true), Err));
+            chat.settle().await;
+            // A second attempt would have arrived.
+            assert!(chat.setup.world.refusals.lock().unwrap().is_empty());
+            assert_eq!(chat.got().len(), usize::from(code.is_none()));
+            let waits: &[&str] = match code {
+                Some(ErrorCode::BadRequest) => &["Then commit", "Run the tests"],
+                _ => &["Run the tests"],
+            };
+            assert_eq!(chat.waits(), waits, "{agent} {code:?}");
+        }
+    }
+
+    // The same for the button that lets the whole queue go on.
+    let chat = Chat::new().await.stopped(&["Run the tests"]).await;
+    refuse(&chat, unknown);
+    let resumed = chat.thread.resume_stopped().await;
+    assert_eq!(resumed.unwrap_err().code, unknown);
+    chat.settle().await;
+    assert!(chat.waits().is_empty() && chat.got().is_empty());
 }

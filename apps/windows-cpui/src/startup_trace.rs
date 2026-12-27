@@ -7,6 +7,11 @@ use std::sync::{
     atomic::{AtomicU8, Ordering},
 };
 
+const READY: u8 = 1;
+const ROWS: u8 = 2;
+const AGENTS: u8 = 4;
+const CONTENT: u8 = 8;
+const STEPS_DONE: u8 = 16;
 static SEEN: AtomicU8 = AtomicU8::new(0);
 
 pub(crate) fn enabled() -> bool {
@@ -64,9 +69,9 @@ pub(crate) fn process_mark(phase: &str) {
     }
 }
 
-/// A step on the way to the first rows and agents, such as a reply arriving or being applied.
+/// A step on the way to the first catalogue and agents, such as a reply arriving or being applied.
 pub(crate) fn step(what: std::fmt::Arguments<'_>) {
-    if enabled() && SEEN.load(Ordering::Relaxed) != 7 {
+    if enabled() && SEEN.load(Ordering::Relaxed) & STEPS_DONE == 0 {
         eprintln!(
             "arco-native: startup step={what} since_process_ms={:.1}",
             since_process_ms()
@@ -74,36 +79,66 @@ pub(crate) fn step(what: std::fmt::Arguments<'_>) {
     }
 }
 
-fn frame_mark(bit: u8, frame: &str) {
-    if SEEN.fetch_or(bit, Ordering::Relaxed) & bit == 0 {
-        eprintln!(
-            "arco-native: startup frame={frame} since_process_ms={:.1}",
-            since_process_ms()
-        );
-    }
-}
-
 impl Conversation {
+    fn startup_marks(&self) -> u8 {
+        let mut marks = 0;
+        if self.timeline.oldest.is_some() {
+            marks |= CONTENT;
+        }
+        if self.product.ready {
+            marks |= READY;
+            if !self.catalog.is_empty() {
+                marks |= ROWS;
+            }
+            if !self.product.agents.is_empty() {
+                marks |= AGENTS;
+            }
+            // A core with no agents can finish startup without ever showing an agent row.
+            if (marks & ROWS != 0 || self.product.catalogue.loaded)
+                && (marks & AGENTS != 0 || self.product.pending.is_empty())
+            {
+                marks |= STEPS_DONE;
+            }
+        }
+        marks
+    }
+
     /// Marks the first frames built with the app ready, sidebar rows and agents.
     pub(crate) fn trace_startup_frame(&self) {
         if !enabled() {
             return;
         }
-        static CONTENT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-        if self.timeline.oldest.is_some() && !CONTENT.swap(true, Ordering::Relaxed) {
-            process_mark("first-conversation-frame");
-        }
-        if SEEN.load(Ordering::Relaxed) == 7 {
+        let marks = self.startup_marks();
+        if marks & !SEEN.load(Ordering::Relaxed) == 0 {
             return;
         }
-        if self.product.ready {
-            frame_mark(1, "ready");
+        let first = marks & !SEEN.fetch_or(marks, Ordering::Relaxed);
+        if first & CONTENT != 0 {
+            process_mark("first-conversation-frame");
         }
-        if self.product.ready && !self.catalog.is_empty() {
-            frame_mark(2, "rows");
-        }
-        if self.product.ready && !self.product.agents.is_empty() {
-            frame_mark(4, "agents");
+        for (bit, frame) in [(READY, "ready"), (ROWS, "rows"), (AGENTS, "agents")] {
+            if first & bit != 0 {
+                eprintln!(
+                    "arco-native: startup frame={frame} since_process_ms={:.1}",
+                    since_process_ms()
+                );
+            }
         }
     }
+}
+
+#[test]
+fn empty_startup_lists_end_steps_without_marking_rows_or_agents() {
+    let mut app = Conversation::default();
+    app.product.ready = true;
+    assert_eq!(app.startup_marks() & STEPS_DONE, 0);
+    app.fetch("agents.list", serde_json::json!({}), "agents");
+    app.update_model(crate::Update::More(Vec::new(), None, true));
+    assert_eq!(app.startup_marks() & STEPS_DONE, 0);
+    app.receive_reply(app.product.next, serde_json::json!({"agents":[]}));
+    let seen = app.startup_marks();
+    assert_eq!(seen, READY | STEPS_DONE);
+    let mut fixture = crate::render_tests::conversation_fixture();
+    app.upsert(std::mem::take(&mut fixture.catalog));
+    assert_eq!(app.startup_marks() & !seen, ROWS);
 }

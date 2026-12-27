@@ -326,10 +326,20 @@ pub(in crate::server) fn frame(
             _ => return Err("Invalid relay response".into()),
         },
         DesktopReply::Opened(_, page) => reply(budget, id, Kind::Reply, &page),
-        DesktopReply::Items(_, ThreadItemsResult { items, has_more }) => encode(budget, |out| {
+        DesktopReply::Items(
+            _,
+            ThreadItemsResult {
+                items,
+                has_more,
+                seq,
+            },
+        ) => encode(budget, |out| {
             out.headroom = 4096;
-            out.write_all(&[0x82])?; // fixmap: items and hasMore
+            out.write_all(&[0x82 + u8::from(seq.is_some())])?;
             out.history(&items, has_more)?;
+            if let Some(seq) = seq {
+                out.field("seq", &seq)?;
+            }
             packet::finish(out, Kind::Reply, id)
         }),
     };
@@ -392,6 +402,7 @@ mod tests {
         let earlier = ThreadItemsResult {
             items: page.snapshot.items,
             has_more: true,
+            seq: Some(97),
         };
         let expected = serde_json::to_value(&earlier).unwrap();
         let packet = frame(

@@ -26,6 +26,8 @@ pub(super) use place::ReadPlace;
 use place::identity;
 #[cfg(feature = "acp")]
 pub(super) mod deepseek;
+#[cfg(any(feature = "claude", feature = "pi"))]
+pub(super) mod scanned;
 
 #[derive(Default)]
 pub(super) struct Inventory {
@@ -42,6 +44,7 @@ pub(super) struct NativeFile {
     pub paths: Vec<PathBuf>,
     pub mark: String,
     /// What `file_mark` says of the first path.
+    #[cfg(feature = "codex")]
     pub stamp: String,
     pub archived: bool,
 }
@@ -49,6 +52,8 @@ pub(super) struct NativeFile {
 /// What one read of the agents' own stores leaves in memory for the next.
 #[derive(Default)]
 pub(crate) struct ReadCache {
+    #[cfg(any(feature = "claude", feature = "pi"))]
+    pub(super) scanned: scanned::Scanned,
     #[cfg(feature = "pi")]
     pub(super) pi: super::ingest::pi::Files,
     #[cfg(feature = "codex")]
@@ -274,6 +279,7 @@ fn insert_marked_file(
         NativeFile {
             record: None,
             mark: format!("{archived}:{}{mark}{extra}", path.display()),
+            #[cfg(feature = "codex")]
             stamp: mark.to_owned(),
             paths,
             archived,
@@ -367,7 +373,7 @@ fn latest_timestamp(line: &[u8]) -> Option<i64> {
             let value = &line[start + KEY.needle().len()..];
             let end = memchr::memchr(b'"', &value[..value.len().min(40)])?;
             let text = std::str::from_utf8(&value[..end]).ok()?;
-            timestamp(&Value::String(text.into()))
+            timestamp_text(text)
         })
         .max()
 }
@@ -459,7 +465,7 @@ fn skip_record(line: &[u8]) -> bool {
 }
 
 #[cfg(feature = "codex")]
-pub(crate) use codex::ProjectionCache;
+pub(crate) use codex::{PageAt, ProjectionCache, StoreCache};
 #[cfg(feature = "codex")]
 pub(super) use codex::{
     conversation_files as codex_files, fallback as codex_fallback, has_tool as codex_has_tool,
@@ -467,7 +473,7 @@ pub(super) use codex::{
 };
 
 #[cfg(feature = "codex")]
-mod codex;
+pub(super) mod codex;
 
 #[cfg(feature = "codex")]
 pub(crate) use codex::{kept_settings, thread_home};

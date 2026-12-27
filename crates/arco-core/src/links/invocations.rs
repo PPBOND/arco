@@ -14,7 +14,10 @@ pub(super) fn text_output(tool: &ToolCall) -> impl Iterator<Item = &str> {
 }
 
 pub(crate) fn output_ids(tool: &ToolCall, allow_bare: bool, ids: &mut Vec<String>) {
-    if let Some(output) = &tool.output {
+    // text_output already includes a top-level string.
+    if let Some(output) = &tool.output
+        && !output.is_string()
+    {
         collect_ids(output, false, allow_bare, ids);
     }
     for text in text_output(tool) {

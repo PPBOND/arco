@@ -237,12 +237,15 @@ async fn paired_session(scenario: Scenario) -> Result<()> {
         remote.verify(&client.binary().await?)?.device(false)?,
         device_id
     );
+    let budget = state.auth.relay.memory.device(&device_id);
     let principal = auth::Client::Relay(Principal {
-        generation: next.clone(),
+        generation: next,
         id: device_id.clone(),
-        peer: peer.clone(),
+        peer,
+        budget: budget.clone(),
     });
     let mut transport = Connection::new(host, channel, device_id.clone());
+    transport.budget = Some(budget);
     let mut client = Connection::new(client, remote, device_id.clone());
     if matches!(scenario, Scenario::LocalCredential) {
         let params = json!({
@@ -353,8 +356,15 @@ async fn paired_session(scenario: Scenario) -> Result<()> {
     }
     let status = call(&mut client, 2, "remote.status", json!({})).await?;
     if matches!(scenario, Scenario::Normal) {
-        // This client said that it reads deflated packets, so repeated words take little room.
         use arco_relay_client::packet;
+        // Another circuit of the same device can occupy the entire response budget.
+        let mut held = state.auth.relay.memory.device(&device_id).lease();
+        held.reserve(2 * arco_relay_channel::LIMIT)?;
+        let busy = call(&mut client, 14, "app.ping", json!({})).await?;
+        assert_eq!(busy["error"]["code"], "busy");
+        drop(held);
+
+        // This client said that it reads deflated packets, so repeated words take little room.
         let words = "the same words ".repeat(4096);
         state.core.prefs_set(&device_id, json!({"fixture":words}))?;
         client

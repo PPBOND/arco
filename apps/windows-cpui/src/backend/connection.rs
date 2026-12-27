@@ -126,9 +126,16 @@ async fn run_computer(
             _ = &mut *stopping => return Ok(()),
         };
         let failure = match setup {
-            Ok((mut client, content)) => {
+            Ok((mut client, info)) => {
+                if failures != 0 {
+                    mailbox.tx.wait_for_disconnect().await;
+                    reject_queued(commands, mailbox).await;
+                }
                 failures = 0;
-                let mut reads = content.then(|| content::Reads::attach(&mut client));
+                let mut reads = info
+                    .content_connections
+                    .then(|| content::Reads::attach(&mut client));
+                mailbox.post(Update::Connected(info)).await;
                 let content = async {
                     if let Some(reads) = &mut reads {
                         reads
@@ -155,21 +162,13 @@ async fn run_computer(
             }
             Err(failure) => failure,
         };
+        reject_queued(commands, mailbox).await;
         mailbox.post(Update::Computer(failure)).await;
         if matches!(
             failure,
             Failure::UntrustedKey | Failure::Locked | Failure::UnsupportedVersion
         ) {
             bail!("The paired computer cannot be used: {failure:?}");
-        }
-        while let Ok(command) = commands.try_recv() {
-            reject(
-                mailbox,
-                command,
-                "delivery_unknown",
-                "Connection lost; check the original receipt before sending again",
-            )
-            .await;
         }
         // 0.5 s doubling to 16 s, plus up to half again so hosts are not dialed in step.
         let base = 500u64 << failures.min(5);
@@ -184,13 +183,12 @@ async fn run_computer(
 
 /// Verifies the circuit and the host before the view sends anything else. The relay
 /// authenticated this device, so hello carries no local session. Presence follows from the view
-/// with its first requests, so connecting waits for one round trip less. Also says whether the host
-/// takes a second circuit for large reads.
+/// with its first requests, so connecting waits for one round trip less.
 #[cfg(windows)]
 async fn open_computer<'a>(
     computer: &crate::relay::Computer,
     mailbox: &'a Mailbox,
-) -> std::result::Result<(Client<'a>, bool), arco_mobile::Failure> {
+) -> std::result::Result<(Client<'a>, arco_proto::rpc::AppInfo), arco_mobile::Failure> {
     use arco_mobile::Failure;
     let paired = computer.connect().await?;
     let device = paired.connection.device_id().to_owned();
@@ -215,9 +213,7 @@ async fn open_computer<'a>(
         return Err(Failure::UnsupportedVersion);
     }
     computer.latency.record(started.elapsed());
-    let content = info.content_connections;
-    mailbox.post(Update::Connected(info)).await;
-    Ok((client, content))
+    Ok((client, info))
 }
 
 /// The second circuit of a computer that [`open_computer`] verified.
@@ -395,6 +391,7 @@ pub(super) async fn connections(
     visible: bool,
 ) -> Result<()> {
     let mut first_desktop = matches!(endpoint, Endpoint::Desktop(_));
+    let mut reconnecting = false;
     loop {
         if commands.is_closed() && commands.is_empty() {
             return Ok(());
@@ -421,12 +418,17 @@ pub(super) async fn connections(
             client.remote_history = info.remote_client;
             // Use the authenticated in-process stream while the first window
             // is being built. Never serialize another RTT on network paths.
-            if std::mem::take(&mut first_desktop) && !info.remote_client {
-                let prefs=client.call("prefs.get",json!({})).await?.result::<Value>()?;
-                mailbox.post(Update::DesktopReady(info,prefs)).await;
+            let ready = if std::mem::take(&mut first_desktop) && !info.remote_client {
+                let prefs = client.call("prefs.get", json!({})).await?.result::<Value>()?;
+                Update::DesktopReady(info, prefs)
             } else {
-                mailbox.post(Update::Connected(info)).await;
+                Update::Connected(info)
+            };
+            if reconnecting {
+                mailbox.tx.wait_for_disconnect().await;
+                reject_queued(commands, mailbox).await;
             }
+            mailbox.post(ready).await;
             client.serve(commands).await
         }
         .await;
@@ -436,24 +438,24 @@ pub(super) async fn connections(
         mailbox
             .post(Update::Disconnected(format!("{}", result.unwrap_err())))
             .await;
-        // Requests still queued were never taken by the connection, so none of them was sent.
-        // `Client::serve` settles the ones it sent as uncertain. Requests the window hands over
-        // during the wait, before it reads the disconnect, must not go out on the next
-        // connection either.
-        while let Ok(command) = commands.try_recv() {
-            reject(mailbox, command, "not_sent", NOT_SENT).await;
-        }
+        reconnecting = true;
+        reject_queued(commands, mailbox).await;
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-        while let Ok(command) = commands.try_recv() {
-            reject(mailbox, command, "not_sent", NOT_SENT).await;
-        }
     }
 }
 
 const NOT_SENT: &str = "The connection closed before this request was sent.";
 
-pub(super) async fn reject(mailbox: &Mailbox, command: Command, code: &str, message: &str) {
-    match command {
+// Client::serve settles in-flight requests as uncertain. Anything left in the queue, including
+// commands handed over during backoff or the next handshake, never reached the transport.
+async fn reject_queued(commands: &mut queue::UnboundedReceiver<Command>, mailbox: &Mailbox) {
+    while let Ok(command) = commands.try_recv() {
+        reject(mailbox, &command, "not_sent", NOT_SENT).await;
+    }
+}
+
+pub(super) async fn reject(mailbox: &Mailbox, command: &Command, code: &str, message: &str) {
+    match *command {
         Command::Subscriptions(_) => {}
         Command::Rpc(id, "threads.sideChat", _) => {
             mailbox
@@ -466,7 +468,7 @@ pub(super) async fn reject(mailbox: &Mailbox, command: Command, code: &str, mess
                 .post(Update::Rejected(id, code.into(), message.into()))
                 .await
         }
-        Command::Open(g, ..) | Command::Earlier(g, ..) => {
+        Command::Open(g, ..) | Command::Reopen(g, ..) | Command::Earlier(g, ..) => {
             mailbox
                 .post(Update::ThreadFailed(g, code.into(), message.into()))
                 .await

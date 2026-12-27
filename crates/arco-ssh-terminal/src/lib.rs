@@ -213,27 +213,20 @@ impl Session {
         self.screen.lock().unwrap().selection_text()
     }
 
-    pub fn frame(
-        &self,
-        since: Option<u32>,
-        size: Size,
-        scroll: i32,
-        background: u32,
-    ) -> io::Result<Option<Frame>> {
-        if self.screen.lock().unwrap().size() != size {
-            let console = self.console.lock().unwrap();
-            self.screen.lock().unwrap().resize(size);
-            if let Some(pty) = console.as_ref() {
-                pty.resize(size)?;
-            }
-        }
+    /// Gives the console and the grid this size. After a failure both keep the old one, so the
+    /// same call tries again.
+    pub fn resize(&self, size: Size) -> io::Result<()> {
+        resize_grid(&self.console, &self.screen, size, Console::resize)
+    }
+
+    pub fn frame(&self, since: Option<u32>, scroll: i32, background: u32) -> Option<Frame> {
         let mut screen = self.screen.lock().unwrap();
         let since = if screen.set_background(background) {
             None
         } else {
             since
         };
-        Ok(screen.frame(since, scroll))
+        screen.frame(since, scroll)
     }
 
     pub fn disconnect(&self) {
@@ -246,6 +239,24 @@ impl Session {
     pub fn on_output(&self, notify: Arc<dyn Fn() + Send + Sync>) {
         *self.on_output.lock().unwrap() = Some(notify);
     }
+}
+
+fn resize_grid<C>(
+    console: &Mutex<Option<C>>,
+    screen: &Mutex<Screen>,
+    size: Size,
+    resize: impl FnOnce(&C, Size) -> io::Result<()>,
+) -> io::Result<()> {
+    if screen.lock().unwrap().size() == size {
+        return Ok(());
+    }
+    let console = console.lock().unwrap();
+    // ConPTY can wait for output to drain, so the parser must still be able to lock the grid.
+    if let Some(console) = console.as_ref() {
+        resize(console, size)?;
+    }
+    screen.lock().unwrap().resize(size);
+    Ok(())
 }
 
 fn publish_exit(screen: &Mutex<Screen>, notify: &OutputCallback, code: u32) {

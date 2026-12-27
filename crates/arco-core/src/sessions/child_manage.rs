@@ -1,7 +1,7 @@
 //! What a conversation does with the child sessions that its agent started: it lists them, puts
 //! them away, stops them cleanly and gives them folders of their own.
 use super::child_access::Caller;
-use super::hosted_children::{Answer, Outcome};
+use super::hosted_children::{Answer, Outcome, turned_off};
 use super::{Arc, Core, Duration, Result, Thread, ThreadStatus, ThreadSummary, internal};
 use crate::home::{ChildRecord, ThreadOverlay};
 use arco_agent_api::ChildCall;
@@ -133,6 +133,12 @@ impl Core {
             ChildCall::Start { .. } => self.start_child(caller, parent, starting, call).await,
             ChildCall::Message { ref id, .. } => {
                 let id = id.clone();
+                // Codex keeps the tools that a conversation began with. What gives a child no work
+                // stays, so that the agent can finish what it has begun.
+                let options = self.home.saved_thread_options(&parent.id);
+                if !self.child_sessions(&options)? {
+                    return Err(turned_off());
+                }
                 self.admit_turn(&parent.id, &id).await?;
                 let outcome = self.run_child_call(caller, parent, starting, call).await?;
                 self.bring_back(id).await?;

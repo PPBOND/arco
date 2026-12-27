@@ -1,7 +1,7 @@
 //! Where the conversations of a split window stand: in columns of one or two.
 
 /// As many as can still be followed.
-const MOST: usize = 4;
+pub(super) const MOST: usize = 4;
 const STACK: usize = 2;
 /// Between two panes, where the chrome shows.
 pub(crate) const GAP: f32 = 8.;
@@ -148,9 +148,8 @@ impl Grid {
     }
 
     /// The least width in which every column shows.
-    pub(super) fn least_width(&self) -> f32 {
-        let columns = self.columns.len().max(1) as f32;
-        columns * (LEAST.0 + GAP) - GAP
+    pub(super) fn least_width(&self, gap: f32) -> f32 {
+        span(self.columns.len().max(1), LEAST.0, gap)
     }
 
     /// Lays the panes out. The one with the focus always shows.
@@ -216,10 +215,10 @@ impl Grid {
     }
 
     /// The shares as they stand, for the next start.
-    pub(super) fn shares(&self) -> impl Iterator<Item = (f32, Vec<(u64, f32)>)> {
+    pub(super) fn shares(&self) -> impl Iterator<Item = (f32, impl Iterator<Item = (u64, f32)>)> {
         self.columns.iter().map(|column| {
             let cells = column.cells.iter().map(|cell| (cell.pane, cell.share));
-            (column.share, cells.collect())
+            (column.share, cells)
         })
     }
 
@@ -235,6 +234,10 @@ impl Grid {
     }
 }
 
+fn span(count: usize, least: f32, gap: f32) -> f32 {
+    count as f32 * least + (count - 1) as f32 * gap
+}
+
 /// The sizes of the parts that fit in `room`, `gap` apart and on whole pixels. `keep` always fits.
 /// A part whose share is too small gets the least, and the others divide the rest.
 fn fit(
@@ -244,9 +247,8 @@ fn fit(
     (gap, scale): (f32, f32),
     keep: usize,
 ) -> Vec<(usize, f32)> {
-    let count = ((room + gap) / (least + gap)).floor().max(1.) as usize;
     let mut parts: Vec<usize> = (0..shares.len()).collect();
-    while parts.len() > count {
+    while parts.len() > 1 && span(parts.len(), least, gap) > room {
         let last = parts.iter().rposition(|part| *part != keep);
         parts.remove(last.unwrap_or(0));
     }
@@ -385,6 +387,18 @@ mod tests {
         assert_eq!(placed(&plan), [(100., vec![(1, 100.)])]);
         grid.plan((1600., 900.), GAP, 1., 0);
         assert!((0..4).all(|pane| !grid.hidden(pane)));
+    }
+
+    #[test]
+    fn a_side_panel_leaves_room_for_the_rounded_gaps_at_default_zoom() {
+        let mut grid = grid(&[&[0], &[1]]);
+        let scale = 1.1;
+        let gap = (GAP * scale).round() / scale;
+        let width = grid.least_width(gap);
+        let plan = grid.plan((width, 700.), gap, scale, 1);
+        assert_eq!(plan.columns.len(), 2);
+        let narrow = grid.plan((width - 1., 700.), gap, scale, 1);
+        assert_eq!(narrow.columns.len(), 1);
     }
 
     #[test]

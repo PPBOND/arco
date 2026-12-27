@@ -1,5 +1,32 @@
 //! Heap estimates for retained items and serialized metadata.
-use arco_proto::{ContentBlock, Item, ItemKind, ToolContent, ToolLocation};
+use arco_proto::{
+    ContentBlock, Item, ItemKind, QueuedMessage, ThreadEvent, ToolContent, ToolLocation,
+    rpc::ServerEvent,
+};
+
+/// What an event of a conversation keeps in memory. Queued messages share their content with the
+/// queue and with other events. Each event counts it in full, so a sum counts it more than once.
+pub(crate) fn event_heap(event: &ServerEvent) -> usize {
+    let ServerEvent::Thread {
+        thread_id, event, ..
+    } = event
+    else {
+        return size_of::<ServerEvent>() + json_len(event);
+    };
+    let payload = match event {
+        ThreadEvent::ItemAdded { item } | ThreadEvent::ItemUpdated { item } => item_heap(item),
+        ThreadEvent::TextDelta { item_id, delta } => item_id.capacity() + delta.capacity(),
+        ThreadEvent::Queue { messages } => {
+            messages.capacity() * size_of::<QueuedMessage>()
+                + messages
+                    .iter()
+                    .map(|message| message.id.capacity() + content_heap(&message.content))
+                    .sum::<usize>()
+        }
+        other => json_len(other),
+    };
+    size_of::<ServerEvent>() + thread_id.capacity() + payload
+}
 
 /// A budget estimate, not an allocator census. Keep the serialized-size
 /// fallback for infrequent structured metadata, never for large terminal blocks.
@@ -10,24 +37,26 @@ pub(crate) fn item_heap(item: &Item) -> usize {
             ItemKind::AgentMessage { text, .. } | ItemKind::Reasoning { text, .. } => {
                 text.capacity()
             }
-            ItemKind::UserMessage { content, .. } => {
-                content.capacity() * size_of::<ContentBlock>()
-                    + content
-                        .iter()
-                        .map(|part| match part {
-                            ContentBlock::Text { text } => text.capacity(),
-                            ContentBlock::Image {
-                                mime_type,
-                                data,
-                                uri,
-                            } => mime_type.capacity() + optional(data) + optional(uri),
-                            ContentBlock::File { path, name } => path.capacity() + optional(name),
-                        })
-                        .sum::<usize>()
-            }
+            ItemKind::UserMessage { content, .. } => content_heap(content),
             ItemKind::ToolCall(call) => tool_heap(call),
             other => json_len(other),
         }
+}
+
+fn content_heap(content: &Vec<ContentBlock>) -> usize {
+    content.capacity() * size_of::<ContentBlock>()
+        + content
+            .iter()
+            .map(|part| match part {
+                ContentBlock::Text { text } => text.capacity(),
+                ContentBlock::Image {
+                    mime_type,
+                    data,
+                    uri,
+                } => mime_type.capacity() + optional(data) + optional(uri),
+                ContentBlock::File { path, name } => path.capacity() + optional(name),
+            })
+            .sum::<usize>()
 }
 
 fn optional(text: &Option<String>) -> usize {

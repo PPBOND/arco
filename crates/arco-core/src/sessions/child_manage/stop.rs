@@ -57,12 +57,20 @@ impl Thread {
         let core = self.core();
         // What the parent wrote ends with the turn, see `Thread::rest`.
         let (turn, withdrawn) = {
-            let state = self.state.lock().unwrap();
-            (state.active(), state.undelivered().0)
+            let mut state = self.state.lock().unwrap();
+            (state.begin_parent_stop(), state.undelivered().0)
         };
-        self.interrupt().await?;
+        let stopped = self.interrupt().await;
+        if let Some(turn) = turn {
+            self.state
+                .lock()
+                .unwrap()
+                .finish_parent_stop(turn, stopped.is_ok());
+            self.settle_asks(super::super::child_reports::Look::Event);
+        }
+        stopped?;
         Ok(Stopped {
-            turn,
+            turn: turn.is_some(),
             own_agents: self.stop_own_agents(&core).await,
             withdrawn,
         })
@@ -79,7 +87,7 @@ impl Thread {
                 let working = state.working_children();
                 for child in &working {
                     // Its end is no news to the child that is stopped as well.
-                    state.expect_stop(child);
+                    state.quiet_native_child(child);
                 }
                 (state.session.clone(), working)
             };

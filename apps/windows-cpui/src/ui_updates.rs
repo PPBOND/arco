@@ -56,11 +56,23 @@ impl Conversation {
                 break;
             }
         }
-        let stops = self
-            .split
-            .others()
-            .any(|pane| pane.product.stopping.is_some());
-        let pause = if stops || self.stopping() {
+        let mut stops = self.stopping();
+        if !stops
+            && self
+                .split
+                .others()
+                .any(|pane| pane.product.stopping.is_some())
+        {
+            // A hidden pane may never draw the toolbar that clears its finished stop.
+            self.each_other_pane(|view| {
+                if view.stopping() {
+                    stops = true;
+                } else {
+                    view.product.composer.stopping = None;
+                }
+            });
+        }
+        let pause = if stops {
             Duration::from_millis(1)
         } else {
             UPDATE_PAUSE
@@ -76,6 +88,37 @@ impl Conversation {
 mod tests {
     use super::*;
     use crate::backend::{Backend, Update};
+
+    #[test]
+    fn a_parked_stop_only_shortens_the_pause_until_its_turn_ends() {
+        let mut app = Conversation::default();
+        app.open("codex:a".into());
+        app.action(
+            "threads.interrupt",
+            serde_json::json!({"threadId":"codex:a"}),
+        );
+        app.product.composer.stopping = Some(crate::application::StopRequest {
+            generation: app.generation,
+            after: None,
+            request: app.product.next,
+            started: Instant::now(),
+        });
+        app.open_beside("codex:b".into());
+        app.backend = Some(Backend::with_updates((1..=200).map(Update::Badge)));
+        let now = Instant::now();
+        let short = Duration::from_millis(1);
+        app.pump_backend_with_clock(|| now);
+        let first = app.product.host.badge;
+        app.each_other_pane(|view| view.timeline.last_end = Some(1));
+        app.pump_backend_with_clock(|| now + short);
+        let second = app.product.host.badge;
+        assert!(second > first);
+        app.pump_backend_with_clock(|| now + short * 2);
+        assert_eq!(app.product.host.badge, second);
+        app.pump_backend_with_clock(|| now + short + UPDATE_PAUSE);
+        assert!(app.product.host.badge > second);
+        assert_eq!(app.selected, "codex:b");
+    }
 
     #[test]
     fn stopping_shortens_a_burst_pause_without_skipping_events() {

@@ -22,9 +22,9 @@ impl Conversation {
             if let Ok(body) = serde_json::from_value::<Vec<ContentBlock>>(blocks) {
                 self.restore_held_body(&id, body, context);
                 self.status = if assets::language(&self.product.prefs).starts_with("zh") {
-                    "已恢复到草稿，请先核对目标和历史记录。"
+                    "已恢复到草稿，没有自动发送。"
                 } else {
-                    "Restored to draft only. Check the destination before sending."
+                    "Restored to the draft. Nothing was sent."
                 }
                 .into();
             }
@@ -70,25 +70,27 @@ impl Conversation {
                 self.product.continuity.logical.apply(group);
             }
             self.product.sidebar.dirty = true;
+            self.each_pane(Self::past_routed);
         }
     }
 
-    pub(super) fn reply_apply_past(&mut self, id: String, generation: u64, value: Value) {
-        if id == self.selected && generation == self.generation {
-            self.product.continuity.past.pending = false;
-            let empty = value.is_null();
-            if let Ok(page) =
-                serde_json::from_value::<arco_proto::conversation::TimelinePage>(value)
-            {
-                let zh = assets::language(&self.product.prefs).starts_with("zh");
-                self.product.continuity.past.extend(page, zh);
-            } else if self.product.continuity.past.rebuilding && empty {
-                self.product.continuity.past = Default::default();
+    pub(super) fn reply_apply_past(&mut self, id: &str, ticket: u64, value: Value) {
+        match serde_json::from_value(value) {
+            Ok(page) => self.receive_past(id, ticket, Ok(page)),
+            Err(error) => {
+                let error = error.to_string();
+                self.receive_past(id, ticket, Err(("invalid_response", &error)));
             }
         }
     }
 
     pub(super) fn reply_restore_target(&mut self, saved: String, value: Value) {
+        if value.is_array() && self.generation == 0 {
+            self.reply_apply_bindings(Vec::new(), value);
+            let target = self.product.continuity.logical.active(&saved).to_owned();
+            self.finish_restore(target);
+            return;
+        }
         let target = value
             .as_str()
             .filter(|s| !s.is_empty())
@@ -127,19 +129,6 @@ impl Conversation {
                 .into();
             }
             self.product.continuity.usage = Some((id, value));
-        }
-    }
-
-    pub(super) fn reply_apply_preview(&mut self, thread: String, params: Value, value: Value) {
-        if let Some(selection) = self.product.continuity.routes.get_mut(&thread)
-            && json!(selection.target) == params["target"]
-        {
-            let send = selection.send_generation == Some(self.generation);
-            selection.dismiss_review();
-            selection.preview = serde_json::from_value(value).ok().map(|v| (params, v));
-            if send {
-                self.finish_switch_preview(&thread);
-            }
         }
     }
 

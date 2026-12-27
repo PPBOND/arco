@@ -3,7 +3,7 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{self, BufRead, BufReader, BufWriter, Read, Write},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
 };
 
 use arc_swap::ArcSwap;
@@ -27,6 +27,7 @@ pub struct Home {
     // Serialize read-modify-write operations through persistence. Readers keep
     // seeing the last committed snapshot while validation or disk I/O is slow.
     settings_writer: Mutex<()>,
+    settings_changed: OnceLock<Box<dyn Fn() + Send + Sync>>,
     state: ArcSwap<State>,
     state_writer: Mutex<()>,
     log_lock: Mutex<()>,
@@ -113,7 +114,14 @@ pub(crate) struct ThreadOverlay {
     pub child_results: BTreeMap<String, (String, String)>,
     /// Turns of child sessions that ended and that this conversation was not told of yet.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub child_news: Vec<crate::sessions::ChildNews>,
+    pub child_news: Vec<crate::sessions::KeptNews>,
+    /// The user stopped this conversation, or was not here since Arco started. Until they write, its
+    /// child sessions begin no turns in it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub children_quiet: bool,
+    /// How many turns its child sessions have begun in it since the user last wrote.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child_wakes: Option<std::num::NonZeroU32>,
     /// What this conversation was told about children that its agent runs itself, by the digest of
     /// the message. Its text does not say which session it means.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -143,6 +151,61 @@ pub(crate) struct ThreadOverlay {
     /// run instead of among root threads. Kept here because index links are recomputed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workflow: Option<WorkflowLink>,
+}
+
+/// What the index has to know of a thread to list it, under the names that its queries use.
+#[derive(Serialize)]
+struct ListedThread<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    archived: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    archived_at: Option<i64>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    deleted: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    workflow: Option<ListedRun<'a>>,
+}
+
+#[derive(Serialize)]
+struct ListedRun<'a> {
+    run: &'a str,
+}
+
+impl ThreadOverlay {
+    /// Nothing comes back for a thread that is listed as its agent has it.
+    fn listed(&self) -> Option<ListedThread<'_>> {
+        // `false` counts too: the user took out what its agent still has in the archive.
+        let archived = self.archived;
+        let workflow = self.workflow.as_ref();
+        (archived.is_some() || self.deleted || workflow.is_some()).then(|| ListedThread {
+            archived,
+            archived_at: self.archived_at.filter(|_| archived == Some(true)),
+            deleted: self.deleted,
+            workflow: workflow.map(|link| ListedRun { run: &link.run }),
+        })
+    }
+}
+
+struct ListedThreads<'a>(&'a BTreeMap<String, ThreadOverlay>);
+
+impl Serialize for ListedThreads<'_> {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        // Filtering preserves the key order used by the search cache.
+        let threads = self.0.iter();
+        serializer.collect_map(threads.filter_map(|(id, overlay)| Some((id, overlay.listed()?))))
+    }
+}
+
+impl State {
+    /// The threads that the index lists in another way than their agents do, as compact JSON by
+    /// id. Options, titles and what is kept for child sessions change nothing here, so a search
+    /// that was kept with this stays good when they change.
+    pub(crate) fn listed_threads(&self) -> serde_json::Result<String> {
+        serde_json::to_string(&ListedThreads(&self.threads))
+    }
 }
 
 /// What Arco knows of a child session for the conversation that started it, also after a restart.
@@ -216,7 +279,7 @@ impl Home {
         let actual_root = fs::canonicalize(&root).map_err(internal)?;
         let directory_lock = directory_lock(&actual_root)?;
         #[cfg(unix)]
-        tighten(&actual_root).map_err(internal)?;
+        tighten_home(&actual_root).map_err(internal)?;
         for name in ["raw", "logs"] {
             let path = root.join(name);
             private_dir(&path).map_err(internal)?;
@@ -278,6 +341,7 @@ impl Home {
             user_home,
             settings: ArcSwap::from_pointee(settings),
             settings_writer: Mutex::new(()),
+            settings_changed: OnceLock::new(),
             state: ArcSwap::from_pointee(state),
             state_writer: Mutex::new(()),
             log_lock: Mutex::new(()),
@@ -301,6 +365,11 @@ impl Home {
 
     pub(crate) fn settings_snapshot(&self) -> Arc<Settings> {
         self.settings.load_full()
+    }
+
+    /// `changed` runs after every write that made the settings others than before.
+    pub(crate) fn on_settings_changed(&self, changed: impl Fn() + Send + Sync + 'static) {
+        let _ = self.settings_changed.set(Box::new(changed));
     }
 
     pub fn close_to_tray(&self) -> bool {
@@ -522,6 +591,7 @@ impl Home {
         Ok(())
     }
 
+    #[cfg(any(test, feature = "codex"))]
     pub(crate) fn update_settings<T>(
         &self,
         patch: serde_json::Value,
@@ -571,7 +641,12 @@ impl Home {
 
     fn store_settings(&self, next: &Settings) -> Result<()> {
         write(&self.root.join("config.json"), next)?;
-        self.settings.store(Arc::new(next.clone()));
+        let before = self.settings.swap(Arc::new(next.clone()));
+        if *before != *next
+            && let Some(changed) = self.settings_changed.get()
+        {
+            changed();
+        }
         Ok(())
     }
 }

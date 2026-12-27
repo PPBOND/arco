@@ -58,18 +58,17 @@ impl Diff {
             return;
         }
         self.wrap_prepared = true;
-        if !self.rows.iter().any(|r| r.text.len() > 4096) {
+        if !self.rows.iter().any(|r| r.text.len() > WRAP_BYTES) {
             return;
         }
-        let mut rows = Vec::new();
+        let mut rows = Vec::with_capacity(self.rows.len() + self.text.len() / WRAP_BYTES);
         for row in &self.rows {
             let text = &self.text[row.text.clone()];
-            let parts = if independent_pieces(text) {
-                chunks(text, 4096)
-            } else {
-                std::iter::once(0..text.len()).collect()
-            };
-            for part in parts {
+            if text.len() <= WRAP_BYTES || !independent_pieces(text) {
+                rows.push(row.clone());
+                continue;
+            }
+            for part in chunks(text, WRAP_BYTES) {
                 let start = row.text.start + part.start;
                 let end = row.text.start + part.end;
                 rows.push(Row {

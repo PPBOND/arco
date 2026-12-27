@@ -162,6 +162,10 @@ pub struct ThreadItemsParams {
 pub struct ThreadItemsResult {
     pub items: Vec<Item>,
     pub has_more: bool,
+    // Events through this sequence are included for the returned items only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(type = "number", optional)]
+    pub seq: Option<u64>,
 }
 
 /// `threads.readImage`: an image that a message or tool call embeds.

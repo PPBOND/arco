@@ -1,23 +1,107 @@
 use super::*;
 use crate::test_driver::Driver;
 
+#[test]
+fn replayed_scroll_text_matches_fresh_ink_after_clipping_and_style_changes() {
+    use cpui::{Color, Font, Frame, Rect, Sizing, TextDirection};
+
+    struct Label {
+        reuse: bool,
+        dy: i32,
+        right: i32,
+        color: Color,
+        end: f32,
+        smoothing: cpui::DesktopAntialias,
+    }
+    impl cpui::App for Label {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            ui.set_text_antialias(cpui::TextAntialias::System);
+            ui.font_system()
+                .set_desktop_settings(cpui::DesktopTextSettings {
+                    antialias: Some(self.smoothing),
+                    hinting: None,
+                });
+            ui.custom_area(0, Sizing::FILL, 100);
+        }
+        fn paint(&mut self, _: u32, frame: &mut Frame<'_>, rect: Rect) {
+            frame.shifted((0, self.dy), (0, 0, self.right, 100), |frame| {
+                let mut x = 4.25;
+                for text in ["中文测试用例", "office 123", "مرحبا بالعالم"] {
+                    let dir = TextDirection::of(text);
+                    let font = Font::ui(16.);
+                    x = if self.reuse {
+                        frame.scrolling_text(font, (x, 40.), text, dir, self.color, rect)
+                    } else {
+                        frame.text_line(font, (x, 40.), text, dir, self.color, rect)
+                    };
+                }
+                self.end = x;
+            });
+        }
+    }
+
+    let view = |reuse| {
+        Driver::new(Label {
+            reuse,
+            dy: -3,
+            right: 370,
+            color: Color::hex(0x112233),
+            end: 0.,
+            smoothing: cpui::DesktopAntialias::Grayscale,
+        })
+    };
+    let (mut cached, mut fresh) = (view(true), view(false));
+    for (dy, right, rgb) in [
+        (-5, 370, 0x112233),
+        (-8, 370, 0x112233),
+        (-4, 45, 0x112233),
+        (-6, 310, 0x112233),
+        (-6, 310, 0xa02b02),
+        (-2, 310, 0xa02b02),
+    ] {
+        for d in [&mut cached, &mut fresh] {
+            d.app.dy = dy;
+            d.app.right = right;
+            d.app.color = Color::hex(rgb);
+            d.r.invalidate();
+            d.frame();
+        }
+        assert!(cached.app.end > 100.);
+        assert_eq!(cached.app.end, fresh.app.end);
+        assert!(cached.r.snapshot().pixels == fresh.r.snapshot().pixels);
+    }
+    // Keep the same text, damage and system mode. Only the desktop setting changes.
+    let before = cached.r.snapshot().pixels.clone();
+    for d in [&mut cached, &mut fresh] {
+        d.app.smoothing = cpui::DesktopAntialias::None;
+        d.r.invalidate();
+        d.frame();
+    }
+    assert!(before != fresh.r.snapshot().pixels);
+    assert!(cached.r.snapshot().pixels == fresh.r.snapshot().pixels);
+}
+
 struct Paragraph {
     runs: Vec<Run>,
     math: Math,
     width: f32,
     fast: bool,
     fits: bool,
+    clicked: Option<String>,
 }
 
 impl cpui::App for Paragraph {
     fn ui(&mut self, ui: &mut Ui<'_>) {
         ui.column().w(self.width).children(|ui| {
             let font = cpui::FontKind::Ui;
-            if self.fast {
+            let clicked = if self.fast {
                 self.fits = fits_one_line(ui, &self.runs, 14., font);
-                message_paragraph(ui, &self.runs.clone().into(), 14., &mut self.math, font);
+                message_paragraph(ui, &self.runs.clone().into(), 14., &mut self.math, font)
             } else {
-                runs(ui, &self.runs, 14., false, &mut self.math, font);
+                runs(ui, &self.runs, 14., false, &mut self.math, font)
+            };
+            if clicked.is_some() {
+                self.clicked = clicked;
             }
         });
     }
@@ -40,11 +124,125 @@ fn paragraph(fast: bool) -> Driver<Paragraph> {
             width: 540.,
             fast,
             fits: false,
+            clicked: None,
             math: Default::default(),
         },
         800.,
         420.,
     )
+}
+
+#[test]
+fn file_name_and_line_range_share_the_link_menu_but_plain_text_keeps_its_own() {
+    use crate::test_driver::center;
+    use cpui::accesskit::Role;
+
+    let blocks =
+        document::markdown("See [src/lib.rs](src/lib.rs#L24-L27) and [docs](https://example.org).");
+    let Block::Paragraph(text, _) = blocks[0].content() else {
+        panic!("expected a paragraph");
+    };
+    let mut d = paragraph(true);
+    d.app.runs = text.to_vec();
+    d.frame();
+    assert_eq!(
+        d.first(Role::Label).value(),
+        Some("See lib.rs:24-27 and docs.")
+    );
+    let mut texts = Vec::new();
+    for part in ["lib.rs", ":24-27"] {
+        d.ctx.input.pointer = Some(center(&d.node(Role::Link, part)));
+        d.ctx.input.secondary = true;
+        with_texts(&mut texts, || d.frame());
+        assert_eq!(d.app.clicked.take().as_deref(), Some("src/lib.rs#L24-L27"));
+        assert!(!texts.iter().any(|text| text.secondary_clicked()));
+    }
+    let rect = d.first(Role::Label).bounds().unwrap();
+    d.ctx.input.pointer = Some((rect.x0 as f32 + 5., ((rect.y0 + rect.y1) / 2.) as f32));
+    d.ctx.input.secondary = true;
+    with_texts(&mut texts, || d.frame());
+    assert!(d.app.clicked.is_none());
+    assert!(texts.iter().any(|text| text.secondary_clicked()));
+}
+
+#[test]
+fn extensionless_file_label_shows_its_line_range_once() {
+    use cpui::accesskit::Role;
+
+    let mut d = paragraph(true);
+    d.app.runs = vec![Run {
+        text: "Dockerfile:24-27".into(),
+        link: Some("Dockerfile#L24-L27".into()),
+        ..Default::default()
+    }];
+    d.frame();
+    d.node(Role::Link, "Dockerfile");
+    d.click(Role::Link, ":24-27");
+    assert_eq!(d.app.clicked.as_deref(), Some("Dockerfile#L24-L27"));
+}
+
+#[test]
+fn long_press_targets_the_file_link_without_hover() {
+    use crate::test_driver::center;
+    use cpui::accesskit::Role;
+
+    let mut d = paragraph(true);
+    d.app.runs[0].link = Some("first.md".into());
+    d.app.runs[1].link = Some("second.md#L12".into());
+    d.frame();
+    let at = center(&d.node(Role::Link, ":12"));
+    let input = &mut d.ctx.input;
+    (input.touch, input.pointer, input.pressed, input.down) = (true, Some(at), true, true);
+    d.frame();
+    assert!(d.app.clicked.is_none());
+    (d.ctx.input.secondary, d.ctx.input.cancel) = (true, true);
+    let mut texts = Vec::new();
+    with_texts(&mut texts, || d.frame());
+    assert_eq!(d.app.clicked.as_deref(), Some("second.md#L12"));
+    assert!(!texts.iter().any(|text| text.secondary_clicked()));
+}
+
+#[test]
+fn inline_math_with_breaks_draws_once_and_keeps_document_offsets() {
+    // A plus followed by a tab at the start of a line opens a Markdown list.
+    let blocks = document::markdown("See $x\t+\ny$ here.");
+    let Block::Paragraph(text, _) = blocks[0].content() else {
+        panic!("expected a paragraph");
+    };
+    let mut d = paragraph(true);
+    d.app.runs = text.to_vec();
+    d.frame();
+    let label = d.first(cpui::accesskit::Role::Label);
+    assert_eq!(label.value(), Some("See x + y here."));
+    let pixels = d.r.snapshot().pixels.clone();
+    let formula = d.app.runs.iter_mut().find(|run| run.math).unwrap();
+    assert_eq!(formula.text, "x\t+\ny");
+    formula.text = "x+y".into();
+    d.frame();
+    assert!(d.r.snapshot().pixels == pixels);
+}
+
+#[test]
+fn sparse_file_links_reuse_icon_storage_across_long_paragraphs() {
+    let mut d = paragraph(false);
+    d.app.runs = vec![
+        Run {
+            text: "a ".into(),
+            ..Default::default()
+        };
+        300
+    ];
+    d.app.runs[280] = Run {
+        text: "src/lib.rs".into(),
+        link: Some("src/lib.rs".into()),
+        ..Default::default()
+    };
+    d.frame();
+    d.node(cpui::accesskit::Role::Link, "lib.rs");
+    ICONS.with_borrow(|slots| {
+        assert!(slots.is_empty());
+        assert!((1..=256).contains(&slots.capacity()));
+    });
 }
 
 #[test]

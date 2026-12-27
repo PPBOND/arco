@@ -98,14 +98,19 @@ impl Repository {
         {
             result.old_path = None;
         }
-        result.binary = patch
-            .lines()
-            .any(|line| line.starts_with("Binary files ") || line == "GIT binary patch");
-        if !output.data.is_empty() && !replaced && known == Some(result.snapshot.as_str()) {
-            return ReviewStatus::Unchanged;
+        let mut lines = 0;
+        result.binary = patch.lines().any(|line| {
+            lines += 1;
+            line.starts_with("Binary files ") || line == "GIT binary patch"
+        });
+        let unchanged =
+            !output.data.is_empty() && !replaced && known == Some(result.snapshot.as_str());
+        // On a cache hit only count rows if they could exceed the limit. Headers can be skipped.
+        if !result.binary && (!unchanged || (!result.truncated && lines > ROW_LIMIT)) {
+            result.rows = patch_rows(patch, &mut result.truncated, !unchanged);
         }
-        if !result.binary {
-            result.rows = patch_rows(patch, &mut result.truncated);
+        if unchanged {
+            return ReviewStatus::Unchanged;
         }
         ReviewStatus::Changed { replaced }
     }

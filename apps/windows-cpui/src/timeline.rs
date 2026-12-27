@@ -27,24 +27,16 @@ impl Prepared {
 }
 
 pub(crate) fn prepare_history(item: &Item) -> Prepared {
-    if matches!(
-        item.kind,
-        ItemKind::AgentMessage {
-            streaming: true,
-            ..
-        }
-    ) {
-        let mut timeline = Timeline::default();
-        timeline.set(item.clone());
-        let stream = timeline.streaming.remove(&item.id);
-        let blocks = timeline
-            .rows
-            .into_iter()
-            .map(|row| detach(row.block))
-            .collect();
+    if let ItemKind::AgentMessage {
+        text,
+        streaming: true,
+    } = &item.kind
+    {
+        let mut rows = Vector::new();
+        let stream = Stream::start(&mut rows, item.ordinal, text);
         Prepared {
-            blocks,
-            stream,
+            blocks: rows.into_iter().map(|row| detach(row.block)).collect(),
+            stream: Some(stream),
             tool_summary: None,
             user_spans: Vec::new(),
         }
@@ -127,6 +119,9 @@ pub struct Row {
     pub block: Block,
 }
 
+/// Open code blocks by item and fence index, independent of earlier folds.
+pub(crate) type CodeOpen = std::collections::HashSet<(u64, usize)>;
+
 #[derive(Default)]
 pub struct Timeline {
     final_messages: std::collections::BTreeMap<String, FinalMessage>,
@@ -156,8 +151,10 @@ pub struct Timeline {
     pub(crate) rail: crate::rail::Rail,
     /// Counts content arriving at the end, not older pages, for the unseen dot on jump.
     pub(crate) live_revision: u64,
-    /// Open code blocks by item and fence index, independent of earlier folds.
-    code_open: std::collections::HashSet<(u64, usize)>,
+    /// Only the end of a kept conversation. If it is read again, the new page replaces it and
+    /// never joins it.
+    pub(crate) provisional: bool,
+    code_open: CodeOpen,
     selection: Option<TrackedSelection>,
     selection_snapshot: Option<(cpui::SelectionRange, String)>,
     selection_detach: Option<cpui::SelectionRange>,
@@ -204,10 +201,11 @@ mod selection;
 #[cfg(test)]
 use selection::matching_selection;
 pub(crate) use selection::visit_cells;
-use selection::{TrackedSelection, affects_selection, remap_selection, selected_rows};
+use selection::{TrackedSelection, remap_selection, selected_rows};
 
 #[derive(Default)]
 struct Stream {
+    ordinal: u64,
     part: usize,
     fence: Option<(u8, usize)>,
     syntax: Option<crate::syntax::Code>,

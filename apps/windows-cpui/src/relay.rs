@@ -10,6 +10,7 @@ use stellar_agent_windows_identity::{
     admits_only_current_user, create_owner_only_directory, dpapi_protect, dpapi_unprotect,
 };
 
+mod closing;
 mod computers;
 mod controls;
 mod desktop;
@@ -244,6 +245,12 @@ impl Panel {
         c.guests.keys().cloned().collect()
     }
 
+    /// The closed computers whose drafts are not on disk yet.
+    pub(crate) fn sample_closing(&self) -> Vec<String> {
+        let c = self.computers.as_ref().unwrap();
+        c.leaving.keys().cloned().collect()
+    }
+
     pub(crate) fn sample_shown(&mut self) -> Option<&mut Conversation> {
         let c = self.computers.as_mut()?;
         let id = c.active.clone()?;
@@ -314,8 +321,14 @@ impl Conversation {
             Some(app) => Some(Some(app.data_dir.clone())),
             None => Some(None),
         };
+        self.poll_closed_computers(ui.waker());
         if let Some(home) = home {
             self.close_computers();
+            if self.computers_closing() {
+                // The list of the old home stays until the drafts of its computers are saved.
+                ui.request_repaint_after(closing::PAUSE);
+                return;
+            }
             self.relay.computers = home.map(|home| Box::new(Computers::new(home)));
         }
         // Opened computers reconnect once the local view has its conversations, never before.
@@ -404,8 +417,7 @@ impl Conversation {
             // Disconnected from its own sidebar: its circuit closes now, its drafts stay.
             c.closing = None;
             guest.conceal_computer(ui);
-            guest.flush_shutdown_drafts();
-            drop(guest);
+            c.close(id.clone(), guest);
         } else {
             c.guests.insert(id.clone(), guest);
         }
@@ -448,16 +460,15 @@ impl Conversation {
 
     /// Keeps opened computers current in the background and tells each whether it is visible.
     pub(crate) fn update_computers(&mut self, waker: cpui::Waker) {
+        self.poll_closed_computers(waker.clone());
         let visible = self.product.host.visible;
-        let shown = self.shown_computer().map(str::to_owned);
         let Some(c) = self.relay.computers.as_mut() else {
             return;
         };
         let mut asked = Vec::new();
         for (id, guest) in &mut c.guests {
-            let active = shown.as_deref() == Some(id);
-            guest.set_computer_visible(visible && active);
-            guest.keep_computer_current(waker.clone(), active);
+            guest.set_computer_visible(visible && c.active.as_ref() == Some(id));
+            guest.keep_computer_current(waker.clone());
             if let Some(requests) = Requests::take(guest) {
                 asked.push((id.clone(), requests));
             }
@@ -501,9 +512,13 @@ impl Conversation {
         };
         c.active = None;
         c.last_shown = None;
-        for (_, mut guest) in c.guests.drain() {
-            guest.flush_shutdown_drafts();
+        for (id, guest) in std::mem::take(&mut c.guests) {
+            c.close(id, guest);
         }
+        if c.removing_cards() {
+            c.poll_directory(true);
+        }
+        self.voice.take_over(&mut c.voice);
     }
 
     /// Does what a computer's view asked of the local window during its last frame.

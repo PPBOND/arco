@@ -1,4 +1,4 @@
-use super::at_work::{HERE, Scene, click, draw, moving, put, rows, said, several, step};
+use super::at_work::{HERE, Scene, click, draw, put, rows, said, several, step};
 use super::*;
 use arco_proto::{ThreadSource, ThreadStatus};
 
@@ -70,8 +70,7 @@ fn a_child_that_waits_for_the_user_says_so_in_its_parent() {
     let (context, target) = render(&mut app, 900., 700.);
     save(&target, "child-waiting");
     let text = shown(&context);
-    // Once on the row that started the child and once above the composer.
-    assert!(text.matches(&waiting).count() >= 2, "{text}");
+    assert!(text.contains(&waiting), "{text}");
     app.0.upsert(vec![child("running")]);
     let (context, _) = render(&mut app, 900., 700.);
     assert!(!shown(&context).contains(&waiting));
@@ -166,136 +165,98 @@ fn parent_status(app: &mut Conversation, status: ThreadStatus) {
     app.upsert(vec![parent]);
 }
 
-/// The line about a child above the message box: whose it is, and the state that it names.
-fn line(scene: &Scene) -> Option<(String, String)> {
-    let children = scene.app.0.catalog.iter().filter(|t| t.parent.is_some());
-    let titles: Vec<&str> = children.map(|child| child.title.as_str()).collect();
-    let mut lines = Vec::new();
-    for (_, node) in scene.context.accessibility().nodes {
-        let title = node.label().filter(|title| titles.contains(title));
-        // The sidebar has rows with these names as well.
-        let beside = node.bounds().is_some_and(|at| at.x0 > 340.);
-        if let Some(title) = title.filter(|_| beside) {
-            let state = node.description().unwrap_or_default();
-            lines.push((title.to_owned(), state.to_owned()));
-        }
-    }
-    assert!(lines.len() < 2, "{lines:?}");
-    lines.pop()
+/// The cards on the screen, each with its place and the state that it names.
+fn cards(scene: &Scene) -> Vec<(String, String, cpui::accesskit::Rect)> {
+    let open = assets::t("drawer.openFull");
+    let nodes = scene.context.accessibility().nodes.into_iter();
+    let card = |(_, node): (_, cpui::accesskit::Node)| {
+        let (title, rest) = node.label()?.split_once(" · ")?;
+        let state = node.description()?.split(" · ").next()?.to_owned();
+        rest.ends_with(open).then_some(())?;
+        Some((title.to_owned(), state, node.bounds()?))
+    };
+    nodes.filter_map(card).collect()
 }
 
-/// How a child ended is at the step that started it. The line above the message box is about what
-/// still goes on, and goes with the end.
+/// The card of a child says how it fares, and no other line of the conversation repeats that.
 #[test]
-fn a_child_has_a_line_above_the_message_box_while_it_works_or_needs_the_user() {
+fn a_card_follows_its_child_and_is_the_only_place_that_names_it() {
     use ThreadStatus::{AwaitingInput, Error, Idle, Running};
     let app = parent_of(&[started("check", CHECK, "running", 1)]);
-    let say = |key: &str| Some(assets::text(&app.0.product.prefs, key));
-    let works = say("status.running");
-    let asks = say("status.awaiting_input");
-    let failed = say("item.failed");
-    let mut scene = draw(app, 1180., 800., "child-line-running");
-    let mut look = |name: &str, status, change: fn(&mut ThreadSummary)| {
+    let mut scene = draw(app, 1180., 800., "child-card-running");
+    for (name, status, key) in [
+        ("child-card-running", Running, "status.running"),
+        ("child-card-waiting", AwaitingInput, "status.awaiting_input"),
+        ("child-card-failed", Error, "item.failed"),
+        ("child-card-done", Idle, "notify.finished"),
+    ] {
         let mut child = started("check", CHECK, "idle", 1);
         child.status = status;
-        change(&mut child);
+        child.unseen_failure_id = (status == Error).then(|| "turn".into());
         scene.app.0.upsert(vec![child]);
         scene.frames(4);
-        if !name.is_empty() {
-            save(&scene.target, name);
-        }
-        // The step that started it leads there in any state.
-        let step = [CHECK, " · antigravity · "].concat();
-        assert!(shown(&scene.context).contains(&step), "{name}");
-        line(&scene).map(|(_, state)| state)
-    };
-    let fails = |child: &mut ThreadSummary| child.unseen_failure_id = Some("turn".into());
-    let states = [
-        look("child-line-running", Running, |_| {}),
-        look("child-line-waiting", AwaitingInput, |_| {}),
-        look("child-line-failed", Error, fails),
-        look("child-line-done", Idle, |_| {}),
-        // Somebody has looked at the failure.
-        look("", Error, |_| {}),
-        // It has answered, and only a hook of the user still runs.
-        look("", Running, |child| {
-            child.after_answer = Some("Stop hook".into());
-        }),
-        look("", Running, |child| child.archived = true),
-    ];
-    assert_eq!(states, [works, asks, failed, None, None, None, None]);
+        save(&scene.target, name);
+        let cards = cards(&scene);
+        assert_eq!(cards.len(), 1, "{name}");
+        assert_eq!((&*cards[0].0, &*cards[0].1), (CHECK, assets::t(key)));
+        let nodes = scene.context.accessibility().nodes;
+        let named = nodes.iter().filter(|(_, node)| {
+            let beside = node.bounds().is_some_and(|at| at.x0 > 340.);
+            beside && node.label() == Some(CHECK)
+        });
+        assert_eq!(named.count(), 0, "{name}");
+    }
 }
 
+/// Agents that work at the same time stand side by side, as large as each other. A new one moves
+/// none, and in a narrow window they stand below each other.
 #[test]
-fn of_several_children_the_line_is_about_one_that_needs_the_user_or_still_works() {
+fn cards_stand_side_by_side_and_keep_their_size() {
     let children = [
         started("check", CHECK, "running", 1),
         started("tests", TESTS, "running", 2),
-        started("notes", NOTES, "running", 3),
+        started("notes", NOTES, "idle", 3),
     ];
-    let mut scene = draw(parent_of(&children), 1180., 800., "child-line-parallel");
-    // However many work, one mark moves in the conversation, also when it rests itself.
-    assert_eq!(moving(&mut scene).1, 1);
-    parent_status(&mut scene.app.0, ThreadStatus::Idle);
-    assert_eq!(moving(&mut scene).1, 1);
-    parent_status(&mut scene.app.0, ThreadStatus::Running);
+    let one = draw(parent_of(&children[..1]), 1180., 900., "child-card-running");
+    let three = draw(parent_of(&children), 1180., 900., "child-cards-grid");
+    let (one, three) = (cards(&one), cards(&three));
+    assert_eq!(three.len(), 3);
+    let size = |at: &cpui::accesskit::Rect| (at.width().round(), at.height().round());
+    assert!(three.iter().all(|card| size(&card.2) == size(&one[0].2)));
+    let (first, second, third) = (three[0].2, three[1].2, three[2].2);
+    assert_eq!((first.y0, first.x0), (second.y0, third.x0));
+    assert!(second.x0 > first.x1 && third.y0 > first.y1);
+    let (width, height) = size(&first);
+    assert!((300. ..=400.).contains(&width), "{width}");
+    assert!(
+        (120. ..=170.).contains(&height),
+        "{height} without the last line"
+    );
+    let mut app = parent_in("dark", &children);
+    app.0.product.prefs["sidebarCollapsed"] = json!(true);
+    let narrow = cards(&draw(app, 480., 1200., "child-cards-narrow"));
+    assert!(narrow.windows(2).all(|two| two[0].2.y1 < two[1].2.y0));
+}
 
-    let [mut check, mut tests, mut notes] = children;
-    let mut tell = |name: &str, at: i64, child: &mut ThreadSummary, status| {
-        (child.updated_at, child.status) = (at, status);
-        child.unseen_failure_id = (status == ThreadStatus::Error).then(|| "turn".into());
-        scene.app.0.upsert(vec![child.clone()]);
-        scene.frames(4);
-        if !name.is_empty() {
-            save(&scene.target, name);
-        }
-        line(&scene).map(|(title, _)| title)
-    };
-    use ThreadStatus::{AwaitingInput, Error, Idle, Running};
-    let lines = [
-        // What one of them does in between does not give it the line.
-        tell("", 10, &mut check, Running),
-        // The newest is done, and the others go on.
-        tell("child-line-older-works", 11, &mut notes, Idle),
-        tell("child-line-older-asks", 12, &mut check, AwaitingInput),
-        tell("", 13, &mut check, Running),
-        tell("", 14, &mut check, Error),
-        tell("", 15, &mut check, Idle),
-        tell("", 16, &mut tests, Idle),
-    ];
-    let titles = [NOTES, TESTS, CHECK, TESTS, CHECK, TESTS].map(|title| Some(title.to_owned()));
-    assert_eq!(lines[..6], titles);
-    assert_eq!(lines[6], None);
+fn middle(at: cpui::accesskit::Rect) -> (f32, f32) {
+    (((at.x0 + at.x1) / 2.) as f32, ((at.y0 + at.y1) / 2.) as f32)
 }
 
 #[test]
-fn a_child_that_ended_has_no_line_when_its_parent_is_opened_again() {
-    let running = started("check", CHECK, "running", 1);
-    let done = started("check", CHECK, "idle", 1);
-    let app = parent_of(std::slice::from_ref(&running));
-    let mut scene = draw(app, 1180., 800., "child-line-running");
-    let open = |scene: &mut Scene, id: &str| {
-        let app = &mut scene.app.0;
-        app.open(id.into());
-        (app.opening, app.snapshot_ready) = (false, true);
-        if app.timeline.newest_ordinal().is_none() {
-            put(app, 1, "one", said("另一个会话里的回答。", false));
-        }
-        scene.frames(4);
-        line(scene).map(|(title, _)| title)
-    };
-    assert_eq!(open(&mut scene, "codex:two"), None, "it has no children");
-    assert_eq!(open(&mut scene, "codex:fixture").as_deref(), Some(CHECK));
-    open(&mut scene, "codex:two");
-    scene.app.0.upsert(vec![done.clone()]);
-    assert_eq!(open(&mut scene, "codex:fixture"), None);
-    // The sessions are read again, as after a lost connection.
-    scene.app.0.upsert_page(vec![done.clone()], u64::MAX);
-    scene.frames(4);
-    assert_eq!(line(&scene), None);
-    // After a restart nothing is known but that it is there.
-    let scene = draw(parent_of(&[done]), 1180., 800., "child-line-restarted");
-    assert_eq!(line(&scene), None);
+fn the_buttons_of_a_card_do_not_open_its_session() {
+    let app = parent_of(&[started("check", CHECK, "running", 1)]);
+    let mut scene = draw(app, 1180., 800., "child-card-running");
+    let nodes = scene.context.accessibility().nodes;
+    let inspect = nodes
+        .iter()
+        .find(|(_, node)| node.label() == Some(assets::t("item.inspect")));
+    let at = inspect.unwrap().1.bounds().unwrap();
+    click(&mut scene, middle(at));
+    assert_eq!(scene.app.0.selected, "codex:fixture");
+    assert_eq!(scene.app.0.child.id, "antigravity:check");
+    let card = cards(&scene)[0].2;
+    click(&mut scene, middle(card));
+    assert_eq!(scene.app.0.selected, "antigravity:check");
 }
 
 /// Where a text of the conversation stands.
@@ -333,80 +294,25 @@ fn reading(child: &ThreadSummary, rests: bool, name: &str) -> Scene {
     draw(app, 1180., 620., name)
 }
 
+/// The answer of a child comes in at a card further up, and nothing that somebody reads moves.
 #[test]
-fn the_end_of_the_text_stays_in_place_when_the_line_of_a_child_goes() {
+fn the_end_of_a_child_moves_no_text() {
     let running = started("check", CHECK, "running", 1);
     let done = started("check", CHECK, "idle", 1);
-    for (rests, [before, after]) in [
-        (true, ["child-line-read", "child-line-gone"]),
-        (
-            false,
-            ["child-line-read-working", "child-line-gone-working"],
-        ),
-    ] {
-        let mut scene = reading(&running, rests, before);
-        assert!(line(&scene).is_some());
-        let at = place(&scene, END);
-        scene.app.0.upsert(vec![done.clone()]);
-        for _ in 0..4 {
-            scene.frames(1);
-            stays(&scene, END, at);
+    for rests in [true, false] {
+        for up in [0., 20., 250.] {
+            let mut scene = reading(&running, rests, "child-end-read");
+            scene.context.input.pointer = Some((760., 300.));
+            scene.context.input.scroll = -up;
+            scene.frames(4);
+            let text = if up > 100. { "源文件变了" } else { END };
+            let at = place(&scene, text);
+            scene.app.0.upsert(vec![done.clone()]);
+            for _ in 0..4 {
+                scene.frames(1);
+                stays(&scene, text, at);
+            }
         }
-        save(&scene.target, after);
-        assert_eq!(line(&scene), None);
-
-        // Another line of the reply fits into the room, and moves nothing in any frame.
-        let more = said(&[END, "  \n又写了一行。"].concat(), false);
-        put(&mut scene.app.0, 40, "two", more.clone());
-        for _ in 0..4 {
-            scene.frames(1);
-            stays(&scene, END, at);
-        }
-        // What comes next has the place that it would have if there had been no line.
-        let mut without = reading(&done, rests, "child-line-none");
-        put(&mut without.app.0, 40, "two", more);
-        let next = json!([{"type":"text","text":"接着往下问\n\n第二行\n\n第三行"}]);
-        for scene in [&mut scene, &mut without] {
-            let next = json!({"type":"user_message","content":next});
-            put(&mut scene.app.0, 50, "three", next);
-            scene.frames(6);
-        }
-        stays(&scene, "接着往下问", place(&without, "接着往下问"));
-    }
-}
-
-#[test]
-fn the_line_of_a_child_moves_nothing_for_somebody_who_reads_further_up() {
-    let running = started("check", CHECK, "running", 1);
-    let done = started("check", CHECK, "idle", 1);
-    let up = |scene: &mut Scene, by: f32| {
-        scene.context.input.pointer = Some((760., 300.));
-        scene.context.input.scroll = -by;
-        scene.frames(4);
-    };
-    // Just above the end there is less text below than the line has room.
-    let mut scene = reading(&running, true, "child-line-none");
-    let end = place(&scene, END);
-    up(&mut scene, 20.);
-    let at = place(&scene, END);
-    assert!(at > end + 10., "{at} {end}");
-    scene.app.0.upsert(vec![done.clone()]);
-    scene.frames(4);
-    stays(&scene, END, at);
-    // The way up takes that room, and the end is where it is without any line.
-    let without = reading(&done, true, "child-line-none");
-    up(&mut scene, 200.);
-    up(&mut scene, -1000.);
-    stays(&scene, END, place(&without, END));
-
-    let mut scene = without;
-    up(&mut scene, 250.);
-    let table = "源文件变了";
-    let at = place(&scene, table);
-    for child in [running, done] {
-        scene.app.0.upsert(vec![child]);
-        scene.frames(4);
-        stays(&scene, table, at);
     }
 }
 
@@ -434,14 +340,17 @@ fn a_child_has_a_green_mark_only_if_it_ended_well() {
         .collect();
     let mut app = parent_of(&children);
     parent_status(&mut app.0, ThreadStatus::Idle);
-    let scene = draw(app, 1180., 860., "child-ends");
+    let scene = draw(app, 1180., 1100., "child-ends");
     let text = shown(&scene.context);
     let state = |title: &str| {
         let nodes = scene.context.accessibility().nodes;
         let mut row = nodes.iter().filter_map(|(_, node)| {
             let step = [title, " · antigravity · "].concat();
             let named = node.label().is_some_and(|label| label.starts_with(&step));
-            named.then(|| node.description().unwrap_or_default().to_owned())
+            named.then(|| {
+                let said = node.description().unwrap_or_default();
+                said.split(" · ").next().unwrap().to_owned()
+            })
         });
         row.next().unwrap_or_else(|| panic!("{title} in {text}"))
     };
@@ -454,6 +363,59 @@ fn a_child_has_a_green_mark_only_if_it_ended_well() {
         "item.stop.refusal",
     ];
     assert_eq!(states, words.map(|key| assets::t(key).to_owned()));
+}
+
+/// Who works, on what, and how the answer begins. Only a turn that ended well has one.
+#[test]
+fn a_card_says_who_works_and_how_the_answer_begins() {
+    use arco_proto::StopReason::{EndTurn, Error};
+    let mut check = started("check", CHECK, "idle", 1);
+    check.model = Some("gemini-3.5-pro".into());
+    let answer = "### 结论 **三处文案**：已改，没有别的问题。\n\n1. 标题统一成「导入」。\n2. 出错时说明原因，再给出 `重试`。\n3. 空列表不再显示表头。其余页面都按这个口径核对过，没有发现前后不一致的地方，也没有改动";
+    check.preview = Some(answer.into());
+    let mut end = ended(EndTurn);
+    end.ended_at = crate::wall_time::now_ms();
+    check.last_turn = Some(end);
+    let mut tests = started("tests", TESTS, "error", 2);
+    tests.preview = None;
+    tests.last_turn = Some(ended(Error));
+    tests.last_turn.as_mut().unwrap().error = Some("额度已用完，今晚八点恢复".into());
+    let notes = started("notes", NOTES, "running", 3);
+    let children = [check, tests, notes];
+    for (theme, width, shot) in [
+        ("light", 1180., "child-cards-light"),
+        ("dark", 1180., "child-cards-dark"),
+        ("dark", 408., "child-cards-failed-narrow"),
+    ] {
+        let mut app = parent_in(theme, &children);
+        app.0.product.prefs["sidebarCollapsed"] = json!(width < 600.);
+        for (ordinal, child) in (30..).zip(&children) {
+            let mut call = step("agent", &child.title, "completed", json!([]));
+            call["name"] = json!("arco_start_child");
+            call["callId"] = json!(child.native_id);
+            call["childThreadIds"] = json!([child.id]);
+            call["input"] = json!({"agent":"agy","model":"Gemini 3.5 Pro","effort":"high",
+                "prompt":"根据这次的改动整理 **更新说明**，只写用户能看到的变化。"});
+            put(&mut app.0, ordinal, "two", call);
+        }
+        let scene = draw(app, width, 1200., shot);
+        let text = shown(&scene.context);
+        assert!(text.contains("结论 三处文案：已改"), "{text}");
+        assert!(!text.contains("**") && !text.contains("###"));
+        assert!(text.contains("额度已用完"));
+        let task = "根据这次的改动整理 更新说明";
+        assert_eq!(text.matches(task).count(), 1, "the one that works");
+        assert_eq!(
+            text.matches("结论 三处文案").count(),
+            1,
+            "one that works has no answer"
+        );
+        assert!(text.contains("Gemini 3.5 Pro · High"));
+        // One of them has failed, which the header tells at any width.
+        let nodes = scene.context.accessibility().nodes;
+        let mut count = nodes.iter().filter(|(_, node)| node.label() == Some("2"));
+        assert!(count.any(|(_, node)| node.bounds().is_some_and(|at| at.x1 < f64::from(width))));
+    }
 }
 
 /// What the user started from the menu is theirs, and no step of the parent tells of its end. An
@@ -481,15 +443,14 @@ fn the_sidebar_tells_of_the_end_of_a_child_that_the_user_started() {
     assert_eq!(scene.app.0.selected, "antigravity:check");
 }
 
-/// A long name, in the dark and in a narrow window. The line keeps its Stop at the same end.
+/// A long name, in the dark and in a narrow window. The card keeps its Stop inside.
 #[test]
-fn snapshot_the_line_of_a_child_with_a_long_name() {
+fn snapshot_the_card_of_a_child_with_a_long_name() {
     let name = "逐条核对界面文案，把前后不一致的地方列成表格，等我确认以后再逐个修改并补上测试";
     let child = started("check", name, "running", 1);
     for (theme, width, shot) in [
-        ("light", 1180., "child-line-long-light"),
-        ("dark", 1180., "child-line-long-dark"),
-        ("dark", 480., "child-line-long-narrow"),
+        ("light", 1180., "child-card-long-light"),
+        ("dark", 480., "child-card-long-narrow"),
     ] {
         let mut app = parent_in(theme, std::slice::from_ref(&child));
         app.0.product.prefs["sidebarCollapsed"] = json!(width < 600.);
@@ -500,7 +461,7 @@ fn snapshot_the_line_of_a_child_with_a_long_name() {
             node.bounds().filter(|_| stop)
         };
         let stops: Vec<_> = nodes.iter().filter_map(stop).collect();
-        assert_eq!(stops.len(), 2, "beside the step and above the message box");
-        assert!(stops.iter().all(|at| at.x1 < f64::from(width) - 16.));
+        assert_eq!(stops.len(), 1);
+        assert!(stops[0].x1 < cards(&scene)[0].2.x1);
     }
 }

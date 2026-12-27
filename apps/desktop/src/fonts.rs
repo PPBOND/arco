@@ -2,11 +2,16 @@ pub(crate) fn family_names() -> Result<Vec<String>, String> {
     Ok(clean_names(platform_family_names()?))
 }
 
+// A picker value must survive assets::fonts as one unchanged family.
+fn usable_family_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && name.trim().trim_matches(['\'', '"']) == name
+        && !name.chars().any(|c| c.is_control() || ",;{}".contains(c))
+}
+
 fn clean_names(mut names: Vec<String>) -> Vec<String> {
-    names.retain(|name| {
-        let trimmed = name.trim();
-        !trimmed.is_empty() && !trimmed.starts_with('.') && !trimmed.starts_with('@')
-    });
+    names.retain(|name| usable_family_name(name) && !name.starts_with(['.', '@']));
     names.sort_unstable();
     names.dedup();
     names
@@ -24,10 +29,7 @@ pub(crate) fn native_family_available(name: &str, mono: bool) -> bool {
         Win32::Graphics::DirectWrite::*,
         core::{BOOL, Interface, PCWSTR},
     };
-    if name.is_empty()
-        || name.chars().count() > 200
-        || name.chars().any(|c| c.is_control() || ";{}".contains(c))
-    {
+    if !usable_family_name(name) {
         return false;
     }
     let available = || -> windows::core::Result<bool> {
@@ -161,15 +163,15 @@ unsafe fn localized_names(
             }
         }
 
+        let mut local_idx = 0;
         if let Some(loc) = user_locale {
-            let mut idx = 0;
             let mut exists = BOOL(0);
             if names
-                .FindLocaleName(PCWSTR(loc.as_ptr()), &mut idx, &mut exists)
+                .FindLocaleName(PCWSTR(loc.as_ptr()), &mut local_idx, &mut exists)
                 .is_ok()
                 && exists.as_bool()
             {
-                push_index(names, &mut result, idx);
+                push_index(names, &mut result, local_idx);
             }
         }
         let mut en_idx = 0;
@@ -178,6 +180,7 @@ unsafe fn localized_names(
             .FindLocaleName(w!("en-us"), &mut en_idx, &mut en_exists)
             .is_ok()
             && en_exists.as_bool()
+            && (result.is_empty() || en_idx != local_idx)
         {
             push_index(names, &mut result, en_idx);
         }
@@ -258,6 +261,22 @@ fn kill_group(child: &mut std::process::Child, pid: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn listed_families_survive_the_font_preference_parser() {
+        let limit = "字".repeat(42) + "ab";
+        let names = clean_names(vec![
+            limit.clone(),
+            "字".repeat(43),
+            "One,Two".into(),
+            "\"Quoted\"".into(),
+            "Padded ".into(),
+            "Bad;Name".into(),
+            "Bad\0Name".into(),
+            "O'Brien".into(),
+        ]);
+        assert_eq!(names, ["O'Brien".to_owned(), limit]);
+    }
 
     #[cfg(target_os = "windows")]
     #[test]

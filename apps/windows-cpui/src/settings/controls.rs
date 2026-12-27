@@ -1,5 +1,13 @@
 use super::*;
 
+/// The text of a field that shows a setting, or what the user has typed over it.
+pub(super) struct SettingText {
+    pub text: String,
+    key: String,
+    saved: String,
+    typed: bool,
+}
+
 impl Conversation {
     pub(super) fn bool_pref(&mut self, ui: &mut Ui<'_>, key: &str, label: &str, default: bool) {
         let mut value = self.product.prefs[key].as_bool().unwrap_or(default);
@@ -202,6 +210,25 @@ impl Conversation {
                 .dialogs
                 .fields
                 .insert("activity:custom".into(), String::new());
+        }
+    }
+
+    pub(super) fn setting_text(&mut self, key: String, saved: String) -> SettingText {
+        let typed = self.product.dialogs.fields.remove(&key);
+        SettingText {
+            typed: typed.is_some(),
+            text: typed.unwrap_or_else(|| saved.clone()),
+            key,
+            saved,
+        }
+    }
+
+    /// Keeps the text for the next frame. A field without anything new shows the settings as they
+    /// are, because other clients change them too. What was saved stays until the core has it.
+    pub(super) fn keep_setting_text(&mut self, field: SettingText) {
+        let saved = self.product.connected && !self.awaits(&["settings", "settings-write"]);
+        if field.text != field.saved || field.typed && !saved {
+            self.product.dialogs.fields.insert(field.key, field.text);
         }
     }
 

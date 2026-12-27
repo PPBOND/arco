@@ -12,6 +12,13 @@ pub(super) fn needs_restart(agent: &dyn arco_agent_api::Agent, option: &str) -> 
     option == arco_proto::CHILD_SESSIONS_OPTION || agent.resume_option_requires_detach(option)
 }
 
+fn is_access(option: &str) -> bool {
+    matches!(
+        option,
+        "mode" | "permissions" | "approvalPolicy" | "sandbox" | arco_proto::ACCESS_OPTION
+    )
+}
+
 enum Attachment {
     Existing(Arc<dyn Session>),
     Resume(Box<ThreadSummary>),
@@ -20,7 +27,10 @@ enum Attachment {
 pub(super) enum RestoreMode<'a> {
     All,
     Replace(&'a str),
-    AllowMissingModel(&'a str),
+    /// The user goes on with a model that this option chooses, but with the access from here.
+    KeepAccess(&'a str),
+    /// They bring that along as well, so what the session had does not matter.
+    Settled(&'a str),
 }
 
 struct Restoration<'a> {
@@ -76,7 +86,7 @@ impl Restoration<'_> {
     async fn apply(&self, mut choices: Vec<(String, String)>, mode: RestoreMode<'_>) -> Result<()> {
         choices.sort_by_key(|(id, _)| match id.as_str() {
             "model" => 0,
-            "mode" | "permissions" | "approvalPolicy" | "sandbox" | arco_proto::ACCESS_OPTION => 1,
+            id if is_access(id) => 1,
             _ => 2,
         });
         for (id, value) in choices {
@@ -86,7 +96,13 @@ impl Restoration<'_> {
                 continue;
             }
             let options = self.session.current_options();
-            if matches!(mode, RestoreMode::AllowMissingModel(key) if key == id)
+            let access = is_access(&id);
+            let replaced = match mode {
+                RestoreMode::KeepAccess(model) => model == id,
+                RestoreMode::Settled(model) => model == id || access,
+                RestoreMode::All | RestoreMode::Replace(_) => false,
+            };
+            if replaced
                 && options.as_ref().is_some_and(|values| {
                     values
                         .iter()
@@ -95,26 +111,21 @@ impl Restoration<'_> {
             {
                 continue;
             }
-            let critical = self.strict
-                && (matches!(
-                    id.as_str(),
-                    "model"
-                        | "mode"
-                        | "permissions"
-                        | "approvalPolicy"
-                        | "sandbox"
-                        | arco_proto::ACCESS_OPTION
-                ) || options.as_ref().is_some_and(|values| {
-                    values
-                        .iter()
-                        .any(|o| o.id == id && o.category == arco_proto::ConfigCategory::Model)
-                }));
+            let is_model = || {
+                let mut options = options.iter().flatten().filter(|option| option.id == id);
+                id == "model" || options.any(|o| o.category == arco_proto::ConfigCategory::Model)
+            };
+            let critical = if access {
+                !replaced && (self.strict || matches!(mode, RestoreMode::KeepAccess(_)))
+            } else {
+                self.strict && is_model()
+            };
             if !options.as_ref().is_some_and(|options| {
                 options.iter().any(|option| {
                     option.id == id && option.choices.iter().any(|choice| choice.value == value)
                 })
             }) {
-                if critical && !matches!(mode, RestoreMode::AllowMissingModel(key) if key == id) {
+                if critical && !replaced {
                     self.session.detach().await;
                     return Err(bad_request(
                         "Saved model or access is unavailable. Select the destination again.",
@@ -179,18 +190,21 @@ impl Thread {
     }
 
     /// Directory defaults can populate a dormant picker, but only the native
-    /// thread can confirm which settings a failed change must restore.
+    /// thread can confirm which settings a failed change must restore. `keeps_access` says that
+    /// the conversation goes on with the access that it had here.
     pub(crate) async fn confirmed_route_options(
         self: &Arc<Self>,
         model_id: &str,
+        keeps_access: bool,
     ) -> Result<Vec<ConfigOption>> {
         let _operation = self.operations.lock().await;
-        let session = self
-            .attach_for(None, RestoreMode::AllowMissingModel(model_id), false)
-            .await?;
-        session
-            .current_options()
-            .ok_or_else(|| bad_request(arco_agent_api::TARGET_ACCESS_CHANGED))
+        let mode = if keeps_access {
+            RestoreMode::KeepAccess(model_id)
+        } else {
+            RestoreMode::Settled(model_id)
+        };
+        let session = self.attach_for(None, mode, false).await?;
+        Ok(session.current_options().unwrap_or_default())
     }
 
     pub(super) async fn attach_for(
@@ -365,6 +379,7 @@ impl Thread {
                 }
             }
             state.summary.live = true;
+            state.count_turns();
             state.last_activity = Instant::now();
             state.raw_saved_at = None;
             // Opening a conversation attaches its session, which is not activity in it. Lists

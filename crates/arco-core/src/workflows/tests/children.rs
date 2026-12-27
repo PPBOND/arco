@@ -605,7 +605,8 @@ async fn children_wake_a_conversation_only_so_often_without_its_user() {
             id: family.child.clone(),
             text: "Once more".into(),
             wait: false,
-            interrupt: false,
+            delivery: arco_agent_api::ChildDelivery::Steer,
+            report: true,
         };
         family.call(again).await.unwrap();
         end_turn(&family.parent_sink, &format!("t{turn}"), "Waiting");
@@ -624,7 +625,8 @@ async fn children_wake_a_conversation_only_so_often_without_its_user() {
         id: family.child.clone(),
         text: "Once more".into(),
         wait: false,
-        interrupt: false,
+        delivery: arco_agent_api::ChildDelivery::Steer,
+        report: true,
     };
     family.call(again).await.unwrap();
     end_turn(&family.child_sink, "last", "Done");
@@ -644,7 +646,8 @@ async fn a_parent_goes_on_with_the_same_child() {
         id: family.child.clone(),
         text: text.into(),
         wait,
-        interrupt: false,
+        delivery: arco_agent_api::ChildDelivery::Steer,
+        report: true,
     };
     let reply = report(family.call(message("Make it shorter", true)).await);
     assert_eq!(reply["status"], "completed");
@@ -693,7 +696,8 @@ async fn a_child_with_more_access_than_its_parent_answers_only_the_user() {
         id: family.child.clone(),
         text: "Go on".into(),
         wait: false,
-        interrupt: false,
+        delivery: arco_agent_api::ChildDelivery::Steer,
+        report: true,
     };
     assert_eq!(report(family.call(message()).await)["status"], "running");
     // The scripted parent may not edit, and the user can have raised the child's mode.

@@ -15,7 +15,8 @@ fn running_progress_stays_visible_while_opening_streaming_and_queued() {
         id: "q-1".into(),
         content: vec![arco_proto::ContentBlock::Text {
             text: "Follow-up".into(),
-        }],
+        }]
+        .into(),
     }];
     app.drafts.remove(&app.selected);
     let visible = |d: &Driver<Page>, text: &str| {
@@ -105,7 +106,8 @@ fn unsupported_agent_stops_only_after_confirmation() {
         id: "next".into(),
         content: vec![arco_proto::ContentBlock::Text {
             text: "follow up".into(),
-        }],
+        }]
+        .into(),
     }];
     for (choice, stale) in [
         ("common.cancel", false),
@@ -268,10 +270,12 @@ fn suggested_reply_needs_explicit_send_and_preserves_the_main_draft() {
     assert!(d.node(Role::Button, t("request.sendReply")).is_disabled());
     d.app.0.product.option_edits.remove(&key);
     let target=serde_json::from_value(json!({"agentId":"antigravity","optionId":"model","model":"neon","label":"Neon","version":"fixture"})).unwrap();
-    d.app.0.product.continuity.routes.insert(
-        thread.clone(),
-        crate::completions::Selection::new(target, 0, String::new()),
-    );
+    d.app
+        .0
+        .product
+        .continuity
+        .routes
+        .insert(thread.clone(), crate::completions::Selection::new(target));
     settle(&mut d);
     assert!(d.node(Role::Button, t("request.sendReply")).is_disabled());
     d.app.0.product.continuity.routes.remove(&thread);

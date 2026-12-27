@@ -1,5 +1,4 @@
 use super::*;
-use crate::document::Block;
 fn item(ordinal: u64, text: &str, streaming: bool) -> Item {
     Item {
         id: ordinal.to_string(),
@@ -148,6 +147,28 @@ fn late_delta_after_a_completed_snapshot_keeps_all_existing_text() {
     assert_eq!(text, "中文 first + tail");
 }
 #[test]
+fn issue_numbers_and_separate_bold_spans_remain_in_the_body() {
+    for text in ["#123 is open", "####### too deep", "**one** and **two**"] {
+        let thought = Thought::new(text.into(), false, None);
+        assert!(thought.can_expand());
+        assert_eq!(thought.body(), 0);
+    }
+    assert_eq!(title("## **Heading**\nbody"), Some(("Heading".into(), 15)));
+}
+#[test]
+fn titled_body_uses_the_same_offsets_before_and_after_paint() {
+    let mut t = Thought::new("**Title**\n\n正文".into(), false, None);
+    let words = range([5, 0, 0], 0, [5, 0, 0], "正文".len());
+    t.open();
+    assert_eq!(t.selection_text(words, 5), "正文");
+    assert!(t.content.is_none());
+    t.parse();
+    assert_eq!(t.selection_text(words, 5), "正文");
+    t.delta(" tail");
+    assert_eq!(t.preview, "正文 tail");
+    assert!(!Thought::new("# Title\n\n".into(), false, None).can_expand());
+}
+#[test]
 fn cross_block_copy_includes_open_reasoning_and_excludes_closed_details() {
     let mut t = Timeline::default();
     t.set(Item {
@@ -194,6 +215,53 @@ fn cross_block_copy_includes_open_reasoning_and_excludes_closed_details() {
         "before\n"
     );
 }
+/// The rows of code of the thought, and the row of the control below them with what it hides.
+fn long_code(t: &mut Timeline) -> (usize, Option<(usize, usize)>) {
+    let thought = t.thoughts.get_mut("5").unwrap();
+    thought.parse();
+    let rows = &thought.content.as_ref().unwrap().rows;
+    let lines = rows.iter();
+    let lines = lines.filter(|row| matches!(row.block.content(), Block::Highlighted(_)));
+    let control = rows.iter().find_map(|row| match row.block.content() {
+        Block::CodeFold(hidden) => Some((row.part, *hidden)),
+        _ => None,
+    });
+    (lines.count(), control)
+}
+#[test]
+fn long_code_in_a_thought_opens_folds_and_stays_as_it_is_through_updates() {
+    for lines in [20, 21] {
+        let text = ["```text\n", &"code\n".repeat(lines), "```\n\nunique target"].concat();
+        let mut t = Timeline::default();
+        t.set(item(5, &text, false));
+        t.thoughts.get_mut("5").unwrap().expanded = true;
+        if lines == 20 {
+            assert_eq!(long_code(&mut t), (20, None));
+            continue;
+        }
+        assert_eq!(long_code(&mut t), (12, Some((13, 9))));
+        // The words below the code are the last row, which moves.
+        let words = |part| range([5, part, 0], 0, [5, part, 0], "unique target".len());
+        assert_eq!(t.track_selection(Some(words(15))), None);
+        t.toggle_code(5, 13);
+        assert_eq!(long_code(&mut t), (21, Some((22, 0))));
+        assert_eq!(t.track_selection(Some(words(15))), Some(Some(words(24))));
+        let bytes = t.thoughts["5"].cache_text_bytes(usize::MAX).unwrap();
+        t.set(item(5, &text, false));
+        let pending = &t.thoughts["5"];
+        assert_eq!(pending.cache_text_bytes(bytes), None);
+        assert_eq!(pending.selection_text(words(24), 5), "unique target");
+        assert!(pending.content.is_none());
+        assert_eq!(long_code(&mut t), (21, Some((22, 0))), "it stays open");
+        assert_eq!(t.rows.len(), 1);
+        t.track_selection(Some(words(24)));
+        t.toggle_code(5, 22);
+        assert_eq!(long_code(&mut t), (12, Some((13, 9))));
+        assert_eq!(t.track_selection(Some(words(24))), Some(Some(words(15))));
+        t.set(item(5, &text, false));
+        assert_eq!(long_code(&mut t), (12, Some((13, 9))), "it stays folded");
+    }
+}
 #[cfg(windows)]
 mod render {
     use super::*;
@@ -202,17 +270,18 @@ mod render {
         thought: Thought,
         math: Math,
         images: Images,
+        width: cpui::Sizing,
     }
     impl App for Fixture {
         fn ui(&mut self, ui: &mut Ui<'_>) {
             assets::set_current(&serde_json::json!({"language":"zh","theme":"light"}), false);
-            ui.column().fill().gap(0).children(|ui| {
+            ui.column().w(self.width).h_fill().gap(0).children(|ui| {
                 self.thought.show(
                     ui,
                     &mut self.math,
                     &mut self.images,
                     "C:/fixture",
-                    ("fixture", 5),
+                    (crate::timeline_view::main_document("fixture"), 5),
                     Place {
                         current: true,
                         step: false,
@@ -227,6 +296,7 @@ mod render {
             thought: Thought::new(text, streaming, Some(1000000)),
             math: Math::default(),
             images: Images::default(),
+            width: cpui::Sizing::FILL,
         }
     }
     fn value(d: &crate::test_driver::Driver<Fixture>, text: &str) -> bool {
@@ -321,6 +391,24 @@ mod render {
             };
             assert_eq!(d.node(Role::Button, label).is_expanded(), Some(open));
         }
+    }
+    #[test]
+    fn streaming_prose_reflows_when_only_the_pane_width_changes() {
+        let mut page = fixture("**Heading**\n\n- First\n- Second".into(), true);
+        page.thought.open();
+        let mut d = crate::test_driver::Driver::with_size(page, 760., 720.);
+        d.app.thought.delta(&" more words".repeat(12));
+        let mut height = |width| {
+            d.app.width = cpui::Sizing::Fixed(width);
+            for _ in 0..4 {
+                d.frame();
+            }
+            assert!(value(&d, "Second more words"));
+            d.app.thought.viewport
+        };
+        let wide = height(720.);
+        assert!(height(320.) > wide);
+        assert_eq!(height(720.), wide);
     }
     #[test]
     fn markdown_tables_use_the_full_inner_width_above_their_separator() {

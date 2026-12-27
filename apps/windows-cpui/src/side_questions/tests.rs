@@ -778,3 +778,96 @@ fn drag_divider(driver: &mut Driver<Fixture>, label: &str) {
             .is_some_and(|share| share < 0.56)
     );
 }
+
+const OTHER: &str = "codex:other";
+
+fn add_other(app: &mut Conversation) {
+    let mut other = app.catalog[0].clone();
+    other.id = OTHER.into();
+    app.upsert(vec![other]);
+}
+
+#[test]
+fn btw_counts_the_other_panes_chat_before_sending() {
+    let (Fixture(mut app), mut wire) = fixture("en", false);
+    add_other(&mut app);
+    for n in 0..SIDE_CHAT_LIMIT {
+        app.selected = format!("codex:{n}");
+        app.open_side_chat();
+        assert!(app.ask_side("busy", None));
+        if n + 1 < SIDE_CHAT_LIMIT {
+            app.park_side_chat();
+        }
+    }
+    app.open_beside(OTHER.into());
+    rpcs(&mut wire);
+    app.drafts.insert(OTHER.into(), "/btw keep me".into());
+    app.send_draft();
+    assert_eq!(app.drafts[OTHER], "/btw keep me");
+    assert_eq!(app.product.side_questions.background.len(), SIDE_CHAT_LIMIT);
+    assert!(rpcs(&mut wire).is_empty());
+}
+
+/// A question on its way, and another conversation in the list.
+fn asked() -> (Conversation, u64) {
+    let (Fixture(mut app), mut wire) = fixture("zh", false);
+    add_other(&mut app);
+    app.open_side_chat();
+    assert!(app.ask_side("What is this?", None));
+    let (id, _) = question(&mut wire);
+    (app, id)
+}
+
+/// The conversation leaves its pane while the question waits, and comes back in another one.
+fn moved_question() -> (Conversation, u64) {
+    let (mut app, id) = asked();
+    let first = app.selected.clone();
+    app.open(OTHER.into());
+    app.open_beside(first);
+    (app, id)
+}
+
+#[test]
+fn an_answer_follows_its_side_chat_to_another_pane() {
+    let (mut app, id) = moved_question();
+    app.deliver(Update::Reply(id, json!({"answer":"Done"})));
+    let panel = app.product.side_questions.panel.as_ref().unwrap();
+    assert!(matches!(&panel.entries[0].state, Answer::Text(text) if text == "Done"));
+}
+
+#[test]
+fn a_question_that_was_not_sent_follows_its_side_chat_too() {
+    let (mut app, id) = moved_question();
+    app.deliver(Update::SideChatOpenDeferred(id));
+    let panel = app.product.side_questions.panel.as_ref().unwrap();
+    assert!(matches!(&panel.entries[0].state, Answer::Error(_)));
+    // Nothing was opened, so the next try may open it.
+    assert!(!panel.requested);
+}
+
+/// The side panel stays when the focus goes to another conversation. What the user does in it is
+/// still about its own.
+#[test]
+fn a_link_in_a_side_chat_opens_for_its_own_conversation() {
+    let (mut app, id) = asked();
+    let answer = "[the guide](https://docs.example.test/guide)";
+    app.deliver(Update::Reply(id, json!({"answer": answer})));
+    let owner = app.selected.clone();
+    app.open_beside(OTHER.into());
+    let mut d = Driver::with_size(Fixture(app), 1700., 900.);
+    for _ in 0..4 {
+        d.frame();
+    }
+    let found = (0..200).any(|_| {
+        d.key(cpui::Key::Tab);
+        let tree = d.ctx.accessibility();
+        let mut nodes = tree.nodes.iter();
+        nodes.any(|(id, node)| *id == tree.focus && node.label() == Some("the guide"))
+    });
+    assert!(found && d.app.0.selected == OTHER);
+    d.key(cpui::Key::Enter);
+    d.frame();
+    let mut nodes = d.nodes().into_iter();
+    assert!(nodes.any(|(_, node)| node.role() == Role::Dialog));
+    assert_eq!(d.app.0.selected, owner);
+}

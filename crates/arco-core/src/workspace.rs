@@ -169,7 +169,7 @@ use preview::*;
 pub use preview::{LocalPicture, embedded_size, local_picture};
 pub(crate) use preview::{
     MEASURED, Private, embedded_image, image_size, inline_image, inside, names_location,
-    read_scaled, scaling,
+    read_preview, scaling,
 };
 #[path = "workspace/asset.rs"]
 mod asset;

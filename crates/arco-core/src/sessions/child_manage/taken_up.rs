@@ -28,19 +28,18 @@ impl Thread {
     /// The user has written here, so what they queued before a stop goes on. A message that begins a
     /// turn of its own, and does not only guide the one that runs, makes a child theirs.
     pub(in crate::sessions) fn user_wrote(self: &Arc<Self>, before: &Before) {
-        let (taken_up, ended) = {
+        if let Some(core) = self.core.upgrade() {
+            core.goes_on();
+        }
+        let ended = {
             let mut state = self.state.lock().unwrap();
             state.inbox.attended();
             let ended = state.wake_queue();
             let own_turn = !before.active || state.queue_seq != before.queued;
-            let taken_up = own_turn
-                && state.family.parent.is_some()
-                && !std::mem::replace(&mut state.family.taken_up, true);
-            (taken_up, ended)
+            state.family.taken_up |= own_turn && state.family.parent.is_some();
+            ended
         };
-        if taken_up {
-            self.save_family();
-        }
+        self.save_family();
         if ended {
             // The turn of this message is over already, so no event of it comes any more.
             let thread = Arc::clone(self);

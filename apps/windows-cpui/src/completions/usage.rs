@@ -58,6 +58,7 @@ impl Conversation {
     }
 
     fn open_usage_view(&mut self) {
+        self.discard_usage_page();
         self.product.usage_view = UsageView {
             owner: Some((self.selected.clone(), self.generation)),
             opened_after: self.product.next,
@@ -65,6 +66,14 @@ impl Conversation {
         };
         self.product.continuity.usage = None;
         self.request_conversation_usage();
+    }
+
+    pub(crate) fn request_conversation_usage(&mut self) {
+        self.rpc(
+            "conversations.capabilities",
+            json!({}),
+            crate::application::Pending::ConversationHealth(self.selected.clone(), self.generation),
+        );
     }
 
     fn usage_header(ui: &mut Ui<'_>, chart: &cpui::Bitmap, title: &str, zh: bool) {
@@ -98,8 +107,7 @@ impl Conversation {
                 if !self.product.usage_view.error.is_empty() {
                     ui.text(&self.product.usage_view.error).text_sm().w_fill();
                     if ui.button(assets::t("common.retry")).small().clicked() {
-                        self.product.usage_view.error.clear();
-                        self.request_conversation_usage();
+                        self.open_usage_view();
                     }
                 } else if self
                     .product
@@ -109,9 +117,6 @@ impl Conversation {
                     .is_some_and(|(thread, _)| thread == &self.selected)
                 {
                     self.usage_panel(ui);
-                    if self.product.continuity.usage.is_none() {
-                        ui.close_popover();
-                    }
                 } else {
                     ui.text(assets::t("common.loading")).muted().text_sm();
                 }
@@ -119,23 +124,8 @@ impl Conversation {
     }
 
     pub(crate) fn show_route_resolution(&mut self) {
-        if self.selected.is_empty() {
-            return;
+        if !self.selected.is_empty() {
+            self.open_usage_view();
         }
-        self.product.usage_view = UsageView {
-            owner: Some((self.selected.clone(), self.generation)),
-            opened_after: self.product.next,
-            ..Default::default()
-        };
-        self.product.continuity.usage = None;
-        self.request_conversation_usage();
-    }
-
-    pub(crate) fn request_conversation_usage(&mut self) {
-        self.rpc(
-            "conversations.capabilities",
-            json!({}),
-            crate::application::Pending::ConversationHealth(self.selected.clone(), self.generation),
-        );
     }
 }

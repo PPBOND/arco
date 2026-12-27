@@ -146,6 +146,13 @@ impl Worker {
                             }
                             continue;
                         }
+                        Command::RememberPlaces(places) => {
+                            let kept = (!places.is_empty()).then_some(&places);
+                            if let Err(error) = save_marker(&root, PLACES, kept) {
+                                eprintln!("Unable to remember the reading places: {error}");
+                            }
+                            continue;
+                        }
                         Command::Claim(keys) => journal.claim(keys),
                         Command::Retry => reload = true,
                         Command::Barrier(id) => barrier = Some(id),

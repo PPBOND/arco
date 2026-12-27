@@ -33,6 +33,8 @@ pub(crate) struct Opening {
     pub(crate) snapshot: ThreadOpenResult,
     pub(crate) count: usize,
     pub(super) before: Option<u64>,
+    /// Page items and any older pending requests, in ordinal order.
+    items: Vec<(u64, String)>,
     work: Pending,
 }
 
@@ -45,6 +47,10 @@ impl Opening {
         // Pending requests must not move the history page's backwards cursor.
         snapshot.merge_pending_requests();
         let items = std::mem::take(&mut snapshot.items);
+        let known = items
+            .iter()
+            .map(|item| (item.ordinal, item.id.clone()))
+            .collect();
         let mut work = PageWork::new(items);
         if let Some(waker) = waker
             && !work.empty
@@ -59,8 +65,18 @@ impl Opening {
             snapshot,
             count,
             before,
+            items: known,
             work: Pending(Some(work)),
         }
+    }
+
+    /// Whether the page goes on from what is loaded. Then only what is new or changed is drawn.
+    pub(super) fn joins(&self, timeline: &crate::timeline::Timeline) -> bool {
+        self.before.is_some_and(|first| {
+            timeline.joins(first, self.snapshot.has_more, &self.items, |(at, id)| {
+                (*at, id.as_str())
+            })
+        })
     }
 
     pub(super) fn into_parts(mut self) -> (ThreadOpenResult, PageWork) {

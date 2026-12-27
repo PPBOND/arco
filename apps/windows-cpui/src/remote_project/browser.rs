@@ -116,7 +116,7 @@ impl Finder {
         let query = self.text.trim().to_lowercase();
         self.hits = names
             .enumerate()
-            .filter(|(_, name)| name.to_lowercase().contains(&query))
+            .filter(|(_, name)| query.is_empty() || name.to_lowercase().contains(&query))
             .map(|(at, _)| at)
             .collect();
         // Enter opens the first match of a query, and nothing before the user chose a row.
@@ -140,10 +140,10 @@ impl Finder {
     /// The path in the field, if it holds one. Explorer copies paths in quotes.
     fn path(&self) -> Option<String> {
         let text = self.text.trim().trim_matches('"');
-        let named = text.starts_with(['/', '\\']) || text.as_bytes().get(1) == Some(&b':');
-        named.then(|| {
+        let drive = matches!(text.as_bytes(), [letter, b':', ..] if letter.is_ascii_alphabetic());
+        (drive || text.starts_with(['/', '\\'])).then(|| {
             // A drive alone names its current folder, not its root.
-            let root = if text.ends_with(':') { "\\" } else { "" };
+            let root = if drive && text.len() == 2 { "\\" } else { "" };
             format!("{text}{root}")
         })
     }
@@ -346,30 +346,29 @@ pub(super) fn notice(ui: &mut Ui<'_>, text: &str) {
 }
 
 /// The folders from the root of a host down to `path`, each with its own path.
-fn segments(path: &str) -> Vec<(&str, String)> {
+fn segments(path: &str) -> impl Iterator<Item = (&str, &str)> {
     let separator = if path.starts_with('/') { '/' } else { '\\' };
-    let mut parts = Vec::new();
-    let mut at = 0;
-    if let Some(rest) = path.strip_prefix(r"\\") {
+    let share = path.strip_prefix(r"\\").map(|rest| {
         // A share is the root of a network path.
-        at = rest
+        let end = rest
             .match_indices(separator)
             .nth(1)
             .map_or(path.len(), |(share, _)| share + 2);
-        parts.push((&path[..at], path[..at].to_owned()));
-    }
-    for part in path[at..].split(separator) {
+        &path[..end]
+    });
+    let mut at = share.map_or(0, str::len);
+    let parts = path[at..].split(separator).filter_map(move |part| {
         let end = at + part.len();
-        if !part.is_empty() {
-            let mut own = path[..end].to_owned();
-            if part.ends_with(':') {
-                own.push(separator);
-            }
-            parts.push((part, own));
-        }
         at = end + 1;
-    }
-    parts
+        // Keep the separator of a drive root. POSIX folder names can also end in a colon.
+        let end = if end == 2 && path.get(1..3) == Some(":\\") {
+            at
+        } else {
+            end
+        };
+        (!part.is_empty()).then_some((part, &path[..end]))
+    });
+    share.into_iter().map(|root| (root, root)).chain(parts)
 }
 
 /// The name of the folder at `path`.
@@ -408,7 +407,7 @@ pub(super) fn trail(
     let ink = ui.theme().muted_foreground;
     let measure =
         |text: &str, font: Font| ui.font_system().measure(font, text).ceil() + 1. + PAD * 2.;
-    let parts = segments(path);
+    let parts: Vec<_> = segments(path).collect();
     let room = width - (INSET - PAD) * 2.;
     let first_width = (measure(host, Font::ui(size)) + 21.).min(room * 0.4);
     let widths: Vec<_> = parts
@@ -418,12 +417,13 @@ pub(super) fn trail(
     let more = measure("…", Font::ui(size));
     // Keeps the folder shown and as many of those around it as fit.
     let mut hidden = 0;
+    let mut shown: f32 = widths.iter().map(|width| width + ARROW).sum();
     while hidden + 1 < parts.len() {
-        let shown: f32 = widths[hidden..].iter().map(|width| width + ARROW).sum();
         let dots = if hidden > 0 { more + ARROW } else { 0. };
         if first_width + dots + shown <= room {
             break;
         }
+        shown -= widths[hidden] + ARROW;
         hidden += 1;
     }
     let mut opened = None;
@@ -452,18 +452,18 @@ pub(super) fn trail(
             });
             if hidden > 0 {
                 arrow(ui, ink);
-                let (_, own) = &parts[hidden - 1];
+                let (_, own) = parts[hidden - 1];
                 let row = link(ui, "…", more);
                 ui.tooltip(&row, own);
                 if row.clicked() {
-                    opened = Some(own.clone());
+                    opened = Some(own.to_owned());
                 }
             }
-            for (at, (label, own)) in parts.iter().enumerate().skip(hidden) {
+            for (at, &(label, own)) in parts.iter().enumerate().skip(hidden) {
                 arrow(ui, ink);
                 if at + 1 < parts.len() {
                     if link(ui, label, widths[at]).clicked() {
-                        opened = Some(own.clone());
+                        opened = Some(own.to_owned());
                     }
                 } else {
                     ui.row().w_fill().px(PAD).children(|ui| {
@@ -565,9 +565,7 @@ pub(super) fn footer(
 #[test]
 fn every_folder_on_the_way_has_its_own_path() {
     let way = |path: &'static str| {
-        let parts = segments(path);
-        parts
-            .into_iter()
+        segments(path)
             .map(|(name, own)| format!("{name}={own}"))
             .collect::<Vec<_>>()
     };
@@ -575,6 +573,7 @@ fn every_folder_on_the_way_has_its_own_path() {
     assert_eq!(way(r"D:\"), [r"D:=D:\"]);
     assert_eq!(way(r"C:\a\中文"), [r"C:=C:\", r"a=C:\a", r"中文=C:\a\中文"]);
     assert_eq!(way("/srv/a b"), ["srv=/srv", "a b=/srv/a b"]);
+    assert_eq!(way("/a:/b"), ["a:=/a:", "b=/a:/b"]);
     assert_eq!(way(r"\\nas\share"), [r"\\nas\share=\\nas\share"]);
     assert_eq!(
         way(r"\\nas\share\x"),
@@ -591,5 +590,6 @@ fn every_folder_on_the_way_has_its_own_path() {
     assert_eq!(typed(r#" "D:\a b" "#).as_deref(), Some(r"D:\a b"));
     assert_eq!(typed("d:").as_deref(), Some(r"d:\"));
     assert_eq!(typed("/srv").as_deref(), Some("/srv"));
+    assert_eq!(typed("/srv:").as_deref(), Some("/srv:"));
     assert_eq!(typed("arco"), None);
 }

@@ -58,9 +58,18 @@ fn a_global_npm_package_is_updated_where_it_is() {
     let found = source(Some(pi), &program);
     let expected = Source::Npm {
         prefix: prefix.clone(),
+        version: Some("1.10.0".into()),
     };
     assert_eq!((found.name(), &found), (Some("npm"), &expected));
+    // An update between detection and display must only affect the next listing.
+    package(&modules, "@earendil-works/pi-coding-agent", "1.11.0");
     assert_eq!(npm_version(Some(pi), &found).as_deref(), Some("1.10.0"));
+    let refreshed = source(Some(pi), &program);
+    assert_eq!(npm_version(Some(pi), &refreshed).as_deref(), Some("1.11.0"));
+    fs::write(folder.join("package.json"), r#"{"bin":"x.js"}"#).unwrap();
+    let unversioned = source(Some(pi), &program);
+    assert_eq!(unversioned.name(), Some("npm"));
+    assert_eq!(npm_version(Some(pi), &unversioned), None);
     let update = update(pi, &found, &program).unwrap();
     assert_eq!(
         update.shown,
@@ -89,7 +98,13 @@ fn a_global_npm_package_is_updated_where_it_is() {
         "bin/codex"
     };
     fs::write(prefix.join(command), "").unwrap();
-    assert_eq!(codex(&modules), Source::Npm { prefix });
+    assert_eq!(
+        codex(&modules),
+        Source::Npm {
+            prefix,
+            version: Some("0.1.0".into()),
+        }
+    );
 }
 
 #[test]

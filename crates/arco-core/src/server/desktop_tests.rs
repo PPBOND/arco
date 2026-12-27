@@ -89,7 +89,7 @@ impl crate::updater::UpdateDriver for BlockedUpdater {
     }
 }
 
-fn fixture() -> (tempfile::TempDir, Arc<HttpState>, watch::Sender<bool>) {
+pub(super) fn fixture() -> (tempfile::TempDir, Arc<HttpState>, watch::Sender<bool>) {
     fixture_with_registry(crate::registry::Registry::default())
 }
 

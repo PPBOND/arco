@@ -26,13 +26,24 @@ impl Layout {
         panes.map(|pane| &pane.thread)
     }
 
+    fn retain(&mut self, mut keep: impl FnMut(&str) -> bool) {
+        for column in &mut self.columns {
+            column.panes.retain(|pane| keep(&pane.thread));
+        }
+        self.columns.retain(|column| !column.panes.is_empty());
+    }
+
     /// Whether it can be shown: a few conversations, each once, and shares that are numbers.
     pub(crate) fn valid(&self) -> bool {
         let share = |share: f32| share.is_finite() && share > 0.;
         let threads: std::collections::HashSet<_> = self.threads().collect();
-        (2..=4).contains(&threads.len())
+        (2..=grid::MOST).contains(&threads.len())
             && threads.len() == self.threads().count()
-            && threads.iter().all(|thread| thread.contains(':'))
+            && threads.iter().all(|thread| {
+                thread.split_once(':').is_some_and(|(agent, native)| {
+                    !agent.is_empty() && !native.is_empty() && !thread.chars().any(char::is_control)
+                })
+            })
             && self.columns.iter().all(|column| {
                 share(column.share)
                     && (1..=2).contains(&column.panes.len())
@@ -42,6 +53,10 @@ impl Layout {
 }
 
 impl Split {
+    pub(crate) fn returning_threads(&self) -> impl Iterator<Item = &String> {
+        self.returning.iter().flat_map(Layout::threads)
+    }
+
     /// A conversation that is still to come back, if `last` is none of them. The page of a new
     /// conversation had the focus then, or one that was not open yet.
     pub(crate) fn instead_of(&self, last: &str) -> Option<&String> {
@@ -53,12 +68,9 @@ impl Split {
 
 impl Conversation {
     /// The conversations on the screen. The page of a new one is no conversation yet.
-    fn layout(&self) -> Option<Layout> {
+    fn split_columns(&self) -> impl Iterator<Item = (f32, impl Iterator<Item = (f32, &String)>)> {
         let split = &self.split;
-        if !split.many() {
-            return None;
-        }
-        let thread = |pane: u64| {
+        let thread = move |pane: u64| {
             if pane == split.current {
                 return Some(&self.selected);
             }
@@ -67,13 +79,30 @@ impl Conversation {
                 .find(|(id, _)| *id == pane)
                 .map(|(_, pane)| &pane.selected)
         };
-        let columns = split.grid.shares().filter_map(|(share, cells)| {
-            let panes = cells.into_iter().filter_map(|(pane, share)| {
-                let thread = thread(pane).filter(|thread| !thread.is_empty())?.clone();
-                Some(KeptPane { share, thread })
+        split.grid.shares().filter_map(move |(share, cells)| {
+            let panes = cells.filter_map(move |(pane, share)| {
+                let thread = thread(pane).filter(|thread| !thread.is_empty())?;
+                Some((share, thread))
             });
-            let panes: Vec<_> = panes.collect();
-            (!panes.is_empty()).then_some(KeptColumn { share, panes })
+            let mut panes = panes.peekable();
+            panes.peek()?;
+            Some((share, panes))
+        })
+    }
+
+    fn layout(&self) -> Option<Layout> {
+        if !self.split.many() {
+            return None;
+        }
+        let columns = self.split_columns().map(|(share, panes)| {
+            let panes = panes.map(|(share, thread)| KeptPane {
+                share,
+                thread: thread.clone(),
+            });
+            KeptColumn {
+                share,
+                panes: panes.collect(),
+            }
         });
         let layout = Layout {
             columns: columns.collect(),
@@ -84,12 +113,26 @@ impl Conversation {
     /// The layout to keep, if it changed since the last call. Nothing is kept while the last one
     /// still has to come back.
     pub(crate) fn changed_layout(&mut self) -> Option<Option<Layout>> {
-        let idle = !self.split.many() && self.split.kept.is_none();
-        if idle || self.split.returning.is_some() {
+        if self.split.returning.is_some() {
+            return None;
+        }
+        // Polled every frame. Compare borrowed IDs before building a snapshot for the writer.
+        if let Some(kept) = &self.split.kept {
+            let mut columns = kept.columns.iter();
+            let same = self.split_columns().all(|(share, panes)| {
+                columns.next().is_some_and(|column| {
+                    share == column.share
+                        && panes.eq(column.panes.iter().map(|pane| (pane.share, &pane.thread)))
+                })
+            });
+            if same && columns.next().is_none() {
+                return None;
+            }
+        } else if !self.split.many() || self.open_sessions().nth(1).is_none() {
             return None;
         }
         let layout = self.layout();
-        if layout == self.split.kept {
+        if layout.is_none() && self.split.kept.is_none() {
             return None;
         }
         self.split.kept.clone_from(&layout);
@@ -107,29 +150,53 @@ impl Conversation {
         self.split.returning = layout;
     }
 
+    /// The first conversation can be gone before the other panes even exist.
+    pub(super) fn remove_from_returning(&mut self, removed: &std::collections::HashSet<String>) {
+        if self.split.many() {
+            return;
+        }
+        let Some(layout) = &mut self.split.returning else {
+            return;
+        };
+        layout.retain(|thread| !removed.contains(thread));
+        if self.restoring_thread && removed.contains(&self.selected) {
+            let next = layout.threads().next().cloned();
+            if let Some(next) = next {
+                self.open(next);
+                self.restoring_thread = true;
+            }
+        }
+    }
+
     /// Opens the other conversations of the last run beside the one that was read first. A choice
     /// of the user meanwhile wins.
     pub(crate) fn return_split(&mut self) {
-        let Some(layout) = &self.split.returning else {
-            return;
-        };
         if self.selected.is_empty() && self.generation == 0 || self.opening {
             return;
         }
-        // It can have been read more than once by now. Only another conversation is a choice.
-        let first = layout.threads().any(|id| *id == self.selected);
-        let layout = self.split.returning.take().filter(|_| first);
-        let Some(layout) = layout.filter(|_| !self.split.many()) else {
+        let Some(mut layout) = self.split.returning.take().filter(|_| !self.split.many()) else {
             return;
         };
+        // The first open can resolve to a newer session. Count the same conversations as open().
+        let routes = &self.product.continuity.logical;
+        let focused = routes.root(&self.selected);
+        let mut roots = std::collections::HashSet::new();
+        layout.retain(|thread| roots.insert(routes.root(thread).to_owned()));
+        if roots.len() < 2 || !roots.contains(focused) {
+            return;
+        }
         let mut open = Vec::new();
         let columns = layout.columns.into_iter().map(|column| {
             let panes = column.panes.into_iter().map(|kept| {
-                if kept.thread == self.selected {
+                if routes.root(&kept.thread) == focused {
                     return (self.split.current, kept.share);
                 }
                 self.split.given += 1;
-                open.push((self.split.given, kept.thread));
+                let thread = match routes.by_id.get(&kept.thread) {
+                    Some(group) => group.active.clone(),
+                    None => kept.thread,
+                };
+                open.push((self.split.given, thread));
                 (self.split.given, kept.share)
             });
             (column.share, panes.collect())

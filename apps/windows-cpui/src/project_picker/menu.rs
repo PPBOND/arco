@@ -68,17 +68,6 @@ impl Conversation {
             .dialog(assets::t("composer.project"))
             .children(|ui| {
                 ui.column().w_fill().gap(0).children(|ui| {
-                    let quick_label = assets::t("composer.quickChat");
-                    if state.built.as_deref() != Some(state.query.as_str()) {
-                        state.entries = entries(&state.candidates, &state.query, quick_label);
-                        state.built = Some(state.query.clone());
-                        state.active = if state.query.trim().is_empty() {
-                            None
-                        } else {
-                            step(&state.entries, None, true)
-                        };
-                        state.reveal = true;
-                    }
                     let cwd = path_key(directory);
                     let look = look(ui);
                     if Self::project_query(ui, state, &look) {
@@ -106,19 +95,13 @@ impl Conversation {
 
     fn project_query(ui: &mut Ui<'_>, state: &mut State, look: &Look) -> bool {
         let mut submitted = false;
-        if state
+        let navigating = state
             .input
             .as_ref()
             .is_some_and(|input| ui.is_focused(input))
-            && ui.input().preedit.is_empty()
-        {
-            for (key, forward) in [(Key::Down, true), (Key::Up, false)] {
-                if ui.take_key(key) {
-                    state.active = step(&state.entries, state.active, forward);
-                    state.reveal = true;
-                }
-            }
-        }
+            && ui.input().preedit.is_empty();
+        let down = navigating && ui.take_key(Key::Down);
+        let up = navigating && ui.take_key(Key::Up);
         ui.row()
             .w_fill()
             .h(36)
@@ -141,30 +124,46 @@ impl Conversation {
                 submitted = input.submitted();
             });
         ui.separator();
+        // Text and Enter can arrive together. Choose from this frame's matches.
+        if state.built.as_deref() != Some(state.query.as_str()) {
+            state.entries = entries(
+                &state.candidates,
+                &state.query,
+                assets::t("composer.quickChat"),
+            );
+            state.built = Some(state.query.clone());
+            state.active = if state.query.trim().is_empty() {
+                None
+            } else {
+                step(&state.entries, None, true)
+            };
+            state.reveal = true;
+        }
+        for (pressed, forward) in [(down, true), (up, false)] {
+            if pressed {
+                state.active = step(&state.entries, state.active, forward);
+                state.reveal = true;
+            }
+        }
         submitted
     }
     fn list_height(state: &State, window_height: f32) -> f32 {
-        let content: f32 = state.entries.iter().map(|entry| entry.height()).sum();
         let room = (MAX_HEIGHT - SEARCH - FOOTER - LIST_PADDING)
             .min(window_height * 0.6 - SEARCH - FOOTER)
             .max(PROJECT_ROW * 2.);
         // At rest end the menu on a whole project, never half a second line.
         let mut visible = 0.;
-        let mut list_height = 0.;
+        let mut list_height = room;
         for entry in &state.entries {
             visible += entry.height();
             if visible > room {
-                break;
+                return list_height;
             }
             if entry.selectable() {
                 list_height = visible;
             }
         }
-        if content <= room || list_height == 0. {
-            content.min(room)
-        } else {
-            list_height
-        }
+        visible
     }
 
     fn project_list(

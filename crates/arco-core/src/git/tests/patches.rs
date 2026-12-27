@@ -84,6 +84,28 @@ fn verify_commit_diff(mut f: Fixture, root: String) {
 }
 
 #[test]
+fn commit_diff_counts_trailing_context_toward_the_row_limit() {
+    let mut f = Fixture::new();
+    let tail = "one\ntwo\nthree\n";
+    f.write("context.txt", tail);
+    f.commit("base");
+    f.write("exact.txt", &"added\n".repeat(11_999));
+    f.write("context.txt", &("added\n".repeat(11_998) + tail));
+    let id = f.commit("insert");
+
+    let exact = commit_diff(&f, &id, "exact.txt", None).unwrap();
+    assert_eq!(exact.rows.len(), 12_000);
+    assert!(!exact.truncated);
+
+    let clipped = commit_diff(&f, &id, "context.txt", None).unwrap();
+    assert_eq!(clipped.rows.len(), 12_000);
+    assert!(clipped.truncated);
+    let last = clipped.rows.last().unwrap();
+    assert_eq!(last.text, "one");
+    assert_eq!((last.old_line, last.new_line), (Some(1), Some(11_999)));
+}
+
+#[test]
 fn unborn_shallow_and_linked_worktrees() {
     let mut f = Fixture::new();
     f.write("draft.txt", "a\nb\n");

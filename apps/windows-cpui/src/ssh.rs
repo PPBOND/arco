@@ -1,4 +1,4 @@
-use crate::ssh_hosts::{Book, Login, Picker};
+use crate::ssh_hosts::{Book, Login, Picker, Row};
 use crate::{Conversation, assets};
 use arco_ssh_terminal::{SelectionKind, Session, Size, Span};
 use cpui::{Color, Font, Key, KeyCode, Rect, Sizing, Ui};
@@ -28,6 +28,7 @@ struct Tab {
     title: String,
     session: Option<Session>,
     revision: Option<u32>,
+    frame_background: Option<u32>,
     lines: Vec<Vec<Span>>,
     cursor: Option<(usize, usize, &'static str)>,
     app_cursor: bool,
@@ -40,32 +41,44 @@ struct Tab {
     dragging: bool,
     drag_scroll: Option<std::time::Instant>,
     exited: Option<u32>,
-    login: Option<Login>,
+    /// Restore this session if the new tab fails to start or is cancelled.
+    return_to: Option<u64>,
     ordinal: usize,
     error: String,
+    /// Why the console refused its last size, until it takes one.
+    resize_error: Option<String>,
     focus_on_show: bool,
     #[cfg(test)]
     inputs: Vec<(String, bool)>,
+    #[cfg(test)]
+    reject_input: Option<std::io::Error>,
 }
 enum Event {
-    Connected(u64, Result<Session, String>),
+    Connected(u64, Result<(Session, Login), String>),
     Hosts(u64, Vec<arco_ssh_terminal::Host>),
     Identity(u64, Option<String>),
     Config(u64, Result<(), String>),
-    Forgotten(u64, Result<(), String>),
+    Forgotten(u64, String, Result<(), String>),
 }
 impl Tab {
-    fn input(&mut self, text: String, paste: bool) -> std::io::Result<()> {
+    fn input(&mut self, text: String, paste: bool) -> bool {
         if self.exited.is_some() {
-            return Ok(());
+            return false;
         }
         #[cfg(test)]
         self.inputs.push((text.clone(), paste));
-        if let Some(session) = &self.session {
-            session.input(text, paste)
-        } else {
-            Ok(())
+        let result = self
+            .session
+            .as_ref()
+            .map_or(Ok(()), |session| session.input(text, paste));
+        #[cfg(test)]
+        let result = self.reject_input.take().map_or(result, Err);
+        if let Err(error) = result {
+            self.error = error.to_string();
+            return false;
         }
+        self.error.clear();
+        true
     }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -91,6 +104,7 @@ pub struct Terminals {
     tx: mpsc::Sender<Event>,
     rx: mpsc::Receiver<Event>,
     picker: Picker,
+    host_rows: Option<Vec<Row>>,
     pending: Option<u64>,
     preferences: Vec<(&'static str, serde_json::Value)>,
     background: u32,
@@ -118,6 +132,7 @@ impl Default for Terminals {
             tx,
             rx,
             picker: Picker::default(),
+            host_rows: None,
             pending: None,
             preferences: Vec::new(),
             background: 0,
@@ -228,8 +243,14 @@ impl Conversation {
         });
     }
     pub(crate) fn ssh_preferences(&mut self) {
-        for (key, value) in std::mem::take(&mut self.ssh.preferences) {
-            self.pref(key, value);
+        if !self.ssh.preferences.is_empty() {
+            let patch = self
+                .ssh
+                .preferences
+                .drain(..)
+                .map(|(key, value)| (key.to_owned(), value))
+                .collect();
+            self.apply_pref_patch(patch);
         }
     }
     pub(crate) fn poll_ssh(&mut self) {

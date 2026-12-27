@@ -60,6 +60,14 @@ impl RowBuilder<'_, '_> {
             More(&'a str, PageInfo),
         }
         let app = self.catalog.app;
+        let row = |thread: &ThreadSummary, depth| {
+            let context = self.context(thread, depth, part);
+            Row::Thread(Box::new(thread.clone()), depth, part, context, nested)
+        };
+        if !app.product.sidebar.children_open.contains(&thread.id) {
+            out.push(row(thread, 0));
+            return;
+        }
         let mut stack = vec![Visit::Thread(thread, 0)];
         let mut seen = HashSet::new();
         while let Some(visit) = stack.pop() {
@@ -68,9 +76,7 @@ impl RowBuilder<'_, '_> {
                     if !seen.insert(thread.id.as_str()) {
                         continue;
                     }
-                    let context = self.context(thread, depth, part);
-                    let summary = Box::new(thread.clone());
-                    out.push(Row::Thread(summary, depth, part, context, nested));
+                    out.push(row(thread, depth));
                     if !app.product.sidebar.children_open.contains(&thread.id) {
                         continue;
                     }
@@ -151,13 +157,19 @@ impl RowBuilder<'_, '_> {
         nested: bool,
     ) {
         let expanded = self.catalog.app.product.sidebar.expanded.contains(key);
-        let shown = if expanded {
-            list.to_vec()
+        let limit = if expanded {
+            list.len()
         } else {
-            self.short(list)
+            PAGE.min(list.len())
         };
-        self.track_peers(list, &shown, part);
-        for thread in &shown {
+        let (page, rest) = list.split_at(limit);
+        let short = self.short(page, rest);
+        let shown = short.as_deref().unwrap_or(page);
+        // Even an unbroken prefix can overflow when the open row and all the others must stay.
+        if short.is_none() {
+            self.track_peers(page, part);
+        }
+        for thread in shown {
             self.thread(out, thread, part, nested);
         }
         let hidden = list.len() - shown.len();
@@ -166,36 +178,39 @@ impl RowBuilder<'_, '_> {
         }
     }
 
-    /// The newest of a long list. Those that work and the open one take the place of others.
-    fn short<'t>(&self, list: &[&'t ThreadSummary]) -> Vec<&'t ThreadSummary> {
+    /// Only replace the natural page when a later conversation works or is open.
+    fn short<'t>(
+        &self,
+        page: &[&'t ThreadSummary],
+        rest: &[&'t ThreadSummary],
+    ) -> Option<Vec<&'t ThreadSummary>> {
         let busy = &self.groups.busy_children;
-        let always = |thread: &&&ThreadSummary| self.catalog.always_listed(thread, busy);
-        let (page, rest) = list.split_at(list.len().min(PAGE));
-        let late = rest.iter().filter(always);
-        let mut room = PAGE.saturating_sub(late.clone().chain(page.iter().filter(always)).count());
-        let mut shown: Vec<_> = page
-            .iter()
-            .filter(|thread| {
-                let fits = always(thread) || room > 0;
-                if fits && !always(thread) {
-                    room -= 1;
-                }
-                fits
-            })
-            .copied()
-            .collect();
-        shown.extend(late.copied());
-        shown
+        let always = |thread: &&ThreadSummary| self.catalog.always_listed(thread, busy);
+        let mut late = rest.iter().copied().filter(always);
+        let first = late.next()?;
+        let mut shown = Vec::with_capacity(PAGE + 1);
+        shown.extend_from_slice(page);
+        shown.push(first);
+        shown.extend(late);
+        let required = shown.len() - page.len() + page.iter().copied().filter(always).count();
+        let mut room = PAGE.saturating_sub(required);
+        shown.retain(|thread| {
+            if always(thread) {
+                return true;
+            }
+            let fits = room > 0;
+            room = room.saturating_sub(1);
+            fits
+        });
+        Some(shown)
     }
 
     /// Moving among roots in the same folder cannot change project visibility or pagination while
     /// the list shows its newest anyway. A conversation that needs the user goes above the projects
     /// once another one is open.
-    fn track_peers(&mut self, list: &[&ThreadSummary], shown: &[&ThreadSummary], part: u8) {
+    fn track_peers(&mut self, shown: &[&ThreadSummary], part: u8) {
         let app = self.catalog.app;
-        let natural = list.iter().zip(shown).all(|(a, b)| a.id == b.id);
         if matches!(part, part::PROJECT | part::QUICK)
-            && natural
             && self.catalog.selected_parents.is_empty()
             && let Some(current) = shown.iter().find(|thread| thread.id == app.selected)
             && !current.archived
@@ -261,7 +276,8 @@ impl RowBuilder<'_, '_> {
         let stood_for = |id: &str| {
             let at = app.product.catalogue.ids.get(id);
             let thread = at.and_then(|&at| app.catalog.get(at));
-            has_row(id) || thread.is_some_and(|thread| ancestors(app, thread).any(has_row))
+            has_row(id)
+                || thread.is_some_and(|thread| ancestors(app, thread).any(|(id, _)| has_row(id)))
         };
         let hidden: Vec<String> = group
             .running

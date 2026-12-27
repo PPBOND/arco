@@ -1,5 +1,5 @@
 use cpui::{Bitmap, Color};
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::Arc};
 
 #[derive(Clone)]
 pub struct Raster {
@@ -25,6 +25,11 @@ pub struct Math {
     clock: u64,
 }
 impl Math {
+    /// Resolve the logical em once. CPUI's pixel scale already includes window zoom.
+    pub(crate) fn metrics(ui: &cpui::Ui<'_>, size: f32) -> (f32, f32) {
+        (ui.theme().text_size(size) * 1.21, ui.scale_factor())
+    }
+
     /// Drops the formula drawn longest ago, so a new one does not cost the others on screen.
     fn evict(&mut self) {
         let oldest = self
@@ -77,10 +82,7 @@ impl Math {
             return entry.raster.clone();
         }
         let value = self.rasterize(src, size, dpi, rgba, display);
-        let bytes = value.as_ref().map_or(0, |r| {
-            let (w, h) = r.bitmap.size();
-            w as usize * h as usize * 4
-        });
+        let bytes = value.as_ref().map_or(0, |r| r.bitmap.rgba().len());
         while self.count > 0 && (self.count >= ENTRIES || self.bytes + bytes > BYTES) {
             self.evict();
         }
@@ -137,13 +139,22 @@ impl Math {
         let h = ((&layout.height + &layout.depth) * &factor)
             .ceil_to_u32()
             .ok()?;
-        if u64::from(w) * u64::from(h) > 1024 * 1024 {
+        // The PNG renderer pads each empty axis to one pixel before allocating.
+        if u64::from(w.max(1)) * u64::from(h.max(1)) > 1024 * 1024 {
             return None;
         }
         let baseline = (&layout.height * &factor).ceil_to_u32().ok()? as f32 / (dpi as f32 / 96.);
-        let bitmap =
+        let mut bitmap =
             Bitmap::from_png(&latex_rust::render_png(&layout, font, &options).ok()?).ok()?;
         let (w, h) = bitmap.size();
+        // LaTeX takes only RGB. CPUI stores straight alpha, including edge coverage.
+        if rgba[3] != 255 {
+            let mut pixels = Arc::<[u8]>::from(bitmap.rgba());
+            for pixel in Arc::make_mut(&mut pixels).chunks_exact_mut(4) {
+                pixel[3] = ((u16::from(pixel[3]) * u16::from(rgba[3]) + 127) / 255) as u8;
+            }
+            bitmap = Bitmap::from_rgba(w, h, pixels)?;
+        }
         Some(Raster {
             bitmap,
             width: w as f32 / (dpi as f32 / 96.),
@@ -155,6 +166,68 @@ impl Math {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn display_math_uses_system_text_size_and_applies_zoom_once() {
+        struct Page(Math, Vec<crate::Block>);
+        impl cpui::App for Page {
+            fn ui(&mut self, ui: &mut cpui::Ui<'_>) {
+                for block in &self.1 {
+                    crate::paint_block(ui, block, &mut self.0, &mut Default::default(), "");
+                }
+            }
+        }
+        let mut blocks = crate::document::markdown("Inline $y$\n\n| Value |\n| --- |\n| $z$ |");
+        blocks.push(crate::Block::Formula("x".into()));
+        let mut d = crate::test_driver::Driver::new(Page(Math::default(), blocks));
+        d.ctx.set_system_text_scale(1.5);
+        d.ctx.set_zoom(1.5);
+        d.app.0 = Math::default();
+        d.frame();
+        let body = crate::assets::chat_style().0;
+        for (source, size) in [("x", body), ("y", body), ("z", body * 0.9)] {
+            let em = d.ctx.theme().text_size(size) * 1.21;
+            let styles = &d.app.0.cache[source];
+            // Table measurement and painting should also share one raster.
+            assert_eq!(styles.len(), 1, "{source}");
+            let (&(size, dpi, _, display), entry) = styles.iter().next().unwrap();
+            assert_eq!(
+                (size, dpi, display),
+                (em.to_bits(), 144, source == "x"),
+                "{source}"
+            );
+            assert!(entry.raster.is_some());
+        }
+    }
+
+    #[test]
+    fn zero_height_spacing_still_obeys_the_raster_pixel_limit() {
+        let mut math = Math::default();
+        let ink = Color::hex(0);
+        assert!(math.get(r"\hspace{50000em}", 16., 1., ink, true).is_none());
+        assert_eq!(math.bytes, 0);
+        let small = math.get(r"\hspace{1em}", 16., 1., ink, true).unwrap();
+        assert_eq!(small.bitmap.size(), (24, 1));
+        assert_eq!(math.bytes, 24 * 4);
+    }
+
+    #[test]
+    fn formula_opacity_preserves_glyph_coverage_across_cache_hits() {
+        let mut math = Math::default();
+        let ink = Color::hex(0x123456);
+        let opaque = math.get("x", 16., 1., ink, false).unwrap();
+        let muted = math.get("x", 16., 1., ink.alpha(0.5), false).unwrap();
+        let again = math.get("x", 16., 1., ink, false).unwrap();
+        assert_eq!(opaque.bitmap, again.bitmap);
+        assert_ne!(opaque.bitmap, muted.bitmap);
+        let original = opaque.bitmap.rgba().chunks_exact(4);
+        for (a, b) in original.zip(muted.bitmap.rgba().chunks_exact(4)) {
+            assert_eq!(&a[..3], &b[..3]);
+            assert_eq!(b[3], a[3].div_ceil(2));
+        }
+    }
+
     #[test]
     fn a_new_formula_evicts_only_the_one_drawn_longest_ago() {
         let mut math = Math::default();

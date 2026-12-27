@@ -99,20 +99,80 @@ fn driver(page: Page, width: f32, height: f32) -> Driver<Page> {
 }
 
 #[test]
+fn a_press_opens_and_folds_the_long_code_of_a_finished_thought() {
+    for lines in [20, 21] {
+        let mut page = fixture(false, 1.);
+        let code: String = (1..=lines).map(|n| format!("code line {n}\n")).collect();
+        let timeline = &mut page.conversation.timeline;
+        timeline.set(Item {
+            id: "long-thought".into(),
+            ordinal: 163,
+            ts: None,
+            turn_id: Some("turn-162".into()),
+            kind: ItemKind::Reasoning {
+                text: ["```text\n", &code, "```"].concat(),
+                streaming: false,
+            },
+        });
+        timeline.projection.expand(163);
+        timeline.thoughts.get_mut("long-thought").unwrap().open();
+        let mut d = driver(page, 880., 720.);
+        let shown = |d: &Driver<Page>| {
+            let thought = &d.app.conversation.timeline.thoughts["long-thought"];
+            let rows = thought.content.as_ref().unwrap().rows.iter();
+            rows.filter(|row| matches!(row.block.content(), crate::document::Block::Highlighted(_)))
+                .count()
+        };
+        let control = |d: &Driver<Page>, label: &'static str| {
+            let found = |(_, node): &(_, Node)| {
+                node.role() == Role::Button && node.label() == Some(assets::t(label))
+            };
+            d.nodes().into_iter().find(found).map(|(_, node)| node)
+        };
+        if lines == 20 {
+            assert_eq!(shown(&d), 20);
+            assert!(control(&d, "files.more").is_none());
+            continue;
+        }
+        for _ in 0..2 {
+            assert_eq!(shown(&d), 12);
+            let more = control(&d, "files.more").expect("the control below the code");
+            d.click_node(&more);
+            assert_eq!(shown(&d), 21);
+            // The body scrolls by itself, and the control is at its end.
+            for _ in 0..4 {
+                d.ctx.input.scroll = 2000.;
+                d.frame();
+            }
+            let less = control(&d, "item.showLess").expect("the control of the open code");
+            d.click_node(&less);
+            for _ in 0..4 {
+                d.frame();
+            }
+        }
+        assert_eq!(shown(&d), 12);
+    }
+}
+
+fn align_clocks(retained: &mut Driver<Page>, full: &mut Driver<Page>) -> std::time::Instant {
+    // Warmup uses wall time. Both hover fades need the same previous frame time.
+    let clock = std::time::Instant::now();
+    for d in [retained, full] {
+        d.ctx.input.time = Some(clock);
+        d.frame();
+    }
+    clock
+}
+
+#[test]
 fn partial_chat_redraw_matches_a_full_frame_after_scroll_and_message_changes() {
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
     for width in [440., 880.] {
         // Compare the same frame in two independent contexts. Comparing adjacent frames
         // allows animated overlays or an in-flight scroll to move between captures.
         let mut retained = driver(fixture(false, 1.), width, 720.);
         let mut full = driver(fixture(false, 1.), width, 720.);
-        let mut clock = Instant::now();
-        // Each driver's warmup used wall time. Establish the same previous
-        // frame time before the first hover fade, including on fast builds.
-        for d in [&mut retained, &mut full] {
-            d.ctx.input.time = Some(clock);
-            d.frame();
-        }
+        let mut clock = align_clocks(&mut retained, &mut full);
         let mut partial_frames = 0;
         for (step, delta) in [
             0., -160., -420., 120., 1_000_000., 0., -30., -62., -58., -80., -165., 32., 64., 177.,

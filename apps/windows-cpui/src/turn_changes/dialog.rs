@@ -31,6 +31,76 @@ enum Phase {
 
 const ID: &str = "turn-changes-confirm";
 
+#[test]
+fn disconnect_blocks_new_turn_changes_but_keeps_the_pending_outcome() {
+    struct Page(Conversation);
+    impl cpui::App for Page {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            assets::set_current(&self.0.product.prefs, ui.theme().is_dark());
+            self.0.changes_dialog(ui);
+        }
+    }
+    let mut app = crate::render_tests::conversation_fixture();
+    app.product.host.app_info = Some(
+        serde_json::from_value(json!({
+            "version":"test", "protocolVersion":1, "platform":"windows", "hostname":"host",
+            "homeDir":"C:/fixture", "dataDir":"C:/fixture/.arco", "remoteClient":true,
+            "fullAccess":true
+        }))
+        .unwrap(),
+    );
+    app.product.connected = true;
+    assert!(app.changes_allowed());
+    app.opening = true;
+    assert!(!app.changes_allowed());
+    app.opening = false;
+    app.product.connected = false;
+    assert!(!app.changes_allowed());
+    let thread = app.selected.clone();
+    let cwd = app.product.thread.as_ref().unwrap().cwd.clone().unwrap();
+    let dialog = |phase| Dialog {
+        thread: thread.clone(),
+        cwd: cwd.clone(),
+        edits: Edits::new(),
+        lines: (0, 0),
+        action: Action::Undo,
+        title: String::new(),
+        phase,
+        shown: false,
+    };
+    app.product.dialogs.changes = Some(dialog(Phase::Checking(None)));
+    app.workspace.open = true;
+    app.workspace.cwd = cwd.clone();
+    app.workspace.detail = crate::workspace::Detail::WorktreeReview;
+    app.workspace.path = "a.rs".into();
+    app.workspace.selection = Some(("new".into(), 1, 2));
+    app.workspace.note = "unfinished".into();
+    let before = app.product.next;
+    let mut d = crate::test_driver::Driver::new(Page(app));
+    assert!(d.app.0.product.dialogs.changes.is_none());
+    let (reply, asked) = Asked::new();
+    d.app.0.product.dialogs.changes = Some(dialog(Phase::Busy(asked)));
+    d.frame();
+    drop(reply);
+    d.frame();
+    let result = d.app.0.product.dialogs.changes.as_ref().unwrap();
+    assert!(matches!(&result.phase, Phase::Done(text) if text.contains("结果未知")));
+    assert_eq!(d.app.0.product.next, before);
+
+    // A later completion still refreshes the same project after focus moves.
+    d.app.0.product.connected = true;
+    d.app.0.selected = "other".into();
+    let (reply, asked) = Asked::new();
+    d.app.0.product.dialogs.changes = Some(dialog(Phase::Busy(asked)));
+    reply.send(Ok(json!({"outcome":""}))).unwrap();
+    d.frame();
+    assert!(d.app.0.product.dialogs.changes.is_none());
+    assert!(d.app.0.status.contains(&cwd));
+    assert!(d.app.0.product.next > before);
+    assert_eq!(d.app.0.workspace.selection, Some(("new".into(), 1, 2)));
+    assert_eq!(d.app.0.workspace.note, "unfinished");
+}
+
 #[cfg(all(test, windows))]
 #[test]
 fn turn_confirmation_requires_a_title_and_can_be_cancelled() {
@@ -258,19 +328,16 @@ fn commit_form(
 }
 
 impl Dialog {
-    pub(super) fn new(view: &View<'_>, files: &Files, action: Action) -> Self {
-        let mut lines = (0, 0);
+    pub(super) fn new(view: &View<'_>, files: Files, lines: (u64, u64), action: Action) -> Self {
         let edits = files
-            .iter()
+            .into_iter()
             .map(|(path, file)| {
-                lines.0 += file.added;
-                lines.1 += file.deleted;
                 let parts = file
                     .parts
                     .iter()
                     .map(|&(i, j)| view.tools.tools[&view.tools.rows[i].1].call.content[j].clone())
                     .collect();
-                (path.clone(), parts)
+                (path, parts)
             })
             .collect();
         Self {
@@ -385,7 +452,12 @@ impl Conversation {
         let Some(mut dialog) = self.product.dialogs.changes.take() else {
             return;
         };
-        if let Phase::Checking(asked) = &mut dialog.phase {
+        let here = self.selected == dialog.thread
+            && self.product.thread.as_ref().is_some_and(|t| {
+                t.id == dialog.thread && t.cwd.as_deref() == Some(dialog.cwd.as_str())
+            });
+        let allowed = here && self.changes_allowed();
+        if allowed && let Phase::Checking(asked) = &mut dialog.phase {
             let asked = asked.get_or_insert_with(|| {
                 self.ask("workspace.repository", json!({"cwd": dialog.cwd}))
             });
@@ -398,7 +470,16 @@ impl Conversation {
         if let Phase::Busy(asked) = &mut dialog.phase
             && let Some(result) = asked.poll()
         {
-            self.refresh_workspace_after_history(&dialog.cwd);
+            if self.product.connected {
+                self.with_panel(|view| {
+                    // An in-place refresh keeps an unfinished comment tied to its snapshot.
+                    if view.workspace.selection.is_some() {
+                        view.refresh_workspace_after_turn(Some(&dialog.cwd));
+                    } else {
+                        view.refresh_workspace_after_history(&dialog.cwd);
+                    }
+                });
+            }
             let zh = assets::current_language().starts_with("zh");
             let msg = match result {
                 Ok(TurnChangesResult { outcome }) => match dialog.action {
@@ -413,24 +494,32 @@ impl Conversation {
                     }
                     Action::Publish => format!("PR · {outcome}"),
                 },
-                Err(refusal) => format!(
-                    "{} · {}",
-                    if zh {
-                        "操作未完成"
-                    } else {
-                        "Operation incomplete"
-                    },
-                    refusal.message
-                ),
+                Err(refusal) => {
+                    // The host finishes the operation even if the connection drops.
+                    let unknown = matches!(
+                        refusal.code.as_str(),
+                        "delivery_unknown" | "invalid_response" | "response_too_large"
+                    );
+                    let label = match (unknown, zh) {
+                        (true, true) => "结果未知，请先核对仓库状态再重试",
+                        (true, false) => "Outcome unknown. Check the repository before retrying.",
+                        (false, true) => "操作未完成",
+                        (false, false) => "Operation incomplete",
+                    };
+                    format!("{label} · {}", refusal.message)
+                }
             };
-            self.report(msg.clone());
+            self.report(if here {
+                msg.clone()
+            } else {
+                format!("{} · {msg}", dialog.cwd)
+            });
             dialog.phase = Phase::Done(msg);
         }
-        let there = self.changes_allowed()
-            && self.selected == dialog.thread
-            && self.product.thread.as_ref().and_then(|t| t.cwd.as_deref())
-                == Some(dialog.cwd.as_str());
-        let (open, submit) = if there || matches!(dialog.phase, Phase::Busy(_)) {
+        let (open, submit) = if allowed
+            || matches!(dialog.phase, Phase::Busy(_))
+            || here && matches!(dialog.phase, Phase::Done(_))
+        {
             dialog.show(ui)
         } else {
             (false, None)

@@ -63,6 +63,7 @@ pub(super) struct Principal {
     generation: Arc<()>,
     pub id: String,
     peer: String,
+    pub budget: arco_relay_client::memory::Budget,
 }
 fn publish(state: &HttpState) {
     state.core.publish(ServerEvent::RemoteUpdated {

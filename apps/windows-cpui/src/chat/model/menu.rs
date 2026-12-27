@@ -22,9 +22,6 @@ impl ModelMenu<'_> {
         models: Option<&arco_proto::ConfigOption>,
     ) -> PickerLook {
         let width = self.width;
-        let palette = assets::current_palette();
-        let hover = assets::color(&palette["accent"]);
-        let muted = ui.theme().muted_foreground;
         // The meters show when one listed model has a known family, and fit beside the names when
         // the picker is at least 300 wide.
         let meters = width >= 300.
@@ -34,20 +31,7 @@ impl ModelMenu<'_> {
                     model_rating(&choice.value, &choice.name).is_some()
                 })
             });
-        let line = ui.theme().foreground;
-        let dark = ui.theme().is_dark();
-        PickerLook {
-            fill: hover,
-            strong: line,
-            secondary: muted,
-            muted: muted.alpha(0.8),
-            accent: assets::color(&palette["primary"]),
-            bar: line.alpha(if dark { 0.32 } else { 0.28 }),
-            bar_off: line.alpha(if dark { 0.1 } else { 0.08 }),
-            row: width - 2. * (4. + 8.),
-            meters,
-            compact: false,
-        }
+        PickerLook::new(ui, width - 2. * (4. + 8.), meters)
     }
     pub(super) fn pick(
         &self,
@@ -108,24 +92,7 @@ impl ModelMenu<'_> {
         choice: &arco_proto::ConfigChoice,
         checked: bool,
     ) -> super::super::picker::RowState {
-        let (_, suffix) = name_parts(&choice.name);
-        let description = model_description(
-            suffix,
-            choice
-                .description
-                .as_deref()
-                .filter(|s| !s.trim().is_empty())
-                .or_else(|| {
-                    (!choice.name.eq_ignore_ascii_case(&choice.value))
-                        .then_some(choice.value.as_str())
-                }),
-        );
-        // The provider first, so that models of the same name
-        // from two providers can be told apart.
-        let description = model_description(
-            choice.group.as_deref().unwrap_or_default(),
-            Some(&description),
-        );
+        let description = about_model(choice);
         picker_row(
             ui,
             look,
@@ -175,12 +142,9 @@ impl ModelMenu<'_> {
         changed
     }
     pub(super) fn caption(
-        &self,
-        ui: &mut Ui<'_>,
-        look: &PickerLook,
         models: Option<&arco_proto::ConfigOption>,
         shown: Option<usize>,
-    ) {
+    ) -> Option<String> {
         // A model's caption: its short name, then what its brackets and the agent say of it.
         let caption = |choice: &arco_proto::ConfigChoice| {
             let (title, suffix) = name_parts(&choice.name);
@@ -190,12 +154,9 @@ impl ModelMenu<'_> {
             }
             model_description(title, Some(&description))
         };
-        let shown = models
+        models
             .zip(shown)
-            .map(|(option, at)| caption(&option.choices[at]));
-        if let Some(shown) = shown.filter(|shown| !shown.is_empty()) {
-            ui.separator();
-            picker_foot(ui, look, &shown, self.width);
-        }
+            .map(|(option, at)| caption(&option.choices[at]))
+            .filter(|shown| !shown.is_empty())
     }
 }

@@ -125,12 +125,11 @@ impl Conversation {
         let method = *method;
         let params = params.clone();
         self.queue_rpc(pending, |id| {
-            if matches!(
-                method,
-                "threads.start" | "threads.send" | "conversations.submit"
-            ) && params["content"]
-                .as_array()
-                .is_some_and(|blocks| blocks.iter().any(|part| part["type"] == "image"))
+            // A switch can carry the entire earlier conversation, even without an image.
+            if method == "conversations.submit"
+                || params["content"]
+                    .as_array()
+                    .is_some_and(|blocks| blocks.iter().any(|part| part["type"] == "image"))
             {
                 crate::backend::Command::Submission(id, method, params)
             } else {
@@ -156,6 +155,18 @@ impl Conversation {
         if key == "prefs" {
             self.product.pref_store.begin_read();
         }
+        if key == "settings" {
+            // A save can finish while another edit still has only its optimistic value.
+            self.product.settings_changed = self.awaits(&[
+                "settings-write",
+                "settings-custom",
+                "mcp-save",
+                "mcp-keys-save",
+            ]);
+            if self.product.settings_changed {
+                return;
+            }
+        }
         let revision = self.product.revisions.entry(key).or_default();
         *revision += 1;
         let revision = *revision;
@@ -169,13 +180,26 @@ impl Conversation {
     pub(crate) fn supersede_fetch(&mut self, key: &'static str) {
         *self.product.revisions.entry(key).or_default() += 1;
     }
+    /// Reads the settings again if any client changed them. While a change of this window is on its
+    /// way that would undo it here, so the read waits for the answer.
+    pub(crate) fn reread_settings(&mut self) {
+        let product = &self.product;
+        if product.settings_changed && product.connected {
+            self.fetch("settings.get", json!({}), "settings");
+        }
+    }
+    /// Whether the core still has to answer a request for one of these.
+    pub(crate) fn awaits(&self, keys: &[&str]) -> bool {
+        let mut pending = self.product.pending.values();
+        pending.any(|pending| matches!(pending, Pending::Data(key, ..) if keys.contains(key)))
+    }
     /// Reads again what a client that fell behind the event stream may have missed. Preferences
-    /// and settings are not reread, so unconfirmed local changes are not overwritten.
+    /// are not reread, so unconfirmed local changes are not overwritten.
     pub(crate) fn resync_global_state(&mut self) {
         self.product.continuity.logical = Default::default();
-        self.fetch("agents.list", json!({}), "agents");
-        self.fetch("projects.list", json!({}), "projects");
-        self.fetch("remote.status", json!({}), "remote");
+        self.product.settings_changed = true;
+        self.reread_settings();
+        self.refresh_service_lists();
     }
     pub(crate) fn initialize(&mut self) {
         self.reset_mcp_transport();
@@ -185,11 +209,15 @@ impl Conversation {
 
     pub(crate) fn initialize_services(&mut self) {
         self.fetch("settings.get", json!({}), "settings");
+        self.refresh_service_lists();
+        #[cfg(windows)]
+        self.refresh_voice();
+    }
+
+    fn refresh_service_lists(&mut self) {
         self.fetch("agents.list", json!({}), "agents");
         self.fetch("projects.list", json!({}), "projects");
         self.refresh_active();
         self.fetch("remote.status", json!({}), "remote");
-        #[cfg(windows)]
-        self.refresh_voice();
     }
 }

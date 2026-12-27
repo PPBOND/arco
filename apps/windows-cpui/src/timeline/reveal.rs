@@ -1,7 +1,7 @@
 //! Lets a reply that arrives in large pieces flow in over a moment. Some agents send a few hundred
 //! characters at once, which would add several lines in one frame. Text that arrives word by word
 //! shows as it comes.
-use super::{Item, ItemKind, Timeline};
+use super::{Item, ItemKind, Stream, Timeline};
 use std::time::{Duration, Instant};
 
 /// About two thirds of what has arrived shows in this time.
@@ -12,16 +12,110 @@ const REST: Duration = Duration::from_millis(60);
 pub(crate) const STEP: Duration = Duration::from_millis(16);
 /// So few characters show at once.
 const SMALL: usize = 8;
+/// Match the unfinished line limit in StreamRows::push_line.
+const CATCH_UP_BYTES: usize = 4096;
 
 #[derive(Default)]
 pub(super) struct Reveal {
     id: String,
-    /// What has arrived and does not show yet.
+    /// What has arrived. Its first `shown` bytes show already. They stay until they are half of it,
+    /// so that a long rest does not move with every frame.
     text: String,
+    shown: usize,
+    /// Bytes from a cached session still ahead of any live text.
+    cached: usize,
+    cached_frame: Option<Duration>,
+    /// Only live characters follow the typing pace.
+    left: usize,
     at: Option<Instant>,
     /// The finished reply, which replaces the streamed one once all of its text shows.
     done: Option<Item>,
     due: Option<Instant>,
+    #[cfg(test)]
+    scanned: usize,
+    #[cfg(test)]
+    moved: usize,
+}
+
+impl Reveal {
+    fn waiting(&self) -> &str {
+        &self.text[self.shown..]
+    }
+
+    fn push(&mut self, text: &str) {
+        self.text.push_str(text);
+        self.left += text.chars().count();
+    }
+
+    /// Keep the switch frame's share near STEP / PACE, then use the full byte budget.
+    fn cached_cut(&mut self, now: Instant) -> usize {
+        let text = &self.waiting()[..self.cached];
+        let limit = if self.at.is_none() {
+            (text.len() / 6).min(CATCH_UP_BYTES / 4)
+        } else {
+            CATCH_UP_BYTES
+        };
+        let end = text.floor_char_boundary(text.len().min(limit));
+        let mut cut = 0;
+        // Prefer whole lines to avoid parsing previews, but also bound dense blocks of short lines.
+        for line in text[..end].split_inclusive('\n').take(512) {
+            if cut != 0 && end < text.len() && !line.ends_with('\n') {
+                break;
+            }
+            cut += line.len();
+        }
+        self.cached -= cut;
+        self.at = (self.cached != 0).then_some(now);
+        cut
+    }
+
+    fn live_cut(&mut self, now: Instant) -> (usize, usize) {
+        let since = self.at.replace(now).map_or(STEP, |at| now - at);
+        let share = if self.done.is_some() {
+            let due = self.due.get_or_insert(now + REST.saturating_sub(since));
+            let left = due.saturating_duration_since(now);
+            since.as_secs_f32() / (since + left).as_secs_f32()
+        } else {
+            share_after(since)
+        };
+        next_cut(self.waiting(), self.left, share)
+    }
+
+    /// Drops what shows. Each move is no longer than what it drops, so all of them together are no
+    /// longer than the reply.
+    fn compact(&mut self) {
+        if self.shown * 2 >= self.text.len() {
+            #[cfg(test)]
+            {
+                self.moved += self.text.len() - self.shown;
+            }
+            self.text.drain(..self.shown);
+            self.shown = 0;
+        }
+    }
+}
+
+impl Stream {
+    /// A line can reparse the open paragraph or continue a table, list or highlighted fence.
+    fn simple_tail(&self, text: &str) -> bool {
+        if self.fence.is_some()
+            || self.table.is_some()
+            || self.container.is_some()
+            || self.buffer.len() >= CATCH_UP_BYTES
+        {
+            return false;
+        }
+        [self.buffer.as_str(), &self.tail_raw, text]
+            .into_iter()
+            .flat_map(str::lines)
+            .enumerate()
+            .all(|(index, line)| {
+                index < 256
+                    && line.len() <= CATCH_UP_BYTES
+                    && !crate::document::container_prefix(line)
+                    && !line.contains(['`', '~', '|', '*', '_', '[', '<', '$'])
+            })
+    }
 }
 
 impl Timeline {
@@ -33,12 +127,23 @@ impl Timeline {
         true
     }
 
+    /// Cached sessions were settled on departure. Only the last, still streaming item can grow.
+    pub(crate) fn catch_up(&mut self, id: String, text: String) {
+        if text.len() < CATCH_UP_BYTES || !self.paced() || self.streaming[&id].simple_tail(&text) {
+            self.delta(&id, &text);
+            return;
+        }
+        self.reveal = Reveal {
+            id,
+            cached: text.len(),
+            text,
+            ..Default::default()
+        };
+    }
+
     /// Text that an item of the open conversation gains now.
     pub(crate) fn receive(&mut self, id: &str, delta: &str) {
-        if !self.paced()
-            || !self.streaming.contains_key(id)
-            || self.final_messages.contains_key(id)
-            || self.reveal.done.as_ref().is_some_and(|item| item.id == id)
+        if !self.paced() || !self.streaming.contains_key(id) || self.final_messages.contains_key(id)
         {
             self.delta(id, delta);
             return;
@@ -46,8 +151,29 @@ impl Timeline {
         if self.reveal.id != id {
             self.settle();
             self.reveal.id = id.to_owned();
+        } else if let Some(Item {
+            kind: ItemKind::AgentMessage { text, .. },
+            ..
+        }) = &mut self.reveal.done
+        {
+            // A late delta belongs after the waiting text and must survive its final replacement.
+            text.push_str(delta);
         }
-        self.reveal.text.push_str(delta);
+        self.reveal.push(delta);
+    }
+
+    pub(crate) fn reveal_frame(&mut self, frame: Duration) -> bool {
+        if self.reveal.text.is_empty() {
+            return false;
+        }
+        // A single frame can run several layout passes. Spend the catch-up budget only once.
+        if self.reveal.cached_frame == Some(frame) {
+            return true;
+        }
+        if self.reveal.cached != 0 {
+            self.reveal.cached_frame = Some(frame);
+        }
+        self.reveal(Instant::now())
     }
 
     /// Shows the next part of what has arrived. Returns whether the next frame has more to do.
@@ -57,34 +183,40 @@ impl Timeline {
             waiting.at = None;
             return false;
         }
-        let since = waiting.at.replace(now).map_or(STEP, |at| now - at);
-        let share = if waiting.done.is_some() {
-            let due = waiting.due.get_or_insert(now + REST.saturating_sub(since));
-            let left = due.saturating_duration_since(now);
-            since.as_secs_f32() / (since + left).as_secs_f32()
+        let (cut, chars) = if waiting.cached != 0 {
+            (waiting.cached_cut(now), 0)
         } else {
-            share_after(since)
+            waiting.live_cut(now)
         };
-        let cut = next_cut(&waiting.text, share);
-        if cut == waiting.text.len() {
+        if cut == waiting.waiting().len() {
             self.settle();
             // A long reply is prepared by a worker, which the next frame starts.
             return self.has_pending_final();
         }
-        let part: String = waiting.text.drain(..cut).collect();
+        let part = waiting.shown..waiting.shown + cut;
+        waiting.shown = part.end;
+        waiting.left -= chars;
+        #[cfg(test)]
+        {
+            waiting.scanned += chars + 1;
+        }
+        // Lent out rather than copied: a delta does not touch what waits.
         let id = std::mem::take(&mut waiting.id);
-        self.delta(&id, &part);
+        let text = std::mem::take(&mut waiting.text);
+        self.delta(&id, &text[part]);
         self.reveal.id = id;
+        self.reveal.text = text;
+        self.reveal.compact();
         true
     }
 
     /// Shows all that has arrived.
     pub(crate) fn settle(&mut self) {
-        let Reveal { id, text, done, .. } = std::mem::take(&mut self.reveal);
-        if !text.is_empty() {
-            self.delta(&id, &text);
+        let waiting = std::mem::take(&mut self.reveal);
+        if !waiting.text.is_empty() {
+            self.delta(&waiting.id, waiting.waiting());
         }
-        if let Some(item) = done {
+        if let Some(item) = waiting.done {
             self.set_live(item);
         }
     }
@@ -96,18 +228,29 @@ impl Timeline {
             return Some(item);
         }
         let ItemKind::AgentMessage { text, streaming } = &item.kind else {
+            self.reveal = Reveal::default();
             return Some(item);
         };
+        // Let the final-message worker prepare the authoritative snapshot just once.
+        if !streaming && self.reveal.cached != 0 {
+            self.reveal = Reveal::default();
+            return Some(item);
+        }
         let rest = self
             .actions
             .streaming_text(item.ordinal, &item.id)
+            .filter(|_| {
+                self.projection
+                    .same_turn(item.ordinal, item.turn_id.as_deref())
+            })
             .and_then(|shown| text.strip_prefix(shown))
-            .filter(|rest| !rest.is_empty() && rest.starts_with(self.reveal.text.as_str()));
+            .filter(|rest| !rest.is_empty() && rest.starts_with(self.reveal.waiting()));
         let Some(rest) = rest else {
             self.reveal = Reveal::default();
             return Some(item);
         };
-        self.reveal.text = rest.to_owned();
+        let known = self.reveal.waiting().len();
+        self.reveal.push(&rest[known..]);
         self.reveal.done = (!streaming).then_some(item);
         None
     }
@@ -125,22 +268,22 @@ fn share_after(since: Duration) -> f32 {
     1. - (-since.as_secs_f32() / PACE.as_secs_f32()).exp()
 }
 
-/// How many bytes are about this `share` of `text`. It cuts between words, so that a word at the end
-/// of a line does not grow there and then jump to the next one.
-fn next_cut(text: &str, share: f32) -> usize {
-    let count = text.chars().count();
+/// How many bytes and characters are about this `share` of `text`, which has `count` characters. It
+/// cuts between words, so that a word at the end of a line does not grow there and then jump to the
+/// next one.
+fn next_cut(text: &str, count: usize, share: f32) -> (usize, usize) {
     if count <= SMALL {
-        return text.len();
+        return (text.len(), count);
     }
     let wanted = (count as f32 * share).ceil().max(2.) as usize;
     let mut before = None;
     for (n, (at, next)) in text.char_indices().enumerate() {
         if n >= wanted && before.is_some_and(|before| !joined(before, next)) {
-            return at;
+            return (at, n);
         }
         before = Some(next);
     }
-    text.len()
+    (text.len(), count)
 }
 
 /// Whether two characters belong together: in a word, a mark such as `**` or one emoji.
@@ -271,6 +414,140 @@ mod tests {
         }
     }
 
+    /// Counting and moving all that waits in every frame would read a long burst about six times.
+    #[test]
+    fn a_long_burst_is_read_and_moved_at_most_once() {
+        let mut timeline = paced();
+        let mut text = "字a👍🏽 word ".repeat(4_000);
+        let start = Instant::now();
+        timeline.receive("reply", &text);
+        let (mut frames, mut scanned, mut moved, mut whole) = (0, 0, 0, 0);
+        loop {
+            frames += 1;
+            whole += timeline.reveal.waiting().len();
+            let more = timeline.reveal(start + STEP * frames);
+            let waiting = &timeline.reveal;
+            if waiting.text.is_empty() {
+                break;
+            }
+            assert!(more && frames < 400);
+            assert_eq!(waiting.left, waiting.waiting().chars().count());
+            // What shows already never outgrows what waits, however long the reply goes on.
+            assert!(waiting.shown * 2 < waiting.text.len());
+            (scanned, moved) = (waiting.scanned, waiting.moved);
+            // More of the reply arrives in the meantime.
+            if frames <= 40 {
+                let more = "更多 text 👩‍💻 ";
+                timeline.receive("reply", more);
+                text.push_str(more);
+            }
+        }
+        assert_eq!(
+            timeline.actions.streaming_text(1, "reply"),
+            Some(text.as_str())
+        );
+        assert!(scanned <= text.chars().count() + frames as usize);
+        assert!(moved <= text.len(), "{moved} of {}", text.len());
+        assert!(whole > 4 * text.len(), "{whole} of {}", text.len());
+    }
+
+    #[test]
+    fn a_second_layout_pass_cannot_consume_the_next_cached_chunk() {
+        let mut timeline = paced();
+        timeline.catch_up("reply".into(), "| 行 | 值 |\n".repeat(800));
+        assert!(timeline.reveal_frame(STEP));
+        let remaining = timeline.reveal.cached;
+        assert!(timeline.reveal_frame(STEP));
+        assert_eq!(timeline.reveal.cached, remaining);
+        assert!(timeline.reveal_frame(2 * STEP));
+        assert!(timeline.reveal.cached < remaining);
+    }
+
+    #[test]
+    fn cached_markdown_and_long_lines_are_bounded_before_live_text_flows_in() {
+        for text in [
+            format!(
+                "| A | B |\n|---|---|\n{}\nlast",
+                "| 进度 | **done** |\n".repeat(240)
+            ),
+            "👩‍💻中文".repeat(700),
+        ] {
+            let mut timeline = paced();
+            let expected = text.clone();
+            let stored = text.as_ptr();
+            timeline.catch_up("reply".into(), text);
+            assert_eq!(timeline.reveal.text.as_ptr(), stored);
+            assert_eq!(shown(&timeline), 0);
+            let live = " 中文 live".repeat(64);
+            timeline.receive("reply", &live);
+            let mut now = Instant::now();
+            for frame in 0..8 {
+                let before = timeline.reveal.cached;
+                assert!(timeline.reveal(now));
+                let added = before - timeline.reveal.cached;
+                assert!(added > 0 && added <= if frame == 0 { 2048 } else { 4096 });
+                now += STEP;
+                if timeline.reveal.cached == 0 {
+                    break;
+                }
+            }
+            assert_eq!(
+                timeline.actions.streaming_text(1, "reply"),
+                Some(expected.as_str())
+            );
+            assert_eq!(timeline.reveal.waiting(), live);
+            assert!(timeline.reveal(now));
+            assert!(timeline.reveal.waiting().len() < live.len());
+            timeline.settle();
+            assert_eq!(
+                timeline.actions.streaming_text(1, "reply").unwrap(),
+                format!("{expected}{live}")
+            );
+        }
+    }
+
+    #[test]
+    fn a_final_snapshot_supersedes_unparsed_cached_text() {
+        let mut timeline = paced();
+        let fence = "```text\n";
+        timeline.delta("reply", fence);
+        let text = "This looks like plain text.\n".repeat(180);
+        let finished = format!("{fence}{text}```");
+        timeline.catch_up("reply".into(), text);
+        assert!(timeline.reveal(Instant::now()));
+        timeline.set_live(message(&finished, false));
+        assert!(timeline.has_pending_final());
+        assert!(timeline.reveal.text.is_empty());
+        timeline.set(message("replacement", false));
+        assert!(!timeline.has_pending_final());
+        assert_eq!(timeline.last_text(), "replacement");
+    }
+
+    #[test]
+    fn late_deltas_follow_the_waiting_final_text_and_survive_settling() {
+        let mut timeline = paced();
+        timeline.receive("reply", "first");
+        timeline.set_live(message("first and last", false));
+        timeline.receive("reply", " 中文");
+        timeline.receive("reply", "!");
+        assert_eq!(shown(&timeline), 0);
+        timeline.settle();
+        assert!(!timeline.has_stream("reply"));
+        assert_eq!(timeline.last_text(), "first and last 中文!");
+    }
+
+    #[test]
+    fn a_growing_snapshot_in_a_new_turn_replaces_waiting_text() {
+        let mut timeline = paced();
+        timeline.receive("reply", "first");
+        let mut next = message("first and more", true);
+        next.turn_id = Some("next".into());
+        timeline.set_live(next);
+        timeline.settle();
+        assert!(timeline.projection.same_turn(1, Some("next")));
+        assert_eq!(timeline.last_text(), "first and more");
+    }
+
     #[test]
     fn an_answer_repeated_whole_flows_in_like_added_text() {
         let mut timeline = paced();
@@ -288,7 +565,9 @@ mod tests {
     fn text_is_cut_between_words_marks_and_emoji() {
         let text = "international **bold** 👩‍💻👍🏽 中文字";
         for wanted in 1..200 {
-            let cut = next_cut(text, share_after(Duration::from_millis(wanted)));
+            let share = share_after(Duration::from_millis(wanted));
+            let (cut, chars) = next_cut(text, text.chars().count(), share);
+            assert_eq!(text[..cut].chars().count(), chars);
             let (before, next) = (&text[..cut], &text[cut..]);
             assert!(!before.ends_with("intern") && !before.ends_with("bol"));
             assert!(

@@ -97,11 +97,7 @@ impl Conversation {
     }
 
     pub(crate) fn workspace_files_status(&mut self) {
-        let result = self
-            .workspace
-            .files
-            .changes
-            .receive(self.workspace.status.clone());
+        let result = self.workspace.files.changes.receive(&self.workspace.status);
         if let Err(error) = result {
             self.workspace_files_status_failed(error);
             return;
@@ -126,9 +122,9 @@ impl Conversation {
                     // The destination can survive an unstage or a different rename.
                     // Keep any draft, but never attach it to a different source.
                     let old = file.old_path.clone();
+                    self.workspace.block_note();
                     self.workspace.old_path = old;
                     self.workspace.detail_revision += 1;
-                    self.workspace.note_blocked = self.workspace.selection.is_some();
                     self.workspace.context_pending = false;
                     self.workspace.context_rows = 0;
                     self.workspace.patch = Default::default();

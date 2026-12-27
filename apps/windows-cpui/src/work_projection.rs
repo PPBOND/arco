@@ -101,10 +101,6 @@ impl Metadata {
             }
             _ => {}
         }
-        if r.hidden {
-            r.stats = Totals::default();
-        }
-        r.folded = r.base && !r.hidden;
         r
     }
 
@@ -277,8 +273,7 @@ impl Projection {
         tail.set_running(self.running);
         tail.set_aside(self.aside);
         for ordinal in keys.into_iter().rev() {
-            let mut record = self.records.get(ordinal)?.clone();
-            record.folded = record.base && !record.hidden;
+            let record = self.records.get(ordinal)?.clone();
             let rows = record.stats.rows;
             tail.set(ordinal, record, rows);
         }

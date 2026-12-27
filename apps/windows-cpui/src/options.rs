@@ -2,7 +2,19 @@ use arco_proto::{ACCESS_OPTION, CHILD_SESSIONS_OPTION, ConfigCategory, ConfigOpt
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashMap};
 
+fn offers_current(model: &ConfigOption) -> bool {
+    model.choices.iter().any(|c| c.value == model.current_value)
+}
+
 fn project_key(cwd: &str) -> Option<String> {
+    // The project may be on another host. Legacy lowercase keys cannot identify a POSIX folder.
+    if cwd.starts_with('/') {
+        let path = cwd.trim_end_matches('/');
+        return Some(format!(
+            "posix:{}",
+            if path.is_empty() { "/" } else { path }
+        ));
+    }
     let key = cwd
         .strip_prefix(r"\\?\")
         .unwrap_or(cwd)
@@ -19,7 +31,7 @@ pub fn saved(
 ) -> BTreeMap<String, String> {
     saved_for_model(prefs, agent, cwd, options, None)
 }
-fn saved_for_model(
+pub(crate) fn saved_for_model(
     prefs: &Value,
     agent: &str,
     cwd: &str,
@@ -27,26 +39,29 @@ fn saved_for_model(
     confirmed: Option<&str>,
 ) -> BTreeMap<String, String> {
     let memory = &prefs["agentOptions"][agent];
+    if !memory.is_object() {
+        return BTreeMap::new();
+    }
     let model = options
         .iter()
         .find(|option| option.category == ConfigCategory::Model);
-    let saved_model = model.and_then(|option| {
+    let saved_model = model.filter(|_| confirmed.is_none()).and_then(|option| {
         memory["model"]
             .as_str()
             .or_else(|| memory["options"][&option.id].as_str())
+            .filter(|value| *value != option.current_value)
             .filter(|value| option.choices.iter().any(|choice| choice.value == *value))
     });
     let active_model = confirmed
         .or(saved_model)
         .or_else(|| model.map(|option| option.current_value.as_str()))
         .unwrap_or("");
-    let project = project_key(cwd);
     let danger = if prefs["bypassMemoryScope"] == "global" {
         &memory["danger"]
     } else {
-        project
-            .as_ref()
-            .map(|key| &memory["dangerByProject"][key])
+        memory["dangerByProject"]
+            .as_object()
+            .and_then(|projects| projects.get(&project_key(cwd)?))
             .unwrap_or(&Value::Null)
     };
     let mut out = BTreeMap::new();
@@ -130,13 +145,12 @@ pub fn remember(
             object(models).remove(active_model);
         }
     } else if selected.danger {
-        let project = project_key(cwd);
         let generic = object(memory).entry("options").or_insert_with(|| json!({}));
         set(generic, &option.id, None);
         if prefs["bypassMemoryScope"] == "global" {
             let danger = object(memory).entry("danger").or_insert_with(|| json!({}));
             set(danger, &option.id, next);
-        } else if let Some(project) = project {
+        } else if let Some(project) = project_key(cwd) {
             let projects = object(memory)
                 .entry("dangerByProject")
                 .or_insert_with(|| json!({}));
@@ -181,6 +195,7 @@ enum Stage {
     Failed,
     DefaultAccepted,
     Ready,
+    ModelConfirmed,
 }
 /// Arco adds these options itself. An agent's own options keep the names the agent gives them.
 pub(crate) fn localize(options: &mut [ConfigOption]) {
@@ -238,9 +253,12 @@ impl Draft {
         if !self.loading() {
             return;
         }
-        self.store_model(result);
+        self.store_model(std::borrow::Cow::Borrowed(result));
     }
-    pub(crate) fn store_model(&mut self, result: &arco_proto::rpc::AgentOptionsResult) {
+    pub(crate) fn store_model(
+        &mut self,
+        result: std::borrow::Cow<'_, arco_proto::rpc::AgentOptionsResult>,
+    ) {
         if result.needs_session {
             return;
         }
@@ -252,27 +270,55 @@ impl Draft {
             return;
         };
         if model.choices.len() > 256
-            || !model.choices.iter().any(|c| c.value == model.current_value)
+            || !offers_current(model)
             || (self.loading_model() && self.selected.get(&model.id) != Some(&model.current_value))
         {
             return;
         }
         self.models.truncate(7);
         self.models
-            .push_front((std::time::Instant::now(), result.clone()));
+            .push_front((std::time::Instant::now(), result.into_owned()));
     }
 
-    pub fn cached_model(&self) -> Option<arco_proto::rpc::AgentOptionsResult> {
+    pub(crate) fn has_cached_model(&self, value: &str) -> bool {
+        self.models.iter().any(|(at, result)| {
+            at.elapsed().as_secs() < 60
+                && result.options.iter().any(|o| {
+                    o.category == ConfigCategory::Model
+                        && o.id == "model"
+                        && o.current_value == value
+                })
+        })
+    }
+
+    pub fn cached_model(
+        &self,
+        shown: &mut Vec<ConfigOption>,
+    ) -> Option<arco_proto::rpc::AgentOptionsResult> {
         if !self.lookup_model() {
             return None;
         }
-        self.models.iter().find_map(|(at, result)| {
-            (at.elapsed().as_secs() < 60
+        let (_, cached) = self.models.iter().find(|(at, result)| {
+            at.elapsed().as_secs() < 60
                 && result.options.iter().any(|o| {
                     o.category == ConfigCategory::Model
                         && self.selected.get(&o.id) == Some(&o.current_value)
-                }))
-            .then(|| result.clone())
+                })
+        })?;
+        // The picker already shows the new value. Keep identical catalogues, including all
+        // choice metadata, but restore changed controls from the untouched native defaults.
+        let mut options = std::mem::take(shown);
+        options.truncate(cached.options.len());
+        for (current, saved) in options.iter_mut().zip(&cached.options) {
+            if current != saved {
+                current.clone_from(saved);
+            }
+        }
+        options.extend_from_slice(&cached.options[options.len()..]);
+        Some(arco_proto::rpc::AgentOptionsResult {
+            options,
+            commands: cached.commands.clone(),
+            needs_session: cached.needs_session,
         })
     }
     pub fn has_target(&self) -> bool {
@@ -290,15 +336,15 @@ impl Draft {
         })
     }
     pub fn begin(&mut self, agent: &str, cwd: &str, version: Option<&str>, global: bool) -> bool {
+        if self.target_matches(agent, cwd, version, global) {
+            return false;
+        }
         let target = (
             agent.to_owned(),
             cwd.to_owned(),
             version.map(str::to_owned),
             global,
         );
-        if self.target.as_ref() == Some(&target) {
-            return false;
-        }
         *self = Self {
             target: Some(target),
             ..Self::default()
@@ -306,7 +352,10 @@ impl Draft {
         true
     }
     pub fn loading(&self) -> bool {
-        !matches!(self.stage, Stage::Ready | Stage::DefaultAccepted)
+        !matches!(
+            self.stage,
+            Stage::Ready | Stage::ModelConfirmed | Stage::DefaultAccepted
+        )
     }
     pub fn unavailable(&self) -> bool {
         matches!(self.stage, Stage::Unavailable)
@@ -324,10 +373,6 @@ impl Draft {
     }
     pub fn use_default(&mut self) {
         if matches!(self.stage, Stage::Unavailable | Stage::Failed) {
-            if matches!(self.stage, Stage::Failed) {
-                self.selected.clear();
-                self.defaults.clear();
-            }
             self.error = None;
             self.stage = Stage::DefaultAccepted;
         }
@@ -346,7 +391,7 @@ impl Draft {
         if !self.loading_model() {
             self.models.clear();
         }
-        self.stage = if self.loading_model() {
+        self.stage = if self.loading_model() || matches!(self.stage, Stage::ModelConfirmed) {
             Stage::Model
         } else {
             Stage::Defaults
@@ -367,8 +412,10 @@ impl Draft {
             }
             self.stage = Stage::Unavailable;
         } else {
-            self.selected.clear();
-            self.defaults.clear();
+            // A failed refresh leaves the last confirmed controls visible, including access.
+            if self.defaults.is_empty() {
+                self.selected.clear();
+            }
             self.stage = Stage::Failed;
         }
     }
@@ -382,6 +429,10 @@ impl Draft {
         self.defaults.get(id).map(String::as_str)
     }
     pub fn model_request(&self, options: &[ConfigOption]) -> BTreeMap<String, String> {
+        // Adapters echo the requested overrides. Never record them as native defaults on refresh.
+        if matches!(self.stage, Stage::Defaults | Stage::Failed) {
+            return BTreeMap::new();
+        }
         if !self.loading_model() {
             return self.selected.clone();
         }
@@ -401,24 +452,19 @@ impl Draft {
     ) -> Accepted {
         self.error = None;
         let mut accepted = Accepted::Ready;
-        let mut accepted_model = false;
         match self.stage {
             Stage::Defaults | Stage::Failed => {
                 accepted = self.load_defaults(prefs, agent, cwd, options);
             }
             Stage::Model | Stage::LookupModel => {
-                if self.confirm_model(prefs, agent, cwd, options, needs_session) {
-                    accepted_model = true;
-                } else {
+                if !self.confirm_model(prefs, agent, cwd, options, needs_session) {
                     accepted = Accepted::ModelUnavailable;
                 }
             }
-            Stage::Ready | Stage::Unavailable | Stage::DefaultAccepted => {}
+            Stage::Ready | Stage::ModelConfirmed | Stage::Unavailable | Stage::DefaultAccepted => {}
         }
         self.apply_selected(options);
-        if !self.loading_model()
-            && !matches!(self.stage, Stage::DefaultAccepted)
-            && !accepted_model
+        if matches!(self.stage, Stage::Ready | Stage::Unavailable)
             && !matches!(accepted, Accepted::ModelUnavailable)
         {
             let model = options
@@ -434,9 +480,9 @@ impl Draft {
                         .as_str()
                 })
                 .filter(|value| !value.is_empty());
-            if requested
-                .is_some_and(|value| model.is_none_or(|option| option.current_value != value))
-            {
+            if requested.is_some_and(|value| {
+                model.is_none_or(|option| option.current_value != value || !offers_current(option))
+            }) {
                 self.stage = Stage::Unavailable;
                 accepted = Accepted::ModelUnavailable;
             } else if matches!(self.stage, Stage::Unavailable) {
@@ -457,7 +503,14 @@ impl Draft {
             .iter()
             .map(|option| (option.id.clone(), option.current_value.clone()))
             .collect();
-        self.selected.extend(saved(prefs, agent, cwd, options));
+        let model = options.iter().find(|o| o.category == ConfigCategory::Model);
+        let remembered = match (&self.child_model, model) {
+            (Some(_), Some(model)) => {
+                saved_for_model(prefs, agent, cwd, options, Some(&model.current_value))
+            }
+            _ => saved(prefs, agent, cwd, options),
+        };
+        self.selected.extend(remembered);
         for option in options {
             let Some(value) = self.parent_access.get(&option.id) else {
                 continue;
@@ -472,9 +525,7 @@ impl Draft {
                 self.selected.insert(option.id.clone(), value.clone());
             }
         }
-        if let Some(value) = &self.child_model
-            && let Some(model) = options.iter().find(|o| o.category == ConfigCategory::Model)
-        {
+        if let (Some(value), Some(model)) = (&self.child_model, model) {
             self.selected.remove(&model.id);
             if model.choices.iter().any(|c| c.value == *value && !c.danger) {
                 self.selected.insert(model.id.clone(), value.clone());
@@ -510,15 +561,16 @@ impl Draft {
         let model = options
             .iter()
             .find(|option| option.category == ConfigCategory::Model);
-        if needs_session
-            || model
-                .is_none_or(|option| self.selected.get(&option.id) != Some(&option.current_value))
-        {
+        let Some(model) = model.filter(|option| {
+            !needs_session
+                && self.selected.get(&option.id) == Some(&option.current_value)
+                && offers_current(option)
+        }) else {
             self.failed(options);
             return false;
-        }
-        let confirmed = model.map(|option| option.current_value.as_str());
-        let remembered = saved_for_model(prefs, agent, cwd, options, confirmed);
+        };
+        let mut remembered =
+            saved_for_model(prefs, agent, cwd, options, Some(&model.current_value));
         for option in options
             .iter()
             .filter(|option| option.category != ConfigCategory::Model)
@@ -527,12 +579,12 @@ impl Draft {
                 .insert(option.id.clone(), option.current_value.clone());
             if option.category == ConfigCategory::ThoughtLevel {
                 self.selected.remove(&option.id);
-                if let Some(value) = remembered.get(&option.id) {
-                    self.selected.insert(option.id.clone(), value.clone());
+                if let Some((id, value)) = remembered.remove_entry(&option.id) {
+                    self.selected.insert(id, value);
                 }
             }
         }
-        self.stage = Stage::Ready;
+        self.stage = Stage::ModelConfirmed;
         true
     }
 

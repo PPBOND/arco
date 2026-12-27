@@ -4,6 +4,7 @@ use super::{
     Arc, AuthState, Core, Instant, ItemDraft, ItemKind, NoticeLevel, ServerEvent, Session,
     SessionEvent, StopReason, Thread, ThreadEvent, ThreadStatus, Timeline, mpsc, now,
 };
+use crate::access::Access;
 
 #[derive(Default)]
 struct EventEffects {
@@ -223,6 +224,15 @@ impl Thread {
             let keeps = (core.registry().get(&agent)).is_ok_and(|agent| agent.keeps_settings());
             arco_agent_api::normalize_option_danger(&mut options);
             let saved = core.home.saved_thread_options(&id);
+            let mut before = options.clone();
+            for option in &mut before {
+                if let Some(saved) = saved.get(&option.id) {
+                    option.current_value.clone_from(saved);
+                }
+            }
+            // What the user allows in a request holds for this session only, whatever the agent
+            // calls that.
+            let more = Access::rises(&agent, &before, &options);
             options.retain(|option| {
                 let current = &option.current_value;
                 let Some(saved) = saved.get(&option.id).filter(|saved| *saved != current) else {
@@ -231,9 +241,14 @@ impl Thread {
                 // Planning ends with the access from before it. Otherwise an agent never raises
                 // its own access for the next session.
                 let chosen = saved == PLAN && before_plan.as_ref() == Some(current);
+                let follows = if arco_agent_api::is_access_option(option) {
+                    chosen || !more
+                } else {
+                    keeps
+                };
                 let mut offered = option.choices.iter().filter(|c| chosen || !c.danger);
                 option.id != arco_proto::CHILD_SESSIONS_OPTION
-                    && (keeps || arco_agent_api::is_access_option(option))
+                    && follows
                     && changed.contains(&option.id)
                     && offered.any(|choice| choice.value == *current)
             });

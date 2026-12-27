@@ -1,4 +1,20 @@
-use super::*;
+use super::{scroll::Asked, *};
+use crate::{
+    continuity::{Past, PastRow, Said},
+    reading::{Leads, Spot},
+};
+
+/// How tall the line is that names the model of the messages below it.
+pub(super) const NAME: f32 = 36.;
+
+fn model_line(ui: &mut Ui<'_>, name: &str, inset: f32) {
+    let height = NAME * ui.theme().text_scale;
+    let line = ui.row().w_fill().h(height).px(inset + ROW_PAD);
+    line.items_center().gap(10).children(|ui| {
+        ui.text(name).muted().text_size(12.).truncate();
+        ui.separator();
+    });
+}
 
 fn handoff_marker(ui: &mut Ui<'_>, inset: f32, agent: &str, name: &str, zh: bool) {
     let theme = ui.theme();
@@ -72,6 +88,8 @@ fn tail_estimate(rows: &imbl::Vector<crate::timeline::Row>) -> i32 {
 struct RowPainter<'a> {
     view: timeline_view::View<'a>,
     snapshot_ready: bool,
+    /// The view follows the newest message.
+    at_end: bool,
     picture: &'a mut Option<crate::inline_images::Opening>,
     actions: &'a history_actions::Index,
     caps: history_actions::Caps,
@@ -92,9 +110,9 @@ impl Conversation {
         &mut self,
         ui: &mut Ui<'_>,
         viewport: &Viewport,
+        leads: &mut Leads,
         events: &mut FrameActions,
-    ) -> (cpui::Response, bool) {
-        let working = self.working_since().is_some();
+    ) -> (cpui::Response, Asked) {
         let outgoing = if self.outgoing_shown() {
             self.product
                 .composer
@@ -115,6 +133,7 @@ impl Conversation {
         let cwd = thread_directory(&self.product.thread, &self.product.cwd);
         let group = self.selected.as_str();
         let tools = work_log::Tools {
+            summary_revision: self.timeline.tool_summary_key(),
             tools: &mut self.timeline.tools,
             rows: &self.timeline.tool_rows,
             disclosures: &mut self.product.tools.disclosures,
@@ -151,10 +170,12 @@ impl Conversation {
             images: &mut self.inline_images,
             cwd,
             group,
+            document: timeline_view::main_document(group),
         };
         let mut painter = RowPainter {
             view,
             snapshot_ready: self.snapshot_ready,
+            at_end: self.restore.is_none() && !self.bookmarks.contains_key(group),
             picture: &mut events.picture,
             actions: &self.timeline.actions,
             caps,
@@ -166,10 +187,12 @@ impl Conversation {
             review: &mut events.review,
             grown: &mut events.grown,
             local,
-            working,
+            working: viewport.working,
         };
         let zh = assets::language(&self.product.prefs).starts_with("zh");
-        painter.show(ui, viewport, &self.product.continuity.past, zh, outgoing)
+        let past = &self.product.continuity.past;
+        let options = &self.product.options;
+        painter.show(ui, viewport, leads, (past, options), zh, outgoing)
     }
 }
 impl RowPainter<'_> {
@@ -177,134 +200,155 @@ impl RowPainter<'_> {
         &mut self,
         ui: &mut Ui<'_>,
         viewport: &Viewport,
-        past: &crate::continuity::Past,
+        leads: &mut Leads,
+        (past, options): (&Past, &[arco_proto::ConfigOption]),
         zh: bool,
         outgoing: Option<(&str, usize, bool)>,
-    ) -> (cpui::Response, bool) {
+    ) -> (cpui::Response, Asked) {
         let Viewport {
             trim,
-            history_rows,
-            more,
+            past: earlier,
+            native_more,
             items,
             inset,
-            history_busy,
             ..
         } = *viewport;
         let projection = self.view.projection;
-        let mut previous = false;
-        let tail = usize::from(outgoing.is_some());
+        let mut asked = Asked::default();
+        // A page of hidden items has no native row to host the load or retry button.
+        let outgoing_at = items + usize::from(viewport.line(items).is_some());
+        let scale = ui.theme().text_scale;
         // An opaque viewport lets CPUI reuse lines shifted by a whole pixel.
-        let viewport = cpui::Style::column()
+        let style = cpui::Style::column()
             .fill()
             .w(cpui::Sizing::Percent(1.))
             .bg(ui.theme().background);
         // Keep the estimate stable across layout passes, older-page prepends
         // and streaming deltas. Measured heights still take precedence.
-        let estimate = if self.snapshot_ready {
-            ui.local("history-row-height", || tail_estimate(self.view.rows))
-        } else {
-            // A partial page can still have a completely different tail.
-            40
+        // A partial page can still have a completely different tail. A reader who is further up
+        // keeps the one they have: the rows above them that are not measured yet hang on it.
+        let estimate = ui.local_mut(
+            "history-row-height",
+            || None,
+            |kept| match kept {
+                Some(known) => *known,
+                None if !self.at_end => *kept.insert(40),
+                None if self.snapshot_ready => *kept.insert(tail_estimate(self.view.rows)),
+                None => 40,
+            },
+        );
+        let current = |at| {
+            let visible = projection.at(at).unwrap();
+            let (ordinal, part) = visible.anchor();
+            (Spot::Item(ordinal, part), visible)
         };
         let list = ui
-            .list(items + tail)
+            .list(outgoing_at + usize::from(outgoing.is_some()))
             .estimated_row_height(estimate)
-            .style(viewport)
+            .style(style)
             .stick_to_end()
             .row_key(|i| {
-                if i < history_rows {
-                    (5u8, 0u64, history_rows - i)
-                } else if i < more {
-                    (0u8, 0u64, 0usize)
+                if i == outgoing_at {
+                    (4u8, 0u64, 0usize, 0usize)
                 } else if i == items {
-                    (4u8, 0u64, 0usize)
+                    (3, 0, 0, 0)
+                } else if let Some(index) = earlier.checked_sub(i + 1) {
+                    past.spot(index).unwrap().key()
                 } else {
-                    projection.at(i - more + trim).unwrap().key()
+                    current(i - earlier + trim).0.key()
                 }
             })
             .show(|ui, i| {
-                if i < history_rows {
-                    let index = history_rows - 1 - i;
-                    let Some(row) = past.rows.get(index) else {
-                        previous |= past.load_button(ui, zh);
-                        return;
-                    };
-                    ui.column()
-                        .w(cpui::Sizing::Percent(1.))
-                        .gap(0)
-                        .children(|ui| {
-                            self.past_row(ui, row, inset, zh);
-                            if index == 0 {
-                                let agent = self.view.group.split(':').next().unwrap_or_default();
-                                let name = self
-                                    .view
-                                    .tools
-                                    .agents
-                                    .iter()
-                                    .find(|a| a.id == agent)
-                                    .map_or(agent, |a| a.name.as_str());
-                                handoff_marker(ui, inset, agent, name, zh);
-                            }
-                        });
-                    return;
-                }
-                if i < more {
-                    history_load::older_row(ui, history_busy);
-                    return;
-                }
-                if i == items
+                if i == outgoing_at
                     && let Some(outgoing) = outgoing
                 {
                     crate::user_message::outgoing(ui, inset, outgoing, false, true, zh);
                     return;
                 }
-                self.content(ui, i - more + trim, inset, i + 1 == items && tail == 0);
+                let line = viewport.line(i);
+                let (lead, speaker) = viewport.lead(past, i, scale);
+                let name = speaker.map(|speaker| speaker.name(self.view.tools.agents, options));
+                let older = i == earlier && native_more;
+                let mut above = |ui: &mut Ui<'_>| {
+                    if let Some(line) = line {
+                        let (clicked, bar) = ui
+                            .column()
+                            .w_fill()
+                            .children_with_response(|ui| line.show(ui, zh));
+                        asked.pressing |= bar.pressed();
+                        asked.older |= older && clicked;
+                        asked.past |= !older && clicked;
+                    }
+                    if let Some(name) = &name {
+                        model_line(ui, name, inset);
+                    }
+                };
+                if i == items {
+                    return above(ui);
+                }
+                asked.gap |= older;
+                if let Some(index) = earlier.checked_sub(i + 1) {
+                    let (row, part) = past.row(index).unwrap();
+                    let (segment, number) = row.id();
+                    let spot = Spot::Past(segment, number, part);
+                    leads.row(ui, i, (spot, lead, 0.), above, |ui| {
+                        self.past_row(ui, (row, part), inset, zh);
+                        if index == 0 {
+                            let agent = self.view.group.split(':').next().unwrap_or_default();
+                            let mut agents = self.view.tools.agents.iter();
+                            let name = agents.find(|a| a.id == agent);
+                            let name = name.map_or(agent, |a| a.name.as_str());
+                            handoff_marker(ui, inset, agent, name, zh);
+                        }
+                    });
+                } else {
+                    let at = i - earlier + trim;
+                    let (spot, visible) = current(at);
+                    let starts = self.answers(at, visible);
+                    let (position, space) = self.view.locate_row(at, visible);
+                    let padding = timeline_view::row_padding(visible, space);
+                    let own = padding + if starts { SPEAKER } else { 0. };
+                    let last = i + 1 == items && outgoing.is_none();
+                    leads.row(ui, i, (spot, lead, own), above, |ui| {
+                        self.content(ui, (at, visible), (position, space), inset, starts, last);
+                    });
+                }
                 let by = self.view.images.grown();
                 if by != 0. {
                     self.grown.push((i, by));
                 }
             });
-        (list, previous)
+        (list, asked)
     }
 
-    fn past_row(
-        &mut self,
-        ui: &mut Ui<'_>,
-        row: &crate::continuity::PastRow,
-        inset: f32,
-        zh: bool,
-    ) {
-        use crate::continuity::PastRow;
+    /// Draws one part of a message of an earlier session. Only an answer has several.
+    fn past_row(&mut self, ui: &mut Ui<'_>, (row, part): (&PastRow, usize), inset: f32, zh: bool) {
+        let (first, last) = (part == 0, part + 1 == row.lines());
         ui.column()
             .w_fill()
             .pl(inset + crate::conversation_view::ROW_PAD)
             .pr(inset + crate::conversation_view::ROW_PAD)
-            .py(8)
+            .pt(if first { 8. } else { 0. })
+            .pb(if last { 8. } else { 0. })
             .gap(0)
             .children(|ui| {
-                match row {
-                    PastRow::Segment(_, title) => {
-                        ui.row().items_center().w_fill().gap(10).children(|ui| {
-                            ui.text(title).muted().text_size(12.).truncate();
-                            ui.separator();
-                        });
-                    }
-                    PastRow::Note(text) => {
+                match &row.said {
+                    Said::Note(text) => {
                         ui.text(text).text_sm().muted().w_fill().selectable();
                     }
-                    PastRow::User(text) => {
+                    Said::User(text) => {
                         let (size, font) = assets::chat_style();
                         if let Some(link) = crate::user_message::bubble(ui, text, size, font, None)
                         {
                             *self.clicked_link = Some(link);
                         }
                     }
-                    PastRow::Answer {
+                    Said::Answer {
                         text,
                         blocks,
                         unverified,
                     } => {
-                        if *unverified {
+                        if *unverified && first {
                             ui.text(if zh {
                                 "历史回复 · 未核实"
                             } else {
@@ -313,25 +357,34 @@ impl RowPainter<'_> {
                             .text_size(12.)
                             .muted();
                         }
-                        // Parse each historical reply only when it becomes visible.
-                        let blocks = blocks.get_or_init(|| crate::document::markdown(text));
-                        for (i, block) in blocks.iter().enumerate() {
-                            if i > 0 && !block.markup().is_some_and(|m| m.before.is_some()) {
-                                let gap = crate::document::block_gap(&blocks[i - 1], block);
+                        // A selection stays while its ends are out of view, and is copied from
+                        // the blocks. It ends with the answer.
+                        let group = ("past", self.view.group, row.id());
+                        if let Some(block) = blocks.get(part) {
+                            if !first && !block.markup().is_some_and(|m| m.before.is_some()) {
+                                let gap = crate::document::block_gap(&blocks[part - 1], block);
                                 if gap > 0. {
                                     ui.column().h(gap).children(|_| {});
                                 }
                             }
-                            let action = crate::paint_block(
-                                ui,
-                                block,
-                                self.view.math,
-                                self.view.images,
-                                self.view.cwd,
-                            );
+                            let action = ui.selection_block(group, [0, part as u64, 0], |ui| {
+                                crate::paint_block(
+                                    ui,
+                                    block,
+                                    self.view.math,
+                                    self.view.images,
+                                    self.view.cwd,
+                                )
+                            });
                             self.paint_action(action);
                         }
-                        if assets::button(ui, "copy", assets::t("common.copy")) {
+                        if let Some(range) = ui.take_selection_copy(group) {
+                            let selected = crate::Timeline::selected_blocks(blocks, range);
+                            if !selected.is_empty() {
+                                ui.copy_text(selected);
+                            }
+                        }
+                        if last && assets::button(ui, "copy", assets::t("common.copy")) {
                             ui.copy_text(text);
                         }
                     }
@@ -339,20 +392,32 @@ impl RowPainter<'_> {
             });
     }
 
-    fn content(&mut self, ui: &mut Ui<'_>, index: usize, inset: f32, last: bool) {
+    /// The first row after a message names the agent that answers it.
+    fn answers(&self, index: usize, visible: work_projection::Visible) -> bool {
+        let (ordinal, part) = visible.anchor();
+        // Continuation blocks follow another part of this same item.
+        matches!(part, 0 | usize::MAX)
+            && !self.view.projection.is_user(ordinal)
+            && index
+                .checked_sub(1)
+                .and_then(|at| self.view.projection.at(at))
+                .is_some_and(|previous| self.view.is_answered(previous.anchor().0))
+    }
+
+    fn content(
+        &mut self,
+        ui: &mut Ui<'_>,
+        (index, visible): (usize, work_projection::Visible),
+        (position, space): (usize, f32),
+        inset: f32,
+        starts: bool,
+        last: bool,
+    ) {
         let projection = self.view.projection;
-        let visible = projection.at(index).unwrap();
         let ordinal = visible.anchor().0;
-        let (position, space) = self.view.locate_row(index, visible);
         let footer = self.view.ends_message(visible, position);
         let arrived = self.arrivals.opacity(ui, ordinal);
         let padding = timeline_view::row_padding(visible, space);
-        // The first row after a message names the agent that answers it.
-        let starts = !projection.is_user(ordinal)
-            && index
-                .checked_sub(1)
-                .and_then(|index| projection.at(index))
-                .is_some_and(|before| self.view.is_answered(before.anchor().0));
         let draw = |ui: &mut Ui<'_>| {
             if starts {
                 speaker(ui, &self.view);
@@ -431,6 +496,9 @@ impl RowPainter<'_> {
     }
 }
 
+/// How tall the line is that names the agent, with the space below it.
+const SPEAKER: f32 = 30.;
+
 /// The mark and the name of the agent that answers.
 fn speaker(ui: &mut Ui<'_>, view: &timeline_view::View<'_>) {
     let id = view.group.split(':').next().unwrap_or_default();
@@ -438,17 +506,22 @@ fn speaker(ui: &mut Ui<'_>, view: &timeline_view::View<'_>) {
     let name = agent.map_or(id, |agent| agent.name.as_str());
     let theme = ui.theme();
     let mark = assets::icon_color_at(ui, id, true, theme.foreground, 14.);
-    ui.row().gap(8).pb(6).items_center().children(|ui| {
-        ui.row()
-            .w(24)
-            .h(24)
-            .rounded(8)
-            .center()
-            .bg(theme.surface)
-            .border(1, theme.foreground.alpha(0.09))
-            .children(|ui| {
-                ui.image(&mark).size(14, 14);
-            });
-        ui.text(name).text_size(13.).font_semibold();
-    });
+    ui.row()
+        .h(SPEAKER)
+        .gap(8)
+        .pb(6)
+        .items_center()
+        .children(|ui| {
+            ui.row()
+                .w(24)
+                .h(24)
+                .rounded(8)
+                .center()
+                .bg(theme.surface)
+                .border(1, theme.foreground.alpha(0.09))
+                .children(|ui| {
+                    ui.image(&mark).size(14, 14);
+                });
+            ui.text(name).text_size(13.).font_semibold();
+        });
 }

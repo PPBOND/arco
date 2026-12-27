@@ -22,7 +22,7 @@ pub(crate) mod side_chat;
 const DORMANT_THREADS: usize = 64;
 
 use crate::transcript::{
-    budget::{item_heap, json_len},
+    budget::item_heap,
     handoff::{handoff_item, project_handoff},
     message_text,
     page::page_item,
@@ -57,6 +57,9 @@ const DORMANT_BYTES: usize = 16 << 20;
 // Account separately for the allocated item slots and the ID index.
 const INDEX_ENTRY_BYTES: usize = std::mem::size_of::<(String, usize)>() + 1;
 const RETAINED_EVENTS: usize = 256;
+/// They cover the moment between a client's snapshot and its subscription, so a few pictures are
+/// enough.
+const RETAINED_EVENT_BYTES: usize = 8 << 20;
 const RETAINED_SENDS: usize = 256;
 const INDEX_TEXT_IDLE: Duration = Duration::from_millis(500);
 static NEXT_FAILURE: AtomicU64 = AtomicU64::new(0);
@@ -98,7 +101,6 @@ pub(crate) struct Sessions(Mutex<HashMap<String, Arc<Thread>>>);
 pub(crate) struct Thread {
     pub(crate) operations: AsyncMutex<()>,
     pub(crate) route_gate: tokio::sync::RwLock<()>,
-    pub(crate) changed_access: Mutex<Option<Box<crate::conversation::ChangedAccess>>>,
     pub(crate) reservation: Arc<std::sync::atomic::AtomicU8>,
     pub(crate) cancel_route: tokio::sync::watch::Sender<u64>,
     state: Mutex<Timeline>,
@@ -144,6 +146,8 @@ struct Timeline {
     /// The conversation was stopped, which holds the queue as well. What the user sends next goes
     /// before it then, and nothing else has to wait for it.
     queue_rests: bool,
+    /// What the user said during a turn, and whether they stopped it.
+    guidance: queue::Guidance,
     queue_seq: u64,
     accepted_sends: VecDeque<(String, String)>,
     options: Vec<ConfigOption>,
@@ -159,7 +163,7 @@ struct Timeline {
     by_id: HashMap<String, usize>,
     seq: u64,
     history_since: u64,
-    events: VecDeque<Arc<ServerEvent>>,
+    events: recent_events::RecentEvents,
     children: HashMap<String, Vec<String>>,
     child_activity: HashMap<String, child_activity::Activity>,
     /// Children that ended during the running turn, with the position of the item before that.
@@ -203,7 +207,9 @@ mod child_activity;
 mod child_choices;
 mod child_manage;
 mod child_news;
-pub(crate) use child_news::ChildNews;
+#[cfg(test)]
+use child_news::ChildNews;
+pub(crate) use child_news::KeptNews;
 mod child_reports;
 mod child_tools;
 pub(crate) use child_tools::{ChildTools, PATH as CHILD_TOOLS_PATH};
@@ -221,7 +227,7 @@ impl Sessions {
         self.0.lock().unwrap().get(id).cloned()
     }
 
-    fn forget(&self, id: &str) {
+    pub(crate) fn forget(&self, id: &str) {
         self.0.lock().unwrap().remove(id);
     }
 
@@ -315,13 +321,18 @@ impl Sessions {
     /// The index writer may still be committing a start, resume or failure.
     /// Select candidates from current state, then check visibility in the catalog.
     pub(crate) fn active_ids(&self) -> Vec<String> {
-        self.snapshot()
-            .into_iter()
-            .filter_map(|actor| {
-                let state = actor.state.lock().unwrap();
-                is_active_summary(&state.summary).then(|| state.summary.id.clone())
-            })
-            .collect()
+        let mut ids = Vec::new();
+        for actor in self.snapshot() {
+            let state = actor.state.lock().unwrap();
+            if is_active_summary(&state.summary) {
+                ids.push(state.summary.id.clone());
+            }
+            // The agent runs these in this session, so they have none of their own.
+            let agent = state.summary.agent_id.as_str();
+            let children = state.working_children().into_iter();
+            ids.extend(children.map(|child| [agent, ":", &child].concat()));
+        }
+        ids
     }
 
     pub(crate) fn forget_cli_options(&self, id: &str) {
@@ -490,6 +501,7 @@ mod indexing;
 mod lifecycle;
 mod paging;
 mod queue;
+mod recent_events;
 mod rollback;
 mod snapshot;
 mod submission;

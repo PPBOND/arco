@@ -260,20 +260,15 @@ impl<'a> Matcher<'a> {
         workspace_reads: bool,
     ) {
         let prompt = self.prompt.as_deref();
-        let direct = score(self.child, self.hint, prompt, None, &parent, call);
-        let matched = if workspace_reads
-            && direct.is_none_or(|(rank, _)| rank < 2)
-            && !call.targets.is_empty()
-            && prompt.is_some()
-            && eligible(self.child)
-        {
+        let read_stdin = || {
+            if !workspace_reads || !eligible(self.child) {
+                return None;
+            }
             stdin(&call.command, call.cwd.as_deref())
-                .and_then(|input| score(self.child, self.hint, prompt, Some(&input), &parent, call))
-                .or(direct)
-        } else {
-            direct
         };
-        let Some((mut rank, confidence)) = matched else {
+        let Some((mut rank, confidence)) =
+            score(self.child, self.hint, prompt, read_stdin, &parent, call)
+        else {
             return;
         };
         // Keep native receipts and whole-prompt matches above indirect evidence.
@@ -323,7 +318,7 @@ fn score(
     child: &ThreadSummary,
     hint: Option<&str>,
     prompt: Option<&str>,
-    stdin: Option<&str>,
+    read_stdin: impl FnOnce() -> Option<String>,
     parent: &str,
     call: &Call,
 ) -> Option<(u8, LinkConfidence)> {
@@ -374,9 +369,13 @@ fn score(
     if !explicit && !eligible(child) {
         return None;
     }
+    let fallback = match_confidence(explicit, child, cwd_matches, call);
+    if explicit && fallback.is_some() {
+        return fallback;
+    }
     if prompt.is_some_and(|prompt| {
         normalized(&call.command).contains(prompt)
-            || stdin.is_some_and(|input| normalized(input).contains(prompt))
+            || read_stdin().is_some_and(|input| normalized(&input).contains(prompt))
     }) {
         return Some(if explicit {
             (3, LinkConfidence::Exact)
@@ -384,7 +383,7 @@ fn score(
             (2, LinkConfidence::Prompt)
         });
     }
-    match_confidence(explicit, child, cwd_matches, call)
+    fallback
 }
 
 fn match_confidence(
@@ -393,8 +392,7 @@ fn match_confidence(
     cwd_matches: bool,
     call: &Call,
 ) -> Option<(u8, LinkConfidence)> {
-    if (explicit || eligible(child))
-        && cwd_matches
+    if cwd_matches
         && child
             .created_at
             .zip(call.start)
@@ -445,6 +443,9 @@ fn normalized(text: &str) -> String {
 }
 
 fn stdin(command: &str, cwd: Option<&str>) -> Option<String> {
+    if !command.contains(['<', '|']) {
+        return None;
+    }
     let words = shell_words(command);
     let file = words
         .windows(2)

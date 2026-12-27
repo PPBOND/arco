@@ -93,6 +93,7 @@ pub(super) fn label(frame: &DesktopFrame) -> String {
                 ServerEvent::AgentChanged { .. } => "agents.changed",
                 ServerEvent::SignInChanged { .. } => "agents.signIn",
                 ServerEvent::HarnessesUpdated { .. } => "harnesses.updated",
+                ServerEvent::SettingsChanged { .. } => "settings.changed",
                 ServerEvent::ProjectsUpdated { .. } => "projects.updated",
                 ServerEvent::IndexProgress { .. } => "index.progress",
                 ServerEvent::RemoteUpdated { .. } => "remote.updated",

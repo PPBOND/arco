@@ -27,7 +27,9 @@ use crate::{
 mod children;
 #[path = "recovery.rs"]
 mod recovery;
-pub(crate) use children::{child_roots, child_tools, has_access_of, is_child_tool, launch_policy};
+pub(crate) use children::{
+    child_environments, child_roots, child_tools, has_access_of, is_child_tool, launch_policy,
+};
 
 pub(crate) struct Live {
     app: Arc<App>,
@@ -67,6 +69,8 @@ struct State {
     active: Option<String>,
     recovery: recovery::Recovery,
     failed: bool,
+    /// Somebody stopped the turn that ended last.
+    interrupted: bool,
     reported_error: Option<String>,
     child_policy: Option<Value>,
     child_edits_at_start: bool,

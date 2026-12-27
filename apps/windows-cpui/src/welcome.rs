@@ -2,19 +2,17 @@
 use crate::{Conversation, assets, sidebar::Row, single_line};
 use cpui::{Color, Ui};
 
-fn greeting(hour: u32) -> &'static str {
-    assets::t(match hour {
-        5..=10 => "empty.morning",
-        11..=12 => "empty.noon",
-        13..=17 => "empty.afternoon",
-        _ => "empty.evening",
-    })
-}
-
-fn hour() -> u32 {
-    let clock = crate::tool_log::clock(crate::wall_time::now_ms());
-    let hour = clock.split(':').next().and_then(|hour| hour.parse().ok());
-    hour.unwrap_or(12)
+fn greeting() -> &'static str {
+    #[cfg(windows)]
+    if let Some(local) = crate::tool_log::local_time(crate::wall_time::now_ms()) {
+        return assets::t(match local.wHour {
+            5..=10 => "empty.morning",
+            11..=12 => "empty.noon",
+            13..=17 => "empty.afternoon",
+            _ => "empty.evening",
+        });
+    }
+    assets::t("empty.welcome")
 }
 
 /// The start of a new conversation: it looks like the message card, and opens one. So the page
@@ -144,8 +142,16 @@ impl Conversation {
                     .w_fill()
                     .text_align(cpui::Align::Center)
                     .selectable();
-                if !restoring && ui.button(assets::t("common.retry")).clicked() {
-                    if self.draft_error().is_some() {
+                // The saved thread can be known before the preferences needed to open it.
+                let needs_prefs = self.product.connected && !self.product.ready;
+                if (needs_prefs || !restoring)
+                    && !self.awaits(&["prefs"])
+                    && ui.button(assets::t("common.retry")).clicked()
+                {
+                    if needs_prefs {
+                        self.status = self.draft_error().unwrap_or_default().to_owned();
+                        self.fetch("prefs.get", serde_json::json!({}), "prefs");
+                    } else if self.draft_error().is_some() {
                         self.retry_drafts();
                     } else {
                         self.initialize();
@@ -158,14 +164,15 @@ impl Conversation {
     pub(crate) fn welcome(&mut self, ui: &mut Ui<'_>) {
         let recent = self.recent_threads();
         let width = (ui.available_width() - 48.).clamp(160., 620.);
-        let height = ui.window_size().1;
+        let height = self.conversation_height(ui);
         let short = height < 560.;
         let title = if recent.is_empty() {
             assets::t("empty.welcome")
         } else {
-            greeting(hour())
+            greeting()
         };
         let mut actions = (false, false, false);
+        let mut retry_drafts = false;
         let mut chosen = None;
         let theme = ui.theme();
         ui.column().fill().children(|ui| {
@@ -193,6 +200,9 @@ impl Conversation {
                             .text_sm()
                             .text_color(theme.muted_foreground)
                             .selectable();
+                        if self.draft_error() == Some(self.status.as_str()) {
+                            retry_drafts = ui.button(assets::t("common.retry")).small().clicked();
+                        }
                     }
                     if !recent.is_empty() && height >= 430. {
                         chosen = self.recent_list(ui, &recent, short, assets::t("empty.recent"));
@@ -210,6 +220,8 @@ impl Conversation {
             ui.show_file_dialog("sidebar-add-project", cpui::FileDialog::open_folder());
         } else if search {
             ui.open_dialog("search");
+        } else if retry_drafts {
+            self.retry_drafts();
         } else if let Some(id) = chosen {
             self.open(id);
         }
@@ -281,7 +293,7 @@ impl Conversation {
         now: Option<i64>,
     ) -> cpui::Response {
         let t = ui.theme();
-        let title = single_line(&thread.title);
+        let title = single_line(&self.title_owner(thread).title);
         let meta = now
             .map(|now| self.search_meta(thread, now))
             .unwrap_or_default();
@@ -325,17 +337,25 @@ impl Conversation {
 }
 
 #[cfg(all(test, windows))]
-#[test]
-fn startup_progress_skips_fast_opens_but_shows_slow_reads_and_errors() {
-    use crate::test_driver::Driver;
-    struct Fixture(Conversation);
-    impl cpui::App for Fixture {
-        fn ui(&mut self, ui: &mut Ui<'_>) {
+struct Startup(Conversation);
+
+#[cfg(all(test, windows))]
+impl cpui::App for Startup {
+    fn ui(&mut self, ui: &mut Ui<'_>) {
+        if self.0.product.ready {
+            self.0.welcome(ui);
+        } else {
             self.0.launch_progress(ui, true);
         }
     }
-    let mut d = Driver::new(Fixture(Conversation::default()));
-    let visible = |d: &Driver<Fixture>, text: &str| {
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn startup_progress_skips_fast_opens_but_shows_slow_reads_and_errors() {
+    use crate::test_driver::Driver;
+    let mut d = Driver::new(Startup(Conversation::default()));
+    let visible = |d: &Driver<Startup>, text: &str| {
         d.nodes()
             .iter()
             .any(|(_, n)| n.value() == Some(text) || n.label() == Some(text))
@@ -349,4 +369,59 @@ fn startup_progress_skips_fast_opens_but_shows_slow_reads_and_errors() {
     d.app.0.status = "Fixture failure".into();
     d.frame();
     assert!(visible(&d, "Fixture failure"));
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn restoring_can_retry_failed_preferences_without_restarting_other_reads() {
+    use crate::backend::{Backend, Command};
+    use crate::test_driver::Driver;
+    let mut app = Conversation::default();
+    app.product.connected = true;
+    app.fetch("prefs.get", serde_json::json!({}), "prefs");
+    app.reject_reply(app.product.next, "busy".into(), "Try again".into());
+    let (backend, mut commands) = Backend::recording();
+    app.backend = Some(backend);
+    let mut d = Driver::new(Startup(app));
+    d.click(cpui::accesskit::Role::Button, assets::t("common.retry"));
+    assert!(matches!(
+        commands.try_recv(),
+        Ok(Command::Rpc(_, "prefs.get", _))
+    ));
+    assert!(commands.try_recv().is_err());
+    assert!(d.app.0.awaits(&["prefs"]));
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn recent_session_uses_the_root_title_and_opens_the_active_member_when_it_fits() {
+    use crate::test_driver::Driver;
+    use arco_proto::conversation::Binding;
+    use cpui::accesskit::Role;
+    let mut app = crate::render_tests::conversation_fixture();
+    let active = std::mem::take(&mut app.selected);
+    let member = app.product.thread.take().unwrap();
+    let mut root = member.clone();
+    root.id = "codex:original".into();
+    root.title = "Original topic".into();
+    app.product.continuity.logical.apply(Binding {
+        root: root.id.clone(),
+        active: member.id.clone(),
+        members: vec![root.id.clone(), member.id.clone()],
+        revision: 1,
+    });
+    app.upsert(vec![root]);
+    app.product.sidebar.rows = vec![Row::Thread(Box::new(member), 0, 0, None, false)];
+    app.split.room = Some(320.);
+    let mut d = Driver::with_size(Startup(app), 640., 680.);
+    let recent = assets::t("empty.recent");
+    assert!(
+        !d.nodes()
+            .iter()
+            .any(|(_, n)| n.label() == Some(recent) || n.value() == Some(recent))
+    );
+    d.app.0.split.room = None;
+    d.frame();
+    d.click(Role::Button, "Original topic");
+    assert_eq!(d.app.0.selected, active);
 }

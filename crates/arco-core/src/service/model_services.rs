@@ -376,14 +376,14 @@ impl Core {
             Some(at) => services[at] = service,
             None => services.push(service),
         }
-        keys.set(AGENT, &id, key.as_deref())?;
+        self.keep_key(&id, key).await?;
         if same {
             // Only the key is new, which running programs do not have.
             let agent = self.registry().get(AGENT)?;
             self.leave_account(agent.as_ref(), true).await;
             self.account_changed(AGENT).await;
         } else if let Err(error) = self.save_services(&services).await {
-            let _ = keys.set(AGENT, &id, old_key.as_deref());
+            let _ = self.keep_key(&id, old_key).await;
             return Err(error);
         }
         Ok(ConnectServiceResult { id, models: count })
@@ -397,7 +397,13 @@ impl Core {
             return Err(not_found("This model service is not connected"));
         }
         self.save_services(&services).await?;
-        ServiceKeys::in_folder(self.home.root()).set(AGENT, &params.id, None)
+        self.keep_key(&params.id, None).await
+    }
+
+    async fn keep_key(&self, id: &str, key: Option<String>) -> Result<()> {
+        let id = id.to_owned();
+        self.change_keys(move |keys| keys.set(AGENT, &id, key.as_deref()))
+            .await
     }
 
     /// Services that conversations name and that are not connected.

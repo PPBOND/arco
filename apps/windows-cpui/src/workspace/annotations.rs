@@ -260,8 +260,7 @@ impl Conversation {
         Self::empty_diff(ui, &review, rows);
         let (code_theme, wrap, number_width, content_width) = self.diff_geometry(ui, rows);
         let pitch = code_theme.control_height_sm;
-        let generation = self.workspace.detail_revision;
-        let selection_generation = (generation, self.workspace.context_rows);
+        let selection_generation = self.workspace.selection_generation();
         let language = self
             .workspace
             .path
@@ -271,11 +270,8 @@ impl Conversation {
             .to_owned();
         ui.with_theme(code_theme, |ui| {
             let text_width = self.diff_width(ui, wrap, number_width);
-            let list = crate::code_view::preview_scrollbar(
-                ui.list(rows.len() + 1)
-                    .estimated_row_height_px(pitch)
-                    .fill(),
-            );
+            let list =
+                crate::code_view::preview_list(ui, rows.len() + 1).estimated_row_height_px(pitch);
             let list = match content_width {
                 Some(width) => list.content_width(width),
                 None => list,
@@ -294,17 +290,18 @@ impl Conversation {
                     self.diff_row(ui, i, row, &layout);
                 }
             });
-            if let Some((side, line)) = &self.workspace.note_jump
+            // Only an outstanding expansion can still supply a missing line.
+            if !self.workspace.context_pending
+                && let Some((side, line)) = self.workspace.note_jump.take()
                 && let Some(index) = rows.iter().position(|row| {
                     (if side == "old" {
                         row.old_line
                     } else {
                         row.new_line
-                    }) == Some(*line)
+                    }) == Some(line)
                 })
             {
                 ui.set_top_row(&list, index, 0.);
-                self.workspace.note_jump = None;
             }
         });
         self.finish_diff(ui, &review, rows, selection_generation);

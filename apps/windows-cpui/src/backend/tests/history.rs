@@ -361,6 +361,130 @@ async fn a_late_superseded_open_cleans_up_only_an_unwanted_subscription() {
 }
 
 #[tokio::test]
+async fn an_open_for_the_wrong_thread_cannot_install_history_or_relay_guards() {
+    let mut driver = ChannelDriver::relay();
+    driver.subscriptions(&["A"]);
+    let mut wrong = open_snapshot("B");
+    wrong["incarnation"] = json!("wrong");
+    wrong["turnId"] = json!("other");
+    wrong["pendingActions"] = json!([]);
+    for command in [
+        Command::Open(1, "A".into()),
+        Command::Rpc(7, "threads.open", json!({"threadId":"A"})),
+    ] {
+        driver.commands.send(command).unwrap();
+        let request = driver.request().await;
+        driver.reply(request["id"].as_u64().unwrap(), wrong.clone());
+        assert!(matches!(
+            driver.update().await,
+            Update::ThreadFailed(1, code, _) | Update::Rejected(7, code, _)
+                if code == "invalid_response"
+        ));
+    }
+    driver
+        .commands
+        .send(Command::Rpc(
+            8,
+            "threads.interrupt",
+            json!({"threadId":"A"}),
+        ))
+        .unwrap();
+    assert_eq!(driver.request().await["method"], "threads.relayActions");
+    driver.finish().await;
+}
+
+#[tokio::test]
+async fn starts_and_forks_release_only_unwanted_new_subscriptions() {
+    let mut driver = ChannelDriver::new();
+    driver.subscriptions(&["kept"]);
+    for (command, thread, close) in [
+        (Command::Rpc(1, "threads.start", json!({})), "started", true),
+        (
+            Command::Submission(2, "threads.start", Arc::new(json!({}))),
+            "picture",
+            true,
+        ),
+        (Command::Rpc(3, "threads.fork", json!({})), "forked", true),
+        (Command::Rpc(4, "threads.fork", json!({})), "kept", false),
+        (
+            Command::Rpc(5, "threads.start", json!({"recoverOnly":true})),
+            "receipt",
+            false,
+        ),
+        (
+            Command::Rpc(6, "threads.start", json!({"parentId":"kept"})),
+            "child",
+            false,
+        ),
+    ] {
+        driver.commands.send(command).unwrap();
+        let request = driver.request().await;
+        assert_ne!(request["method"], "threads.close");
+        driver.reply(
+            request["id"].as_u64().unwrap(),
+            json!({"thread":{"id":thread}}),
+        );
+        assert!(
+            matches!(driver.update().await, Update::Reply(_, value) if value["thread"]["id"] == thread)
+        );
+        if close {
+            let release = driver.request().await;
+            assert_eq!(release["method"], "threads.close");
+            assert_eq!(release["params"]["threadId"], thread);
+        }
+    }
+    driver
+        .commands
+        .send(Command::Rpc(7, "app.ping", json!({})))
+        .unwrap();
+    assert_eq!(driver.request().await["method"], "app.ping");
+    driver.finish().await;
+}
+
+#[tokio::test]
+async fn a_pane_and_a_child_can_reopen_the_same_thread_without_cancelling_each_other() {
+    for child_first in [false, true] {
+        let mut driver = ChannelDriver::new();
+        driver.subscriptions(&["A", "B"]);
+        let main = Command::Reopen(1 << 40, "A".into());
+        let child = Command::Rpc(7, "threads.open", json!({"threadId":"A"}));
+        let mut pair = [main, child];
+        if child_first {
+            pair.reverse();
+        }
+        for command in pair {
+            driver.commands.send(command).unwrap();
+        }
+        driver.commands.send(Command::Open(2, "B".into())).unwrap();
+        let mut first = Some(driver.request().await);
+        let other = driver.request().await;
+        assert_eq!(other["params"]["threadId"], "B");
+        for child in [child_first, !child_first] {
+            let request = match first.take() {
+                Some(first) => first,
+                None => driver.request().await,
+            };
+            assert_eq!(request["params"]["threadId"], "A");
+            let limit = if child {
+                OPEN_PAGE_LIMIT
+            } else {
+                EARLIER_PAGE_LIMIT
+            };
+            assert_eq!(request["params"]["limit"], limit);
+            driver.reply(request["id"].as_u64().unwrap(), open_snapshot("A"));
+            if child {
+                assert!(matches!(driver.update().await, Update::Reply(7, _)));
+            } else {
+                assert!(matches!(driver.update().await, Update::Opened(g, _) if g == 1 << 40));
+            }
+        }
+        driver.reply(other["id"].as_u64().unwrap(), open_snapshot("B"));
+        assert!(matches!(driver.update().await, Update::Opened(2, _)));
+        driver.finish().await;
+    }
+}
+
+#[tokio::test]
 async fn a_late_old_open_cannot_close_a_newer_open_of_the_same_thread() {
     let mut driver = ChannelDriver::new();
     driver.subscriptions(&["A"]);

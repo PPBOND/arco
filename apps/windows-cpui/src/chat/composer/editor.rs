@@ -90,11 +90,16 @@ impl Conversation {
                 76
             })
             .children(|ui| {
-                self.route_panel(ui, &mut frame.draft, &mut frame.draft_changed);
+                self.route_panel(ui);
                 let (enter, alternate) = self.editor_enter(ui, &frame.draft);
                 let mut pasted = None;
-                let response = ui
-                    .text_input(&mut frame.draft)
+                let calls = self.draft_calls(&frame.draft);
+                let wash = crate::completions::wash(&ui.theme());
+                let mut input = ui.text_input(&mut frame.draft);
+                for (range, _) in &calls {
+                    input = input.highlight(range.clone(), wash);
+                }
+                let response = input
                     .image_paste(&mut pasted)
                     .multiline(1)
                     .max_rows(max_rows)
@@ -102,6 +107,7 @@ impl Conversation {
                     .w_fill()
                     .placeholder(&placeholder)
                     .aria_label(assets::t("native.messageLabel"))
+                    .aria_description(self.told_apart())
                     .response();
                 if self.product.composer.request_focus {
                     ui.focus(&response);
@@ -130,6 +136,21 @@ impl Conversation {
                         }
                         .to_owned(),
                     );
+                }
+                if !frame.switching && self.has_call_tags() {
+                    // Tag clicks slice the edited draft. Highlights used its pre-edit offsets.
+                    let calls = if response.changed() {
+                        self.draft_calls(&frame.draft)
+                    } else {
+                        calls
+                    };
+                    ui.spacer();
+                    ui.column().w_fill().pt(4).children(|ui| {
+                        self.call_tags(ui, &response, &frame.draft, &calls);
+                    });
+                }
+                if self.calls_in_vain(&frame.draft) {
+                    self.calls_off(ui, &response);
                 }
                 self.completion_ui(ui, &response, &frame.draft);
                 frame.composer_input = Some(response);

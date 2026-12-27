@@ -1,6 +1,7 @@
 //! Whether each agent is signed in to a server, as its own program says. The program runs on the
 //! host and also does the signing in, so that a token never passes through Arco.
 use super::*;
+use crate::application::Refusal;
 use arco_proto::rpc::{McpAccountResult, McpAccountState as State, McpSignInResult};
 
 pub(super) struct Account {
@@ -10,6 +11,8 @@ pub(super) struct Account {
     /// The tools that the agent sees, where it lists them.
     pub tools: Vec<String>,
     work: Option<Work>,
+    /// Sign-ins that the user gave up before the host had named them.
+    given_up: Vec<Asked<McpSignInResult>>,
     /// Where to sign in, while the agent waits for the user.
     pub page: Option<String>,
     /// The host's name for that sign-in.
@@ -45,7 +48,18 @@ impl Account {
         })
     }
 
+    fn changing(&self) -> bool {
+        !self.given_up.is_empty() || self.act().is_some_and(|act| act != Act::Look)
+    }
+
     fn poll(&mut self, app: &mut Conversation, steps: &mut Vec<Step>) {
+        self.given_up.retain_mut(|asked| {
+            let begun = asked.poll();
+            let id = begun.as_ref().and_then(|begun| begun.as_ref().ok());
+            steps.extend(id.map(|begun| Step::Cancel(begun.id.clone())));
+            begun.is_none()
+        });
+        let act = self.act();
         let done = match &mut self.work {
             None => return,
             Some(Work::Wanted(act)) => {
@@ -78,21 +92,67 @@ impl Account {
             Some(Work::Report(act, asked)) => {
                 let act = *act;
                 let Some(done) = asked.poll() else { return };
-                if done.is_ok() && act != Act::Look {
-                    // The agent has another account now.
-                    steps.push(Step::Restart(self.server.name.clone()));
+                if act == Act::SignIn
+                    && let Err(refusal) = &done
+                    && let Some(asked) = self.ask_again(app, refusal)
+                {
+                    self.work = Some(Work::Report(act, asked));
+                    return;
                 }
                 done
             }
         };
+        let name = self.server.name.as_str();
         match done {
             Ok(report) => {
+                match act {
+                    Some(Act::SignIn) if report.state == State::SignedOut => {
+                        let failed = assets::t("signin.failed");
+                        steps.push(Step::Failed([name, failed].join(" · ")));
+                        self.error = Some(failed.to_owned());
+                    }
+                    Some(Act::Look) | None => {}
+                    // The agent has another account now.
+                    _ => steps.push(Step::Restart(name.to_owned())),
+                }
                 self.state = report.state;
                 self.tools = report.tools;
             }
-            Err(refusal) => self.error = Some(refusal.message),
+            Err(refusal) => {
+                let what = match act {
+                    Some(Act::SignIn) => assets::t("signin.failed"),
+                    Some(Act::SignOut) => assets::t("agents.signOut"),
+                    _ => "",
+                };
+                if !what.is_empty() {
+                    let words = [name, what, &*refusal.message];
+                    steps.push(Step::Failed(words.join(" · ")));
+                }
+                self.error = Some(refusal.message);
+            }
         }
         self.rest();
+    }
+
+    /// Asks again how a sign-in ended when that was not told. It goes on while the connection is
+    /// down, and the host can say its end later. A host that does not know it any more, as after a
+    /// restart, leaves that to the agent.
+    fn ask_again(
+        &mut self,
+        app: &mut Conversation,
+        refusal: &Refusal,
+    ) -> Option<Asked<McpAccountResult>> {
+        let known = match &*refusal.code {
+            "delivery_unknown" => self.waiting.as_ref(),
+            "bad_request" if self.waiting.is_some() => None,
+            _ => return None,
+        };
+        if let Some(id) = known {
+            return Some(app.ask("agents.mcpSignInEnd", json!({"id": id})));
+        }
+        self.waiting = None;
+        let params = json!({"agentId": self.agent, "server": self.server});
+        Some(app.ask("agents.mcpAccount", params))
     }
 
     fn rest(&mut self) {
@@ -121,6 +181,26 @@ impl Accounts {
         accounts.any(|account| account.act() == Some(Act::SignIn))
     }
 
+    /// Whether an agent is getting another account, or the host still has to hear that it is not.
+    pub fn changing(&self) -> bool {
+        self.0.iter().any(Account::changing)
+    }
+
+    /// A disabled server or a different configuration folder needs a fresh account lookup.
+    pub fn sync(&mut self, targets: &[Target], moved: bool) {
+        self.0.retain(|account| {
+            account.changing()
+                || !moved
+                    && targets.iter().any(|target| {
+                        target.id == account.agent
+                            && target
+                                .servers
+                                .iter()
+                                .any(|s| s.enabled && same(s, &account.server))
+                    })
+        })
+    }
+
     pub fn poll(&mut self, app: &mut Conversation, steps: &mut Vec<Step>) {
         for account in &mut self.0 {
             account.poll(app, steps);
@@ -138,6 +218,7 @@ impl Accounts {
                 state: State::Unknown,
                 tools: Vec::new(),
                 work: None,
+                given_up: Vec::new(),
                 page: None,
                 waiting: None,
                 error: None,
@@ -151,13 +232,17 @@ impl Accounts {
         }
     }
 
-    /// Gives up a sign-in, and names the one that the host has to end.
+    /// Gives up a sign-in, and names the one that the host has to end. One that the host has not
+    /// named yet ends as soon as it does.
     pub fn cancel(&mut self, server: &McpServer, agent: &str) -> Option<String> {
         let mut accounts = self.0.iter_mut();
         let account = accounts.find(|account| account.is_for(server, agent))?;
-        let id = account.waiting.take()?;
+        if let Some(Work::Begin(asked)) = account.work.take() {
+            account.given_up.push(asked);
+        }
+        let id = account.waiting.take();
         account.rest();
-        Some(id)
+        id
     }
 
     #[cfg(test)]
@@ -175,6 +260,7 @@ impl Accounts {
             state,
             tools: Vec::new(),
             work,
+            given_up: Vec::new(),
             page: page.map(str::to_owned),
             waiting: page.map(|_| "sample".to_owned()),
             error: None,

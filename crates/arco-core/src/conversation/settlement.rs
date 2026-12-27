@@ -5,17 +5,41 @@ use super::{
     occupancy, params, read_body, require_route_choice, reserve, retry_record, route,
     target_from_db,
 };
+use arco_agent_api::SubmissionReply;
 use rusqlite::{Connection, Transaction};
+use tokio::sync::mpsc::UnboundedReceiver;
+
 impl Core {
     pub(crate) fn track_submission(
         self: &Arc<Self>,
-        mut replies: tokio::sync::mpsc::UnboundedReceiver<arco_agent_api::SubmissionReply>,
+        replies: UnboundedReceiver<SubmissionReply>,
         seq: Option<i64>,
         key: Option<String>,
+    ) {
+        self.track_reply(replies, seq, key, false);
+    }
+
+    pub(crate) fn track_steer(
+        self: &Arc<Self>,
+        seq: i64,
+        replies: UnboundedReceiver<SubmissionReply>,
+    ) {
+        self.track_reply(replies, Some(seq), None, true);
+    }
+
+    fn track_reply(
+        self: &Arc<Self>,
+        mut replies: UnboundedReceiver<SubmissionReply>,
+        seq: Option<i64>,
+        key: Option<String>,
+        steer: bool,
     ) {
         let weak = Arc::downgrade(self);
         tokio::spawn(async move {
             let reply = replies.recv().await;
+            if steer && matches!(reply, None | Some(SubmissionReply::Unknown)) {
+                return;
+            }
             let Some(core) = weak.upgrade() else { return };
             let notice = core
                 .ledger(move |db| {
@@ -30,8 +54,27 @@ impl Core {
                             })
                             .map_err(internal)?,
                     };
-                    apply_reply(&tx, seq, reply).map_err(internal)?;
-                    let notify = if reply == Some(arco_agent_api::SubmissionReply::Rejected) {
+                    if steer && reply == Some(SubmissionReply::Received) {
+                        // This receipt cannot switch routes or supersede the user's recovery.
+                        let changed = tx
+                            .execute(
+                                "UPDATE operation SET phase='settled',estimate=0,reserved=0
+                                 WHERE seq=? AND phase='unknown'",
+                                [seq],
+                            )
+                            .map_err(internal)?;
+                        if changed == 1 {
+                            tx.execute("DELETE FROM awaiting WHERE seq=?", [seq])
+                                .map_err(internal)?;
+                            tx.execute("DELETE FROM custody WHERE seq=?", [seq])
+                                .map_err(internal)?;
+                            tx.execute("DELETE FROM evidence WHERE seq=?", [seq])
+                                .map_err(internal)?;
+                        }
+                    } else {
+                        apply_reply(&tx, seq, reply).map_err(internal)?;
+                    }
+                    let notify = if reply == Some(SubmissionReply::Rejected) {
                         tx.query_row(
                             "SELECT target FROM operation WHERE seq=? AND phase='rejected'",
                             [seq],
@@ -320,6 +363,11 @@ impl Core {
                 }
                 if matches!(phase, "settled" | "unknown") {
                     tx.execute("INSERT INTO turn_binding VALUES(?,?)", params![seq, turn])
+                        .map_err(internal)?;
+                }
+                if phase == "unknown" {
+                    // The owning turn can end with only the local steer echo in its history.
+                    tx.execute("UPDATE evidence SET first=NULL WHERE seq=?", [seq])
                         .map_err(internal)?;
                 }
                 if matches!(phase, "settled" | "rejected") {

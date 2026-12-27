@@ -151,12 +151,14 @@ fn file_change(
     Some(item)
 }
 
+/// Returns the place of the item among the others.
 pub(super) fn upsert_rollout_item(
     items: &mut Vec<ItemDraft>,
     positions: &mut HashMap<String, usize>,
     mut item: ItemDraft,
-) {
-    if let Some(previous) = positions.get(&item.id).map(|index| &mut items[*index]) {
+) -> usize {
+    if let Some(&at) = positions.get(&item.id) {
+        let previous = &mut items[at];
         let ts = item.ts;
         item.ts = previous.ts.or(ts);
         if let ItemKind::ToolCall(tool) = &mut item.kind {
@@ -182,9 +184,11 @@ pub(super) fn upsert_rollout_item(
             }
         }
         *previous = item;
+        at
     } else {
         positions.insert(item.id.clone(), items.len());
         items.push(item);
+        items.len() - 1
     }
 }
 

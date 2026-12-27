@@ -26,7 +26,7 @@ fn settle(
     let deadline = Instant::now() + Duration::from_secs(20);
     let mut sizes = Vec::new();
     loop {
-        let shown = cache.get(source, style, idle);
+        let shown = cache.get(source, style, 0, idle);
         if done(&shown) {
             return (shown, sizes);
         }
@@ -49,7 +49,7 @@ fn drawn(shown: &Shown) -> bool {
 fn a_diagram_is_drawn_off_the_ui_thread_at_the_window_scale_and_then_reused() {
     let mut cache = Cache::default();
     let started = Instant::now();
-    let first = cache.get(FLOW, style(false, WIDE), idle);
+    let first = cache.get(FLOW, style(false, WIDE), 0, idle);
     assert!(
         started.elapsed() < Duration::from_millis(50),
         "Asking for a diagram returns at once"
@@ -86,7 +86,7 @@ fn a_diagram_is_drawn_off_the_ui_thread_at_the_window_scale_and_then_reused() {
 
     let started = Instant::now();
     assert!(matches!(
-        cache.get(FLOW, style(false, WIDE), || panic!(
+        cache.get(FLOW, style(false, WIDE), 0, || panic!(
             "A drawn diagram is not drawn again"
         )),
         Shown::Ready { .. }
@@ -94,7 +94,7 @@ fn a_diagram_is_drawn_off_the_ui_thread_at_the_window_scale_and_then_reused() {
     assert!(started.elapsed() < Duration::from_millis(5));
     // The dark theme is drawn separately, never standing in for the light one.
     assert!(matches!(
-        cache.get(FLOW, style(true, WIDE), idle),
+        cache.get(FLOW, style(true, WIDE), 0, idle),
         Shown::Pending { .. }
     ));
     let (dark, _) = settle(&mut cache, FLOW, style(true, WIDE), drawn);
@@ -123,11 +123,12 @@ fn a_diagram_wider_than_the_answer_is_drawn_at_its_width_and_the_wider_one_stand
         "The fixture is wider than the answer"
     );
     // At once, the wider bitmap stands in; the painter fits it to the room.
+    let pending = cache.get(FLOW, style(false, narrow), 0, idle);
     let Shown::Ready {
         bitmap: standing,
         width: shown,
         ..
-    } = cache.get(FLOW, style(false, narrow), idle)
+    } = cache.or_previous(FLOW, style(false, narrow), pending)
     else {
         panic!("The diagram drawn for the wider window stands in")
     };
@@ -162,33 +163,64 @@ fn a_diagram_wider_than_the_answer_is_drawn_at_its_width_and_the_wider_one_stand
     );
 }
 
-#[test]
-fn asking_at_a_new_width_drops_the_job_queued_for_the_old_one() {
-    let mut cache = Cache::default();
-    let (_sender, replies) = mpsc::sync_channel(2);
+fn queued(cache: &mut Cache, source: &str, seen: Instant) -> (Weak<()>, SyncSender<Reply>) {
+    let (sender, replies) = mpsc::sync_channel(2);
     let alive = Arc::new(());
     let job = Arc::downgrade(&alive);
-    cache.entries.entry(FLOW.into()).or_default().push(Entry {
+    cache.entries.entry(source.into()).or_default().push(Entry {
         style: style(false, WIDE),
         state: State::Queued {
             replies,
             size: None,
+            owner: Some(0),
             _alive: alive,
         },
         used: 1,
-        seen: Instant::now(),
+        seen,
     });
+    (job, sender)
+}
+
+fn request_narrow(cache: &mut Cache, row: u64, job: &Weak<()>) {
     // Other tests share the thread; a full queue keeps the old job until the new one is taken.
     let deadline = Instant::now() + Duration::from_secs(20);
-    while let Shown::Pending { retry: true, .. } = cache.get(FLOW, style(false, 640), idle) {
+    while let Shown::Pending { retry: true, .. } = cache.get(FLOW, style(false, 640), row, idle) {
         assert_eq!(job.strong_count(), 1, "Kept while the new job waits");
         assert!(Instant::now() < deadline, "The diagram thread stayed busy");
         std::thread::sleep(Duration::from_millis(2));
+        cache.get(FLOW, style(false, WIDE), 0, idle);
     }
+}
+
+#[test]
+fn asking_at_a_new_width_drops_the_job_queued_for_the_old_one() {
+    let mut cache = Cache::default();
+    let (job, _sender) = queued(&mut cache, FLOW, Instant::now());
+    request_narrow(&mut cache, 0, &job);
     assert_eq!(job.strong_count(), 0, "The wider job is dropped");
     assert_eq!(cache.entries[FLOW].len(), 1);
     assert!(cache.entries[FLOW][0].style == style(false, 640));
     settle(&mut cache, FLOW, style(false, 640), drawn);
+}
+
+#[test]
+fn split_rows_keep_independent_and_shared_diagram_jobs_on_resize() {
+    for shared in [false, true] {
+        let mut cache = Cache::default();
+        let (job, sender) = queued(&mut cache, FLOW, Instant::now());
+        if shared {
+            cache.get(FLOW, style(false, WIDE), 1, || panic!("already queued"));
+        }
+        // Row 1 asks at its own width, or row 0 resizes while row 1 still wants the original.
+        request_narrow(&mut cache, if shared { 0 } else { 1 }, &job);
+        assert_eq!(job.strong_count(), 1);
+        assert_eq!(cache.entries[FLOW].len(), 2);
+        assert!(sender.try_send(Reply::Size(300., 200.)).is_ok());
+        assert!(matches!(
+            cache.get(FLOW, style(false, WIDE), 1, || panic!("job lost")),
+            Shown::Pending { size, .. } if size == Some((300., 200.))
+        ));
+    }
 }
 
 #[test]
@@ -198,7 +230,7 @@ fn a_source_the_renderer_cannot_draw_fails_and_stays_failed() {
     let (shown, _) = settle(&mut cache, source, style(false, WIDE), drawn);
     assert!(matches!(shown, Shown::Failed));
     assert!(matches!(
-        cache.get(source, style(false, WIDE), || panic!("No second try")),
+        cache.get(source, style(false, WIDE), 0, || panic!("No second try")),
         Shown::Failed
     ));
 }
@@ -223,7 +255,7 @@ fn the_cache_keeps_its_budget_by_dropping_the_diagram_used_longest_ago() {
     }
     cache.clock = 4;
     assert!(matches!(
-        cache.get("a", style(false, WIDE), || panic!("cached")),
+        cache.get("a", style(false, WIDE), 0, || panic!("cached")),
         Shown::Ready { .. }
     ));
     cache.prune();
@@ -251,19 +283,7 @@ fn the_cache_keeps_its_budget_by_dropping_the_diagram_used_longest_ago() {
 #[test]
 fn a_queued_diagram_that_scrolled_away_is_dropped_before_the_thread_reaches_it() {
     let mut cache = Cache::default();
-    let (_sender, replies) = mpsc::sync_channel(2);
-    let alive = Arc::new(());
-    let job = Arc::downgrade(&alive);
-    cache.entries.entry("old".into()).or_default().push(Entry {
-        style: style(false, WIDE),
-        state: State::Queued {
-            replies,
-            size: None,
-            _alive: alive,
-        },
-        used: 1,
-        seen: Instant::now() - UNSEEN * 2,
-    });
+    let (job, _sender) = queued(&mut cache, "old", Instant::now() - UNSEEN * 2);
     cache.forget_unseen(Instant::now());
     assert!(cache.entries.is_empty());
     assert_eq!(

@@ -27,6 +27,17 @@ pub(crate) use view::unseen;
 /// What comes back for one names the pane by that.
 const COUNTED: u32 = 40;
 
+/// Switching panes reorders the parked ones. Keep the visit order on the stack.
+fn pane_ids(panes: impl Iterator<Item = u64>) -> ([u64; grid::MOST], usize) {
+    let mut ids = [0; grid::MOST];
+    let mut len = 0;
+    for pane in panes {
+        ids[len] = pane;
+        len += 1;
+    }
+    (ids, len)
+}
+
 /// The pane that a request ID or a generation belongs to.
 pub(crate) fn pane_of(count: u64) -> u64 {
     count >> COUNTED
@@ -53,9 +64,11 @@ macro_rules! pane {
 pane! {
     selected: String,
     generation: u64,
+    view: u64,
     opening: bool,
     open_error: Option<String>,
     snapshot_ready: bool,
+    behind: bool,
     seq: u64,
     snapshot_seq: u64,
     pending: Vec<(u64, ThreadEvent, usize)>,
@@ -68,8 +81,7 @@ pane! {
     upward: crate::history_load::Upward,
     // Where the reader is.
     restoring_thread: bool,
-    restore: Option<(u64, usize, f32)>,
-    pinned: Option<((u64, usize, f32), u8)>,
+    restore: Option<crate::reading::Place>,
     find_reveal: Option<u64>,
     search_jump: Option<(String, String)>,
     follow_sent: Option<u64>,
@@ -91,11 +103,14 @@ impl Pane {
         let mut pane = Box::<Self>::default();
         let first = id << COUNTED;
         pane.generation = first;
+        pane.view = first;
         pane.child.epoch = first;
         pane.workspace.revision = first;
         pane.workspace.detail_revision = first;
         pane.product.completions.epoch = first;
         pane.product.history_edit.count_from(first);
+        #[cfg(windows)]
+        pane.voice.count_from(first);
         pane
     }
 
@@ -195,9 +210,10 @@ impl Split {
             .flat_map(|pane| [&pane.selected, &pane.child.id])
     }
 
-    fn ids(&self) -> Vec<u64> {
+    fn ids(&self) -> impl ExactSizeIterator<Item = u64> + use<> {
         let waiting = self.parked.iter().map(|(id, _)| *id);
-        std::iter::once(self.current).chain(waiting).collect()
+        let (ids, len) = pane_ids(std::iter::once(self.current).chain(waiting));
+        ids.into_iter().take(len)
     }
 
     #[cfg(test)]
@@ -250,7 +266,7 @@ impl Conversation {
 
     /// Runs `work` for the open conversations that are not in the view.
     pub(crate) fn each_other_pane(&mut self, mut work: impl FnMut(&mut Self)) {
-        for pane in self.split.ids().into_iter().skip(1) {
+        for pane in self.split.ids().skip(1) {
             self.with_pane(pane, &mut work);
         }
     }
@@ -380,9 +396,23 @@ impl Conversation {
         self.settle_focus();
         let cwd = self.product.thread.as_ref().and_then(|t| t.cwd.clone());
         let cwd = cwd.or_else(|| Some(self.product.cwd.clone()));
-        let blank = |open: bool, thread: &str| open && thread.is_empty();
-        let waits = |pane: &Pane| blank(pane.product.new_thread_open, &pane.selected);
-        let there = blank(self.product.new_thread_open, &self.selected);
+        // The page of a new child has a draft of its own and stays.
+        let blank =
+            |open: bool, thread: &str, draft: &str| open && thread.is_empty() && draft.is_empty();
+        let waits = |pane: &Pane| {
+            let product = &pane.product;
+            blank(
+                product.new_thread_open,
+                &pane.selected,
+                &product.new_draft_key,
+            )
+        };
+        let product = &self.product;
+        let there = blank(
+            product.new_thread_open,
+            &self.selected,
+            &product.new_draft_key,
+        );
         if there || self.split.others().any(waits) || self.add_pane() {
             self.new_thread(cwd.filter(|cwd| !cwd.is_empty()));
         }
@@ -415,10 +445,11 @@ impl Conversation {
 
     /// Takes a conversation off the screen. What runs in it goes on.
     pub(crate) fn close_pane(&mut self, pane: u64) {
-        if !self.split.many() || !self.split.ids().contains(&pane) {
+        if !self.split.many() || !self.split.ids().any(|id| id == pane) {
             return;
         }
         self.with_pane(pane, Self::leave_pane);
+        self.split.places.retain(|(id, _)| *id != pane);
         let next = self.split.grid.remove(pane);
         self.split.earlier.retain(|id| *id != pane);
         if self.split.focused == pane {
@@ -427,6 +458,10 @@ impl Conversation {
         }
         if self.split.current == pane {
             self.settle_focus();
+        }
+        #[cfg(windows)]
+        if let Some((_, closed)) = self.split.parked.iter_mut().find(|(id, _)| *id == pane) {
+            self.voice.take_over(&mut closed.voice);
         }
         self.split.parked.retain(|(id, _)| *id != pane);
         self.split.holder.take_if(|holder| *holder == pane);
@@ -496,12 +531,13 @@ impl Conversation {
         let split = &self.split;
         let waiting = split.parked.iter().filter(|(_, pane)| pane.panel());
         let own = self.beside_open().then_some(split.current);
-        let open = own.into_iter().chain(waiting.map(|(id, _)| *id));
-        let mut open: Vec<u64> = open.collect();
-        if open.len() > 1 {
-            open.retain(|pane| Some(*pane) != split.holder);
-        }
-        self.split.holder = open.first().copied();
+        let mut open = own.into_iter().chain(waiting.map(|(id, _)| *id));
+        let first = open.next();
+        self.split.holder = if first == split.holder {
+            open.next().or(first)
+        } else {
+            first
+        };
         if let Some(holder) = self.split.holder {
             self.with_pane(holder, Self::close_beside_others);
         }
@@ -518,7 +554,7 @@ impl Conversation {
         if !self.split.many() {
             return self.update_model(update);
         }
-        let asked = match &update {
+        let asked = match update {
             Update::Opened(count, _)
             | Update::Earlier(count, _)
             | Update::ThreadFailed(count, ..)
@@ -526,35 +562,38 @@ impl Conversation {
             | Update::History(count, _)
             | Update::Rejected(count, ..)
             | Update::SideChatRejected(count, ..)
-            | Update::SideChatOpenDeferred(count) => *count,
+            | Update::SideChatOpenDeferred(count) => count,
             #[cfg(windows)]
-            Update::Asset(count, _) => *count,
+            Update::Asset(count, _) => count,
             Update::Event(event) => {
                 if let ServerEvent::Thread { thread_id, .. } = event.as_ref() {
-                    let (event, panes) = (event.clone(), self.panes_with(thread_id));
-                    drop(update);
-                    return self.deliver_event(event, &panes);
+                    let (panes, len) = self.panes_with(thread_id);
+                    return self.deliver_event(event, &panes[..len]);
                 }
-                return self.update_model(update);
+                return self.update_model(Update::Event(event));
             }
-            Update::Deltas(run) => {
-                let panes = self.panes_with(&run.thread);
-                return self.deliver_text(update, &panes);
+            Update::Deltas(ref run) => {
+                let (panes, len) = self.panes_with(&run.thread);
+                return self.deliver_text(update, &panes[..len]);
             }
             _ => return self.update_model(update),
         };
         self.with_pane(pane_of(asked), |view| view.update_model(update));
     }
 
+    pub(crate) fn pane_takes_thread(&self, thread: &str) -> bool {
+        self.selected == thread || self.child.id == thread
+    }
+
     /// The panes that have a thread open, as the conversation itself or as a child beside it.
-    fn panes_with(&self, thread: &str) -> Vec<u64> {
+    fn panes_with(&self, thread: &str) -> ([u64; grid::MOST], usize) {
         let split = &self.split;
-        let own = self.selected == thread || self.child.id == thread;
+        let own = self.pane_takes_thread(thread);
         let waiting = split.parked.iter();
         let waiting =
             waiting.filter(|(_, pane)| pane.selected == thread || pane.child.id == thread);
         let own = own.then_some(split.current).into_iter();
-        own.chain(waiting.map(|(id, _)| *id)).collect()
+        pane_ids(own.chain(waiting.map(|(id, _)| *id)))
     }
 
     fn deliver_event(&mut self, event: Arc<ServerEvent>, panes: &[u64]) {
@@ -594,12 +633,12 @@ impl Conversation {
             return self.poll_history(waker);
         }
         let started = Instant::now();
-        let mut panes = self.split.ids();
-        panes.sort_unstable();
-        self.split.turn = (self.split.turn + 1) % panes.len();
-        panes.rotate_left(self.split.turn);
+        // Grid order stays stable across focus changes and temporary switches.
+        let (mut panes, len) = pane_ids(self.split.grid.panes());
+        self.split.turn = (self.split.turn + 1) % len;
+        panes[..len].rotate_left(self.split.turn);
         let mut next = None;
-        for pane in panes {
+        for &pane in &panes[..len] {
             let due = if started.elapsed() < Duration::from_millis(4) {
                 self.with_pane(pane, |view| view.poll_history(waker.clone()))
             } else {
@@ -612,6 +651,7 @@ impl Conversation {
 
     /// Closes the panes whose conversation is gone, except the last one.
     pub(crate) fn close_removed(&mut self, removed: &std::collections::HashSet<String>) {
+        self.remove_from_returning(removed);
         while let Some(pane) = (self.split.parked.iter())
             .find(|(_, pane)| removed.contains(&pane.selected))
             .map(|(id, _)| *id)

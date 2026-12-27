@@ -1,5 +1,6 @@
 //! Connects to a server once and lists its tools. Never calls one and never follows a redirect.
 use super::*;
+use crate::service_keys::ServiceKeys;
 use arco_agent_api::process::{Process, SpawnSpec, Stdout};
 use arco_proto::rpc::{McpCheckResult, McpFailure as Failure, McpTool as Tool};
 use std::{
@@ -15,11 +16,25 @@ const LOCAL: Duration = Duration::from_secs(90);
 type Check<T> = Result<T, Failure>;
 
 /// The value of a variable: the key the user gave to Arco, or the system's.
-fn value(data: &Path, server: &McpServer, name: &str) -> Check<std::ffi::OsString> {
-    let stored = stored_key(data, &server.name, name).map(Into::into);
+fn value(name: &str, stored: Option<String>) -> Check<std::ffi::OsString> {
     stored
+        .map(Into::into)
         .or_else(|| std::env::var_os(name))
         .ok_or_else(|| Failure::MissingKey(name.into()))
+}
+
+/// A concurrent key update must not mix two versions in one program's environment.
+fn program_values(data: &Path, server: &McpServer) -> impl Fn(&str) -> Check<std::ffi::OsString> {
+    let stored = (!data.as_os_str().is_empty() && !server.env_vars.is_empty()).then(|| {
+        let keys = ServiceKeys::in_folder(data).read().unwrap_or_default();
+        (keys, owner(&server.name))
+    });
+    move |name| {
+        let key = stored
+            .as_ref()
+            .and_then(|(keys, owner)| keys.get(owner, name));
+        value(name, key)
+    }
 }
 
 /// The program that a command starts, found as the agents find it.
@@ -51,7 +66,7 @@ struct Service {
     version: String,
 }
 
-/// `data` is Arco's own folder, which has the keys.
+/// `data` is Arco's own folder, which has the keys. It is empty for a server that has none there.
 pub(crate) async fn check(server: &McpServer, data: &Path) -> McpCheckResult {
     let result = attempt(server, data).await;
     result.unwrap_or_else(|failure| McpCheckResult {
@@ -102,7 +117,9 @@ impl Transport {
                 .build()
                 .map_err(|_| Failure::Unreachable)?;
             let name = Some(&server.bearer_env).filter(|name| !name.is_empty());
-            let token = name.map(|name| value(data, server, name)).transpose()?;
+            let token = name
+                .map(|name| value(name, stored_key(data, &server.name, name)))
+                .transpose()?;
             return Ok(Self::Http(Service {
                 client,
                 token: token.map(|token| token.to_string_lossy().into_owned()),
@@ -114,9 +131,9 @@ impl Transport {
         tokio::task::spawn_blocking(move || {
             let missing = || Failure::NoProgram(server.command.clone());
             let mut spec = SpawnSpec::new(locate(&server.command).ok_or_else(missing)?);
+            let read = program_values(&data, &server);
             for name in &server.env_vars {
-                let value = value(&data, &server, name)?;
-                spec.env.insert(name.into(), value);
+                spec.env.insert(name.into(), read(name)?);
             }
             spec.args = server.args.iter().map(Into::into).collect();
             if tokio::time::Instant::now() >= deadline {
@@ -240,9 +257,6 @@ impl Transport {
                 )
                 .await?;
             for tool in page["tools"].as_array().ok_or(Failure::Protocol)? {
-                if tools.len() >= 512 {
-                    return Ok(tools);
-                }
                 let name = tool["name"]
                     .as_str()
                     .filter(|v| !v.is_empty() && v.len() <= 256 && !v.chars().any(char::is_control))
@@ -255,6 +269,9 @@ impl Transport {
                     name: name.to_owned(),
                     detail: words.join(" ").chars().take(300).collect(),
                 });
+                if tools.len() == 512 {
+                    return Ok(tools);
+                }
             }
             let Some(cursor) = page["nextCursor"].as_str().filter(|c| !c.is_empty()) else {
                 return Ok(tools);

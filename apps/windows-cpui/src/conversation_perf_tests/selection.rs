@@ -100,7 +100,7 @@ fn perf_snapshots() {
         }
     }
     let ordinal = items[items.len() / 3].ordinal;
-    bench.conversation().restore = Some((ordinal, 0, 0.));
+    bench.conversation().restore = Some(crate::reading::Place::item(ordinal, 0, 0.));
     bench.settle(120, None);
     bench.decode_images();
     bench.snapshot("rail-jump");

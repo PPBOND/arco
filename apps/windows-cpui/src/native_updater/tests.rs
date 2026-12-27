@@ -1,4 +1,28 @@
 use super::*;
+
+fn candidate(version: &str) -> Candidate {
+    Candidate {
+        version: version.into(),
+        platform: Platform {
+            url: String::new(),
+            signature: String::new(),
+        },
+    }
+}
+
+#[test]
+fn a_late_check_cannot_replace_or_clear_a_newer_installer() {
+    let mut pending = Pending::default();
+    let old = pending.begin();
+    let new = pending.begin();
+    pending.finish(new, Some(candidate("2.0.0")));
+    pending.finish(old, Some(candidate("1.0.0")));
+    pending.finish(old, None);
+    assert_eq!(pending.candidate.as_ref().unwrap().version, "2.0.0");
+    pending.finish(new, None);
+    assert!(pending.candidate.is_none());
+}
+
 #[test]
 fn updater_accepts_only_the_exact_repository_windows_release_asset() {
     let repo = UPDATER_ENDPOINT
@@ -73,11 +97,31 @@ fn signed_windows_release_matches_the_embedded_key_and_rejects_tampering() {
     bytes[index] ^= 1;
     assert!(!verifies(&bytes));
 }
-#[test]
-fn installation_lock_is_released_when_the_owned_operation_ends() {
-    let installing = Arc::new(AtomicBool::new(true));
-    drop(Installing(installing.clone()));
-    assert!(!installing.load(Ordering::Acquire));
+#[tokio::test]
+async fn installation_lock_is_released_when_the_owned_operation_ends() {
+    // A cached installer and a stopped core fail before any network or disk access.
+    let updater = NativeUpdater {
+        current: String::new(),
+        core: Weak::new(),
+        ready: Arc::new(|_, _| unreachable!()),
+        pending: Mutex::new(Pending {
+            candidate: Some(candidate("2.0.0")),
+            ..Pending::default()
+        }),
+        installing: Arc::default(),
+    };
+    let busy = updater.installing.clone();
+    let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
+    let publish: Publish = Arc::new(move |event| {
+        if let ServerEvent::UpdateProgress { stage, .. } = event {
+            sender.send((stage, busy.load(Ordering::Acquire))).unwrap();
+        }
+    });
+    updater.install(publish, false).await.unwrap();
+    assert_eq!(events.recv().await, Some(("downloading".to_owned(), true)));
+    assert_eq!(events.recv().await, Some(("error".to_owned(), true)));
+    assert!(events.recv().await.is_none());
+    assert!(!updater.installing.load(Ordering::Acquire));
 }
 #[test]
 fn tauri_encoded_signatures_verify_the_entire_stream_and_reject_changed_bytes() {
@@ -149,4 +193,72 @@ fn cache_cleanup_skips_active_leases_recent_downloads_and_foreign_names() {
         fs::remove_file(path).unwrap();
     }
     fs::remove_dir(root).unwrap();
+}
+/// A paired device asked for the update, and remote access would come back with the restart.
+#[test]
+fn remote_access_does_not_come_back_without_the_restart() {
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path().join("arco");
+    fs::create_dir(&root).unwrap();
+    let on = serde_json::json!({"remote": {"enabled": true}});
+    fs::write(root.join("state.json"), on.to_string()).unwrap();
+    let package = folder.path().join("package");
+    fs::write(&package, b"MZ").unwrap();
+    let returns = |root: &Path| {
+        let state = fs::read(root.join("state.json")).unwrap();
+        let state: serde_json::Value = serde_json::from_slice(&state).unwrap();
+        state["remoteReturns"] == true
+    };
+    // Either the window is gone, or Windows does not start the installer.
+    let left = [false, true].map(|window| {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let home = Home::open(root.clone(), folder.path().to_owned()).unwrap();
+        let core =
+            runtime.block_on(async { Core::new(home, arco_core::registry::Registry::default()) });
+        let (events, told) = std::sync::mpsc::channel();
+        let (sender, installers) = std::sync::mpsc::channel();
+        let at = root.clone();
+        let busy = Arc::new(AtomicBool::new(true));
+        let installer = Installer {
+            _file: File::open(&package).unwrap(),
+            download: Download {
+                path: root.join("missing.exe"),
+                retain: false,
+            },
+            installing: Arc::new(Installing(busy.clone())),
+            publish: Arc::new(move |event| {
+                drop(events.send((event, busy.load(Ordering::Acquire))))
+            }),
+            bytes: 2,
+            core: Arc::downgrade(&core),
+            ready: Arc::new(move |installer, _| {
+                assert!(returns(&at));
+                if window {
+                    sender.send(installer).map_err(|error| error.to_string())
+                } else {
+                    Err("no window".into())
+                }
+            }),
+            runtime: runtime.handle().clone(),
+            prepared: false,
+            agreed: true,
+            remote: None,
+        };
+        installer.prepare();
+        if window {
+            let installer = installers.recv_timeout(Duration::from_secs(20)).unwrap();
+            drop(core);
+            runtime.shutdown_timeout(Duration::from_secs(5));
+            assert!(installer.launch().is_err());
+        } else {
+            let failure = std::iter::from_fn(|| told.recv_timeout(Duration::from_secs(20)).ok())
+                .find_map(|(event, busy)| match event {
+                    ServerEvent::UpdateProgress { error, .. } => error.map(|error| (error, busy)),
+                    _ => None,
+                });
+            assert_eq!(failure, Some(("no window".to_owned(), true)));
+        }
+        returns(&root)
+    });
+    assert_eq!(left, [false, false]);
 }

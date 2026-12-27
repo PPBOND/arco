@@ -1,15 +1,25 @@
 use super::{Conversation, Detail, FileTarget, Pending, Ui, Value, Workspace, json};
 use crate::application::WorkspaceRequest;
+#[cfg(windows)]
+use crate::workspace_watch::Changed;
 
 impl Conversation {
     pub(crate) fn pause_workspace_for_side(&mut self) {
-        if self.workspace.open {
+        if self.workspace.open && self.workspace.turn.is_none() {
             self.workspace.side_paused = true;
             #[cfg(windows)]
             {
                 self.workspace.watcher = Default::default();
                 self.workspace.refresh_pending = false;
+                self.workspace.refresh_detail = false;
             }
+        }
+    }
+
+    pub(super) fn resume_workspace_after_side(&mut self) {
+        self.workspace.side_paused = false;
+        if let Some((revision, value)) = self.workspace.deferred_trace.take() {
+            self.workspace_reply("workspace:trace", revision, value);
         }
     }
 
@@ -18,6 +28,7 @@ impl Conversation {
         if !self.workspace.open || self.workspace.turn.is_some() {
             self.workspace.watcher = Default::default();
             self.workspace.refresh_pending = false;
+            self.workspace.refresh_detail = false;
             self.workspace.side_paused = false;
             self.workspace.deferred_trace = None;
             return;
@@ -34,25 +45,36 @@ impl Conversation {
         let root = self.workspace.status["root"]
             .as_str()
             .unwrap_or(&self.workspace.cwd);
-        let changed = self.workspace.watcher.poll(root, ui)
-            || (root.is_empty() && self.workspace.side_paused);
+        let unwatched = root.is_empty() && self.workspace.side_paused;
+        let remote = self.remote_files();
+        let changed = self
+            .workspace
+            .watcher
+            .poll(root, remote, ui)
+            .or_else(|| unwatched.then(Changed::everything));
         self.workspace_watch_update(changed, regained);
     }
 
     #[cfg(windows)]
-    pub(super) fn workspace_watch_update(&mut self, changed: bool, regained: bool) {
+    pub(super) fn workspace_watch_update(&mut self, changed: Option<Changed>, regained: bool) {
         if self.workspace.side_paused {
             // The new watch reports a change when registration finishes. Read after registration
             // so the catch-up covers everything while the panel was hidden.
-            if self.side_open() || !changed {
+            if self.side_open() || changed.is_none() {
                 return;
             }
-            self.workspace.side_paused = false;
-            if let Some((revision, value)) = self.workspace.deferred_trace.take() {
-                self.workspace_reply("workspace:trace", revision, value);
+            self.resume_workspace_after_side();
+        }
+        if let Some(changed) = &changed {
+            self.workspace.forget_touched(changed);
+            // A build or another file's save leaves the text on show alone.
+            if self.workspace.detail_touched(changed) {
+                self.workspace.refresh_detail = true;
+                self.workspace.file_outdated = true;
             }
         }
-        self.workspace.refresh_pending |= changed || regained;
+        self.workspace.refresh_detail |= regained;
+        self.workspace.refresh_pending |= changed.is_some() || regained;
         if !self.workspace.refresh_pending {
             return;
         }
@@ -72,7 +94,10 @@ impl Conversation {
             return;
         }
         self.workspace.refresh_pending = false;
-        self.refresh_open_workspace();
+        self.refresh_workspace_lists();
+        if std::mem::take(&mut self.workspace.refresh_detail) {
+            self.refresh_shown_detail();
+        }
     }
     pub(super) fn status_in_flight(&self) -> bool {
         self.product.pending.values().any(|pending| matches!(pending,
@@ -111,6 +136,11 @@ impl Conversation {
         params: Value,
         key: &'static str,
     ) {
+        if matches!(key, "workspace:file" | "workspace:review")
+            && self.workspace.preparing.is_none()
+        {
+            self.workspace.saved_notes = 0;
+        }
         if key == "workspace:log" {
             self.workspace.log.begin(
                 params["start"].as_u64().unwrap_or(0) as usize,
@@ -150,8 +180,15 @@ impl Conversation {
         let revision = self.workspace.revision + 1;
         let detail_revision = self.workspace.detail_revision + 1;
         if self.workspace.turn.is_some() || cwd != self.workspace.cwd {
-            self.workspace = Workspace::default();
-            self.workspace.detail_revision = detail_revision;
+            self.workspace = Workspace {
+                detail_revision,
+                parked_notes: self.workspace.take_notes(),
+                ..Workspace::default()
+            };
+        } else if matches!(self.workspace.detail, Detail::File { .. }) {
+            self.ensure_preview_owner();
+        } else if self.workspace.preview_thread != self.selected {
+            self.sync_preview_owner();
         }
         if self.workspace.tab != tab {
             // The changes sidebar lists files; history uses it for commit details.
@@ -211,10 +248,16 @@ impl Conversation {
         );
     }
     pub(crate) fn read_file(&mut self, path: String) {
+        self.workspace.preview_history = None;
         self.open_file_target(FileTarget::File { path, blame: false });
     }
     pub(super) fn open_file_target(&mut self, target: FileTarget) {
         self.workspace.origin = None;
+        if matches!(target, FileTarget::File { .. })
+            || self.workspace.preview_thread != self.selected
+        {
+            self.sync_preview_owner();
+        }
         match target {
             FileTarget::File { path, blame } => {
                 if self.workspace.status.is_null() {
@@ -222,11 +265,11 @@ impl Conversation {
                 }
                 self.workspace
                     .begin_detail(Detail::File { blame }, path, None);
-                self.workspace_fetch(
-                    "workspace.readFile",
-                    json!({"cwd":self.workspace.cwd,"path":self.workspace.path}),
-                    "workspace:file",
-                );
+                // Blame needs the current text at once, so only a plain view starts from memory.
+                if !blame {
+                    self.workspace.restore_file();
+                }
+                self.request_file_preview();
             }
             FileTarget::Review { path, old } => {
                 self.workspace
@@ -243,6 +286,9 @@ impl Conversation {
     }
     pub(super) fn read_diff(&mut self, path: String, old: Option<String>, commit: Option<String>) {
         if let Some(id) = commit {
+            if self.workspace.preview_thread != self.selected {
+                self.sync_preview_owner();
+            }
             self.workspace
                 .begin_detail(Detail::CommitDiff(id.clone()), path, old);
             self.workspace_fetch("workspace.gitCommitDiff",json!({"cwd":self.workspace.cwd,"path":self.workspace.path,"oldPath":self.workspace.old_path,"id":id}),"workspace:commit-diff");
@@ -299,6 +345,7 @@ impl Conversation {
         {
             return;
         }
+        self.workspace.recent_files.clear();
         self.workspace_files_invalidate();
         self.refresh_status_if_needed();
         if matches!(
@@ -325,17 +372,24 @@ impl Conversation {
     }
 
     pub(super) fn refresh_open_workspace(&mut self) {
+        self.refresh_workspace_lists();
+        self.refresh_shown_detail();
+    }
+
+    fn refresh_workspace_lists(&mut self) {
         self.workspace_files_invalidate();
         self.refresh_status_if_needed();
         if self.file_history_open() || matches!(self.workspace.tab.as_str(), "history" | "graph") {
             self.workspace.log.revalidate();
         }
+    }
+
+    fn refresh_shown_detail(&mut self) {
         match self.workspace.detail {
-            Detail::File { .. } => self.workspace_fetch(
-                "workspace.readFile",
-                json!({"cwd":self.workspace.cwd,"path":self.workspace.path}),
-                "workspace:file",
-            ),
+            Detail::File { .. } => {
+                self.sync_preview_owner();
+                self.request_file_preview();
+            }
             Detail::WorktreeReview => self.workspace_fetch("workspace.gitReview",
                 json!({"cwd":self.workspace.cwd,"path":self.workspace.path,"oldPath":self.workspace.old_path,
                     "knownSnapshot":self.workspace.review["snapshot"]}), "workspace:review"),
@@ -346,6 +400,9 @@ impl Conversation {
         match self.workspace.detail.clone() {
             Detail::File { .. } | Detail::WorktreeReview => {
                 if let Some(target) = self.workspace.file_target() {
+                    // An explicit reload shows nothing from before it.
+                    self.workspace.file_outdated = true;
+                    self.workspace.forget_current_file();
                     self.open_file_target(target);
                 }
             }
@@ -436,6 +493,7 @@ impl Conversation {
         if generation != self.workspace.detail_revision
             || epoch != self.workspace.blame.epoch
             || self.workspace.detail != (Detail::File { blame: true })
+            || !self.ensure_preview_owner()
         {
             return;
         }

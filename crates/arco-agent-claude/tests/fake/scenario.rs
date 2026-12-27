@@ -261,7 +261,7 @@ async fn check_interrupt(session: &dyn Session, receiver: &mut Events) {
         .unwrap();
     assert_eq!(session.steerable_turn().as_deref(), Some(turn.as_str()));
     arco_agent_api::ARCO_MESSAGE
-        .scope((), session.steer(&turn, vec![text(NEWS)]))
+        .scope(Default::default(), session.steer(&turn, vec![text(NEWS)]))
         .await
         .unwrap();
     session.interrupt().await.unwrap();

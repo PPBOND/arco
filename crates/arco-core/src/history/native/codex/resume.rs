@@ -13,6 +13,7 @@ use std::{
 pub(crate) struct StoreCache {
     pub(super) items: kept::KeptItems,
     pub(super) lineage: Lineage,
+    pub(super) outlines: Outlines,
     rows: Mutex<HashMap<PathBuf, StateRows>>,
     /// The rollouts read last, newest first.
     usage: Mutex<VecDeque<UsageAt>>,
@@ -151,7 +152,7 @@ pub(super) fn state_row(
 }
 
 /// Goes past the end of a line. Also says whether there was one.
-fn skip_line(lines: &mut impl BufRead) -> std::io::Result<(u64, bool)> {
+pub(super) fn skip_line(lines: &mut impl BufRead) -> std::io::Result<(u64, bool)> {
     let mut skipped = 0;
     loop {
         let block = lines.fill_buf()?;
@@ -187,7 +188,19 @@ pub(super) struct UsageLog {
 const KEPT_ENDS: usize = 64;
 
 /// So much of a line tells what it is.
-const HEAD: usize = 512;
+pub(super) const HEAD: usize = 512;
+
+/// The kind of a record and that of what it holds, if its line begins with both as Codex writes
+/// them.
+pub(super) fn kinds(head: &[u8]) -> Option<(&[u8], &[u8])> {
+    const KIND: &[u8] = b"\"type\":\"";
+    static FIND: std::sync::LazyLock<memchr::memmem::Finder<'static>> =
+        std::sync::LazyLock::new(|| memchr::memmem::Finder::new(KIND));
+    let record = &head[FIND.find(head)? + KIND.len()..];
+    let (record, held) = record.split_at(memchr::memchr(b'"', record)?);
+    let held = held.strip_prefix(b"\",\"payload\":{\"type\":\"")?;
+    Some((record, &held[..memchr::memchr(b'"', held)?]))
+}
 
 impl UsageLog {
     /// Goes through all the lines and returns how far the whole ones reach. If the last one is only
@@ -238,21 +251,12 @@ impl UsageLog {
             b"turn_aborted",
             b"turn_failed",
         ];
-        const KIND: &[u8] = b"\"type\":\"";
-        static FIND: std::sync::LazyLock<memchr::memmem::Finder<'static>> =
-            std::sync::LazyLock::new(|| memchr::memmem::Finder::new(KIND));
-        let Some(at) = FIND.find(head) else {
-            return false;
-        };
-        let record = &head[at + KIND.len()..];
-        let holds = |kind: &[u8]| {
-            let held = record.strip_prefix(kind)?;
-            let held = held.strip_prefix(b"\",\"payload\":{\"type\":\"")?;
-            Some(&held[..memchr::memchr(b'"', held)?])
-        };
         // Lines of another kind, or written in another order, are read in full.
-        holds(b"event_msg").is_some_and(|held| !EVENTS.contains(&held))
-            || holds(b"response_item").is_some_and(|held| held != b"agent_message")
+        match kinds(head) {
+            Some((b"event_msg", held)) => !EVENTS.contains(&held),
+            Some((b"response_item", held)) => held != b"agent_message",
+            _ => false,
+        }
     }
 
     pub(super) fn observe(&mut self, line: &[u8], span: &Span) {
@@ -334,7 +338,7 @@ impl StoreCache {
                 self.follow(path, span)?
             } else {
                 let mut part = UsageLog::default();
-                let mut lines = reader_from(path, self.lineage.start(&span.file), u64::MAX)?;
+                let mut lines = reader_from(path, self.lineage.start(path), u64::MAX)?;
                 let mut last = Vec::new();
                 let read = part.read(&mut lines, span, &mut last);
                 arco_agent_api::blocking::check()?;
@@ -357,13 +361,14 @@ impl StoreCache {
     /// Lets go of what nobody has asked for in a while.
     pub(crate) fn expire(&self) {
         self.lineage.expire();
+        self.outlines.expire();
     }
 
     /// Continues where the last read of the same file ended.
     fn follow(&self, path: &Path, span: &Span) -> Result<UsageLog> {
         let mut file = File::open(path).map_err(internal)?;
         let meta = file.metadata().map_err(internal)?;
-        let stamp = file_mark(path).unwrap_or_default();
+        let stamp = crate::history::metadata_mark(&meta).unwrap_or_default();
         let saved = {
             let mut usage = self.usage.lock().unwrap();
             let at = usage.iter().position(|at| at.path == path);
@@ -373,7 +378,7 @@ impl StoreCache {
             .filter(|at| at.place.holds(&mut file, &meta, &stamp))
             .map(|at| (at.place, at.log))
             .unwrap_or_default();
-        let start = self.lineage.start(&span.file).min(meta.len());
+        let start = self.lineage.start(path).min(meta.len());
         place.offset = place.offset.max(start);
         file.seek(SeekFrom::Start(place.offset)).map_err(internal)?;
         let rest = (&mut file).take(meta.len() - place.offset);

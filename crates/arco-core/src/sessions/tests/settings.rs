@@ -1,5 +1,6 @@
 //! A conversation shows the model and reasoning effort that its next turn runs with, and what the
 //! user chose stays chosen.
+use super::child_tools::until;
 use super::*;
 use crate::{home::Home, registry::Registry};
 use arco_agent_api::{Agent, AgentOptions, EventSink, SessionPage, WireLog, async_trait};
@@ -34,7 +35,12 @@ fn options(values: &Values) -> Vec<ConfigOption> {
             "medium",
             &["medium", "high", "ultra"],
         ),
-        option("mode", "mode", "default", &["default", "plan", "bypass"]),
+        option(
+            "mode",
+            "mode",
+            "default",
+            &["default", "plan", "bypass", "acceptEdits", "auto"],
+        ),
     ]
 }
 
@@ -106,7 +112,7 @@ struct FixtureAgent(Arc<Fixture>);
 #[async_trait]
 impl Agent for FixtureAgent {
     fn id(&self) -> &str {
-        "settings-fixture"
+        "claude"
     }
     fn defaults_revision(&self) -> Option<String> {
         let changed = self.0.changed_defaults.load(Ordering::SeqCst);
@@ -156,7 +162,7 @@ impl Agent for FixtureAgent {
     async fn shutdown(&self) {}
 }
 
-const ID: &str = "settings-fixture:thread";
+const ID: &str = "claude:thread";
 
 struct Bench {
     _root: tempfile::TempDir,
@@ -174,7 +180,7 @@ impl Bench {
         let core = Core::new(home, Registry::new([agent]).unwrap());
         let cwd = crate::files::directory(root.path()).unwrap();
         let cwd = Some(cwd.to_string_lossy().into_owned());
-        let mut summary = new_summary("settings-fixture", "thread", "Test".into(), cwd);
+        let mut summary = new_summary("claude", "thread", "Test".into(), cwd);
         summary.model = Some("astra".into());
         core.store.attached(&summary, "Test").unwrap();
         let thread = Arc::new(Thread::new(&core, Timeline::new(summary)));
@@ -199,7 +205,7 @@ impl Bench {
     fn reported(&self, version: Option<&str>, last: &[(&str, &str)]) {
         let version = match version {
             Some(version) => Some(version.into()),
-            None => self.core.detected_options_version("settings-fixture"),
+            None => self.core.detected_options_version("claude"),
         };
         let options = options(&values(last));
         let store = &self.core.store;
@@ -213,7 +219,7 @@ impl Bench {
     async fn catalogue(&self) -> arco_proto::rpc::AgentOptionsResult {
         let summary = self.thread.state.lock().unwrap().summary.clone();
         let params = AgentOptionsParams {
-            agent_id: "settings-fixture".into(),
+            agent_id: "claude".into(),
             cwd: summary.cwd,
             selected: None,
             prepare: None,
@@ -381,4 +387,42 @@ async fn options_are_read_again_after_the_defaults_changed_in_the_agent_itself()
     bench.catalogue().await;
     bench.catalogue().await;
     assert_eq!(reads(), 2);
+}
+
+/// The user can allow something "for this session" in a request, which the agent then reports like
+/// any other change of its mode.
+#[tokio::test]
+async fn an_agent_raises_its_access_only_for_the_running_session() {
+    for (saved, now, next) in [
+        ("default", "acceptEdits", "default"),
+        ("acceptEdits", "auto", "acceptEdits"),
+        // Arco does not know how much this one allows.
+        ("default", "bypass", "default"),
+        // Less than what the user chose is no risk.
+        ("acceptEdits", "default", "default"),
+        ("auto", "acceptEdits", "acceptEdits"),
+    ] {
+        let bench = Bench::new(Fixture {
+            keeps_settings: true,
+            ..Fixture::default()
+        });
+        bench.core.agents(false).await;
+        bench.save(&[("mode", saved), ("effort", "medium")]);
+        bench.thread.attach(None).await.unwrap();
+        let runs_with = |mode: &str| {
+            let options = bench.thread.state.lock().unwrap().options.clone();
+            let mut options = options.iter();
+            options.any(|one| one.id == "mode" && one.current_value == mode)
+        };
+        until(|| runs_with(saved)).await;
+        bench.fixture.change(&[("mode", now)]);
+        bench.fixture.report();
+        until(|| runs_with(now)).await;
+        // One change is saved after the other, so the first is dealt with once the second is there.
+        bench.fixture.change(&[("effort", "high")]);
+        bench.fixture.report();
+        let kept = || bench.core.home.saved_thread_options(ID);
+        until(|| kept()["effort"] == "high").await;
+        assert_eq!(kept()["mode"], next, "{saved} {now}");
+    }
 }

@@ -135,7 +135,6 @@ impl Lanes {
             }
         };
         self.release(lane);
-        let mut bottom = Vec::with_capacity(parents.len());
         for (index, parent) in parents.iter().enumerate() {
             let target = match self.lane_of.get(parent) {
                 Some(&existing) => existing,
@@ -146,15 +145,7 @@ impl Lanes {
                     target
                 }
             };
-            bottom.push(target);
-        }
-        let width = self.waiting.len().max(lane + 1).max(width_before);
-        while self.waiting.last().is_some_and(Option::is_none) {
-            self.waiting.pop();
-            self.free.remove(&self.waiting.len());
-        }
-        let window = window?;
-        for target in bottom {
+            let Some(window) = window else { continue };
             let (low, high) = (lane.min(target), lane.max(target));
             if high < window.start || low >= window.end {
                 continue;
@@ -167,7 +158,12 @@ impl Lanes {
                 color: line_color,
             });
         }
-        Some(GitGraphRow {
+        let width = self.waiting.len().max(lane + 1).max(width_before);
+        while self.waiting.last().is_some_and(Option::is_none) {
+            self.waiting.pop();
+            self.free.remove(&self.waiting.len());
+        }
+        window.map(|_| GitGraphRow {
             lane: lane as u16,
             color,
             width: width as u16,

@@ -23,6 +23,23 @@ fn restart_resolves_the_active_member_once_and_does_not_steal_navigation() {
 }
 
 #[test]
+fn restart_falls_back_once_when_the_lookup_times_out_on_a_live_connection() {
+    let mut app = Conversation::default();
+    app.product.host.visible = true;
+    app.product.connected = true;
+    app.product.ready = true;
+    app.restoring_thread = true;
+    app.product.pending.insert(
+        13,
+        crate::application::Pending::RestoreLast("codex:saved".into()),
+    );
+    app.reject_reply(13, "delivery_unknown".into(), "timed out".into());
+    app.restore_last_thread();
+    assert_eq!(app.selected, "codex:saved");
+    assert_eq!(app.generation, 1);
+}
+
+#[test]
 fn restart_keeps_the_latest_open_even_if_new_is_clicked_before_the_next_frame() {
     let home = Fixture::new();
     {
@@ -302,6 +319,59 @@ fn restart_prepares_a_hidden_paired_computer_but_not_a_hidden_local_window() {
 }
 
 #[test]
+fn failed_draft_load_releases_the_catalogue_on_startup_and_reconnect() {
+    use crate::backend::{Backend, Command as Request, Update};
+    use serde_json::json;
+
+    for (reconnect, fail_offline) in [(false, false), (true, false), (true, true)] {
+        let mut app = Conversation::default();
+        let (backend, mut commands) = Backend::recording();
+        app.backend = Some(backend);
+        let _writes = recording_writer(&mut app);
+        app.product.composer.drafts.loaded = false;
+        app.product.connected = true;
+        let prefs = json!({"prefs":{}});
+        let failed = || Reply::LoadStatus("unavailable".into());
+        app.initial_preferences(prefs.clone());
+        assert!(app.product.catalogue.again && !app.catalog_pending);
+        if reconnect {
+            app.update_model(Update::Disconnected("offline".into()));
+            if fail_offline {
+                app.draft_reply(failed());
+                assert!(app.product.catalogue.again && !app.catalog_pending);
+            }
+            let info = serde_json::from_value(json!({
+                "version":"1", "protocolVersion":arco_proto::PROTOCOL_VERSION,
+                "platform":"windows", "hostname":"fixture", "homeDir":"", "dataDir":"",
+                "remoteClient":true
+            }))
+            .unwrap();
+            app.update_model(Update::Connected(info));
+            let id = std::iter::from_fn(|| commands.try_recv().ok())
+                .find_map(|request| match request {
+                    Request::Rpc(id, "prefs.get", _) => Some(id),
+                    Request::Catalog(_) => panic!("listed before preferences"),
+                    _ => None,
+                })
+                .unwrap();
+            app.receive_reply(id, prefs);
+        }
+        if !fail_offline {
+            assert!(app.drafts_loading() && !app.catalog_pending);
+            app.draft_reply(failed());
+        }
+        app.draft_reply(failed());
+        assert!(app.drafts_send_blocked("codex:a") && app.draft_error().is_some());
+        assert!(app.catalog_pending && !app.product.catalogue.again);
+        let requests = std::iter::from_fn(|| commands.try_recv().ok());
+        let listed = requests
+            .filter(|r| matches!(r, Request::Catalog(_)))
+            .count();
+        assert_eq!(listed, 1);
+    }
+}
+
+#[test]
 fn foreground_restart_opens_before_the_window_is_shown_even_when_drafts_arrive_late() {
     use crate::backend::Command as Request;
     let home = Fixture::new();
@@ -381,4 +451,67 @@ fn restart_uses_embedded_preferences_and_opens_once_before_background_services()
         }
     }
     assert_eq!(opens, 1);
+}
+
+#[test]
+fn restart_keeps_places_until_the_whole_split_is_back() {
+    use crate::reading::{Place, Spot};
+    let home = Fixture::new();
+    let place = Place {
+        spot: Spot::Past(18, 7, 2),
+        above: 12.,
+    };
+    {
+        let (mut app, _requests) = startup(&home.0);
+        app.open("codex:one".into());
+        opened(&mut app, "codex:one");
+        app.open_beside("codex:two".into());
+        opened(&mut app, "codex:two");
+        app.bookmarks.insert("codex:one".into(), place);
+    }
+    let (mut app, _requests) = startup(&home.0);
+    app.update_model(crate::backend::Update::Disconnected("offline".into()));
+    app.remember_places(true);
+    assert_eq!(app.product.composer.drafts.places["codex:one"], place);
+    app.product.connected = true;
+    app.restore_last_thread();
+    assert_eq!(app.selected, "codex:two");
+    app.remember_places(true);
+    drop(app);
+    assert_eq!(load(&home.0).unwrap().places["codex:one"], place);
+}
+
+#[test]
+fn restart_returns_to_the_place_in_an_earlier_session() {
+    use crate::reading::{Place, Spot};
+    let home = Fixture::new();
+    let place = Place {
+        spot: Spot::Past(18, 7, 2),
+        above: 12.,
+    };
+    // Before, a message of an earlier session had no parts.
+    let older = r#"{"spot":{"Past":[18,7]},"above":12.0}"#;
+    let older: Place = serde_json::from_str(older).unwrap();
+    assert_eq!((older.spot, older.above), (Spot::Past(18, 7, 0), 12.));
+    {
+        let (mut app, _) = startup(&home.0);
+        app.open("codex:resume".into());
+        opened(&mut app, "codex:resume");
+        app.bookmarks.insert("codex:resume".into(), place);
+        app.bookmarks.insert("codex:closed".into(), place);
+    }
+    let (mut app, _) = startup(&home.0);
+    app.restore_last_thread();
+    assert_eq!(app.selected, "codex:resume");
+    assert_eq!(app.restore, Some(place));
+    assert!(!app.bookmarks.contains_key("codex:closed"));
+    opened(&mut app, "codex:resume");
+    // One in the open session is not kept: that opens at its newest message.
+    app.restore = None;
+    app.bookmarks
+        .insert("codex:resume".into(), Place::item(3, 0, 0.));
+    drop(app);
+    let (mut app, _) = startup(&home.0);
+    app.restore_last_thread();
+    assert_eq!(app.restore, None);
 }

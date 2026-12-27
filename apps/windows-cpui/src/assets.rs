@@ -28,6 +28,8 @@ thread_local! {
     static PALETTE:RefCell<Option<Palette>>=const{RefCell::new(None)};
     static CUSTOM:RefCell<Option<CustomPalette>>=const{RefCell::new(None)};
     static LANGUAGE:std::cell::Cell<&'static str>=const{std::cell::Cell::new("en")};
+    // Only static UI keys are cached. Dynamic labels still go through localized().
+    static LABELS: RefCell<HashMap<&'static str, &'static str>> = RefCell::new(HashMap::new());
 }
 /// The renderer and the settings control must agree even before a device
 /// has saved a zoom preference. OS display scaling is applied separately.
@@ -60,13 +62,16 @@ pub fn set_current(prefs: &Value, dark: bool) {
         _ => FontKind::Ui,
     };
     CURRENT.set((size, font));
-    LANGUAGE.set(language(prefs));
-    PALETTE.with_borrow_mut(|value| *value = Some(palette_mode(prefs, dark)));
+    let language = language(prefs);
+    if LANGUAGE.replace(language) != language {
+        LABELS.with_borrow_mut(HashMap::clear);
+    }
+    PALETTE.with_borrow_mut(|value| *value = Some(palette_mode(prefs, Mode::Current(dark))));
 }
 pub fn current_palette() -> Palette {
     PALETTE.with_borrow(|p| {
         p.clone()
-            .unwrap_or_else(|| palette_mode(&Value::Null, false))
+            .unwrap_or_else(|| palette_mode(&Value::Null, Mode::Fixed(false)))
     })
 }
 pub fn chat_style() -> (f32, FontKind) {
@@ -154,7 +159,7 @@ pub fn text(prefs: &Value, key: &str) -> String {
         .to_owned()
 }
 pub fn t(key: &'static str) -> &'static str {
-    localized(key)
+    LABELS.with_borrow_mut(|labels| *labels.entry(key).or_insert_with(|| localized(key)))
 }
 pub(crate) fn current_language() -> &'static str {
     LANGUAGE.get()
@@ -186,8 +191,14 @@ pub(crate) fn language(prefs: &Value) -> &'static str {
                 .unwrap_or("en");
             }
         }
-        "en"
+        preferred_language(&cpui::preferred_languages())
     })
+}
+
+fn preferred_language(tags: &[String]) -> &'static str {
+    tags.iter()
+        .find_map(|tag| crate::desktop_state::normalize_desktop_lang(tag))
+        .unwrap_or("en")
 }
 
 pub fn color(value: &Value) -> Color {
@@ -200,8 +211,14 @@ pub fn color(value: &Value) -> Color {
     }
 }
 
-fn palette_mode(prefs: &Value, dark: bool) -> Palette {
+enum Mode {
+    Fixed(bool),
+    Current(bool),
+}
+
+fn palette_mode(prefs: &Value, requested: Mode) -> Palette {
     let id = prefs["themeId"].as_str().unwrap_or("default");
+    let (Mode::Fixed(dark) | Mode::Current(dark)) = requested;
     let mode = if dark { "dark" } else { "light" };
     if let Some(theme) = product()["themes"]
         .as_array()
@@ -223,6 +240,15 @@ fn palette_mode(prefs: &Value, dark: bool) -> Palette {
         .flatten()
         .find(|theme| theme["id"] == id)
     {
+        // CPUI's is_dark() reports brightness, which a custom background edit can invert.
+        let dark = match requested {
+            Mode::Fixed(dark) => dark,
+            Mode::Current(dark) => match theme_appearance(prefs, custom) {
+                cpui::Appearance::Light => false,
+                cpui::Appearance::Dark => true,
+                cpui::Appearance::System => dark,
+            },
+        };
         return CUSTOM.with_borrow_mut(|cache| {
             if cache.as_ref().is_none_or(|(source, _, _)| source != custom) {
                 let light = crate::colors::tokens(custom, false)
@@ -277,15 +303,20 @@ pub fn locale(prefs: &Value) -> cpui::Locale {
 /// The appearance the UI takes: a custom theme made for one appearance always takes that one;
 /// otherwise the light, dark or system choice, which stays for when another theme is chosen.
 pub fn appearance(prefs: &Value) -> cpui::Appearance {
-    let single = prefs["themeId"].as_str().and_then(|id| {
+    let custom = prefs["themeId"].as_str().and_then(|id| {
         prefs["customThemes"]
             .as_array()
             .into_iter()
             .flatten()
             .find(|theme| theme["id"] == id)
-            .and_then(|theme| theme["appearance"].as_str())
-            .filter(|mode| matches!(*mode, "light" | "dark"))
     });
+    theme_appearance(prefs, custom.unwrap_or(&Value::Null))
+}
+
+fn theme_appearance(prefs: &Value, custom: &Value) -> cpui::Appearance {
+    let single = custom["appearance"]
+        .as_str()
+        .filter(|mode| matches!(*mode, "light" | "dark"));
     match single.or(prefs["theme"].as_str()) {
         Some("dark") => cpui::Appearance::Dark,
         Some("light") => cpui::Appearance::Light,
@@ -293,26 +324,22 @@ pub fn appearance(prefs: &Value) -> cpui::Appearance {
     }
 }
 pub fn theme(prefs: &Value, dark: bool) -> Theme {
-    let p = palette_mode(prefs, dark);
-    // The product's built-in palettes are immutable. Keep one converted palette
-    // per mode and thread. Custom previews are live, so always resolve those.
-    if let Palette::BuiltIn(tokens) = p {
-        thread_local! {
-            static THEMES: std::cell::Cell<[Option<(&'static Value, Theme)>; 2]> =
-                const { std::cell::Cell::new([None, None]) };
-        }
-        let mut cached = THEMES.get();
-        if let Some((key, theme)) = cached[dark as usize]
-            && std::ptr::eq(key, tokens)
-        {
-            return theme;
-        }
-        let theme = palette_theme(tokens, dark);
-        cached[dark as usize] = Some((tokens, theme));
-        THEMES.set(cached);
-        return theme;
+    // A preview edit replaces the Rc. Hold the old palette until its theme is replaced too.
+    thread_local! {
+        static THEMES: RefCell<[Option<(Palette, Theme)>; 2]> = const { RefCell::new([None, None]) };
     }
-    palette_theme(&p, dark)
+    let tokens = palette_mode(prefs, Mode::Fixed(dark));
+    THEMES.with_borrow_mut(|themes| {
+        let slot = &mut themes[dark as usize];
+        if let Some((key, theme)) = slot
+            && std::ptr::eq(&**key, &*tokens)
+        {
+            return *theme;
+        }
+        let theme = palette_theme(&tokens, dark);
+        *slot = Some((tokens, theme));
+        theme
+    })
 }
 
 fn palette_theme(p: &Value, dark: bool) -> Theme {

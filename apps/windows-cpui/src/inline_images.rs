@@ -7,7 +7,7 @@ use arco_proto::rpc::FilePreviewContent;
 use serde_json::{Value, json};
 use std::{
     cell::RefCell,
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     hash::{DefaultHasher, Hash, Hasher},
     rc::Rc,
     time::{Duration, Instant},
@@ -88,6 +88,7 @@ pub(crate) enum Preview {
 }
 
 const ENTRY_LIMIT: usize = 256;
+const SIZES: usize = 4096;
 const BUDGET: usize = 24 * 1024 * 1024;
 /// Several small reads share a slow link's round trips. The host scales two at a time.
 const READS: usize = 4;
@@ -107,6 +108,8 @@ struct Entry {
     expires: Instant,
     used: u64,
     retry: Option<u8>,
+    /// The picture returned to view while stale, but may still be waiting for a read slot.
+    refresh: bool,
 }
 
 #[derive(Default)]
@@ -121,7 +124,7 @@ pub(crate) struct Images {
     /// them keeps its place.
     sizes: HashMap<Key, (u32, u32)>,
     /// Pictures whose size was not asked for yet.
-    unmeasured: Vec<Key>,
+    unmeasured: VecDeque<Key>,
     /// How much the pictures painted since the last [`Images::grown`] became taller.
     growth: f32,
     online: bool,
@@ -170,7 +173,10 @@ impl Images {
             && !self.sizes.contains_key(&key)
             && !self.cache.contains_key(&key)
         {
-            self.unmeasured.push(key);
+            if self.unmeasured.len() == SIZES {
+                self.unmeasured.pop_front();
+            }
+            self.unmeasured.push_back(key);
         }
     }
 
@@ -182,21 +188,23 @@ impl Images {
         if !self.online {
             return None;
         }
-        let cwd = self.unmeasured.first()?.cwd.clone();
-        let mut taken = 0;
-        let keys: Vec<_> = (self.unmeasured)
-            .extract_if(.., |key| {
-                taken += usize::from(taken < MOST && key.cwd == cwd);
-                taken <= MOST && key.cwd == cwd
-            })
+        // Pages queue their pictures together. Drain the front without shifting later batches.
+        let cwd = &self.unmeasured.front()?.cwd;
+        let count = self
+            .unmeasured
+            .iter()
             .take(MOST)
+            .take_while(|key| &key.cwd == cwd)
+            .count();
+        let keys: Vec<_> = self.unmeasured.drain(..count).collect();
+        let paths: Vec<_> = keys
+            .iter()
+            .map(|key| match &key.source {
+                Source::Reply(path) => path,
+                _ => unreachable!("only replies are measured"),
+            })
             .collect();
-        let path = |key: &Key| match &key.source {
-            Source::Reply(path) | Source::Tool(path) => path.clone(),
-            Source::Embedded { .. } => String::new(),
-        };
-        let paths: Vec<_> = keys.iter().map(path).collect();
-        Some((json!({"cwd": cwd, "paths": paths}), keys))
+        Some((json!({"cwd": keys[0].cwd, "paths": paths}), keys))
     }
 
     pub(crate) fn measured(&mut self, keys: Vec<Key>, sizes: Vec<Option<(u32, u32)>>) {
@@ -209,8 +217,10 @@ impl Images {
 
     /// The width and height of a picture, as far as they are known.
     pub(crate) fn known_size(&self, key: &Key) -> Option<(u32, u32)> {
-        let read = || self.cache.get(key)?.whole;
-        self.sizes.get(key).copied().or_else(read)
+        self.cache
+            .get(key)
+            .and_then(|entry| entry.whole)
+            .or_else(|| self.sizes.get(key).copied())
     }
 
     /// Notes how tall the picture of the row being painted is. The list holds the top of the row
@@ -248,21 +258,22 @@ impl Images {
         if let Some(picture) = &entry.picture {
             let picture = picture.clone();
             // It stays on show while it is read again, and only once it comes back into view.
-            if due && !self.previous.contains(key) {
+            entry.refresh |= due && !self.previous.contains(key);
+            if entry.refresh {
                 self.want(key, 0);
             }
             return Preview::Picture(picture);
         }
         let retry = entry.retry;
-        let failed = Preview::Failed(entry.reason.clone());
+        let preview = if retry.is_some() {
+            Preview::Loading(self.sizes.get(key).copied())
+        } else {
+            Preview::Failed(entry.reason.clone())
+        };
         if due {
             self.want(key, retry.unwrap_or(0));
         }
-        if retry.is_some() {
-            Preview::Loading(None)
-        } else {
-            failed
-        }
+        preview
     }
 
     fn want(&mut self, key: &Key, attempt: u8) {
@@ -294,15 +305,20 @@ impl Images {
 
     /// The largest copy at hand of the picture that `key` names, and the picture's own size.
     pub(crate) fn copy_of(&self, key: &Key) -> Option<Copied> {
+        let mut key = key.clone();
         [Size::Reply, Size::Attachment, Size::Thumbnail]
             .into_iter()
             .find_map(|size| {
-                let key = Key {
-                    size,
-                    ..key.clone()
-                };
+                key.size = size;
                 let entry = self.cache.get(&key)?;
-                Some((entry.picture.clone()?, entry.whole))
+                let picture = entry.picture.as_ref()?;
+                // Only a fresh original can replace the viewer's read.
+                if entry.whole.is_none() && self.online && entry.expires <= Instant::now()
+                    || matches!(*picture.borrow(), Picture::Invalid)
+                {
+                    return None;
+                }
+                Some((picture.clone(), entry.whole))
             })
     }
 
@@ -403,6 +419,7 @@ impl Images {
             expires,
             used: self.clock,
             retry: None,
+            refresh: false,
         };
         match result {
             Some(FilePreviewContent::Image {
@@ -419,6 +436,8 @@ impl Images {
                     && shown.stamp == entry.stamp
                 {
                     shown.expires = expires;
+                    shown.whole = full_size;
+                    shown.refresh = false;
                     return;
                 }
                 entry.whole = full_size;
@@ -448,6 +467,7 @@ impl Images {
             && shown.picture.is_some()
         {
             shown.expires = Instant::now() + FRESH;
+            shown.refresh = false;
             return;
         }
         let retry = (transient && attempt == 0).then_some(1);
@@ -465,6 +485,7 @@ impl Images {
             expires: Instant::now() + wait,
             used: self.clock,
             retry,
+            refresh: false,
         };
         self.store(key, entry);
     }
@@ -480,15 +501,16 @@ impl Images {
         }
         self.visible
             .iter()
-            .filter_map(|key| self.cache.get(key))
-            .filter(|entry| entry.retry.is_some())
-            .map(|entry| {
-                entry
-                    .expires
+            .filter_map(|key| {
+                let entry = self.cache.get(key)?;
+                (entry.retry.is_some() && !self.active.contains_key(key)).then_some(entry.expires)
+            })
+            .min()
+            .map(|expires| {
+                expires
                     .saturating_duration_since(Instant::now())
                     .max(Duration::from_millis(1))
             })
-            .min()
     }
 
     fn prune(&mut self) {
@@ -541,8 +563,7 @@ impl Images {
     }
 
     fn keep_size(&mut self, key: Key, size: (u32, u32)) {
-        const SIZES: usize = 4096;
-        if self.sizes.len() >= SIZES {
+        if self.sizes.len() >= SIZES && !self.sizes.contains_key(&key) {
             self.sizes.clear();
         }
         self.sizes.insert(key, size);
@@ -753,12 +774,11 @@ pub(crate) fn tool_source(
     let url = path
         .get(..5)
         .is_some_and(|scheme| scheme.eq_ignore_ascii_case("file:"));
-    let path = if url {
-        tool_file_url(path)?
+    if url {
+        tool_file_url(path).map(Source::Tool)
     } else {
-        path.to_owned()
-    };
-    tool_path(&path).then_some(Source::Tool(path))
+        tool_path(path).then(|| Source::Tool(path.to_owned()))
+    }
 }
 
 pub(crate) fn decode(text: &str) -> Option<String> {
@@ -781,13 +801,11 @@ pub(crate) fn local_path(cwd: &str, href: &str) -> Option<String> {
     if href.len() > 4096 {
         return None;
     }
-    let root = cwd.replace('\\', "/");
-    let root = root
-        .strip_prefix("//?/")
-        .unwrap_or(&root)
-        .trim_end_matches('/');
     let raw = href.split(['#', '?']).next()?.trim();
-    let raw = if raw.to_ascii_lowercase().starts_with("file:") {
+    let raw = if raw
+        .get(..5)
+        .is_some_and(|s| s.eq_ignore_ascii_case("file:"))
+    {
         let url = reqwest::Url::parse(raw).ok()?;
         if url.host_str().is_some_and(|host| !host.is_empty()) {
             return None;
@@ -805,14 +823,16 @@ pub(crate) fn local_path(cwd: &str, href: &str) -> Option<String> {
         s.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
             && s.as_bytes().get(1..3) == Some(b":/")
     };
-    let windows = drive(root);
     let raw = raw.strip_prefix('/').filter(|s| drive(s)).unwrap_or(raw);
     if raw.contains(':') && (!drive(raw) || raw[2..].contains(':')) {
         return None;
     }
-    if !candidate(href) {
+    if !raster(raw) {
         return None;
     }
+    let root = cwd.replace('\\', "/");
+    let root = root.strip_prefix("//?/").unwrap_or(&root);
+    let windows = drive(root);
     if !drive(raw)
         && !raw.starts_with('/')
         && !raw.starts_with("~/")
@@ -820,6 +840,7 @@ pub(crate) fn local_path(cwd: &str, href: &str) -> Option<String> {
     {
         return None;
     }
+    let root = root.trim_end_matches('/');
     let prefix = format!("{root}/");
     let inside = if windows {
         raw.get(..prefix.len())
@@ -838,9 +859,7 @@ pub(crate) fn local_path(cwd: &str, href: &str) -> Option<String> {
             other => parts.push(other),
         }
     }
-    let path = parts.join("/");
-    let ext = path.rsplit('.').next()?.to_ascii_lowercase();
-    matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp").then_some(path)
+    Some(parts.join("/"))
 }
 
 /// Only adapter tools use the general file preview route. Markdown uses
@@ -884,7 +903,16 @@ fn tool_path(path: &str) -> bool {
     {
         return false;
     }
-    candidate(path)
+    raster(path)
+}
+
+/// A filesystem path is already decoded. A percent sign in its name is literal.
+fn raster(path: &str) -> bool {
+    path.rsplit_once('.').is_some_and(|(_, ext)| {
+        ["png", "jpg", "jpeg", "webp", "gif"]
+            .iter()
+            .any(|known| ext.eq_ignore_ascii_case(known))
+    })
 }
 
 pub(crate) fn candidate(href: &str) -> bool {
@@ -898,9 +926,11 @@ pub(crate) fn candidate(href: &str) -> bool {
     {
         return false;
     }
-    decode(raw)
-        .and_then(|path| path.rsplit('.').next().map(str::to_ascii_lowercase))
-        .is_some_and(|ext| matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif"))
+    if raw.contains('%') {
+        decode(raw).is_some_and(|path| raster(&path))
+    } else {
+        raster(raw)
+    }
 }
 
 #[path = "inline_images/tests.rs"]

@@ -81,7 +81,7 @@ fn a_thumbnail_carries_only_the_size_that_is_shown() {
     icon.save(root.path().join("icon.png")).unwrap();
     let content = |name: &str, edge: u32| {
         let path = root.path().join(name);
-        read_scaled(None, path.to_str().unwrap(), edge)
+        read_preview(None, path.to_str().unwrap(), Some(edge), None)
             .unwrap()
             .content
     };
@@ -248,6 +248,63 @@ fn previews_utf8_source_images_and_unsupported_files() {
         assert_eq!(
             read_file(Some(&cwd), name).unwrap().content,
             unsupported("Binary file cannot be previewed"),
+        );
+    }
+}
+
+#[test]
+fn known_file_snapshot_rechecks_paths_bytes_and_truncation() {
+    let temp = tempfile::tempdir().unwrap();
+    let cwd = files::normalize(temp.path());
+    let path = cwd.join("a.md");
+    let read = |snapshot: &str| read_preview(Some(&cwd), "a.md", None, Some(snapshot)).unwrap();
+    let mut bytes = "a\n".repeat(TEXT_LIMIT / 2);
+    fs::write(&path, &bytes).unwrap();
+    let original = read_file(Some(&cwd), "a.md")
+        .unwrap()
+        .review
+        .unwrap()
+        .snapshot;
+    bytes.push('b');
+    fs::write(&path, &bytes).unwrap();
+    let changed = read(&original);
+    assert!(matches!(changed.content, FilePreviewContent::Text {
+        text, truncated: true, ..
+    } if text == bytes[..TEXT_LIMIT]));
+    let prefix = changed.review.unwrap().snapshot;
+    assert_ne!(prefix, original);
+    bytes.push('c');
+    fs::write(&path, &bytes).unwrap();
+    let hit = read(&prefix);
+    assert_eq!(hit.size_bytes, bytes.len() as u64);
+    assert!(hit.review.unwrap().text_omitted);
+    assert_eq!(
+        hit.content,
+        FilePreviewContent::Text {
+            text: String::new(),
+            language: Some("markdown".into()),
+            truncated: true,
+        }
+    );
+    bytes.replace_range(..1, "z");
+    fs::write(&path, &bytes).unwrap();
+    assert!(
+        matches!(read(&prefix).content, FilePreviewContent::Text { text, .. } if text.starts_with('z'))
+    );
+    fs::write(&path, "").unwrap();
+    let empty = read(&prefix).review.unwrap();
+    assert!(!empty.text_omitted && !read(&empty.snapshot).review.unwrap().text_omitted);
+    fs::write(&path, [0]).unwrap();
+    assert!(matches!(
+        read(&prefix).content,
+        FilePreviewContent::Unsupported { .. }
+    ));
+    for path in ["../a.md", ".git/config", "missing"] {
+        assert_eq!(
+            read_preview(Some(&cwd), path, None, Some(&prefix))
+                .unwrap_err()
+                .code,
+            ErrorCode::BadRequest
         );
     }
 }

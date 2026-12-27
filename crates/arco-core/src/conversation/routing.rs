@@ -1,15 +1,16 @@
 use super::{
     AgentError, Arc, BTreeMap, Core, ErrorCode, HandoffCache, Intent, LiveOrigin,
-    OptionalExtension, Preview, Result, Route, ThreadOpenResult, ThreadStatus, TransactionBehavior,
-    access, anchor, automatic_allowance, bad_request, blocks, busy, check_pending_delivery,
-    check_reservation_clear, command, digest, estimate, extract, handoff_capacity, inactive_member,
-    internal, observe, occupancy, params, prepare_history, prior_prefixes, render_section,
-    require_route_choice, route, same_source, scoped_history, select_history, source_scope,
-    strip_prior_handoffs, target_capacity, warning_threshold,
+    OptionalExtension, Preview, Result, Route, ThreadOpenResult, ThreadStatus, ThreadSummary,
+    TransactionBehavior, access, anchor, automatic_allowance, bad_request, blocks, busy,
+    check_pending_delivery, check_reservation_clear, command, digest, estimate, extract,
+    handoff_capacity, inactive_member, internal, observe, occupancy, params, prepare_history,
+    prior_prefixes, render_section, require_route_choice, route, same_source, scoped_history,
+    select_history, source_scope, strip_prior_handoffs, target_capacity, warning_threshold,
 };
 
-use super::{Section, prefix::PrefixProof, retained::RetainedHistory};
-use arco_proto::conversation::Target;
+use super::{Section, permissions::Carried, prefix::PrefixProof, retained::RetainedHistory};
+use crate::access::Access;
+use arco_proto::{ConfigOption, conversation::Target};
 use rusqlite::Transaction;
 
 mod ledger;
@@ -28,7 +29,19 @@ struct RouteState {
     prefixes: Vec<PrefixProof>,
     model_room: Option<u64>,
     model_warn_room: Option<u64>,
+    /// How the destination begins a new conversation.
+    usual: Vec<ConfigOption>,
 }
+
+impl RouteState {
+    fn offers_mode(&self, mode: &str) -> bool {
+        let mut modes = self.usual.iter().filter(|option| option.id == "mode");
+        modes.any(|option| option.choices.iter().any(|choice| choice.value == mode))
+    }
+}
+
+/// How long a switch waits until the session of its source says what that may do.
+const LONGEST_LOOK: std::time::Duration = std::time::Duration::from_secs(20);
 
 struct Capacity {
     available: u64,
@@ -75,9 +88,7 @@ impl Core {
             .transfer_capacity(intent, &mut state, &mut transfer, native, allowance)
             .await?;
         if let Some(mode) = &intent.target.permission_mode
-            && (!cross
-                || intent.target.agent_id != "dario"
-                || state.route.inherited.get("mode") != Some(mode))
+            && !(cross && state.offers_mode(mode))
         {
             return Err(bad_request(
                 "Destination permission mode is no longer available",
@@ -130,6 +141,12 @@ impl Core {
     ) -> Result<(ThreadOpenResult, SourceReview)> {
         let pages = intent.history_pages.min(3);
         let actor = self.sessions.get(&intent.thread_id);
+        if !native
+            && intent.approval.is_none()
+            && let Some(actor) = &actor
+        {
+            self.learn_access(actor).await;
+        }
         let stamp = actor.as_ref().and_then(|a| a.handoff_revision());
         let candidate = self.cached_review(intent, native);
         let reuse = candidate
@@ -191,6 +208,70 @@ impl Core {
         }
         Ok(())
     }
+    /// Finds out what a conversation may do that has had no session in Arco yet, for example because
+    /// it began in another program. Only its agent knows, so its session is opened. Nothing is sent
+    /// there. If that fails, the user wants to go on with full access, see `Carried::level`.
+    async fn learn_access(self: &Arc<Self>, source: &Arc<crate::sessions::Thread>) {
+        let ThreadOpenResult {
+            thread, options, ..
+        } = source.snapshot(Some(1));
+        // The modes of any other agent mean nothing to Arco, and count as full access anyway.
+        if !Access::knows(&thread.agent_id) || self.carried(&thread, &options).await.is_known() {
+            return;
+        }
+        let core = self.clone();
+        // A session that is only half open when nobody waits any more would be lost.
+        let opened = tokio::spawn(async move {
+            // Pages of the history can only be read while no session runs, so all of it comes first.
+            let source = core.thread(&thread.id).await?;
+            source.confirmed_route_options("model", true).await
+        });
+        match tokio::time::timeout(LONGEST_LOOK, opened).await {
+            Ok(Ok(Ok(_))) => {}
+            Ok(Ok(Err(error))) => self.home.log(&format!(
+                "Could not learn what a conversation may do: {error}"
+            )),
+            Ok(Err(_)) | Err(_) => self
+                .home
+                .log("Could not learn in time what a conversation may do"),
+        }
+    }
+
+    /// What a conversation may do without asking, as far as somebody has said so.
+    pub(super) async fn carried(
+        self: &Arc<Self>,
+        thread: &ThreadSummary,
+        options: &[ConfigOption],
+    ) -> Carried {
+        let (core, thread, options) = (self.clone(), thread.clone(), options.to_vec());
+        let known = tokio::task::spawn_blocking(move || {
+            Carried::new(&thread.agent_id, core.known_access(&thread, options))
+        });
+        known.await.unwrap_or_default()
+    }
+
+    /// How an agent begins a new conversation with this model, from what is cached.
+    pub(super) fn usual_options(&self, cwd: Option<String>, target: &Target) -> Vec<ConfigOption> {
+        let model = (target.option_id.clone(), target.model.clone());
+        let params = arco_proto::rpc::AgentOptionsParams {
+            agent_id: target.agent_id.clone(),
+            cwd,
+            selected: Some(BTreeMap::from([model])),
+            prepare: Some(false),
+            thread_id: None,
+        };
+        let mut options = self.cached_catalogue(&params).options;
+        if options.is_empty() {
+            // The same agent offers the same access everywhere.
+            let mut others = self.cached_agent_options(&target.agent_id).into_iter();
+            options = others
+                .find(|options| !options.is_empty())
+                .unwrap_or_default();
+        }
+        arco_agent_api::normalize_option_danger(&mut options);
+        options
+    }
+
     async fn inspect_destination(
         self: &Arc<Self>,
         intent: &Intent,
@@ -199,35 +280,27 @@ impl Core {
         native: bool,
     ) -> Result<(Option<u64>, (Option<u64>, Option<u64>))> {
         let source = &state.source;
-        let route = &mut state.route;
         if native {
-            // Some providers reset mode or approvals when the model changes.
-            route.inherited = source
-                .options
-                .iter()
-                .filter(|o| {
-                    arco_agent_api::is_access_option(o)
-                        && !o.current_value.is_empty()
-                        && o.choices.iter().any(|c| c.value == o.current_value)
-                })
-                .map(|o| (o.id.clone(), o.current_value.clone()))
-                .collect();
             return Ok((
                 occupancy(source),
                 target_capacity(source, &intent.target.model),
             ));
         }
-        let Some(destination) = &route.destination else {
-            self.default_access(intent, source, route, permissions);
+        let agent = &intent.target.agent_id;
+        let carried = &state.route.carried;
+        let usual = &state.usual;
+        let Some(destination) = &state.route.destination else {
+            permissions.extend(carried.labels(agent, usual, usual));
             return Ok((None, (None, None)));
         };
         let dest = self.handoff_sample(destination, 0, false).await?;
-        if dest.thread.cwd != source.thread.cwd || dest.thread.agent_id != intent.target.agent_id {
+        if dest.thread.cwd != source.thread.cwd || dest.thread.agent_id != *agent {
             return Err(busy());
         }
-        if source.thread.agent_id != intent.target.agent_id {
-            route.review_permissions(source, &intent.target, &dest.options, permissions, false);
-        }
+        // Its own session has the last word once it runs, see `resume_target`.
+        let known = dest.options.iter().any(arco_agent_api::is_access_option);
+        let now = if known { &dest.options } else { usual };
+        permissions.extend(carried.labels(agent, now, usual));
         let used = occupancy(&dest);
         let capacity = target_capacity(&dest, &intent.target.model);
         if dest.thread.id != source.thread.id
@@ -249,46 +322,6 @@ impl Core {
         Ok((used, capacity))
     }
 
-    fn default_access(
-        &self,
-        intent: &Intent,
-        source: &ThreadOpenResult,
-        route: &mut Route,
-        permissions: &mut Vec<String>,
-    ) {
-        let params = arco_proto::rpc::AgentOptionsParams {
-            agent_id: intent.target.agent_id.clone(),
-            cwd: source.thread.cwd.clone(),
-            selected: Some(BTreeMap::from([(
-                intent.target.option_id.clone(),
-                intent.target.model.clone(),
-            )])),
-            prepare: Some(false),
-            thread_id: None,
-        };
-        let catalog = self.cached_catalogue(&params);
-        let start = permissions.len();
-        route.review_permissions(source, &intent.target, &catalog.options, permissions, true);
-        if let Some(owner) = self.sessions.get(&intent.thread_id)
-            && let Some(observed) = owner.changed_access.lock().unwrap().as_ref()
-            && observed.target == intent.target
-            && observed.cwd == source.thread.cwd
-            && observed.inherited == route.inherited
-        {
-            permissions.truncate(start);
-            route.reviewed_access.clone_from(&observed.access);
-            permissions.extend(
-                observed
-                    .access
-                    .iter()
-                    .map(|v| format!("Target updated · {v}")),
-            );
-            if observed.access.is_empty() {
-                permissions.push("Target permissions unknown".into());
-            }
-        }
-    }
-
     async fn transfer_capacity(
         self: &Arc<Self>,
         intent: &Intent,
@@ -303,6 +336,13 @@ impl Core {
             .allowance
             .unwrap_or(allowance)
             .min(arco_proto::conversation::COMPLEX_CONTEXT);
+        if cross {
+            let cwd = state.source.thread.cwd.clone();
+            state.usual = self.usual_options(cwd, &intent.target);
+            let source = &state.source;
+            let carried = self.carried(&source.thread, &source.options).await;
+            state.route.carried = carried.for_client(intent);
+        }
         transfer.permissions = access(&state.source.options)
             .into_iter()
             .map(|v| format!("Source · {v}"))
@@ -416,6 +456,7 @@ impl Core {
             access: permissions,
             requires_access: cross,
             enrolls: !self.managed_thread(&intent.thread_id),
+            access_checked: true,
             source: format!(
                 "{} · {}",
                 source.thread.agent_id,
@@ -468,12 +509,10 @@ fn limit_by_budget(
 
 fn render_handoff(sections: &[Section]) -> String {
     if sections.is_empty() {
-        String::new()
-    } else {
-        format!(
-            "{}{}\n",
-            arco_proto::conversation::HANDOFF_HEADER,
-            sections.iter().map(render_section).collect::<String>()
-        )
+        return String::new();
     }
+    let mut text = arco_proto::conversation::HANDOFF_HEADER.to_owned();
+    text.extend(sections.iter().map(render_section));
+    text.push('\n');
+    text
 }

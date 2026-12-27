@@ -4,8 +4,8 @@ use crate::{
     hot_sessions::Budget,
 };
 use arco_proto::{
-    ContentBlock, InteractionRequest, Item, ItemKind, RequestBody, RequestResolution, ToolCall,
-    ToolContent,
+    ContentBlock, InteractionRequest, Item, ItemKind, MessageSource, RequestBody,
+    RequestResolution, ToolCall, ToolContent,
 };
 use std::mem::size_of;
 
@@ -86,6 +86,16 @@ fn block(budget: &mut Budget, mut block: &Block) -> Option<()> {
         Block::Markup { .. } => unreachable!(),
     }
     Some(())
+}
+
+/// What the blocks of a parsed answer take, outside of a timeline.
+pub(crate) fn blocks_bytes(blocks: &Vec<Block>) -> usize {
+    let mut budget = Budget::new(usize::MAX);
+    let _ = slots::<Block>(&mut budget, blocks.capacity());
+    for value in blocks {
+        let _ = block(&mut budget, value);
+    }
+    budget.finish()
 }
 
 fn table_bytes(budget: &mut Budget, cells: &[Vec<Run>]) -> Option<()> {
@@ -218,7 +228,19 @@ pub(crate) fn item(budget: &mut Budget, item: &Item) -> Option<()> {
     budget.string(&item.id)?;
     optional(budget, &item.turn_id)?;
     match &item.kind {
-        ItemKind::UserMessage { content, .. } => {
+        ItemKind::UserMessage { content, from } => {
+            // The action index keeps this source separately from the rendered attribution.
+            if let Some(source) = from {
+                match source {
+                    MessageSource::Parent { thread_id } => budget.string(thread_id)?,
+                    MessageSource::Arco { children } => {
+                        slots::<arco_proto::ChildTurn>(budget, children.capacity())?;
+                        for child in children {
+                            budget.string(&child.thread_id)?;
+                        }
+                    }
+                }
+            }
             slots::<ContentBlock>(budget, content.capacity())?;
             for block in content {
                 match block {
@@ -274,12 +296,17 @@ pub(super) fn estimate(timeline: &mut Timeline, limit: usize) -> Option<usize> {
         for row in &timeline.rows {
             block(&mut budget, &row.block)?;
         }
+        slots::<String>(&mut budget, timeline.new_pictures.capacity())?;
+        for path in &timeline.new_pictures {
+            budget.string(path)?;
+        }
+        slots::<(u64, usize)>(&mut budget, timeline.code_open.capacity())?;
+        slots::<(String, super::Stream)>(&mut budget, timeline.streaming.capacity())?;
         for (id, stream) in &timeline.streaming {
             budget.string(id)?;
             if stream.syntax.is_some() {
                 return None;
             }
-            budget.add(size_of::<super::Stream>())?;
             budget.add(stream.container_tail.cache_bytes(budget.remaining())?)?;
             budget.string(&stream.buffer)?;
             budget.string(&stream.tail_raw)?;
@@ -428,6 +455,26 @@ mod tests {
         assert_eq!(value(&mut Budget::new(4096), &source), None);
         assert_eq!(source.as_str(), Some("x"));
     }
+    #[test]
+    fn cache_counts_retained_source_and_pending_picture_capacity() {
+        let mut timeline = Timeline::default();
+        let mut thread_id = String::with_capacity(128 * 1024);
+        thread_id.push('p');
+        timeline.set(message(
+            1,
+            ItemKind::UserMessage {
+                content: vec![],
+                from: Some(MessageSource::Parent { thread_id }),
+            },
+        ));
+        assert_eq!(timeline.cache_bytes(64 * 1024), None);
+        let mut timeline = Timeline::default();
+        timeline
+            .new_pictures
+            .push(String::with_capacity(128 * 1024));
+        assert_eq!(timeline.cache_bytes(64 * 1024), None);
+    }
+
     #[test]
     fn table_estimate_charges_shared_cells_once() {
         let source = format!(

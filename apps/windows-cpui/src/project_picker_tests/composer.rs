@@ -152,7 +152,8 @@ fn continuation_is_opt_in_and_never_submits_existing_draft_content() {
         id: "held".into(),
         content: vec![arco_proto::ContentBlock::Text {
             text: "held".into(),
-        }],
+        }]
+        .into(),
     });
     settle(&mut d);
     assert!(!has(&d, Role::Button, "继续任务"));
@@ -199,7 +200,8 @@ fn a_stopped_task_can_go_on_before_what_was_queued() {
         id: "later".into(),
         content: vec![arco_proto::ContentBlock::Text {
             text: "later".into(),
-        }],
+        }]
+        .into(),
     });
     settle(&mut d);
     d.click(Role::Button, "继续任务");
@@ -254,10 +256,10 @@ fn slash_shows_agy_skills_after_switch_even_without_cached_commands() {
         app.product.agents.push(agent);
         app.product.commands = serde_json::from_value(json!([{"name":"old-codex"}])).unwrap();
         let target = serde_json::from_value(json!({"agentId":"antigravity","optionId":"model","model":"neon","label":"Neon","version":"fixture"})).unwrap();
-        app.product.continuity.routes.insert(
-            owner.clone(),
-            crate::completions::Selection::new(target, 0, String::new()),
-        );
+        app.product
+            .continuity
+            .routes
+            .insert(owner.clone(), crate::completions::Selection::new(target));
         app.product.composer.request_focus = true;
         settle(&mut d);
         d.type_text("/");
@@ -353,46 +355,6 @@ fn slash_discovers_native_skills_and_inserts_the_provider_spelling() {
     d.click(Role::Button, "/review");
     settle(&mut d);
     assert_eq!(d.app.0.drafts[&owner], "$review ");
-}
-
-#[test]
-fn mentions_show_grouped_models_files_and_skills() {
-    let (mut d, mut rx) = existing_picker(true);
-    d.app.0.drafts.clear();
-    d.app.0.product.agents[0].capabilities.mention_targets = true;
-    d.app.0.product.composer.request_focus = true;
-    settle(&mut d);
-    d.type_text("@");
-    std::thread::sleep(std::time::Duration::from_millis(100));
-    settle(&mut d);
-    for (req, method, _) in rpcs(&mut rx) {
-        let response = match method {
-            "conversations.cachedCommands" => {
-                json!({"targets":[{"kind":"skill","name":"review","description":"检查当前改动","insert":"$review"}]})
-            }
-            "conversations.targets" => {
-                json!([{"agentId":"claude","account":"Work","label":"Opus","model":"opus","optionId":"model","version":"fixture"}])
-            }
-            "fs.find" => json!({"paths":["assets","src/main.rs","docs/README.md"]}),
-            _ => continue,
-        };
-        d.app.0.receive_reply(req, response);
-    }
-    settle(&mut d);
-    save(&mut d, "mentions");
-    assert!(has(&d, Role::Button, "main.rs"));
-    d.click(Role::Button, "模型");
-    settle(&mut d);
-    save(&mut d, "mentions-models");
-    assert!(!has(&d, Role::Button, "main.rs"));
-    d.click(Role::Button, "Opus");
-    settle(&mut d);
-    assert_eq!(
-        d.app.0.product.continuity.routes[&d.app.0.selected]
-            .target
-            .model,
-        "opus"
-    );
 }
 
 pub(super) fn existing_picker(with_model: bool) -> (Driver<Page>, UnboundedReceiver<Command>) {

@@ -834,3 +834,170 @@ fn opened_computers_reconnect_in_the_background_once_the_local_view_settles() {
     assert!(d.app.app.relay.sample_opened().is_empty());
     assert_eq!(d.app.app.product.prefs["openComputers"], json!([]));
 }
+
+/// The disk refuses the drafts of a computer that the user disconnects.
+#[cfg(windows)]
+#[test]
+fn a_disconnected_computer_offers_a_retry_and_opens_again_with_its_draft() {
+    use cpui::accesskit::Role;
+    let home = tempfile::tempdir().unwrap();
+    let mut app = app("en", false, 1.);
+    app.product.host.app_info.as_mut().unwrap().data_dir = home.path().to_string_lossy().into();
+    let mut d = crate::test_driver::Driver::with_size(Gallery { app, open: vec![] }, 1080., 900.);
+    d.frame();
+    d.app.app.relay.sample_directory(arco_mobile::View {
+        hosts: vec![arco_mobile::Entry::new(STUDIO, "Studio", "")],
+        ..Default::default()
+    });
+    let view = computer_view(STUDIO, "Studio", home.path(), "Review");
+    d.app.app.relay.sample_computer(view);
+    settle(&mut d.app);
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let wait = |what: &str| {
+        assert!(std::time::Instant::now() < until, "{what}");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    };
+    let root = home.path().join("computer-drafts-v1").join(STUDIO);
+    std::fs::create_dir_all(root.parent().unwrap()).unwrap();
+    // The writer can still be busy with the markers of the view it just opened.
+    while std::fs::write(&root, "in the way").is_err() {
+        let _ = std::fs::remove_dir_all(&root);
+        wait("the drafts directory stayed");
+    }
+    let view = d.app.app.relay.sample_shown().unwrap();
+    view.drafts
+        .insert("codex:fixture".into(), "latest words".into());
+    view.mark_draft("codex:fixture");
+    d.app.app.relay.sample_disconnect(STUDIO);
+    let refused = |d: &crate::test_driver::Driver<Gallery>| {
+        d.nodes().iter().any(|(_, node)| {
+            let told = node.description();
+            node.label() == Some("Studio")
+                && told.is_some_and(|text| text.ends_with("Drafts not saved"))
+        })
+    };
+    d.frame();
+    while !refused(&d) {
+        wait("the row never told");
+        d.frame();
+    }
+    // Choosing it again shows why, and starts no second view over the same drafts.
+    d.click(Role::Button, "Studio");
+    d.frame();
+    assert!(d.app.app.remote_active());
+    assert!(d.app.app.relay.sample_opened().is_empty());
+    std::fs::remove_file(&root).unwrap();
+    d.click(Role::Button, crate::assets::t("common.retry"));
+    loop {
+        d.frame();
+        let view = d.app.app.relay.sample_shown();
+        if let Some(view) = view.filter(|view| !view.drafts_loading())
+            && let Some(text) = view.drafts.get("codex:fixture")
+        {
+            assert_eq!(text, "latest words");
+            break;
+        }
+        wait("it never opened again");
+    }
+    assert!(d.app.app.relay.sample_closing().is_empty());
+}
+
+#[test]
+fn opening_voice_while_its_status_is_pending_does_not_queue_another_read() {
+    use crate::backend::{Backend, Command};
+    use cpui::accesskit::Role;
+    let mut app = app("en", false, 1.);
+    let (backend, mut commands) = Backend::recording();
+    app.backend = Some(backend);
+    app.product.settings_page = Some("threads".into());
+    app.product.host.voice = Value::Null;
+    app.fetch("voice.status", json!({}), "voice");
+    let id = app.product.next;
+    let gallery = Gallery { app, open: vec![] };
+    let mut d = crate::test_driver::Driver::with_size(gallery, 1152., 780.);
+    d.click(Role::Link, crate::assets::t("settings.voice"));
+    d.frame();
+    assert_eq!(d.app.app.product.settings_page.as_deref(), Some("voice"));
+    d.app.app.receive_reply(id, json!({"supported":true}));
+    d.frame();
+    assert_eq!(d.app.app.product.host.voice["supported"], true);
+    let commands = std::iter::from_fn(|| commands.try_recv().ok());
+    assert_eq!(
+        commands
+            .filter(|c| matches!(c, Command::Rpc(_, "voice.status", _)))
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn a_refused_start_at_sign_in_shows_the_old_value() {
+    use cpui::accesskit::{Role, Toggled};
+    let mut app = app("zh", false, 1.);
+    app.product.settings_page = Some("general".into());
+    app.product.host.autostart = Some(Some(true));
+    let (backend, mut commands) = crate::backend::Backend::recording();
+    app.backend = Some(backend);
+    app.product.connected = true;
+    let gallery = Gallery { app, open: vec![] };
+    let mut d = crate::test_driver::Driver::with_size(gallery, 1152., 780.);
+    for _ in 0..4 {
+        d.frame();
+    }
+    while commands.try_recv().is_ok() {}
+    let label = crate::assets::t("settings.launchAtLogin");
+    d.click(Role::Switch, label);
+    d.frame();
+    assert!(d.node(Role::Switch, label).is_disabled());
+    let mut asked = None;
+    while let Ok(command) = commands.try_recv() {
+        if let crate::backend::Command::Rpc(id, "app.launchAtLogin", _) = command {
+            asked = Some(id);
+        }
+    }
+    let app = &mut d.app.app;
+    app.reject_reply(asked.unwrap(), "internal".into(), "Access is denied".into());
+    for _ in 0..4 {
+        d.frame();
+    }
+    assert_eq!(d.node(Role::Switch, label).toggled(), Some(Toggled::True));
+    assert!(!d.node(Role::Switch, label).is_disabled());
+}
+
+/// The menu in the list of computers disconnects the one that the window shows.
+#[cfg(windows)]
+#[test]
+fn the_shown_computer_disconnects_at_once_while_it_records() {
+    use cpui::accesskit::Role;
+    let home = tempfile::tempdir().unwrap();
+    let mut app = app("en", false, 1.);
+    app.product.host.app_info.as_mut().unwrap().data_dir = home.path().to_string_lossy().into();
+    let mut d = crate::test_driver::Driver::with_size(Gallery { app, open: vec![] }, 1080., 900.);
+    d.frame();
+    d.app.app.relay.sample_directory(arco_mobile::View {
+        hosts: vec![arco_mobile::Entry::new(STUDIO, "Studio", "")],
+        ..Default::default()
+    });
+    let mut view = computer_view(STUDIO, "Studio", home.path(), "Review");
+    let microphone = crate::voice::shutdown_tests::SlowMicrophone::of(&mut view);
+    d.app.app.relay.sample_computer(view);
+    settle(&mut d.app);
+    d.frame();
+    let row = d.node(Role::Button, "Studio").bounds().unwrap();
+    let more = d.nodes().into_iter().map(|(_, node)| node).find(|node| {
+        let beside = |at: cpui::accesskit::Rect| at.y0 < row.y1 && at.y1 > row.y0;
+        node.label() == Some("More actions") && node.bounds().is_some_and(beside)
+    });
+    d.click_node(&more.unwrap());
+    d.frame();
+    d.click(Role::MenuItem, "Disconnect");
+    assert!(d.app.app.relay.sample_opened().is_empty());
+    assert!(!microphone.held_up(), "the window stood still");
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !microphone.gone() {
+        assert!(std::time::Instant::now() < until, "nobody lets go of it");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        d.frame();
+    }
+    assert!(!microphone.held_up());
+}

@@ -10,14 +10,14 @@ pub use arco_relay_client::{Connection, packet};
 pub use vault::Vault;
 pub use view::{Approval, ConfirmedDraft, Entry, Prompt, View};
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::{
     collections::HashMap,
     sync::{Arc, LazyLock},
 };
 use tokio::{
     runtime::Runtime,
-    sync::{Mutex, mpsc},
+    sync::{Mutex, mpsc, watch},
     task::JoinHandle,
 };
 
@@ -111,6 +111,8 @@ pub enum Operation {
 
 /// A snapshot replaces all prior state. Otherwise append only contiguous deltas
 /// to the indicated item. Generation changes always start with a snapshot.
+/// `first_seq` directly follows the last batch. The numbers of events that change
+/// nothing on screen belong to the next batch, so a range can be longer than its text.
 #[cfg_attr(feature = "ffi", derive(uniffi::Record))]
 pub struct Batch {
     pub generation: u64,
@@ -138,6 +140,10 @@ pub struct Controller {
     worker: JoinHandle<()>,
     commands: mpsc::Sender<(u64, Operation)>,
     updates: Mutex<mpsc::Receiver<Batch>>,
+    /// How many batches the client has received.
+    received: AtomicU64,
+    /// How many of them it is done with. The worker learns from this that a draft was cleared.
+    taken: watch::Sender<u64>,
 }
 
 #[cfg_attr(feature = "ffi", uniffi::export)]
@@ -148,12 +154,15 @@ impl Controller {
         // another submission while the first one awaits its acknowledgement.
         let (commands, rx) = mpsc::channel(1);
         let (tx, updates) = mpsc::channel(1);
-        let worker = RUNTIME.spawn(session::run(vault, rx, tx));
+        let (taken, done) = watch::channel(0);
+        let worker = RUNTIME.spawn(session::run(vault, rx, tx, done));
         Arc::new(Self {
             busy: AtomicBool::new(false),
             worker,
             commands,
             updates: Mutex::new(updates),
+            received: AtomicU64::new(0),
+            taken,
         })
     }
     pub fn submit(&self, generation: u64, operation: Operation) -> bool {
@@ -166,7 +175,9 @@ impl Controller {
         }
         true
     }
+    /// Ask again only once the last batch is applied, because this also acknowledges it.
     pub async fn next_batch(&self) -> Option<Batch> {
+        self.acknowledge();
         self.receive(self.updates.lock().await.recv().await)
     }
     pub fn disconnect(&self) {
@@ -178,13 +189,22 @@ impl Controller {
 }
 
 impl Controller {
+    fn acknowledge(&self) {
+        let received = self.received.load(Ordering::Acquire);
+        self.taken
+            .send_if_modified(|taken| std::mem::replace(taken, received) != received);
+    }
     fn receive(&self, batch: Option<Batch>) -> Option<Batch> {
+        if batch.is_some() {
+            self.received.fetch_add(1, Ordering::AcqRel);
+        }
         if batch.as_ref().is_some_and(|b| b.completed) {
             self.busy.store(false, Ordering::Release)
         }
         batch
     }
     pub fn try_batch(&self) -> Option<Batch> {
+        self.acknowledge();
         self.receive(self.updates.try_lock().ok()?.try_recv().ok())
     }
 }

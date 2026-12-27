@@ -1,8 +1,28 @@
-use super::{
-    BLAME_PREFETCH_DELAY, Conversation, Detail, Pending, Picture, Rc, RefCell, Value, json,
-    markdown_headings, spare_cores,
-};
+use super::{Conversation, Detail, Pending, Value, json};
 use crate::application::WorkspaceRequest;
+
+// A read that raced a write can contain other windows' notes but miss our last appends.
+pub(super) fn merge_saved_notes(previous: &Value, review: &mut Value, saved: &mut usize) {
+    let count = std::mem::take(saved);
+    if count == 0 || previous["snapshot"] != review["snapshot"] {
+        return;
+    }
+    let (Some(before), Some(after)) =
+        (previous["notes"].as_array(), review["notes"].as_array_mut())
+    else {
+        return;
+    };
+    let ids: std::collections::HashSet<_> = after
+        .iter()
+        .filter_map(|note| note["id"].as_str())
+        .collect();
+    let missing: Vec<_> = before[before.len().saturating_sub(count)..]
+        .iter()
+        .filter(|note| note["id"].as_str().is_some_and(|id| !ids.contains(id)))
+        .cloned()
+        .collect();
+    after.extend(missing);
+}
 
 impl Conversation {
     pub(crate) fn workspace_reply(&mut self, key: &str, revision: u64, mut value: Value) {
@@ -27,6 +47,9 @@ impl Conversation {
             }
             "workspace:log" => self.workspace.log.receive(value),
             "workspace:find-commit" => self.commit_found(value),
+            "workspace:trace"
+                if matches!(self.workspace.detail, Detail::File { .. })
+                    && !self.ensure_preview_owner() => {}
             "workspace:trace" if self.workspace.side_paused => {
                 self.workspace.deferred_trace = Some((revision, value));
             }
@@ -43,88 +66,12 @@ impl Conversation {
         }
     }
 
-    fn install_preview(&mut self, mut value: Value) {
-        if self.file_reply(&mut value) {
-            return;
-        }
-        self.workspace.note_marks.rebuild(&value["review"]);
-        self.workspace.file = value;
-        self.workspace.blame_prefetch = (self.workspace.detail == (Detail::File { blame: false })
-            && self.workspace.file["review"].is_object()
-            && !self.workspace.lines.is_empty()
-            && spare_cores())
-        .then(|| {
-            (
-                self.workspace.detail_revision,
-                std::time::Instant::now() + BLAME_PREFETCH_DELAY,
-            )
-        });
-        if self.workspace.detail == (Detail::File { blame: true }) {
-            if self.workspace.file["review"].is_object() {
-                self.workspace.source = true;
-                self.request_blame();
-            } else {
-                self.workspace.detail = Detail::File { blame: false };
-            }
-        }
-    }
-
-    fn file_reply(&mut self, value: &mut Value) -> bool {
-        if *value == self.workspace.file {
-            // HEAD can move without changing a single worktree byte.
-            if self.workspace.detail == (Detail::File { blame: true }) {
-                self.workspace.blame.reset();
-                self.request_blame();
-            }
-            return true;
-        }
-        self.workspace.blame.reset();
-        if self.workspace.selection.is_some()
-            && self.workspace.file["review"]["snapshot"].is_string()
-            && self.workspace.file["review"]["snapshot"] != value["review"]["snapshot"]
-        {
-            self.workspace.note_blocked = true;
-        }
-        let preview =
-            match serde_json::from_value::<arco_proto::rpc::WorkspaceFileResult>(value.clone()) {
-                Ok(preview) => preview,
-                Err(error) => {
-                    self.workspace.error = error.to_string();
-                    return true;
-                }
-            };
-        self.workspace.image = None;
-        self.workspace.lines.clear();
-        self.workspace.markdown.clear();
-        self.workspace.markdown_ranges.clear();
-        self.workspace.markdown_headings.clear();
-        match preview.content {
-            arco_proto::rpc::FilePreviewContent::Text { text, language, .. } => {
-                self.workspace.lines = text.lines().map(str::to_owned).collect();
-                self.workspace
-                    .code
-                    .source(&text, language.as_deref().unwrap_or(""));
-                if language.as_deref() == Some("markdown") {
-                    (self.workspace.markdown, self.workspace.markdown_ranges) =
-                        crate::document::markdown_with_ranges(&text);
-                    self.workspace.markdown_headings =
-                        markdown_headings(&self.workspace.lines, &self.workspace.markdown_ranges);
-                }
-            }
-            arco_proto::rpc::FilePreviewContent::Image {
-                mime_type, base64, ..
-            } => {
-                self.workspace.image = Some(Rc::new(RefCell::new(Picture::Encoded {
-                    mime: mime_type,
-                    data: base64,
-                })));
-            }
-            arco_proto::rpc::FilePreviewContent::Unsupported { .. } => {}
-        }
-        false
-    }
-
     fn review_reply(&mut self, mut value: Value) {
+        merge_saved_notes(
+            &self.workspace.review,
+            &mut value,
+            &mut self.workspace.saved_notes,
+        );
         if self.workspace.review["snapshot"].is_string()
             && self.workspace.review["snapshot"] == value["snapshot"]
         {
@@ -137,51 +84,102 @@ impl Conversation {
             return;
         }
         self.workspace.context_rows = 0;
+        self.workspace.note_jump = None;
         self.workspace.code = Default::default();
-        if self.workspace.selection.is_some()
-            && self.workspace.review["snapshot"].is_string()
+        if self.workspace.review["snapshot"].is_string()
             && self.workspace.review["snapshot"] != value["snapshot"]
         {
-            self.workspace.note_blocked = true;
+            self.workspace.block_note();
         }
         self.workspace.set_review(value);
     }
     pub(crate) fn workspace_note_reply(
         &mut self,
+        id: u64,
         generation: u64,
         text: String,
         selection: (String, u32, u32),
         value: Value,
     ) {
-        if generation != self.workspace.detail_revision {
+        let reloading =
+            matches!(self.workspace.detail, Detail::File { .. }) && !self.ensure_preview_owner();
+        if self.workspace.note_request != Some(id) {
+            if self.workspace.finish_parked_note(id, &text, &selection) && !reloading {
+                if matches!(self.workspace.detail, Detail::File { .. }) {
+                    self.request_file_preview();
+                } else {
+                    self.reload_detail();
+                }
+            }
             return;
         }
-        let target = match &self.workspace.detail {
-            Detail::WorktreeReview | Detail::CommitDiff(_) => &mut self.workspace.review,
-            Detail::File { .. } => &mut self.workspace.file["review"],
+        let restored = generation != self.workspace.detail_revision;
+        if restored && matches!(self.workspace.detail, Detail::File { .. }) {
+            // Only the current owner can supply the file's metadata.
+            self.request_file_preview();
+        }
+        let attempt = self.workspace.note_attempt.take();
+        self.workspace.note_request = None;
+        let target = match self.workspace.detail {
+            Detail::WorktreeReview | Detail::CommitDiff(_) => attempt
+                .as_ref()
+                .filter(|(params, _)| {
+                    params["snapshot"] == self.workspace.review["snapshot"]
+                        && params["oldPath"].as_str() == self.workspace.old_path.as_deref()
+                })
+                .map(|_| &mut self.workspace.review),
+            Detail::File { .. } => attempt
+                .as_ref()
+                .filter(|(params, _)| {
+                    !restored && params["resolvedPath"] == self.workspace.file["resolvedPath"]
+                })
+                .and_then(|_| self.workspace.file.get_mut("review")),
             _ => return,
         };
-        if let Some(notes) = target["notes"].as_array_mut()
+        if let Some(target) = target
+            && let Some(notes) = target["notes"].as_array_mut()
             && !notes.iter().any(|note| note["id"] == value["id"])
         {
             notes.push(value);
+            self.workspace.saved_notes += 1;
+            self.workspace.note_marks.rebuild(target);
         }
-        self.workspace.note_marks.rebuild(target);
-        self.workspace.note_attempt = None;
         let next = self.workspace.after_save.take();
         if self.workspace.note == text && self.workspace.selection.as_ref() == Some(&selection) {
             self.workspace.note.clear();
             // A newer snapshot cannot safely reuse an old line number.
             self.workspace.selection = next.filter(|_| !self.workspace.note_blocked);
             self.workspace.note_anchor = None;
+            self.workspace.note_blocked = false;
+            self.workspace.stale_note = None;
         }
     }
+    pub(crate) fn reject_workspace_note(&mut self, id: u64, message: String) {
+        // A file may have been reopened with its original draft while the save was in flight.
+        let workspace = &mut self.workspace;
+        if workspace.note_request != Some(id) {
+            return;
+        }
+        workspace.note_request = None;
+        workspace.after_save = None;
+        workspace.note_blocked |= message.contains("snapshot changed")
+            || message.contains("diff changed")
+            || message.contains("file target changed");
+        workspace.error = message;
+    }
+
     pub(super) fn note_pending(&self) -> bool {
-        self.product.pending.values().any(|pending|matches!(pending,Pending::Workspace(WorkspaceRequest::ReviewNote { generation,.. }) if *generation==self.workspace.detail_revision))
+        self.workspace
+            .note_request
+            .is_some_and(|id| self.product.pending.contains_key(&id))
     }
     pub(super) fn save_note(&mut self) {
+        if matches!(self.workspace.detail, Detail::File { .. }) && !self.ensure_preview_owner() {
+            return;
+        }
         if self.note_pending()
             || self.workspace.note_blocked
+            || self.workspace.file_unsettled()
             || self.workspace.note.trim().is_empty()
             || self.workspace.note.trim().len() > 4096
         {
@@ -205,19 +203,15 @@ impl Conversation {
         else {
             return;
         };
-        let context_line = self.workspace.patch.rows.iter().find_map(|row| {
-            if row.kind != arco_proto::rpc::GitReviewRowKind::Context {
-                return None;
-            }
-            let line = Some(start.min(end));
-            match side.as_str() {
-                "old" if row.old_line == line => row.new_line,
-                "new" if row.new_line == line => row.old_line,
-                _ => None,
-            }
-        });
+        let context_line = self
+            .workspace
+            .context_lines()
+            .map(|(old, new)| if side == "old" { new } else { old });
         let text = self.workspace.note.clone();
         let mut params = json!({"cwd":self.workspace.cwd,"path":self.workspace.path,"oldPath":self.workspace.old_path,"snapshot":snapshot,"side":side,"startLine":start.min(end),"endLine":start.max(end),"contextLine":context_line,"text":text,"commit":self.workspace.detail.commit_id()});
+        if matches!(self.workspace.detail, Detail::File { .. }) {
+            params["resolvedPath"] = self.workspace.file["resolvedPath"].clone();
+        }
         let id = self
             .workspace
             .note_attempt
@@ -228,6 +222,7 @@ impl Conversation {
         self.workspace.note_attempt = Some((params.clone(), id.clone()));
         params["id"] = json!(id);
         self.workspace.error.clear();
+        self.workspace.note_request = Some(self.product.next + 1);
         self.rpc(
             "workspace.saveReview",
             params,

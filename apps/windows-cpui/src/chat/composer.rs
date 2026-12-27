@@ -39,6 +39,8 @@ const STOP_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 impl Conversation {
     pub(crate) fn composer(&mut self, ui: &mut Ui<'_>, inset: f32) {
         if self.read_only_thread().is_some() {
+            // There is no message box to put the keyboard in.
+            self.product.composer.request_focus = false;
             self.read_only_footer(ui, inset);
             return;
         }
@@ -57,7 +59,7 @@ impl Conversation {
         };
         self.preload_models(ui);
         let owner = (
-            self.generation,
+            self.view,
             self.draft_owner(),
             self.product.agent.as_str(),
             self.product.cwd.as_str(),
@@ -84,21 +86,18 @@ impl Conversation {
         let selected = self.draft_owner().to_owned();
         // The first message of a conversation waiting for its new worktree is sent as it was
         // when the user sent it, so the card stays as it is until then.
-        let creating = selected.is_empty() && self.product.worktrees.draft.creating;
-        self.composer_notices(ui, inset, &selected, creating);
+        let creating = self.creating_worktree();
+        // What comes and goes above the message must not give it another identity. It would lose the
+        // keyboard while somebody types.
+        ui.key("notices", |ui| {
+            self.composer_notices(ui, inset, &selected, creating);
+        });
         // File picks and continuation controls read or edit the stored draft above.
         let draft = self.drafts.remove(&selected).unwrap_or_default();
         let can_send = self.composer_enabled();
         let attachments = self.product.composer.attachments.take_for_view(&selected);
-        let destination = self.product.continuity.routes.get(&selected);
-        let switching = destination.is_some();
-        let can_cancel = switching
-            && !self.product.pending_sends.contains(&selected)
-            && !self
-                .product
-                .pending
-                .values()
-                .any(|p| matches!(p,Pending::RoutePreview(id,..) if id==&selected));
+        let switching = self.product.continuity.routes.contains_key(&selected);
+        let can_cancel = switching && !self.switch_busy(&selected);
         let mut frame = ComposerFrame {
             selected,
             draft,
@@ -235,7 +234,7 @@ impl Conversation {
         let (has_reviews, removed) = self.review_notes(ui, &frame.selected, frame.sent_reviews);
         frame.remove_review = removed;
         self.show_attachments(ui, frame);
-        let (has_text, side_command) = self.draft_editor(ui, frame, rows);
+        let (has_text, side_command) = ui.key("draft", |ui| self.draft_editor(ui, frame, rows));
         let has_content = has_text
             || frame.attachments.len() > frame.sent_attachments
             || has_reviews
@@ -282,14 +281,14 @@ impl Conversation {
             && !stop
             && !creating
             && !draft.trim().is_empty()
-            && !draft.trim_start().starts_with(['/', '@'])
+            && !draft.trim_start().starts_with('/')
             && !self.product.completions.completing()
             && (!self.selected.is_empty() || !frame.switching || self.product.agent == "dario")
             && selected == self.draft_owner()
         {
             self.warm_typed_draft();
         }
-        if !draft_changed && !send && !stop && self.product.continuity.routes.is_empty() {
+        if !draft_changed && !send && !stop {
             self.drafts.insert(selected, draft);
             return;
         }
@@ -333,20 +332,56 @@ impl Conversation {
             if let Some(backend) = &mut self.backend {
                 backend.resume_foreground();
             }
-        } else if !stop
-            && selected == self.draft_owner()
-            && (send
-                || self
-                    .product
-                    .continuity
-                    .routes
-                    .get(selected)
-                    .is_some_and(|route| route.confirmed))
-        {
+        } else if !stop && selected == self.draft_owner() && send {
             self.send_draft_mode(send_mode);
-        }
-        if let Some(route) = self.product.continuity.routes.get_mut(selected) {
-            route.confirmed = false;
+            // A late catalogue can add inference settings and invalidate the submitted preview.
+            if self.product.continuity.switch_menu.loading && self.switch_busy(selected) {
+                self.product.continuity.switch_menu.cancel_request();
+            }
         }
     }
+}
+
+#[test]
+fn a_menu_refresh_cannot_change_a_switch_between_preview_and_submit() {
+    let mut app = crate::render_tests::conversation_fixture();
+    app.product.connected = true;
+    let id = app.selected.clone();
+    app.drafts.insert(id.clone(), "Continue".into());
+    let mut row = json!({"agentId":"claude","optionId":"model","model":"opus",
+        "label":"Opus","version":"fixture"});
+    let target = serde_json::from_value(row.clone()).unwrap();
+    app.product
+        .continuity
+        .routes
+        .insert(id.clone(), crate::completions::Selection::new(target));
+    app.open_switch_menu();
+    let refresh = app.product.next;
+    app.composer_actions(&id, true, None, false);
+    let preview = app.product.next;
+    assert!(matches!(
+        app.product.pending[&preview],
+        Pending::RoutePreview(..)
+    ));
+
+    row["settings"] = json!([{"id":"effort","name":"Effort","category":"thought_level",
+        "currentValue":"high","choices":[{"name":"High","value":"high"}]}]);
+    app.receive_reply(refresh, json!([row]));
+    let route = &app.product.continuity.routes[&id];
+    assert!(route.target.inference.is_empty());
+    app.open_switch_menu();
+    assert_eq!(app.product.next, preview);
+    app.receive_reply(
+        preview,
+        json!({"source":"Codex","destination":"Claude","digest":"ok","text":"history",
+            "tokens":1,"available":100,"spent":0,"warning":false,"truncated":false,
+            "resume":false,"requiresAccess":false,"access":[],"omissions":[],"sections":[]}),
+    );
+    assert!(matches!(
+        app.product.pending[&app.product.next],
+        Pending::Sent {
+            method: "conversations.submit",
+            ..
+        }
+    ));
 }

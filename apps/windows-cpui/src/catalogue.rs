@@ -15,6 +15,15 @@ pub enum Scope {
 
 const PROJECT_READS: usize = 4;
 
+fn lookup_batch(ids: &mut Vec<String>) -> Vec<String> {
+    let limit = arco_proto::rpc::THREAD_LOOKUP_LIMIT;
+    if ids.len() <= limit {
+        std::mem::take(ids)
+    } else {
+        ids.split_off(ids.len() - limit)
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Refresh {
     pub threads: Vec<ThreadSummary>,
@@ -163,7 +172,7 @@ impl Conversation {
     }
 
     fn read_linked_children(&mut self, cursor: Option<String>, started: u64) {
-        // Paired computers can list a parent's children but cannot use threads.lookup.
+        // An older host lets paired computers list a parent's children but not use threads.lookup.
         let query = params(
             &Scope::Children(self.selected.clone()),
             cursor.clone(),
@@ -218,11 +227,7 @@ impl Conversation {
         self.lookup_unread(missing, self.product.catalogue.clock, epoch);
     }
     fn lookup_unread(&mut self, mut remaining: Vec<String>, started: u64, epoch: u64) {
-        let ids = remaining.split_off(
-            remaining
-                .len()
-                .saturating_sub(arco_proto::rpc::THREAD_LOOKUP_LIMIT),
-        );
+        let ids = lookup_batch(&mut remaining);
         let params = json!({"threadIds":ids});
         self.rpc(
             "threads.lookup",
@@ -246,79 +251,93 @@ impl Conversation {
         if self.product.revisions.get("unread") != Some(&epoch) {
             return;
         }
-        let Ok(result) = serde_json::from_value::<ThreadsListResult>(value) else {
+        let Ok(mut result) = serde_json::from_value::<ThreadsListResult>(value) else {
             return;
         };
-        let mut found = Vec::new();
-        let mut clear = HashSet::new();
-        for thread in result.threads {
+        // A missing index entry says nothing about the unread mark. A newer update or
+        // removal has already reconciled its own mark.
+        result.threads.retain(|thread| {
             if !requested.contains(&thread.id)
                 || self.product.prefs["unreadCompleted"][&thread.id] != true
             {
-                continue;
+                return false;
             }
-            if thread.archived || !crate::child::keeps_unread(&thread) {
-                clear.insert(thread.id);
-            } else if !self
-                .product
-                .catalogue
-                .changes
-                .get(&thread.id)
-                .is_some_and(|&at| {
-                    at > started && !self.product.catalogue.ids.contains_key(&thread.id)
-                })
-            {
-                found.push(thread);
-            } else {
-                clear.insert(thread.id);
-            }
-        }
-        self.upsert_page(found, started);
-        self.reconcile_unread(clear, started, remaining, epoch)
-    }
-
-    fn reconcile_unread(
-        &mut self,
-        clear: HashSet<String>,
-        started: u64,
-        remaining: Vec<String>,
-        epoch: u64,
-    ) {
-        // An index rebuild may temporarily omit a valid ID. Only a returned
-        // summary or a newer catalogue event can establish its disposition.
-        if !clear.is_empty() {
-            let mut unread = self.product.prefs["unreadCompleted"]
-                .as_object()
-                .cloned()
-                .unwrap_or_default();
-            for id in clear {
+            if thread.archived || !crate::child::keeps_unread(thread) {
                 if self
                     .product
                     .catalogue
                     .changes
-                    .get(&id)
-                    .is_some_and(|&at| at > started)
-                    && self
-                        .product
-                        .catalogue
-                        .ids
-                        .get(&id)
-                        .and_then(|&index| self.catalog.get(index))
-                        .is_some_and(|thread| {
-                            !thread.archived && crate::child::keeps_unread(thread)
-                        })
+                    .get(&thread.id)
+                    .is_none_or(|&at| at <= started)
                 {
-                    continue;
+                    self.clear_unread(&thread.id);
                 }
-                unread.remove(&id);
+                return false;
             }
-            self.pref("unreadCompleted", json!(unread));
-        }
+            true
+        });
+        self.upsert_page(result.threads, started);
         if !remaining.is_empty() {
             self.lookup_unread(remaining, started, epoch);
         }
     }
+    /// Asks for each conversation that seems to work. What ended while no events came can be in
+    /// none of the lists: they have no children, and the filter leaves others out.
+    fn check_working(&mut self) {
+        let working = self.catalog.iter().filter(|thread| needs_attention(thread));
+        let mut ids: Vec<_> = working.map(|thread| thread.id.clone()).collect();
+        while !ids.is_empty() {
+            let requested = lookup_batch(&mut ids);
+            self.rpc(
+                "threads.lookup",
+                json!({"threadIds":requested}),
+                Pending::Catalogue(CatalogueRequest::Working {
+                    requested,
+                    started: self.product.catalogue.clock,
+                }),
+            );
+        }
+    }
+    pub(crate) fn receive_working(
+        &mut self,
+        mut requested: Vec<String>,
+        started: u64,
+        value: serde_json::Value,
+    ) {
+        let Ok(page) = serde_json::from_value::<ThreadsListResult>(value) else {
+            return;
+        };
+        // Lookup also omits temporarily unavailable records. Leave open panels to
+        // their own reads and keep unread results until a confirmed removal.
+        let found: HashSet<_> = page
+            .threads
+            .iter()
+            .map(|thread| thread.id.as_str())
+            .collect();
+        requested.retain(|id| {
+            let changed = self.product.catalogue.changes.get(id);
+            !found.contains(id.as_str())
+                && changed.is_none_or(|&at| at <= started)
+                && self.product.prefs["unreadCompleted"][id] != true
+                && !self.is_open(id)
+                && !std::iter::once(&self.child)
+                    .chain(self.split.others().map(|pane| &pane.child))
+                    .any(|panel| panel.id == *id || panel.list.as_ref() == Some(id))
+        });
+        if !requested.is_empty() {
+            self.remove_threads(requested);
+        }
+        self.upsert_page(page.threads, started);
+    }
     pub(crate) fn refresh_active(&mut self) {
+        // An older lookup arriving first would advance the clock past the new snapshot.
+        self.product.pending.retain(|_, request| {
+            !matches!(
+                request,
+                Pending::Catalogue(CatalogueRequest::Working { .. })
+            )
+        });
+        self.check_working();
         let request = self.product.next + 1;
         self.product.revisions.insert("active", request);
         self.rpc(

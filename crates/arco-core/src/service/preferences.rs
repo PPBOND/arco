@@ -1,8 +1,8 @@
 use super::{
     AgentError, Core, Detection, ErrorCode, Registry, Result, Settings, SettingsUpdateParams,
 };
-#[cfg(any(feature = "claude", feature = "codex"))]
-use crate::service_keys::ServiceKeys;
+#[cfg(any(feature = "claude", feature = "codex", feature = "pi"))]
+use crate::service_keys::{Keys, ServiceKeys};
 #[cfg(any(feature = "claude", feature = "codex"))]
 use arco_proto::rpc::{McpKeysParams, McpKeysResult};
 use serde_json::Value;
@@ -82,6 +82,8 @@ impl Core {
         let renamed = check_names(&snapshot, &updated)?;
         let swap = if agents_changed && launches_differ(&snapshot, &updated) {
             crate::registry::validate_change(&snapshot, &updated)?;
+            #[cfg(any(feature = "claude", feature = "codex"))]
+            self.check_mcp_keys(&snapshot, &updated).await?;
             #[cfg(feature = "codex")]
             for (id, cfg) in &updated.agents {
                 if Some(cfg) != snapshot.agents.get(id) {
@@ -99,6 +101,8 @@ impl Core {
             None
         };
         self.home.commit_settings(&snapshot, &updated)?;
+        #[cfg(any(feature = "claude", feature = "codex"))]
+        self.forget_mcp_keys(&snapshot, &updated).await;
         match swap {
             Some(swap) => {
                 self.install_swap(&registry, swap).await;
@@ -113,7 +117,8 @@ impl Core {
         if voice_changed {
             self.voice.unload().await;
         }
-        Ok(updated)
+        // Another client can have changed more by now, and an older answer would hide that again.
+        Ok(self.home.settings())
     }
 
     /// Validates the entire candidate before detaching any idle session.
@@ -182,6 +187,45 @@ impl Core {
         }
     }
 
+    /// Changes the stored keys on a thread that may wait for the disk and for other writers.
+    #[cfg(any(feature = "claude", feature = "codex", feature = "pi"))]
+    pub(super) async fn change_keys<T: Send + 'static>(
+        &self,
+        change: impl FnOnce(&mut Keys) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let keys = ServiceKeys::in_folder(self.home.root());
+        tokio::task::spawn_blocking(move || keys.change(change))
+            .await
+            .map_err(crate::internal)?
+    }
+
+    /// Whether the servers in new settings can all get their keys.
+    #[cfg(any(feature = "claude", feature = "codex"))]
+    async fn check_mcp_keys(&self, old: &Settings, new: &Settings) -> Result<()> {
+        let keys = ServiceKeys::in_folder(self.home.root());
+        let keys = tokio::task::spawn_blocking(move || keys.read()).await;
+        // An agent that starts now cannot read them either, and nothing clashes without a key.
+        let keys = keys.map_err(crate::internal)?.unwrap_or_default();
+        crate::mcp::check_clashes((old, &keys), (new, &keys)).map_err(crate::bad_request)
+    }
+
+    /// Nothing shows the keys of a server that no agent has any more, so they go with it.
+    #[cfg(any(feature = "claude", feature = "codex"))]
+    async fn forget_mcp_keys(&self, old: &Settings, new: &Settings) {
+        let gone = crate::mcp::gone(old, new);
+        if gone.is_empty() {
+            return;
+        }
+        let forgotten = self.change_keys(move |keys| {
+            gone.iter().for_each(|server| keys.forget(server));
+            Ok(())
+        });
+        if let Err(error) = forgotten.await {
+            self.home
+                .log(&format!("The keys of a removed MCP server stay: {error}"));
+        }
+    }
+
     /// Keeps keys of an MCP server, or forgets them when they are empty, and has the agents that
     /// use the server start again with them.
     #[cfg(any(feature = "claude", feature = "codex"))]
@@ -200,16 +244,20 @@ impl Core {
             .map(|(id, _)| id.clone())
             .filter(|id| self.registry().get(id).is_ok())
             .collect();
-        let keys = ServiceKeys::in_folder(self.home.root());
         let owner = crate::mcp::owner(&params.server);
-        let before: Vec<_> = params
-            .keys
-            .keys()
-            .map(|name| (name, keys.get(&owner, name)))
-            .collect();
-        for (name, key) in &params.keys {
-            keys.set(&owner, name, Some(key.trim()).filter(|key| !key.is_empty()))?;
-        }
+        let before = {
+            let (settings, owner) = (settings.clone(), owner.clone());
+            self.change_keys(move |keys| {
+                let before = keys.clone();
+                for (name, key) in &params.keys {
+                    keys.set(&owner, name, Some(key.trim()).filter(|key| !key.is_empty()))?;
+                }
+                crate::mcp::check_clashes((&settings, &before), (&settings, keys))
+                    .map_err(crate::bad_request)?;
+                Ok(before)
+            })
+            .await?
+        };
         if !ids.is_empty() {
             let registry = self.registry();
             let swap = match registry.replace_mcp(&ids, &settings) {
@@ -219,9 +267,11 @@ impl Core {
             match swap {
                 Ok(swap) => self.install_swap(&registry, swap).await,
                 Err(error) => {
-                    for (name, key) in before {
-                        let _ = keys.set(&owner, name, key.as_deref());
-                    }
+                    let restored = self.change_keys(move |keys| {
+                        keys.restore(&owner, &before);
+                        Ok(())
+                    });
+                    let _ = restored.await;
                     return Err(error);
                 }
             }

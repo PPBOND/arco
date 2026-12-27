@@ -100,7 +100,7 @@ impl<'a> RowPaint<'a> {
     fn measure(&mut self, ui: &mut Ui<'_>, row: &mut Row, text: &str) {
         let resolved_size = self.resolved_size;
         if !self.wrap && row.measured != self.epoch {
-            if text.len() > 4096 && independent_pieces(text) {
+            if text.len() > WRAP_BYTES && independent_pieces(text) {
                 let mut x = 0.;
                 row.pieces = chunks(text, 512)
                     .into_iter()

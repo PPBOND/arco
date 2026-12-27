@@ -4,7 +4,10 @@ use crate::{Conversation, assets};
 use arco_proto::rpc::{SearchHit, SearchResult};
 use cpui::{Key, Ui};
 use serde_json::json;
-use std::time::{Duration, Instant};
+use std::{
+    borrow::Cow,
+    time::{Duration, Instant},
+};
 
 #[derive(Default)]
 pub(crate) struct Search {
@@ -27,10 +30,15 @@ struct ResultRow {
     marks: Vec<std::ops::Range<usize>>,
 }
 
-fn plain(s: &str) -> String {
-    s.replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&amp;", "&")
+fn plain(s: &str) -> Cow<'_, str> {
+    if !s.contains('&') {
+        return Cow::Borrowed(s);
+    }
+    Cow::Owned(
+        s.replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&amp;", "&"),
+    )
 }
 
 impl ResultRow {

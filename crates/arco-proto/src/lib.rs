@@ -3,7 +3,7 @@
 //! Everything here is plain data. TypeScript bindings are generated from these types with
 //! `cargo test -p arco-proto` into `apps/web/src/api/bindings`.
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -518,7 +518,7 @@ pub struct ThreadSummary {
     pub after_answer: Option<String>,
     /// How the last turn ended that Arco ran here, and whether anything has failed since. Arco keeps
     /// this over a restart: for a child session with `parent.delegated` after every turn, and
-    /// for any other conversation only after a failure.
+    /// for any other conversation if the turn failed or was cancelled.
     ///
     /// Without it nobody knows how that turn ended, so an idle `status` does not mean that it went
     /// well. It is absent
@@ -527,7 +527,8 @@ pub struct ThreadSummary {
     /// - after the user took that turn back or somebody went on with the conversation outside of
     ///   Arco,
     /// - in a copy of a conversation until it has run one,
-    /// - in a conversation that is no such child session, unless something failed there.
+    /// - in a conversation that is no such child session, unless something failed there or the turn
+    ///   was cancelled, which older versions of Arco did not keep.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub last_turn: Option<LastTurn>,
@@ -760,7 +761,29 @@ impl OutputSpeed {
 #[ts(export)]
 pub struct QueuedMessage {
     pub id: String,
-    pub content: Vec<ContentBlock>,
+    // Every change of the queue tells clients all of it, so the copies share the pictures. On the
+    // wire this is a plain list. A doc comment here would show in the TypeScript bindings.
+    pub content: Arc<Vec<ContentBlock>>,
+}
+
+#[test]
+fn a_queued_message_is_a_plain_list_on_the_wire() {
+    let wire = concat!(
+        r#"{"id":"q:1","content":[{"type":"text","text":"Look"},"#,
+        r#"{"type":"image","mimeType":"image/png","data":"aGk=","uri":null},"#,
+        r#"{"type":"file","path":"a.rs","name":null}]}"#
+    );
+    let message: QueuedMessage = serde_json::from_str(wire).unwrap();
+    assert_eq!(message.content.len(), 3);
+    assert_eq!(serde_json::to_string(&message).unwrap(), wire);
+    // Copies that share their content are still written in full.
+    let messages = vec![message.clone(), message];
+    let event = serde_json::to_string(&ThreadEvent::Queue { messages }).unwrap();
+    let list = [wire, wire].join(",");
+    assert_eq!(
+        event,
+        [r#"{"type":"queue","messages":["#, &list, "]}"].concat()
+    );
 }
 
 /// Everything about one thread that changes while it is open.

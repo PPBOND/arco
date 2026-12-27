@@ -274,6 +274,7 @@ impl Pages {
         let start = end.saturating_sub(limit);
         if start == end {
             return Ok(Some(ThreadItemsResult {
+                seq: None,
                 items: vec![],
                 has_more: start > 0,
             }));
@@ -283,6 +284,7 @@ impl Pages {
             && tail.items.len() >= end - start
         {
             return Ok(Some(ThreadItemsResult {
+                seq: None,
                 items: tail.items[tail.items.len() - (end - start)..].to_vec(),
                 has_more: start > 0,
             }));
@@ -315,6 +317,7 @@ impl Pages {
             })
             .collect();
         let page = ThreadItemsResult {
+            seq: None,
             items,
             has_more: start > 0,
         };

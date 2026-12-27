@@ -3,6 +3,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use arco_agent_api::AgentError;
 use arco_proto::rpc::ErrorCode;
 
+mod access;
 mod conversation;
 pub mod files;
 mod git;
@@ -26,6 +27,7 @@ pub mod ssh_projects;
 pub mod storage;
 mod transcript;
 pub mod updater;
+mod usage;
 mod voice;
 mod workflows;
 pub mod workspace;

@@ -345,6 +345,15 @@ pub(crate) fn read(path: &Path) -> Result<Transcript> {
     transcript(&bytes)
 }
 
+/// The conversation in a file that `session_files` named. Nothing if the file is gone since.
+pub fn read_file(path: &Path) -> Result<Option<Transcript>> {
+    match fs::read(path) {
+        Ok(bytes) => transcript(&bytes).map(Some),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(internal(error)),
+    }
+}
+
 /// The conversation up to the newest record.
 fn transcript(bytes: &[u8]) -> Result<Transcript> {
     Ok(Tree::read(bytes)?.log()?.finish())

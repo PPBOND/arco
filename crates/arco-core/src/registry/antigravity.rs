@@ -1,9 +1,11 @@
 use std::{
-    collections::{BTreeMap, HashSet},
+    borrow::Cow,
+    collections::{BTreeMap, HashMap, HashSet},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::Arc,
 };
 
+use arc_swap::ArcSwap;
 use arco_agent_acp::AcpAgent;
 use arco_agent_api::{
     Agent, AgentError, AgentOptions, EventSink, Result, Session, SessionPage, SessionRecord,
@@ -20,7 +22,7 @@ pub(crate) struct Antigravity {
     roots: [PathBuf; 2],
     /// Kept, because a listing reads only what changed since the one before it.
     stores: [Store; 2],
-    acp_records: Mutex<Vec<SessionRecord>>,
+    acp_records: ArcSwap<Vec<SessionRecord>>,
 }
 
 impl Antigravity {
@@ -32,7 +34,7 @@ impl Antigravity {
             skills: gemini.join("config/skills"),
             stores: roots.clone().map(Store::open),
             roots,
-            acp_records: Mutex::default(),
+            acp_records: ArcSwap::from_pointee(Vec::new()),
         }
     }
 
@@ -68,42 +70,47 @@ impl Antigravity {
                 Ok(None)
             }
         });
-        if let Ok(Some(records)) = &acp {
-            self.acp_records.lock().unwrap().clone_from(records);
-        }
-        let mut sessions: BTreeMap<_, _> = self
-            .acp_records
-            .lock()
-            .unwrap()
+        let acp_incomplete = use_acp && !matches!(&acp, Ok(Some(_)));
+        let (snapshot, acp_error) = match acp {
+            Ok(Some(records)) => {
+                let snapshot = Arc::new(records);
+                self.acp_records.store(snapshot.clone());
+                (snapshot, None)
+            }
+            other => (self.acp_records.load_full(), other.err()),
+        };
+        // Only ACP records without a disk copy need to be cloned for the returned page.
+        let mut sessions: HashMap<_, _> = snapshot
             .iter()
-            .cloned()
-            .map(|record| (record.native_id.clone(), record))
+            .map(|row| (Cow::Borrowed(row.native_id.as_str()), Cow::Borrowed(row)))
             .collect();
         let mut disk_error = None;
         for result in disk? {
             match result {
                 Ok(records) => {
                     for (mut record, native_activity) in records {
-                        if let Some(acp) = sessions.get(&record.native_id) {
-                            if Self::prefer_disk_session(&record, acp) {
+                        if let Some(previous) = sessions.get_mut(record.native_id.as_str()) {
+                            if Self::prefer_disk_session(&record, previous) {
                                 continue;
                             }
-                            merge_acp_record(&mut record, native_activity, acp);
+                            merge_acp_record(&mut record, native_activity, previous);
+                            *previous = Cow::Owned(record);
+                        } else {
+                            sessions.insert(record.native_id.clone().into(), Cow::Owned(record));
                         }
-                        sessions.insert(record.native_id.clone(), record);
                     }
                 }
                 Err(error) => disk_error = Some(error),
             }
         }
-        let incomplete = disk_error.is_some() || (use_acp && !matches!(&acp, Ok(Some(_))));
-        if let Err(error) = acp
+        let incomplete = disk_error.is_some() || acp_incomplete;
+        if let Some(error) = acp_error
             && sessions.is_empty()
         {
             return Err(disk_error.unwrap_or(error));
         }
-        let mut sessions: Vec<_> = sessions.into_values().collect();
-        sessions.sort_by(|left, right| {
+        let mut sessions: Vec<_> = sessions.into_values().map(Cow::into_owned).collect();
+        sessions.sort_unstable_by(|left, right| {
             right
                 .updated_at
                 .cmp(&left.updated_at)
@@ -387,9 +394,8 @@ mod tests {
         agent.validate_takeover(&blocks, home.path(), true).unwrap();
     }
 
-    #[test]
-    fn only_cli_records_inherit_protocol_resumability() {
-        let acp = SessionRecord {
+    fn acp_record() -> SessionRecord {
+        SessionRecord {
             native_id: "conversation".into(),
             title: "Conversation".into(),
             preview: None,
@@ -402,7 +408,45 @@ mod tests {
             resumable: true,
             parent_native_id: None,
             internal: false,
-        };
+        }
+    }
+
+    #[tokio::test]
+    async fn disk_merge_preserves_the_last_complete_acp_snapshot() {
+        let home = tempfile::tempdir().unwrap();
+        let conversations = home.path().join(".gemini/antigravity-cli/conversations");
+        std::fs::create_dir_all(&conversations).unwrap();
+        std::fs::write(conversations.join("conversation.db"), b"").unwrap();
+        let spec = arco_agent_acp::SpawnSpec::new(home.path().join("missing-agy.exe"));
+        let agent = Antigravity::new(
+            AcpAgent::new("antigravity", "Antigravity", spec),
+            home.path().to_owned(),
+        );
+        let mut remote = acp_record();
+        remote.native_id = "acp-only".into();
+        let snapshot = Arc::new(vec![acp_record(), remote]);
+        agent.acp_records.store(snapshot.clone());
+
+        let offline = agent.list_without_runtime().await.unwrap().unwrap();
+        let failed = agent.list(None).await.unwrap();
+        assert!(!offline.incomplete);
+        assert!(failed.incomplete);
+        for page in [offline, failed] {
+            assert_eq!(page.sessions.len(), 2);
+            assert_eq!(page.sessions[0].native_id, "acp-only");
+            let disk = &page.sessions[1];
+            assert_eq!(disk.native_id, "conversation");
+            assert_eq!(disk.source, ThreadSource::Cli);
+            assert!(disk.resumable);
+            assert_eq!(disk.updated_at, 2);
+        }
+        assert!(Arc::ptr_eq(&snapshot, &agent.acp_records.load_full()));
+        assert_eq!(snapshot[0].source, ThreadSource::Unknown);
+    }
+
+    #[test]
+    fn only_cli_records_inherit_protocol_resumability() {
+        let acp = acp_record();
         for (source, resumable) in [(ThreadSource::Desktop, false), (ThreadSource::Cli, true)] {
             let mut disk = SessionRecord {
                 source,

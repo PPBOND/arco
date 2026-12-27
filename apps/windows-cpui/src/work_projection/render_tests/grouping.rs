@@ -38,6 +38,7 @@ fn closing_or_replacing_a_search_cancels_its_pending_history_reveal() {
         d.app.0.update_model(crate::backend::Update::Earlier(
             d.app.0.generation,
             arco_proto::rpc::ThreadItemsResult {
+                seq: None,
                 items: older,
                 has_more: true,
             },
@@ -73,7 +74,7 @@ fn earlier_messages() -> Vec<arco_proto::Item> {
 }
 
 #[test]
-fn closing_a_search_cancels_its_restore_while_an_event_pin_delays_it() {
+fn new_output_does_not_hold_up_a_message_that_was_found() {
     let mut f = fixture();
     f.0.timeline.set(item(
         100,
@@ -93,12 +94,16 @@ fn closing_a_search_cancels_its_restore_while_an_event_pin_delays_it() {
     d.app.0.update_model(crate::backend::Update::Earlier(
         d.app.0.generation,
         arco_proto::rpc::ThreadItemsResult {
+            seq: None,
             items: older,
             has_more: true,
         },
     ));
     d.app.0.finish_history_for_test();
-    d.app.0.bookmarks.insert("fixture".into(), (100, 0, 0.));
+    d.app
+        .0
+        .bookmarks
+        .insert("fixture".into(), crate::reading::Place::item(100, 0, 0.));
     d.app.0.event(
         1,
         arco_proto::ThreadEvent::ItemUpdated {
@@ -111,16 +116,10 @@ fn closing_a_search_cancels_its_restore_while_an_event_pin_delays_it() {
             ),
         },
     );
-    assert!(d.app.0.pinned.is_some());
     d.frame();
-    assert!(d.app.0.restore.is_some());
-    assert_eq!(d.app.0.find_reveal, Some(1));
-    d.app.0.close_find();
-    assert!(d.app.0.restore.is_none());
-    for _ in 0..3 {
-        d.frame();
-    }
-    assert!(d.app.0.find_reveal.is_none());
+    d.frame();
+    assert!(d.app.0.restore.is_none() && d.app.0.find_reveal.is_none());
+    assert!(has(&d, "older preamble"), "it shows what was found");
     assert!(!d.app.0.loading);
 }
 

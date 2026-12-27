@@ -1,6 +1,7 @@
 use arco_agent_api::AgentError;
 use arco_core::{
     Core,
+    home::Home,
     updater::{
         GithubReleasesUpdater, RELEASES_PAGE, UPDATER_ENDPOINT, UpdateDriver, UpdateFuture,
         is_newer_version, normalize_version, release_highlights, release_notes, release_url,
@@ -17,7 +18,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, Weak,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, Ordering},
     },
     time::Duration,
 };
@@ -36,7 +37,7 @@ fn failure(error: impl std::fmt::Display) -> AgentError {
     AgentError::new(ErrorCode::Internal, error.to_string())
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Deserialize)]
 struct Platform {
     url: String,
     signature: String,
@@ -48,10 +49,12 @@ struct Manifest {
     pub_date: Option<String>,
     platforms: HashMap<String, Platform>,
 }
-#[derive(Clone)]
 struct Candidate {
     version: String,
     platform: Platform,
+}
+struct Release {
+    installer: Candidate,
     notes: Option<String>,
     date: Option<String>,
 }
@@ -70,10 +73,30 @@ pub(crate) struct NativeUpdater {
     current: String,
     core: Weak<Core>,
     ready: Ready,
-    pending: Mutex<Option<Candidate>>,
-    checked: AtomicU64,
+    pending: Mutex<Pending>,
     installing: Arc<AtomicBool>,
 }
+
+#[derive(Default)]
+struct Pending {
+    latest: u64,
+    candidate: Option<Candidate>,
+}
+
+impl Pending {
+    fn begin(&mut self) -> u64 {
+        self.latest += 1;
+        self.latest
+    }
+
+    // Check ownership and replace the cached installer under the same lock.
+    fn finish(&mut self, serial: u64, candidate: Option<Candidate>) {
+        if serial == self.latest {
+            self.candidate = candidate;
+        }
+    }
+}
+
 struct Installing(Arc<AtomicBool>);
 impl Drop for Installing {
     fn drop(&mut self) {
@@ -92,10 +115,46 @@ impl Drop for Download {
     }
 }
 
+/// Remote access comes back with the restart that a paired device asked for. Dropped before the
+/// installer runs, this takes it back, or an ordinary launch would turn remote access on.
+struct RemoteReturn {
+    core: Weak<Core>,
+    root: PathBuf,
+    user_home: PathBuf,
+    restarts: bool,
+}
+impl RemoteReturn {
+    fn keep(core: &Arc<Core>) -> Result<Self> {
+        core.keep_remote_access()?;
+        Ok(Self {
+            core: Arc::downgrade(core),
+            root: core.home.root().to_owned(),
+            user_home: core.home.user_home().to_owned(),
+            restarts: false,
+        })
+    }
+}
+impl Drop for RemoteReturn {
+    fn drop(&mut self) {
+        if self.restarts {
+            return;
+        }
+        // The core has stopped and let go of its folder by the time an installer starts.
+        let forgotten = match self.core.upgrade() {
+            Some(core) => core.home.forget_remote_return(),
+            None => Home::open(self.root.clone(), self.user_home.clone())
+                .and_then(|home| home.forget_remote_return()),
+        };
+        if let Err(error) = forgotten {
+            eprintln!("The next launch still turns remote access on: {error}");
+        }
+    }
+}
+
 pub(crate) struct Installer {
     _file: File,
     download: Download,
-    _installing: Installing,
+    remote: Option<RemoteReturn>,
     publish: Publish,
     bytes: u64,
     core: Weak<Core>,
@@ -103,11 +162,14 @@ pub(crate) struct Installer {
     runtime: tokio::runtime::Handle,
     prepared: bool,
     agreed: bool,
+    installing: Arc<Installing>,
 }
 impl Installer {
     pub(crate) fn prepare(self) {
         let runtime = self.runtime.clone();
         runtime.spawn(async move {
+            // A failed handoff drops the installer before we publish its final event.
+            let _guard = self.installing.clone();
             let publish = self.publish.clone();
             let result = async {
                 let core = self
@@ -127,11 +189,11 @@ impl Installer {
                     .map_err(|_| {
                         failure("Managed processes did not stop before the update timeout")
                     })?;
-                if self.agreed {
-                    core.keep_remote_access()?;
-                }
                 let ready = self.ready.clone();
                 let mut installer = self;
+                if installer.agreed {
+                    installer.remote = Some(RemoteReturn::keep(&core)?);
+                }
                 installer.prepared = true;
                 ready(installer, Step::Launch).map_err(failure)
             }
@@ -158,6 +220,9 @@ impl Installer {
         match crate::shell::launch_installer(&self.download.path) {
             Ok(()) => {
                 self.download.retain = true;
+                if let Some(remote) = &mut self.remote {
+                    remote.restarts = true;
+                }
                 progress(
                     &self.publish,
                     "restarting",
@@ -189,12 +254,11 @@ impl NativeUpdater {
             current: current.into(),
             core: Arc::downgrade(core),
             ready,
-            pending: Mutex::new(None),
-            checked: AtomicU64::new(0),
+            pending: Mutex::default(),
             installing: Arc::new(AtomicBool::new(false)),
         }
     }
-    async fn candidate(&self) -> Result<Option<Candidate>> {
+    async fn release(&self) -> Result<Option<Release>> {
         if let Some(core) = self.core.upgrade() {
             let root = update_directory(core.home.root())?;
             tokio::task::spawn_blocking(move || prune_installers(&root))
@@ -222,7 +286,7 @@ impl NativeUpdater {
             }
             bytes.extend_from_slice(&chunk);
         }
-        let manifest: Manifest = serde_json::from_slice(&bytes).map_err(failure)?;
+        let mut manifest: Manifest = serde_json::from_slice(&bytes).map_err(failure)?;
         let version = normalize_version(&manifest.version).to_owned();
         if version.is_empty()
             || version.len() > 128
@@ -237,20 +301,14 @@ impl NativeUpdater {
         }
         let platform = manifest
             .platforms
-            .get("windows-x86_64")
-            .cloned()
+            .remove("windows-x86_64")
             .ok_or_else(|| failure("The update has no Windows x64 installer"))?;
         validate_url(&platform.url, &version)?;
         let signature = decode_signature(&platform.signature)?;
         signed_version(signature.trusted_comment(), &version)?;
-        let notes = match manifest.notes.as_deref().and_then(release_highlights) {
-            Some(notes) => Some(notes),
-            None => release_notes(&version).await,
-        };
-        Ok(Some(Candidate {
-            version,
-            platform,
-            notes,
+        Ok(Some(Release {
+            installer: Candidate { version, platform },
+            notes: manifest.notes,
             date: manifest.pub_date,
         }))
     }
@@ -259,23 +317,14 @@ impl NativeUpdater {
 impl UpdateDriver for NativeUpdater {
     fn check(&self) -> UpdateFuture<'_, UpdateCheckResult> {
         Box::pin(async move {
-            let serial = self.checked.fetch_add(1, Ordering::AcqRel) + 1;
-            let result = self.candidate().await;
-            if serial == self.checked.load(Ordering::Acquire) {
-                *self.pending.lock().unwrap() =
-                    result.as_ref().ok().and_then(|candidate| candidate.clone());
-            }
-            match result {
-                Ok(Some(candidate)) => Ok(UpdateCheckResult {
-                    current_version: self.current.clone(),
-                    latest_version: Some(candidate.version.clone()),
-                    available: true,
-                    can_auto_install: true,
-                    release_url: Some(release_url(&candidate.version)),
-                    notes: candidate.notes,
-                    published_at: candidate.date,
-                }),
-                Ok(None) => Ok(UpdateCheckResult {
+            let serial = self.pending.lock().unwrap().begin();
+            let result = self.release().await;
+            let Ok(Some(release)) = result else {
+                self.pending.lock().unwrap().finish(serial, None);
+                if result.is_err() {
+                    return GithubReleasesUpdater.check().await;
+                }
+                return Ok(UpdateCheckResult {
                     current_version: self.current.clone(),
                     latest_version: Some(self.current.clone()),
                     available: false,
@@ -283,9 +332,26 @@ impl UpdateDriver for NativeUpdater {
                     release_url: Some(RELEASES_PAGE.into()),
                     notes: None,
                     published_at: None,
-                }),
-                Err(_) => GithubReleasesUpdater.check().await,
-            }
+                });
+            };
+            let version = release.installer.version.clone();
+            let notes = match release.notes.as_deref().and_then(release_highlights) {
+                Some(notes) => Some(notes),
+                None => release_notes(&version).await,
+            };
+            self.pending
+                .lock()
+                .unwrap()
+                .finish(serial, Some(release.installer));
+            Ok(UpdateCheckResult {
+                current_version: self.current.clone(),
+                release_url: Some(release_url(&version)),
+                latest_version: Some(version),
+                available: true,
+                can_auto_install: true,
+                notes,
+                published_at: release.date,
+            })
         })
     }
     fn install(&self, publish: Publish, agreed: bool) -> UpdateFuture<'_, UpdateInstallResult> {
@@ -300,14 +366,14 @@ impl UpdateDriver for NativeUpdater {
                     "An update installation is already in progress",
                 ));
             }
-            let guard = Installing(self.installing.clone());
-            let cached = self.pending.lock().unwrap().take();
+            let guard = Arc::new(Installing(self.installing.clone()));
+            let cached = self.pending.lock().unwrap().candidate.take();
             let candidate = match cached {
-                Some(candidate) => Some(candidate),
-                None => self.candidate().await.ok().flatten(),
-            };
-            let Some(candidate) = candidate else {
-                return GithubReleasesUpdater.install(publish, agreed).await;
+                Some(candidate) => candidate,
+                None => match self.release().await {
+                    Ok(Some(release)) => release.installer,
+                    _ => return GithubReleasesUpdater.install(publish, agreed).await,
+                },
             };
             let launch = Launch {
                 core: self.core.clone(),
@@ -317,7 +383,8 @@ impl UpdateDriver for NativeUpdater {
             };
             progress(&publish, "downloading", 0, None, false, None);
             tokio::spawn(async move {
-                let result = prepare_download(launch, candidate, guard, publish.clone()).await;
+                let result =
+                    prepare_download(launch, candidate, guard.clone(), publish.clone()).await;
                 if let Err(error) = result {
                     progress(&publish, "error", 0, None, true, Some(error.to_string()));
                 }
@@ -332,7 +399,7 @@ impl UpdateDriver for NativeUpdater {
 async fn prepare_download(
     launch: Launch,
     candidate: Candidate,
-    guard: Installing,
+    guard: Arc<Installing>,
     publish: Publish,
 ) -> Result<()> {
     let core = launch

@@ -10,6 +10,7 @@ use arco_proto::{
     rpc::{WorkflowStep, WorkflowStepKind, WorkflowTemplate},
 };
 use cpui::Ui;
+use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::{
@@ -45,7 +46,7 @@ pub(crate) struct Editor {
     template: WorkflowTemplate,
     selected: Option<String>,
     prompt_draft: Option<(String, String)>,
-    options: HashMap<String, Vec<ConfigOption>>,
+    options: HashMap<String, Option<Vec<ConfigOption>>>,
     options_pending: HashSet<String>,
     start_open: bool,
     cwd: String,
@@ -85,29 +86,36 @@ impl Editor {
         }
     }
 
+    pub(super) fn unchanged(&self, draft: &WorkflowTemplate) -> bool {
+        self.template == *draft && self.prompt_draft.is_none() && !self.start_open
+    }
+
     pub(super) fn saved(&mut self, draft: &WorkflowTemplate, template: &WorkflowTemplate) -> bool {
         if self.template.id != draft.id || self.template.updated_at != draft.updated_at {
             return false;
         }
-        let unchanged = self.template == *draft;
+        let unchanged = self.unchanged(draft);
         self.template.updated_at = template.updated_at;
         unchanged
     }
 
+    pub(super) fn reset_options(&mut self) {
+        self.options_pending.clear();
+        self.options.clear();
+    }
+
     pub(super) fn options_loaded(&mut self, agent: String, value: &Value) {
         self.options_pending.remove(&agent);
-        let options: Vec<ConfigOption> =
-            serde_json::from_value(value["options"].clone()).unwrap_or_default();
-        let shown = options
-            .into_iter()
-            .filter(|o| {
+        let mut options = Vec::<ConfigOption>::deserialize(&value["options"]).ok();
+        if let Some(options) = &mut options {
+            options.retain(|o| {
                 matches!(
                     o.category,
                     ConfigCategory::Model | ConfigCategory::ThoughtLevel
                 )
-            })
-            .collect();
-        self.options.insert(agent, shown);
+            });
+        }
+        self.options.insert(agent, options);
     }
 
     #[cfg(test)]
@@ -350,17 +358,37 @@ impl Editor {
 
     fn parallel_titles(&self) -> Vec<String> {
         let steps = &self.template.steps;
+        // The start form needs reachability for every agent, including paths through human steps.
+        let mut parents: HashMap<&str, Vec<&str>> = HashMap::new();
+        for step in steps {
+            for next in &step.next {
+                parents.entry(next).or_default().push(&step.id);
+            }
+        }
         let agents: Vec<_> = steps
             .iter()
             .filter(|s| s.kind == WorkflowStepKind::Agent)
-            .map(|s| (s, ancestors(steps, &s.id)))
+            .map(|s| {
+                let mut seen = HashSet::new();
+                let mut pending = vec![s.id.as_str()];
+                while let Some(id) = pending.pop() {
+                    if let Some(previous) = parents.get(id) {
+                        for &parent in previous {
+                            if seen.insert(parent) {
+                                pending.push(parent);
+                            }
+                        }
+                    }
+                }
+                (s, seen)
+            })
             .collect();
         agents
             .iter()
             .filter(|(a, pa)| {
-                agents
-                    .iter()
-                    .any(|(b, pb)| a.id != b.id && !pa.contains(&b.id) && !pb.contains(&a.id))
+                agents.iter().any(|(b, pb)| {
+                    a.id != b.id && !pa.contains(b.id.as_str()) && !pb.contains(a.id.as_str())
+                })
             })
             .map(|(s, _)| s.title.clone())
             .collect()
@@ -543,6 +571,13 @@ fn first_step(ui: &mut Ui<'_>, editor: &mut Editor, agent: Option<&str>) {
 }
 
 impl Conversation {
+    fn can_save_template(&self, id: &str) -> bool {
+        self.product.connected && !self.product.pending.values().any(|p| {
+            Request::writing_template(p) == Some(id)
+                || matches!(p, Pending::Workflow(Request::Started(rev)) if *rev == self.product.workflows.revision)
+        })
+    }
+
     pub(super) fn template_page(&mut self, ui: &mut Ui<'_>) {
         let Some(mut editor) = self.product.workflows.editor.take() else {
             self.open_workflows(Page::List);
@@ -557,17 +592,7 @@ impl Conversation {
         // Antigravity is left out of the list; explain why only to people who have it.
         let policy_agent =
             (self.product.usable_agents()).any(|a| arco_proto::harness_of(&a.id) == POLICY_AGENT);
-        let projects: Vec<(String, String)> = self
-            .product
-            .catalogue
-            .projects
-            .iter()
-            .filter(|p| p.exists && !p.hidden)
-            .map(|p| (p.path.clone(), p.name.clone()))
-            .collect();
-        if editor.cwd.is_empty() {
-            editor.cwd = projects.first().map(|p| p.0.clone()).unwrap_or_default();
-        }
+        let can_save = self.can_save_template(&editor.template.id);
         let isolates = self.full_access();
         let mut acts = Vec::new();
         let theme = ui.theme();
@@ -576,7 +601,7 @@ impl Conversation {
             .bg(canvas::board(&theme))
             .gap(0)
             .children(|ui| {
-                header(ui, &mut editor, &agents, &mut acts);
+                header(ui, &mut editor, &agents, can_save, &mut acts);
                 if !editor.template.steps.is_empty() {
                     let pick = editor.gesture.pick.as_ref().map(|(_, back)| *back);
                     let key = match pick {
@@ -608,7 +633,15 @@ impl Conversation {
                         });
                 }
                 if editor.start_open {
-                    start_form(ui, &mut editor, &projects, isolates, &mut acts);
+                    let projects: Vec<_> = self
+                        .product
+                        .catalogue
+                        .projects
+                        .iter()
+                        .filter(|p| p.exists && !p.hidden)
+                        .map(|p| (p.path.as_str(), p.name.as_str()))
+                        .collect();
+                    start_form(ui, &mut editor, &projects, isolates, can_save, &mut acts);
                 }
                 ui.row().fill().gap(0).children(|ui| {
                     let mut hits = Vec::new();
@@ -620,6 +653,7 @@ impl Conversation {
                         let canvas = Canvas {
                             steps: &editor.template.steps,
                             run: None,
+                            reveal: false,
                             selected: editor.selected.as_deref().filter(|_| {
                                 editor.gesture.actions
                                     || editor.gesture.pick.is_some()
@@ -628,7 +662,7 @@ impl Conversation {
                             editing: true,
                             connected: self.product.connected,
                         };
-                        canvas.show(ui, &mut hits, Some(&mut editor.gesture), |_, _| {});
+                        canvas.show(ui, &mut hits, Some(&mut editor.gesture), |_, _, _| {});
                     });
                     for hit in hits {
                         editor.handle(ui, hit, agents.first().map(|a| a.0.as_str()));
@@ -740,7 +774,7 @@ impl Conversation {
                     );
                 }
                 Act::Options(agent) => {
-                    if editor.options_pending.insert(agent.clone()) {
+                    if self.product.connected && editor.options_pending.insert(agent.clone()) {
                         self.rpc(
                             "agents.options",
                             json!({"agentId": agent}),
@@ -758,7 +792,13 @@ impl Conversation {
     }
 }
 
-fn header(ui: &mut Ui<'_>, editor: &mut Editor, agents: &[(String, String)], acts: &mut Vec<Act>) {
+fn header(
+    ui: &mut Ui<'_>,
+    editor: &mut Editor,
+    agents: &[(String, String)],
+    can_save: bool,
+    acts: &mut Vec<Act>,
+) {
     super::toolbar(ui, |ui| {
         let divider = ui.theme().border;
         if assets::button(ui, "arrow-left", assets::t("workflow.templates")) {
@@ -815,13 +855,19 @@ fn header(ui: &mut Ui<'_>, editor: &mut Editor, agents: &[(String, String)], act
             editor.gesture = Default::default();
         }
         ui.row().w(1).h(18).bg(divider).children(|_| {});
-        if ui.button(assets::t("common.save")).small().clicked() {
+        if ui
+            .button(assets::t("common.save"))
+            .small()
+            .disabled(!can_save)
+            .clicked()
+        {
             acts.push(Act::Save { then_start: false });
         }
         if ui
             .button(assets::t("workflow.run"))
             .primary()
             .small()
+            .disabled(!can_save)
             .clicked()
         {
             editor.start_open = !editor.start_open;
@@ -832,11 +878,16 @@ fn header(ui: &mut Ui<'_>, editor: &mut Editor, agents: &[(String, String)], act
 fn start_form(
     ui: &mut Ui<'_>,
     editor: &mut Editor,
-    projects: &[(String, String)],
+    projects: &[(&str, &str)],
     isolates: bool,
+    can_save: bool,
     acts: &mut Vec<Act>,
 ) {
-    let parallel = editor.parallel_titles();
+    let parallel = if isolates {
+        editor.parallel_titles()
+    } else {
+        Vec::new()
+    };
     let theme = ui.theme();
     ui.row()
         .w_fill()
@@ -853,7 +904,13 @@ fn start_form(
                     .muted()
                     .w_fill();
             } else {
-                ui.select(&mut editor.cwd, projects);
+                if editor.cwd.is_empty() {
+                    editor.cwd = projects[0].0.to_owned();
+                }
+                let mut cwd = editor.cwd.as_str();
+                if ui.select(&mut cwd, projects).changed() {
+                    editor.cwd = cwd.to_owned();
+                }
             }
             ui.column().w_fill().gap(3).children(|ui| {
                 let label = assets::t("workflow.runTask");
@@ -866,7 +923,7 @@ fn start_form(
                     .muted()
                     .w_fill();
             });
-            if !parallel.is_empty() && isolates {
+            if !parallel.is_empty() {
                 ui.switch(&mut editor.isolate, assets::t("workflow.isolate"));
                 ui.text(parallel.join(", "))
                     .text_size(11.)
@@ -887,9 +944,10 @@ fn start_form(
                 .primary()
                 .small()
                 .disabled(
-                    !projects
-                        .iter()
-                        .any(|(path, _)| !path.is_empty() && *path == editor.cwd),
+                    !can_save
+                        || !projects
+                            .iter()
+                            .any(|(path, _)| !path.is_empty() && *path == editor.cwd),
                 )
                 .clicked()
             {
@@ -916,6 +974,86 @@ fn ancestors(steps: &[WorkflowStep], id: &str) -> HashSet<String> {
 #[cfg(test)]
 mod starter_tests {
     use super::*;
+
+    #[test]
+    fn one_save_per_template_preserves_edits_and_advances_the_revision() {
+        let mut app = Conversation::default();
+        app.open_workflows(Page::Template(None));
+        app.product.connected = true;
+        let state = &mut app.product.workflows;
+        let editor = state.editor.as_mut().unwrap();
+        editor.add_after(WorkflowStepKind::Human, None);
+        let mut saved = editor.template.clone();
+        app.product.pending.insert(
+            1,
+            Pending::Workflow(Request::Saved {
+                revision: state.revision,
+                draft: Box::new(saved.clone()),
+                start: None,
+            }),
+        );
+        editor.template.name = "Edited".into();
+        assert!(!app.can_save_template(&saved.id));
+        assert!(app.can_save_template("other"));
+        saved.updated_at = 2;
+        app.receive_reply(1, json!({"template":saved}));
+        assert!(app.can_save_template(&saved.id));
+        let edited = &app.product.workflows.editor.as_ref().unwrap().template;
+        assert_eq!(edited.name, "Edited");
+        assert_eq!(edited.updated_at, 2);
+    }
+
+    #[test]
+    fn a_delayed_start_keeps_edits_made_after_saving() {
+        let mut app = Conversation::default();
+        app.open_workflows(Page::Template(None));
+        let state = &mut app.product.workflows;
+        let revision = state.revision;
+        let editor = state.editor.as_mut().unwrap();
+        editor.add_after(WorkflowStepKind::Human, None);
+        let draft = editor.template.clone();
+        let mut saved = draft.clone();
+        saved.updated_at = 1;
+        assert!(editor.saved(&draft, &saved));
+        editor.template.name = "Keep this edit".into();
+        let step = &saved.steps[0].id;
+        app.workflow_reply(
+            Request::Started(revision),
+            json!({"run":{
+                "id":"r", "template":saved, "cwd":"repo", "status":"needs_attention",
+                "steps":[{"stepId":step, "status":"awaiting_decision", "rounds":1,
+                          "sentBack":0, "sendBackUsed":0, "feedback":[]}],
+                "sendBacks":{}, "attention":[], "archived":false, "createdAt":1, "updatedAt":1
+            }}),
+        );
+        let state = &app.product.workflows;
+        assert!(state.runs.contains_key("r"));
+        assert_eq!(
+            state.editor.as_ref().unwrap().template.name,
+            "Keep this edit"
+        );
+    }
+
+    #[test]
+    fn parallel_branches_respect_human_dependencies_and_joins() {
+        let mut e = Editor::new(None);
+        e.apply_starter(Starter::Review, Some("codex"));
+        let titles = e.parallel_titles();
+        e.selected = Some(e.template.steps[2].id.clone());
+        e.add_after(WorkflowStepKind::Agent, Some("codex".into()));
+        assert_eq!(e.parallel_titles(), titles);
+    }
+
+    #[test]
+    fn option_failures_are_retryable_and_distinct_from_empty_choices() {
+        let mut e = Editor::new(None);
+        e.options_pending.insert("codex".into());
+        e.options_loaded("codex".into(), &Value::Null);
+        assert!(e.options_pending.is_empty() && e.options["codex"].is_none());
+        e.options_loaded("codex".into(), &json!({"options":[]}));
+        assert!(e.options["codex"].as_ref().unwrap().is_empty());
+    }
+
     #[test]
     fn undo_restores_links_without_overwriting_later_edits() {
         let mut e = Editor::new(None);

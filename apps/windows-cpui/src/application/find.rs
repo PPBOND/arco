@@ -12,6 +12,8 @@ struct MessageRange {
 pub(crate) struct FindResults {
     messages: Vec<MessageRange>,
     current: usize,
+    /// The query and occurrence for a reveal whose message has not loaded yet.
+    pending_part: Option<(String, usize)>,
 }
 
 impl FindResults {
@@ -35,6 +37,7 @@ impl FindResults {
         Self {
             messages,
             current: 0,
+            pending_part: None,
         }
     }
 
@@ -81,6 +84,7 @@ impl FindResults {
 
 impl Conversation {
     pub(crate) fn cancel_find_reveal(&mut self) {
+        self.product.finder.results.pending_part = None;
         if self.search_jump.take().is_some() {
             self.supersede_fetch("search-item");
         }
@@ -117,12 +121,28 @@ impl Conversation {
     pub(crate) fn find_target(&mut self) {
         self.cancel_find_reveal();
         if let Some((ordinal, occurrence)) = self.product.finder.results.target() {
-            let part = self
-                .timeline
-                .find_part(ordinal, &self.product.finder.query, occurrence);
-            self.find_reveal = Some(ordinal);
-            self.restore = Some((ordinal, part, 0.));
-            self.pinned = None;
+            self.reveal_match(ordinal, None, occurrence);
+        }
+    }
+
+    pub(crate) fn reveal_match(&mut self, ordinal: u64, needle: Option<&str>, occurrence: usize) {
+        let finder = &mut self.product.finder;
+        let query = needle.unwrap_or(&finder.query);
+        let part = if self.timeline.projection.contains(ordinal) {
+            self.timeline.find_part(ordinal, query, occurrence)
+        } else {
+            // The ordinal drives paging. The matching block only exists after the page arrives.
+            finder.results.pending_part = Some((query.to_owned(), occurrence));
+            0
+        };
+        self.find_reveal = Some(ordinal);
+        self.restore = Some(crate::reading::Place::item(ordinal, part, 0.));
+    }
+
+    pub(crate) fn resolve_find_part(&mut self, ordinal: u64) {
+        if let Some((query, occurrence)) = self.product.finder.results.pending_part.take() {
+            let part = self.timeline.find_part(ordinal, &query, occurrence);
+            self.restore = Some(crate::reading::Place::item(ordinal, part, 0.));
         }
     }
 }
@@ -130,6 +150,35 @@ impl Conversation {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancelling_or_switching_discards_the_unloaded_match() {
+        for switch in [false, true] {
+            let mut app = crate::render_tests::conversation_fixture();
+            // The shared fixture already has ordinal 0. Start with only the newer page.
+            app.timeline = Default::default();
+            app.timeline.set(arco_proto::Item {
+                id: "tail".into(),
+                ordinal: 10,
+                ts: None,
+                turn_id: None,
+                kind: arco_proto::ItemKind::AgentMessage {
+                    text: "Newer answer".into(),
+                    streaming: false,
+                },
+            });
+            app.has_more = true;
+            app.reveal_search_item(0, "later");
+            assert!(app.product.finder.results.pending_part.is_some());
+            if switch {
+                app.open("codex:other".into());
+            } else {
+                app.cancel_find_reveal();
+            }
+            assert!(app.product.finder.results.pending_part.is_none());
+            assert!(app.find_reveal.is_none() && app.restore.is_none());
+        }
+    }
 
     #[test]
     fn wraps_by_occurrence_and_preserves_missing_ordinals() {

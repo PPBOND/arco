@@ -532,6 +532,57 @@ fn empty_completed_text_and_docked_approvals_do_not_split_visible_work() {
     assert!(p.records.get(1).unwrap().folded);
 }
 #[test]
+fn answered_async_questions_do_not_split_or_count_as_steps() {
+    use arco_proto::{InteractionRequest, RequestBody, RequestResolution};
+    for inline in [false, true] {
+        let mut timeline = crate::timeline::Timeline::default();
+        timeline.inline_requests = inline;
+        let question = |resolution| {
+            ItemKind::Request(InteractionRequest {
+                request_id: format!("{}ask", arco_agent_api::CODEX_ASYNC_QUESTION),
+                call_id: None,
+                title: "Choose".into(),
+                detail: None,
+                body: RequestBody::Questions { questions: vec![] },
+                resolution,
+            })
+        };
+        timeline.set(tool(1, None));
+        timeline.set(item(2, question(None), None));
+        timeline.set(tool(3, None));
+        assert_eq!(timeline.projection.visible(2), inline);
+        let answered = RequestResolution::Answered {
+            answers: BTreeMap::from([("0".into(), vec!["yes".into()])]),
+        };
+        timeline.set(item(2, question(Some(answered)), None));
+        let p = &timeline.projection;
+        assert!(p.contains(2) && !p.visible(2));
+        assert_eq!(p.len(), 1);
+        assert!(matches!(p.at(0), Some(Visible::Group { stats, .. }) if stats.items == 2));
+    }
+}
+
+#[test]
+fn a_link_definition_alone_cannot_replace_the_last_readable_answer() {
+    let mut timeline = crate::timeline::Timeline::default();
+    timeline.set(agent(1, None));
+    timeline.set(tool(2, None));
+    timeline.set(agent(3, None));
+    assert!(timeline.projection.is_preamble(1));
+    timeline.set(item(
+        3,
+        ItemKind::AgentMessage {
+            text: "[ref]: https://example.org".into(),
+            streaming: false,
+        },
+        None,
+    ));
+    assert!(!timeline.rows.iter().any(|row| row.ordinal == 3));
+    assert!(timeline.projection.visible(1));
+    assert!(!timeline.projection.is_preamble(1));
+}
+
+#[test]
 fn hiding_a_group_endpoint_normalizes_live_identity_across_ordinal_gaps() {
     let mut p = Projection::default();
     p.set_running(true);

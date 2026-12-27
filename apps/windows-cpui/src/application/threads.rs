@@ -1,4 +1,6 @@
-use super::{BTreeMap, Conversation, HashSet, ThreadSummary, assets, json};
+use super::{
+    BTreeMap, Conversation, HashSet, Pending, ThreadSummary, assets, json, preload::OptionRead,
+};
 
 impl Conversation {
     pub(crate) fn upsert(&mut self, threads: Vec<ThreadSummary>) {
@@ -133,6 +135,7 @@ impl Conversation {
     }
     pub(crate) fn new_thread(&mut self, cwd: Option<String>) {
         self.open_composer(cwd, String::new());
+        self.load_options(false);
     }
 
     pub(crate) fn new_child(&mut self, parent: &str, cwd: String) {
@@ -161,11 +164,7 @@ impl Conversation {
         });
         // Native thread IDs always have a nonempty agent before the first colon.
         self.open_composer(Some(cwd), format!(":child:{parent}"));
-        if let Some((agent, values)) = access
-            && self.product.agent == agent
-        {
-            self.product.new_options.parent_access = values;
-        }
+        self.load_options_with_access(false, access);
     }
 
     pub(crate) fn draft_owner(&self) -> &str {
@@ -191,22 +190,21 @@ impl Conversation {
         self.restoring_thread = false;
         self.retain_current_session();
         self.cancel_main_history();
+        self.close_find();
+        self.product.finder.results = Default::default();
         self.close_child();
         self.park_side_chat();
         self.workspace.open = false;
         #[cfg(windows)]
         self.cancel_voice();
         self.generation += 1;
+        self.view = self.generation;
         self.product.tools.raw.clear();
         self.product.new_thread_open = true;
         self.product.composer.request_focus = true;
         self.selected.clear();
         self.clear_session_snapshot();
         self.product.thread = None;
-        self.product.replace_options(Vec::new());
-        self.product.commands.clear();
-        self.product.queue.clear();
-        self.product.usage = Default::default();
         self.product.new_options = Default::default();
         if let Some(route) = self
             .product
@@ -243,7 +241,6 @@ impl Conversation {
         if !cwd.is_empty() {
             self.request_worktrees(&cwd);
         }
-        self.load_options(false);
     }
     pub(crate) fn use_default_model(&mut self) {
         self.product.new_options.use_default();
@@ -259,6 +256,14 @@ impl Conversation {
         }
     }
     pub(crate) fn load_options(&mut self, prepare: bool) {
+        self.load_options_with_access(prepare, None);
+    }
+
+    fn load_options_with_access(
+        &mut self,
+        prepare: bool,
+        parent: Option<(String, BTreeMap<String, String>)>,
+    ) {
         let agent = self
             .product
             .thread
@@ -272,6 +277,7 @@ impl Conversation {
             .and_then(|t| t.cwd.clone())
             .unwrap_or_else(|| self.product.cwd.clone());
         if !agent.is_empty() {
+            let mut reset_preload = false;
             if self.selected.is_empty() {
                 let option_error = self.product.new_options.failure().map(str::to_owned);
                 let version = self
@@ -287,6 +293,13 @@ impl Conversation {
                     self.product.prefs["bypassMemoryScope"] == "global",
                 );
                 if changed {
+                    self.product.option_read = None;
+                    // A cache hit applies defaults synchronously, before new_child returns.
+                    if let Some((owner, access)) = parent
+                        && owner == agent
+                    {
+                        self.product.new_options.parent_access = access;
+                    }
                     self.product.new_options.child_model = self
                         .product
                         .composer
@@ -295,15 +308,17 @@ impl Conversation {
                         .get(&self.product.new_draft_key)
                         .filter(|(owner, _)| *owner == agent)
                         .and_then(|(_, model)| model.clone());
-                    self.product.replace_options(Vec::new());
-                }
-                if prepare {
-                    if !self.product.new_options.loading_model() {
-                        self.product.preload = Default::default();
+                    if !self.product.options.is_empty() {
+                        self.product.replace_options(Vec::new());
                     }
-                    self.product.new_options.prepare();
-                } else if let Some(cached) = self.product.new_options.cached_model() {
-                    *self.product.revisions.entry("options").or_default() += 1;
+                }
+                let product = &mut self.product;
+                if prepare {
+                    reset_preload = !product.new_options.loading_model();
+                    product.new_options.prepare();
+                } else if let Some(cached) = product.new_options.cached_model(&mut product.options)
+                {
+                    *product.revisions.entry("options").or_default() += 1;
                     self.install_options(cached);
                     return;
                 }
@@ -333,14 +348,49 @@ impl Conversation {
             } else {
                 BTreeMap::new()
             };
-            if self.selected.is_empty() && !prepare && self.use_preload(&agent, &cwd, &selected) {
+            if let Some(read) = self.pending_options()
+                && read.prepare == prepare
+                && read.selected == selected
+            {
                 return;
             }
-            let mut params =
-                json!({"agentId":agent,"cwd":cwd,"selected":selected,"prepare":prepare});
+            if reset_preload {
+                self.product.preload = Default::default();
+            }
+            let mut promoted = None;
+            if self.selected.is_empty()
+                && !prepare
+                && self.product.preload.cwd == cwd
+                && selected.keys().all(|id| id == "model")
+            {
+                if selected.is_empty() && self.use_preload(&agent) {
+                    return;
+                }
+                promoted = self.preload_request(&agent, &cwd, selected.get("model"));
+            }
+            let read = Box::new(OptionRead {
+                id: promoted.unwrap_or(self.product.next + 1),
+                owner: self.draft_owner().to_owned(),
+                agent,
+                cwd,
+                selected,
+                prepare,
+            });
+            if let Some(id) = promoted {
+                // Promote in place so both the reply and a refusal follow the foreground path.
+                let revision = self.product.revisions.entry("options").or_default();
+                *revision += 1;
+                self.product
+                    .pending
+                    .insert(id, Pending::Data("options", self.generation, *revision));
+                self.product.option_read = Some(read);
+                return;
+            }
+            let mut params = json!({"agentId":read.agent,"cwd":read.cwd,"selected":read.selected,"prepare":prepare});
             if !self.selected.is_empty() {
                 params["threadId"] = json!(self.selected);
             }
+            self.product.option_read = Some(read);
             self.fetch("agents.options", params, "options");
         }
     }

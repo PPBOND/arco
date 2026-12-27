@@ -213,7 +213,7 @@ impl Conversation {
                 panel.layout();
                 ui.request_repaint();
             }
-            panel.copy_selection(ui);
+            panel.copy_selection(ui, labels.cancelled);
         }
     }
 

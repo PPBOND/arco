@@ -60,6 +60,9 @@ pub struct Workspace {
     watcher: crate::workspace_watch::Watch,
     #[cfg(windows)]
     refresh_pending: bool,
+    // The pending refresh also has to read the file or comparison shown.
+    #[cfg(windows)]
+    refresh_detail: bool,
     pub(super) side_paused: bool,
     deferred_trace: Option<(u64, Value)>,
     pub(crate) files: files::Browser,
@@ -68,6 +71,8 @@ pub struct Workspace {
     pub(crate) sheet_opened: bool,
     pub revision: u64,
     pub detail_revision: u64,
+    // An in-place refresh can replace the rows without changing the RPC generation.
+    content_revision: usize,
     pub detail: Detail,
     origin: Option<FileTarget>,
     pub tab: String,
@@ -80,6 +85,19 @@ pub struct Workspace {
     pub review: Value,
     pub(crate) patch: Patch,
     recent_reviews: Vec<((String, Option<String>), Value, Patch)>,
+    // A pane can stay in the same folder when the user changes agent or signs in again.
+    preview_owner: (String, Option<String>, Option<String>),
+    preview_thread: String,
+    preview_agent_index: usize,
+    recent_files: Vec<preview::RecentFile>,
+    preparing: Option<preview::Preparing>,
+    // The file on show comes from `recent_files`, and the core has not confirmed it yet.
+    file_unconfirmed: bool,
+    // The file on show has changed on disk since it was read.
+    file_outdated: bool,
+    // How often content was prepared rather than reused.
+    #[cfg(test)]
+    prepared: usize,
     pub(crate) side_hidden: bool,
     // A split pane reports the whole panel as available, so the tree or history
     // pane sizes its rows from the width the divider gives it.
@@ -95,6 +113,8 @@ pub struct Workspace {
     blame_prefetch: Option<(u64, std::time::Instant)>,
     pub lines: Vec<String>,
     pub(crate) code: crate::code_view::CodeView,
+    // `code` waits for the source to be drawn; see `prepare_source`.
+    code_pending: bool,
     pub markdown: Vec<Block>,
     pub(crate) markdown_ranges: Vec<(u32, u32)>,
     // Each heading's `#anchor` and the rendered row it starts, and an anchor to scroll to once
@@ -111,6 +131,12 @@ pub struct Workspace {
     pub image: Option<Rc<RefCell<Picture>>>,
     pub selection: Option<(String, u32, u32)>,
     pub note: String,
+    parked_notes: Vec<review::NoteDraft>,
+    note_context: Option<(u32, u32)>,
+    stale_note: Option<(Option<String>, String)>,
+    drafts_open: bool,
+    // Confirmed appends since the latest metadata request.
+    saved_notes: usize,
     pub(crate) note_marks: crate::review::Marks,
     pub(crate) notes_open: bool,
     pub(crate) note_jump: Option<(String, u32)>,
@@ -121,6 +147,7 @@ pub struct Workspace {
     pub(crate) note_blocked: bool,
     pub(crate) after_save: Option<(String, u32, u32)>,
     note_attempt: Option<(Value, String)>,
+    note_request: Option<u64>,
     pub lane: u16,
     pub(crate) graph_vertical: Option<f32>,
     pub(crate) graph_remainder: f32,
@@ -200,7 +227,11 @@ impl Workspace {
             _ => None,
         }
     }
+    fn selection_generation(&self) -> (u64, usize) {
+        (self.detail_revision, self.content_revision)
+    }
     pub(crate) fn set_review(&mut self, mut value: Value) {
+        self.content_revision += 1;
         let rows = value
             .get_mut("rows")
             .and_then(Value::as_array_mut)
@@ -241,6 +272,7 @@ impl Workspace {
         self.patch.row_error = row_error;
         self.review = value;
         self.index_gaps();
+        self.restore_note();
     }
 
     fn cache_review(&mut self) {
@@ -274,6 +306,7 @@ impl Workspace {
             .position(|((path, old), ..)| path == &self.path && old == &self.old_path)?;
         (_, self.review, self.patch) = self.recent_reviews.remove(at);
         self.index_gaps();
+        self.restore_note();
         Some(self.review["snapshot"].clone())
     }
 
@@ -295,9 +328,9 @@ impl Workspace {
         let result = expand_context(&mut review, old, new, count, rows);
         self.patch.rows = std::mem::take(&mut review.rows);
         let range = result?;
+        self.content_revision += 1;
         let inserted = &self.patch.rows[range.clone()];
-        self.code
-            .inserted(inserted.iter().map(|r| r.text.clone()).collect());
+        self.code.inserted(inserted);
         for (max, n) in self.patch.largest.iter_mut().zip(largest_lines(inserted)) {
             *max = (*max).max(n);
         }
@@ -313,6 +346,9 @@ impl Workspace {
     }
 
     fn begin_detail(&mut self, detail: Detail, path: String, old: Option<String>) {
+        self.park_note();
+        self.saved_notes = 0;
+        self.cache_file();
         self.cache_review();
         if self.path != path {
             self.source = false;
@@ -331,25 +367,17 @@ impl Workspace {
         if !keep_commit {
             self.commit = Value::Null;
         }
-        self.image = None;
-        self.lines.clear();
-        self.code = crate::code_view::CodeView::default();
-        self.markdown.clear();
-        self.markdown_ranges.clear();
-        self.markdown_headings.clear();
+        self.preparing = None;
+        self.file_unconfirmed = false;
+        self.file_outdated = false;
+        self.clear_content();
         self.markdown_anchor = None;
         self.markdown_hover = None;
         self.blame.reset();
         self.trace_line = None;
-        self.selection = None;
         self.note_marks = Default::default();
         self.notes_open = false;
         self.note_jump = None;
-        self.note_drag = None;
-        self.note_anchor = None;
-        self.note_blocked = false;
-        self.after_save = None;
-        self.note_attempt = None;
         self.context_pending = false;
         self.context_rows = 0;
         self.gaps.clear();
@@ -536,6 +564,7 @@ fn repo_file_path(root: &str, cwd: &str, resolved: &str) -> Option<String> {
         .strip_prefix(r"\\?\")
         .unwrap_or(root)
         .replace('\\', "/");
+    let windows = root.starts_with("//") || root.as_bytes().get(1) == Some(&b':');
     let root: Vec<_> = root.split('/').filter(|part| !part.is_empty()).collect();
     let parts: Vec<_> = normalized
         .split('/')
@@ -545,7 +574,7 @@ fn repo_file_path(root: &str, cwd: &str, resolved: &str) -> Option<String> {
         || !root
             .iter()
             .zip(&parts)
-            .all(|(a, b)| a.to_lowercase() == b.to_lowercase())
+            .all(|(a, b)| a == b || windows && a.to_lowercase() == b.to_lowercase())
     {
         return None;
     }
@@ -651,6 +680,7 @@ fn valid_context_rows(
 mod annotations;
 mod navigation;
 mod panel;
+mod preview;
 mod responses;
 mod source;
 mod toolbar;

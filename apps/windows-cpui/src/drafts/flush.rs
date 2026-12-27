@@ -6,6 +6,10 @@ struct PendingDrafts<'a> {
 }
 
 impl State {
+    pub(super) fn is_protected(&self, thread: &str) -> bool {
+        !self.protected.is_empty() && self.protected.contains_key(&filename(thread))
+    }
+
     fn pending_drafts<'a>(
         &mut self,
         keys: &BTreeSet<String>,
@@ -177,15 +181,48 @@ impl Conversation {
 
     pub(crate) fn shutdown_drafts_saved(&self) -> bool {
         let state = &self.product.composer.drafts;
+        if state.worker.is_none() && state.memory_only {
+            return true;
+        }
         !self.drafts_loading() && state.dirty.is_empty() && state.latest.is_empty()
     }
 
+    /// Why the newest drafts are not on disk.
+    #[cfg(windows)]
+    pub(crate) fn unsaved_drafts_error(&self) -> Option<&str> {
+        self.draft_error().filter(|_| !self.shutdown_drafts_saved())
+    }
+
+    /// Hands the writer what a view still holds when the user closes it.
+    #[cfg(windows)]
+    pub(crate) fn begin_draft_close(&mut self) {
+        self.remember_places(true);
+        self.flush_shutdown_drafts();
+    }
+
+    /// Whether everything a closed view held is on disk and its writer has ended. The window calls
+    /// this again until then and never waits. A failed write stays until `retry_drafts`.
+    #[cfg(windows)]
+    pub(crate) fn poll_draft_close(&mut self, waker: cpui::Waker) -> bool {
+        if self.product.composer.drafts.worker.is_none() && self.shutdown_drafts_saved() {
+            return true;
+        }
+        self.poll_drafts(waker);
+        self.flush_shutdown_drafts();
+        self.shutdown_drafts_saved() && self.finish_draft_shutdown()
+    }
+
     pub(crate) fn finish_draft_shutdown(&mut self) -> bool {
+        // Even a clean composer can have a reading position still inside its debounce interval.
+        if self.product.composer.drafts.shutdown_barrier.is_none() {
+            self.remember_places(true);
+        }
         let state = &mut self.product.composer.drafts;
         let Some(worker) = &mut state.worker else {
             return true;
         };
-        if !worker.stopping {
+        // The caller has checked all writes. A disconnected writer cannot answer a barrier.
+        if !worker.stopping && !state.stopped {
             if !state.shutdown_barrier.is_some_and(|(_, ready)| ready) {
                 if state.shutdown_barrier.is_none() {
                     state.next += 1;
@@ -207,7 +244,7 @@ impl Conversation {
         let state = &self.product.composer.drafts;
         (!state.loaded
             && (state.read_started || state.worker.is_some() || self.core.upgrade().is_some()))
-            || state.protected.contains_key(&filename(thread))
+            || state.is_protected(thread)
     }
 
     pub(crate) fn draft_error(&self) -> Option<&str> {
@@ -222,6 +259,9 @@ impl Conversation {
     }
 
     pub(crate) fn flush_drafts(&mut self, force: bool) {
+        if force {
+            self.remember_places(true);
+        }
         let state = &self.product.composer.drafts;
         if state.worker.as_ref().is_none_or(|worker| worker.stopping)
             || (!force && state.due.is_none_or(|due| Instant::now() < due))
@@ -450,6 +490,9 @@ impl Conversation {
         }
         if let Some(due) = self.product.composer.drafts.due {
             ui.request_repaint_after(due.saturating_duration_since(Instant::now()));
+        }
+        if self.product.composer.drafts.moved.is_some() {
+            ui.request_repaint_after(Duration::from_secs(1));
         }
     }
 }

@@ -72,6 +72,15 @@ fn unified_hunks_and_relative_windows_paths_follow_shipping_details() {
     assert_eq!(relative_path("/WORK/a", "/work"), "/WORK/a");
     assert_eq!(relative_path("a\\b", ""), "a\\b");
 }
+#[test]
+fn turn_paths_keep_the_original_filename_and_component_boundaries() {
+    assert_eq!(relative_path("C:/ß/file.rs", "C:/ẞ"), "file.rs");
+    assert_eq!(relative_path("C:/ẞ/file.rs", "C:/ß"), "file.rs");
+    assert_eq!(relative_path(r"\\HOST\repo\a.rs", "//host/repo"), "a.rs");
+    assert_eq!(relative_path(r"/work/a\b.rs", "/work/"), r"a\b.rs");
+    assert_eq!(relative_path("/work/a/b.rs", "/work"), "a/b.rs");
+    assert_eq!(relative_path("/worker/a.rs", "/work"), "/worker/a.rs");
+}
 #[cfg(windows)]
 struct Page {
     diff: Diff,

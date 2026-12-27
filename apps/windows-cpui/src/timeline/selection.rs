@@ -1,6 +1,6 @@
 //! Translate a selection through row replacements as streamed text becomes Markdown.
 use super::Row;
-use crate::document::Block;
+use crate::document::{self, Block, Run};
 use imbl::Vector;
 
 #[derive(Clone, Copy)]
@@ -8,66 +8,90 @@ pub(super) struct TrackedSelection {
     pub(super) observed: cpui::SelectionRange,
     pub(super) current: Option<cpui::SelectionRange>,
 }
-pub(super) fn affects_selection(
-    selection: &Option<TrackedSelection>,
+pub(super) struct SelectedRows {
     ordinal: u64,
-    part: usize,
-) -> bool {
-    selection
-        .and_then(|selection| selection.current)
-        .is_some_and(|range| {
-            [range.start, range.end]
-                .iter()
-                .any(|point| point.order[0] == ordinal && point.order[1] >= part as u64)
-        })
+    parts: std::ops::Range<u64>,
+    cells: SelectionCells,
 }
 
-pub(super) fn selected_rows(
+/// Capture the visible text once, including the old prefix that disambiguates repeated words.
+pub(super) fn selected_rows<'a>(
     selection: &Option<TrackedSelection>,
-    rows: &Vector<Row>,
-    start: usize,
-    end: usize,
-) -> Option<Vec<Row>> {
+    ordinal: u64,
+    rows: impl Iterator<Item = &'a Row>,
+) -> Option<SelectedRows> {
     let range = selection.as_ref()?.current?;
-    let row = rows.get(start).filter(|_| start < end)?;
-    if !affects_selection(selection, row.ordinal, row.part) {
+    let mut rows = rows.peekable();
+    let start = rows.peek()?.part as u64;
+    if ![range.start, range.end]
+        .iter()
+        .any(|point| point.order[0] == ordinal && point.order[1] >= start)
+    {
         return None;
     }
-    let last = &rows[end - 1];
-    let inside = [range.start, range.end].iter().any(|point| {
-        point.order[0] == row.ordinal
-            && (row.part as u64..=last.part as u64).contains(&point.order[1])
-    });
-    Some(if inside {
-        (start..end).map(|at| rows[at].clone()).collect()
-    } else {
-        [row, last]
-            .iter()
-            .map(|row| Row {
-                ordinal: row.ordinal,
-                part: row.part,
-                block: Block::Live(String::new()),
-            })
-            .collect()
+    let mut end = start;
+    let cells = SelectionCells::new(ordinal, rows.inspect(|row| end = row.part as u64 + 1));
+    Some(SelectedRows {
+        ordinal,
+        parts: start..end,
+        cells,
     })
 }
 
-// A single run borrows its source. Multi-span cells reuse one buffer per
-// selection traversal, including when Markdown changes the selection anchors.
+// CPUI reports byte offsets in the rendered label. A link split by emphasis
+// keeps all its original spans, with no extra line range.
+fn selected_run(spans: &[Run], at: usize, table: bool) -> (&str, Option<String>) {
+    let run = &spans[at];
+    let original = (run.text.as_str(), None);
+    let Some(link) = run.link.as_deref() else {
+        return original;
+    };
+    if run.annotation
+        || run.math
+        || (at > 0 && spans[at - 1].link == run.link)
+        || spans.get(at + 1).is_some_and(|next| next.link == run.link)
+    {
+        return original;
+    }
+    let Some((path, lines)) = document::file_link(link) else {
+        return original;
+    };
+    // document_table::artifact draws a standalone build output as just its name.
+    if table
+        && spans.len() == 1
+        && lines.is_none()
+        && crate::file_links::artifact_icon(path).is_some()
+    {
+        return (document::file_link_label(&run.text, path), None);
+    }
+    if run.code {
+        return original;
+    }
+    crate::rich_text::file_caption(&run.text, path, lines)
+}
+
+// Borrow single labels and reuse one buffer for composite cells and ranges.
 pub(crate) fn visit_cells(
     block: &Block,
     thought: bool,
     scratch: &mut String,
     mut visit: impl FnMut(usize, &str),
 ) {
-    let mut runs = |index, spans: &[crate::document::Run]| {
-        if let [only] = spans {
-            visit(index, &only.text);
-        } else {
-            scratch.clear();
-            scratch.extend(spans.iter().map(|span| span.text.as_str()));
-            visit(index, scratch);
+    let table = block.markup().is_some_and(|layout| layout.table.is_some());
+    let mut runs = |index, spans: &[Run]| {
+        scratch.clear();
+        for at in 0..spans.len() {
+            let (text, lines) = selected_run(spans, at, table);
+            if spans.len() == 1 && lines.is_none() {
+                visit(index, text);
+                return;
+            }
+            scratch.push_str(text);
+            if let Some(lines) = lines {
+                scratch.push_str(&lines);
+            }
         }
+        visit(index, scratch);
     };
     match block.content() {
         Block::Paragraph(text, _) => runs(0, text),
@@ -99,7 +123,7 @@ struct SelectionCells {
     cells: Vec<(cpui::SelectionPoint, usize, usize)>,
 }
 impl SelectionCells {
-    fn new<'a>(rows: impl Iterator<Item = &'a Row>) -> Self {
+    fn new<'a>(ordinal: u64, rows: impl Iterator<Item = &'a Row>) -> Self {
         let mut result = Self {
             text: String::new(),
             cells: Vec::new(),
@@ -108,8 +132,8 @@ impl SelectionCells {
         let mut previous = None;
         for row in rows {
             visit_cells(&row.block, false, &mut scratch, |cell, text| {
-                if let Some((ordinal, part)) = previous {
-                    if (ordinal, part) == (row.ordinal, row.part) {
+                if let Some(part) = previous {
+                    if part == row.part {
                         result
                             .text
                             .push(if matches!(row.block.content(), Block::Answered(_)) {
@@ -117,11 +141,10 @@ impl SelectionCells {
                             } else {
                                 '\t'
                             });
-                    } else if ordinal != row.ordinal
-                        || !row
-                            .block
-                            .markup()
-                            .is_some_and(|layout| layout.join_previous)
+                    } else if !row
+                        .block
+                        .markup()
+                        .is_some_and(|layout| layout.join_previous)
                     {
                         result.text.push('\n');
                     }
@@ -130,13 +153,13 @@ impl SelectionCells {
                 result.text.push_str(text);
                 result.cells.push((
                     cpui::SelectionPoint {
-                        order: [row.ordinal, row.part as u64, cell as u64],
+                        order: [ordinal, row.part as u64, cell as u64],
                         byte: 0,
                     },
                     start,
                     text.len(),
                 ));
-                previous = Some((row.ordinal, row.part));
+                previous = Some(row.part);
             });
         }
         result
@@ -186,35 +209,28 @@ pub(super) fn matching_selection(old: &str, new: &str, start: usize, end: usize)
 
 pub(super) fn remap_selection(
     selection: &mut Option<TrackedSelection>,
-    old: &[Row],
+    old: SelectedRows,
     rows: &Vector<Row>,
     start: usize,
     end: usize,
 ) {
-    let Some(first) = old.first() else {
-        return;
-    };
-    if !affects_selection(selection, first.ordinal, first.part) {
-        return;
-    }
     let Some(tracked) = selection.as_mut() else {
         return;
     };
     let Some(mut range) = tracked.current else {
         return;
     };
-    let old_end = old.last().unwrap().part + 1;
     let new_end = if end > start {
-        rows[end - 1].part + 1
+        rows[end - 1].part as u64 + 1
     } else {
-        first.part
+        old.parts.start
     };
     let inside = |point: cpui::SelectionPoint| {
-        point.order[0] == first.ordinal
-            && (first.part as u64..old_end as u64).contains(&point.order[1])
+        point.order[0] == old.ordinal && old.parts.contains(&point.order[1])
     };
     let mapped = if inside(range.start) || inside(range.end) {
-        map_selection_cells(old, rows, start..end, range, &inside)
+        let new = SelectionCells::new(old.ordinal, (start..end).map(|at| &rows[at]));
+        map_selection_cells(&old.cells, &new, range, &inside)
     } else {
         None
     };
@@ -229,22 +245,19 @@ pub(super) fn remap_selection(
             } else {
                 mapped.unwrap().0
             };
-        } else if point.order[0] == first.ordinal && point.order[1] >= old_end as u64 {
-            point.order[1] = (point.order[1] as usize - old_end + new_end) as u64;
+        } else if point.order[0] == old.ordinal && point.order[1] >= old.parts.end {
+            point.order[1] = point.order[1] - old.parts.end + new_end;
         }
     }
     tracked.current = Some(range);
 }
 
 fn map_selection_cells(
-    old: &[Row],
-    rows: &Vector<Row>,
-    changed: std::ops::Range<usize>,
+    old: &SelectionCells,
+    new: &SelectionCells,
     range: cpui::SelectionRange,
     inside: &impl Fn(cpui::SelectionPoint) -> bool,
 ) -> Option<(cpui::SelectionPoint, cpui::SelectionPoint)> {
-    let old = SelectionCells::new(old.iter());
-    let new = SelectionCells::new(changed.map(|at| &rows[at]));
     let start = if inside(range.start) {
         old.offset(range.start)
     } else {

@@ -212,6 +212,75 @@ async fn a_child_that_a_crash_cut_off_is_not_done() {
     assert_eq!(end(&setup, &id), Some((StopReason::Cancelled, None)));
 }
 
+/// A client that was away meanwhile only finds that these are idle now, and would take them for done.
+#[tokio::test]
+async fn a_conversation_that_was_stopped_or_cut_off_says_so() {
+    for crash in [false, true] {
+        let setup = Setup::new();
+        let mut ids = Vec::new();
+        for _ in 0..3 {
+            ids.push(setup.parent("default").await.id);
+        }
+        let ends = |setup: &Setup| ids.iter().map(|id| end(setup, id)).collect::<Vec<_>>();
+        let stopped = Some((StopReason::Cancelled, None));
+        setup.finish("s1", "All is well.");
+        let thread = setup.core.sessions.get(&ids[1]).unwrap();
+        thread.interrupt().await.unwrap();
+        for id in &ids[..2] {
+            ended(&setup, id).await;
+        }
+        // Nobody can take the first one for done just because nothing is known of its end.
+        assert_eq!(ends(&setup), [None, stopped.clone(), None], "one works");
+
+        // An agent that has nothing to do is let go. Then Arco ends while the last one works.
+        thread.release(false, Some(Duration::ZERO)).await.unwrap();
+        drop(thread);
+        assert_eq!(end(&setup, &ids[1]), stopped, "after the release");
+        for id in &ids {
+            let thread = setup.core.sessions.get(id).unwrap();
+            thread.flush_index(true).unwrap();
+        }
+        let setup = restart(setup, crash).await;
+        assert_eq!(ends(&setup), [None, stopped.clone(), stopped], "{crash}");
+        for id in &ids {
+            assert_eq!(listed(&setup, id).status, ThreadStatus::Idle);
+        }
+        assert_eq!(waiting(&setup), [], "it is no failure");
+
+        // The next turn is another one.
+        let thread = setup.core.thread(&ids[1]).await.unwrap();
+        thread.send(words("Go on"), None, None).await.unwrap();
+        assert_eq!(end(&setup, &ids[1]), None);
+        setup.finish("s2", "Done.");
+        ended(&setup, &ids[1]).await;
+        assert_eq!(end(&setup, &ids[1]), None);
+    }
+}
+
+/// No list has the children, so a client that connects asks for all that works.
+#[tokio::test]
+async fn a_child_is_active_while_it_works_and_not_because_it_failed_for_its_parent() {
+    let setup = Setup::new();
+    let parent = setup.parent("default").await.id;
+    let works = child(&setup, "Works").await;
+    let fails = child(&setup, "Fails").await;
+    fail(&setup, "s3", "The limit is reached");
+    ended(&setup, &fails).await;
+    assert!(listed(&setup, &fails).unseen_failure_id.is_some());
+    let active = || {
+        let threads = setup.core.active_threads().unwrap().threads;
+        let running = threads.iter().all(|t| t.status == ThreadStatus::Running);
+        assert!(running, "{threads:?}");
+        let mut ids: Vec<_> = threads.into_iter().map(|thread| thread.id).collect();
+        ids.sort();
+        ids
+    };
+    assert_eq!(active(), [works.clone(), parent.clone()]);
+    setup.finish("s2", "Done.");
+    ended(&setup, &works).await;
+    assert_eq!(active(), [parent]);
+}
+
 #[tokio::test]
 async fn the_failure_of_a_child_waits_for_whoever_started_it() {
     let setup = Setup::new();
@@ -488,4 +557,47 @@ fn whose_turn_it_is_depends_on_the_message_that_began_it() {
     state.item(user("own", None, "And the tests?"));
     state.item(end("own", None));
     assert!(!state.summary.last_turn.unwrap().for_user);
+}
+
+/// An agent can start several children in one step. Their requests arrive in any order, and before
+/// all of the calls show.
+#[tokio::test]
+async fn children_that_start_together_show_on_their_own_rows() {
+    for late in [false, true] {
+        let setup = Setup::new();
+        setup.parent("bypassPermissions").await;
+        let shows = |id: &str, title: &str| {
+            let input = json!({"title":title,"prompt":title,"agent":"agy","wait":false});
+            let call = json!({"callId":id,"kind":"other","name":"arco_start_child",
+                "title":"Tool","status":"in_progress","input":input,"content":[],"locations":[],
+                "childThreadIds":[]});
+            let item = ItemDraft {
+                id: id.into(),
+                ts: None,
+                turn_id: Some("turn".into()),
+                kind: ItemKind::ToolCall(serde_json::from_value(call).unwrap()),
+            };
+            setup.emit("s1", SessionEvent::Item(item));
+        };
+        shows("one", "First");
+        if !late {
+            shows("two", "Second");
+        }
+        for (title, row) in [("Second", "two"), ("First", "one")] {
+            let task = json!({"title":title,"prompt":title,"agent":"agy","wait":false});
+            let start = setup.call("s1", "arco_start_child", task);
+            let row_shows = async {
+                if late && title == "Second" {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    shows("two", "Second");
+                }
+            };
+            let ((text, failed), ()) = tokio::join!(start, row_shows);
+            assert!(!failed, "{text}");
+            let id = report(&text)["id"].as_str().unwrap().to_owned();
+            let child = setup.core.open_thread(&id, None).await.unwrap().thread;
+            assert_eq!(child.title, title);
+            assert_eq!(child.parent.unwrap().call_id.as_deref(), Some(row));
+        }
+    }
 }

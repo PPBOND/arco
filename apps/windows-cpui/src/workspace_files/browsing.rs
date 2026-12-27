@@ -43,6 +43,10 @@ impl Browser {
         self.changes.pending
     }
 
+    pub(in crate::workspace) fn deleted(&self, path: &str) -> bool {
+        self.changes.deleted.contains(path)
+    }
+
     pub(super) fn start(&mut self, epoch: u64) {
         let changes = std::mem::take(&mut self.changes);
         let generation = self.generation + 1;
@@ -190,24 +194,22 @@ impl Browser {
             .filter(|dir| dir.pending.is_some())
             .count();
         let mut result = Vec::new();
-        let mut paths = Vec::new();
-        if self.expanded.contains("") {
-            paths.push(String::new());
-        }
-        paths.extend(
-            self.rows
-                .iter()
-                .filter(|row| matches!(row.kind, Kind::Directory { open: true }))
-                .map(|row| row.path.clone()),
-        );
-        for path in paths {
+        let root = self.expanded.contains("").then_some("");
+        let open = self.rows.iter().filter_map(|row| {
+            matches!(row.kind, Kind::Directory { open: true }).then_some(row.path.as_str())
+        });
+        for path in root.into_iter().chain(open) {
             if result.len() + pending >= READS {
                 break;
             }
-            let dir = self.dirs.entry(path.clone()).or_default();
-            if dir.loaded || dir.pending.is_some() || !dir.error.is_empty() {
+            if self
+                .dirs
+                .get(path)
+                .is_some_and(|dir| dir.loaded || dir.pending.is_some() || !dir.error.is_empty())
+            {
                 continue;
             }
+            let dir = self.dirs.entry(path.to_owned()).or_default();
             self.serial += 1;
             self.clock += 1;
             dir.pending = Some(self.serial);
@@ -216,7 +218,7 @@ impl Browser {
                 epoch: self.epoch,
                 generation: self.generation,
                 serial: self.serial,
-                path,
+                path: path.to_owned(),
             });
         }
         result
@@ -240,19 +242,17 @@ impl Browser {
                     serde_json::from_value::<Vec<FsEntry>>(value).map_err(|error| error.to_string())
                 });
                 match result {
-                    Ok(entries) => {
-                        let mut entries: Vec<_> = entries
-                            .into_iter()
-                            .map(|mut entry| {
+                    Ok(mut entries) => {
+                        for entry in &mut entries {
+                            if entry.path.contains('\\') {
                                 entry.path = slash(&entry.path);
-                                entry
-                            })
-                            .collect();
+                            }
+                        }
                         let mut seen = HashSet::new();
                         if entries.iter().any(|entry| {
                             !relative(&entry.path)
                                 || parent(&entry.path) != path
-                                || !seen.insert(entry.path.clone())
+                                || !seen.insert(entry.path.as_str())
                         }) {
                             dir.error =
                                 "The directory response does not match the requested path.".into();

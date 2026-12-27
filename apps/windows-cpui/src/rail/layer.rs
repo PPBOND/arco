@@ -76,6 +76,10 @@ pub(super) struct Layer {
 
 impl Layer {
     pub fn bytes(&self) -> usize {
+        // A failed render keeps its key to avoid retrying on every wheel event.
+        if self.pending.is_none() && self.bitmap.is_none() {
+            return 0;
+        }
         self.key
             .and_then(Key::pixels)
             .map_or(0, |(w, h)| (w * h * 4) as usize)
@@ -222,6 +226,28 @@ mod tests {
     use super::super::INSET_Y as MARGIN_Y;
 
     #[test]
+    fn rail_ignores_cancel_and_accepts_a_single_frame_click() {
+        let mut rail = Rail::default();
+        rail.ticks.extend([(1, false), (2, false)]);
+        rail.approvals.extend([0, 0, 0]);
+        let mut d = Driver::new(Page {
+            rail,
+            picked: None,
+            key: None,
+        });
+        let rect = d.app.key.unwrap().rect;
+        d.ctx.input.pointer = Some((rect.x + WIDTH / 2., rect.y + 5.));
+        (d.ctx.input.pressed, d.ctx.input.down) = (true, true);
+        d.frame();
+        (d.ctx.input.cancel, d.ctx.input.down) = (true, false);
+        d.frame();
+        assert_eq!(d.app.picked, None);
+        (d.ctx.input.pressed, d.ctx.input.released) = (true, true);
+        d.frame();
+        assert_eq!(d.app.picked, Some(1));
+    }
+
+    #[test]
     fn dense_layer_keeps_slider_hits_and_discards_stale_marks() {
         for (scale, theme) in [
             (1., Theme::dark()),
@@ -246,6 +272,13 @@ mod tests {
             d.frame();
             let original = d.r.snapshot().pixels.clone();
             let key = d.app.key.unwrap();
+            let (tx, rx) = oneshot::channel();
+            d.app.rail.layer.key = Some(key);
+            d.app.rail.layer.pending = Some(rx);
+            assert!(d.app.rail.layer.bytes() > 0);
+            drop(tx);
+            d.frame();
+            assert_eq!(d.app.rail.layer.bytes(), 0);
             let mut ticks = Vec::new();
             d.app.rail.each_tick(key.rect.h, |y, a| ticks.push((y, a)));
             let bitmap = render(key, ticks, key.pixels().unwrap()).unwrap();

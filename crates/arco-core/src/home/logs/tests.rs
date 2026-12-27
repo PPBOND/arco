@@ -169,6 +169,11 @@ fn the_core_log_keeps_its_newest_lines_in_a_bounded_file() {
     assert!(numbers.windows(2).all(|pair| pair[0] + 1 == pair[1]));
     // A line that leaves no room for others.
     home.log(&"z".repeat(CORE_LOG));
+    assert_eq!(fs::metadata(&path).unwrap().len(), CORE_LOG as u64);
+    home.log(&"界".repeat(CORE_LOG / 3 + 1));
+    let clipped = fs::read_to_string(&path).unwrap();
+    assert!((CORE_LOG - 2..=CORE_LOG).contains(&clipped.len()));
+    assert!(clipped.ends_with("界...\n"));
     home.log("next");
     assert!(fs::read_to_string(&path).unwrap().ends_with(" next\n"));
 }

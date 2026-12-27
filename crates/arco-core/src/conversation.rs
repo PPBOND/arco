@@ -310,8 +310,7 @@ impl Ledger {
 struct Route {
     projection: Option<Arc<RetainedProjection>>,
     gap: Option<String>,
-    reviewed_access: Vec<String>,
-    inherited: BTreeMap<String, String>,
+    carried: permissions::Carried,
     earlier: Vec<String>,
     delivered: std::collections::HashSet<String>,
     root: String,
@@ -393,7 +392,6 @@ fn target_from_db(
             agent: agent.to_owned(),
             account,
             model: model.to_owned(),
-            access: None,
         })
     }
 }
@@ -420,7 +418,6 @@ fn bind_source(db: &Connection, s: &ThreadOpenResult, account: Option<String>) -
             agent: s.thread.agent_id.clone(),
             account,
             model: model.current_value.clone(),
-            access: Some(access(&s.options)),
         };
         db.execute(
             "INSERT OR IGNORE INTO member_guard VALUES(?,?)",
@@ -450,7 +447,6 @@ impl Core {
             account: self.target_account(&agent).flatten(),
             agent,
             model: model.current_value.clone(),
-            access: Some(access(options)),
         };
         self.ledger(move|db|{
             db.execute("INSERT OR REPLACE INTO member_guard(thread,settings) SELECT thread,?2 FROM member WHERE thread=?1",
@@ -471,7 +467,7 @@ mod prefix;
 use prefix::{prior_prefixes, remember_prefix, strip_prior_handoffs, verified_prefix};
 
 use arco_agent_api::reviewed_access as access;
-mod permissions;
+pub(crate) mod permissions;
 mod sections;
 use sections::{anchor, automatic_allowance, command, excerpt, select_history, tool_evidence};
 
@@ -480,13 +476,6 @@ struct LiveOrigin {
     revision: (u64, u64, u64, u64, usize),
     pages: u8,
 }
-pub(crate) struct ChangedAccess {
-    target: Target,
-    cwd: Option<String>,
-    inherited: BTreeMap<String, String>,
-    access: Vec<String>,
-}
-
 struct HandoffCache {
     origin: Option<LiveOrigin>,
     allowance: u64,
@@ -509,6 +498,8 @@ use retained::{
 
 mod ledger_runtime;
 mod membership;
+#[cfg(test)]
+pub(crate) use membership::rows_made;
 mod preview;
 mod routing;
 mod takeover;
@@ -525,6 +516,7 @@ mod metering;
 use metering::{observe, observe_with_proof};
 
 mod admission;
+mod boundaries;
 mod confirmation;
 mod policy;
 mod recovery;

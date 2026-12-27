@@ -19,8 +19,8 @@ pub(super) use usage::limit_span as span;
 pub(crate) struct Accounts {
     /// What the core says about sign-ins that run or failed, by agent.
     pub sign_ins: BTreeMap<String, SignIn>,
-    /// The code the user pastes for one of them.
-    code: String,
+    /// Several accounts can wait for a pasted code at the same time.
+    codes: BTreeMap<String, String>,
     /// Folders of harnesses that no agent uses, read when the user adds one.
     pub folders: Vec<AccountFolder>,
     adding: Option<add::Draft>,
@@ -33,7 +33,7 @@ pub(crate) struct Accounts {
 
 impl Accounts {
     pub fn sign_in_changed(&mut self, agent: String, sign_in: Option<SignIn>) {
-        self.code.clear();
+        self.codes.remove(&agent);
         match sign_in {
             Some(sign_in) => self.sign_ins.insert(agent, sign_in),
             None => self.sign_ins.remove(&agent),
@@ -46,10 +46,15 @@ impl Accounts {
     }
 
     pub fn replace_sign_ins(&mut self, sign_ins: Vec<SignIn>) {
-        self.sign_ins = sign_ins
+        let next: BTreeMap<_, _> = sign_ins
             .into_iter()
             .map(|sign_in| (sign_in.agent_id.clone(), sign_in))
             .collect();
+        self.codes.retain(|id, _| {
+            next.get(id)
+                .is_some_and(|s| self.sign_ins.get(id) == Some(s))
+        });
+        self.sign_ins = next;
     }
 }
 

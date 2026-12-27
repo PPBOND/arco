@@ -43,12 +43,14 @@ pub(crate) fn chrome_theme(theme: cpui::Theme) -> cpui::Theme {
 }
 
 pub(super) fn allowed(value: &str) -> bool {
-    Url::parse(value).is_ok_and(|u| {
-        matches!(u.scheme(), "http" | "https")
-            && u.host_str().is_some()
-            && u.username().is_empty()
-            && u.password().is_none()
-    })
+    Url::parse(value).is_ok_and(|url| allowed_url(&url))
+}
+
+fn allowed_url(url: &Url) -> bool {
+    matches!(url.scheme(), "http" | "https")
+        && url.host_str().is_some()
+        && url.username().is_empty()
+        && url.password().is_none()
 }
 
 fn address(input: &str) -> Option<String> {
@@ -56,21 +58,22 @@ fn address(input: &str) -> Option<String> {
     if input.is_empty() || input.contains(['\r', '\n', '\t', '\\']) {
         return None;
     }
-    let url = if input.contains("://") {
+    let url = if input
+        .split_once("://")
+        .is_some_and(|(scheme, _)| !scheme.contains(['/', '?', '#']))
+    {
         Url::parse(input).ok()?
     } else {
-        let mut url = Url::parse(&format!("https://{input}")).ok()?;
+        let url = Url::parse(&format!("https://{input}")).ok()?;
         if matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]")) {
-            url.set_scheme("http").ok()?;
+            // Parsing as HTTPS discarded an explicit :443.
+            Url::parse(&format!("http://{input}")).ok()?
+        } else {
+            url
         }
-        url
     };
     // Every tab serves `https://arco-preview.*` itself. A typed address never reaches it.
-    let preview = url.scheme() == "https"
-        && url
-            .host_str()
-            .is_some_and(|host| host.starts_with("arco-preview."));
-    (allowed(url.as_str()) && !preview).then(|| url.into())
+    (allowed_url(&url) && !preview::preview_address(url.as_str())).then(|| url.into())
 }
 
 mod background;
@@ -166,8 +169,8 @@ impl Browser {
     }
 
     fn remove_active(&mut self) {
-        let tab = self.tabs.remove(self.active);
-        self.previews.close_tab(tab.id);
+        let id = self.tabs.remove(self.active).id;
+        self.previews.close_tab(id);
         if self.tabs.is_empty() {
             self.context = None;
         } else {
@@ -213,22 +216,21 @@ impl Browser {
                     }
                     for index in start..start + visible {
                         let tab = &self.tabs[index];
-                        let url = Url::parse(&tab.address).ok();
-                        let host = url
-                            .as_ref()
-                            .and_then(Url::host_str)
-                            .unwrap_or(tr("新标签页", "New tab"));
                         let title = tab.title.borrow();
                         // A page without a title shows its file's name. WebView2's default
                         // title would show the preview's private address.
                         let untitled = title.trim().is_empty()
                             || (tab.page.is_some() && preview::names_preview(&title));
+                        let url;
                         let name = if !untitled {
                             title.as_str()
                         } else if let Some(page) = &tab.page {
                             page.name()
                         } else {
-                            host
+                            url = Url::parse(&tab.address).ok();
+                            url.as_ref()
+                                .and_then(Url::host_str)
+                                .unwrap_or(tr("新标签页", "New tab"))
                         };
                         let active = index == self.active;
                         ui.row()
@@ -738,6 +740,14 @@ mod tests {
         assert_eq!(
             address("example.com").as_deref(),
             Some("https://example.com/")
+        );
+        assert_eq!(
+            address("localhost:443").as_deref(),
+            Some("http://localhost:443/")
+        );
+        assert_eq!(
+            address("localhost:3000/?next=https://example.com").as_deref(),
+            Some("http://localhost:3000/?next=https://example.com")
         );
         for input in [
             "",

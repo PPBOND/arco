@@ -191,6 +191,8 @@ pub(crate) enum Source {
     Npm {
         /// npm's folder for global packages, two levels above them on Unix.
         prefix: PathBuf,
+        /// From the same manifest that identified this installation.
+        version: Option<String>,
     },
     Winget {
         id: String,
@@ -226,19 +228,17 @@ pub(crate) fn source(maker: Option<&Maker>, program: &Path) -> Source {
         .canonicalize()
         .map(crate::files::display_path)
         .unwrap_or_else(|_| program.to_owned());
-    if [".pnpm", ".bun", ".yarn", ".volta", "pnpm"]
-        .iter()
-        .any(|manager| {
-            real.components()
-                .any(|part| part.as_os_str().eq_ignore_ascii_case(manager))
-        })
-    {
+    if real.components().any(|part| {
+        [".pnpm", ".bun", ".yarn", ".volta", "pnpm"]
+            .iter()
+            .any(|manager| part.as_os_str().eq_ignore_ascii_case(manager))
+    }) {
         return Source::Other;
     }
     if let Some(Release::Npm(package)) = maker.map(|maker| maker.release)
-        && let Some(prefix) = npm_prefix(&real, package)
+        && let Some(source) = npm_source(&real, package)
     {
-        return Source::Npm { prefix };
+        return source;
     }
     // How Node.js itself was installed says nothing about the packages in it. On Windows npm puts
     // their commands beside Node.js.
@@ -272,12 +272,20 @@ fn package_file(modules: &Path, package: &str) -> Option<serde_json::Value> {
     serde_json::from_slice(&data).ok()
 }
 
-/// The prefix that holds this package: the program is in the package, or a file that npm wrote
-/// beside its `node_modules`.
-fn npm_prefix(program: &Path, package: &str) -> Option<PathBuf> {
+/// A global npm installation has the program inside the package or beside `node_modules`.
+fn npm_source(program: &Path, package: &str) -> Option<Source> {
+    let installed = |prefix: &Path, mut doc: serde_json::Value| Source::Npm {
+        prefix: prefix.to_owned(),
+        version: match doc.get_mut("version") {
+            Some(serde_json::Value::String(version)) => Some(std::mem::take(version)),
+            _ => None,
+        },
+    };
     let folder = program.parent()?;
-    if cfg!(windows) && package_file(&folder.join("node_modules"), package).is_some() {
-        return Some(folder.to_owned());
+    if cfg!(windows)
+        && let Some(doc) = package_file(&folder.join("node_modules"), package)
+    {
+        return Some(installed(folder, doc));
     }
     let is_modules = |folder: &&Path| part(folder) == Some("node_modules");
     // The outermost one, because the program can be in a package that this one brings along, as
@@ -295,31 +303,20 @@ fn npm_prefix(program: &Path, package: &str) -> Option<PathBuf> {
         (prefix, prefix.join("bin"), "")
     };
     let doc = package_file(modules, package)?;
-    let names: Vec<&str> = match &doc["bin"] {
-        serde_json::Value::Object(names) => names.keys().map(String::as_str).collect(),
-        _ => package.rsplit('/').take(1).collect(),
+    let has_command = |name: &str| commands.join(format!("{name}{extension}")).exists();
+    let found = match &doc["bin"] {
+        serde_json::Value::Object(names) => names.keys().any(|name| has_command(name)),
+        _ => has_command(package.rsplit('/').next()?),
     };
-    names
-        .iter()
-        .any(|name| commands.join(format!("{name}{extension}")).exists())
-        .then(|| prefix.to_owned())
+    found.then(|| installed(prefix, doc))
 }
 
 /// The version in the package that npm installed, without starting the program.
 pub(crate) fn npm_version(maker: Option<&Maker>, source: &Source) -> Option<String> {
-    let (Release::Npm(package), Source::Npm { prefix }) = (maker?.release, source) else {
-        return None;
-    };
-    let modules = if cfg!(windows) {
-        prefix.join("node_modules")
-    } else {
-        prefix.join("lib/node_modules")
-    };
-    Some(
-        package_file(&modules, package)?["version"]
-            .as_str()?
-            .to_owned(),
-    )
+    match (maker?.release, source) {
+        (Release::Npm(_), Source::Npm { version, .. }) => version.clone(),
+        _ => None,
+    }
 }
 
 /// A command, as the user reads it and as it runs.
@@ -412,7 +409,7 @@ pub(crate) fn install(maker: &Maker) -> Option<Command> {
 /// How to update this copy the way it was installed. `None` when Arco does not know.
 pub(crate) fn update(maker: &Maker, source: &Source, program: &Path) -> Option<Command> {
     match source {
-        Source::Npm { prefix } => {
+        Source::Npm { prefix, .. } => {
             let Release::Npm(package) = maker.release else {
                 return None;
             };

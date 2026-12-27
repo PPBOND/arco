@@ -10,7 +10,8 @@ use std::{
 };
 
 use arco_agent_api::{
-    Agent, ItemDraft, Session, SessionEvent, StartRequest, children::ToolServer, process::SpawnSpec,
+    Agent, ItemDraft, Session, SessionEvent, StartRequest, SubmissionReply, children::ToolServer,
+    process::SpawnSpec,
 };
 use arco_agent_pi::{PiAgent, Services};
 use arco_proto::{
@@ -64,6 +65,7 @@ struct Fake {
     level: String,
     /// Messages for a run that has not come to them yet.
     queued: Vec<String>,
+    withheld: Option<Value>,
 }
 
 impl Fake {
@@ -84,6 +86,7 @@ impl Fake {
             model: Self::models()[0].clone(),
             level: "off".into(),
             queued: Vec::new(),
+            withheld: None,
         }
     }
 
@@ -98,6 +101,11 @@ impl Fake {
     }
 
     fn serve(mut self) {
+        let _running = env::var_os("FAKE_LOCK").map(|path| {
+            let file = fs::File::create(path).unwrap();
+            file.try_lock().unwrap();
+            file
+        });
         if env::args().any(|arg| arg.ends_with("access.ts")) {
             say(
                 json!({"type":"extension_ui_request","id":"s1","method":"setStatus",
@@ -182,6 +190,25 @@ impl Fake {
                     "crash" => {
                         eprintln!("something broke");
                         std::process::exit(3);
+                    }
+                    "withhold receipt" | "withhold queued" => {
+                        if text == "withhold queued" {
+                            self.queued.push(text.into());
+                        }
+                        self.withheld = Some(command["id"].clone());
+                        say(json!({"type":"compaction_start","reason":"threshold"}));
+                    }
+                    "accept receipt" | "refuse receipt" | "queued receipt" => {
+                        let id = self.withheld.take().unwrap();
+                        let disposition = if text == "queued receipt" {
+                            "queued"
+                        } else {
+                            "handled"
+                        };
+                        say(json!({"type":"response","id":id,"command":"prompt",
+                            "success":text != "refuse receipt","data":{"disposition":disposition},
+                            "error":"prompt refused"}));
+                        ok(json!({"disposition":"handled"}));
                     }
                     "later" => {
                         self.queued.push(text.into());
@@ -396,12 +423,34 @@ async fn test() {
     let place = Place {
         folder: tempfile::tempdir().unwrap(),
     };
+    match env::args().nth(1).as_deref() {
+        Some("late-receipts") => {
+            late_prompt_receipts_remain_distinct(&place).await;
+            stop_only_returns_confirmed_steering(&place).await;
+            stop_before_a_late_queue_receipt(&place).await;
+            return lost_steer_receipt_does_not_return_the_message(&place).await;
+        }
+        Some("lost-receipts") => {
+            reports_what_goes_wrong(&place).await;
+            return lost_steer_receipt_does_not_return_the_message(&place).await;
+        }
+        Some("prepared-processes") => {
+            a_prepared_process_takes_the_first_message(&place).await;
+            return unused_prepared_processes_exit(&place).await;
+        }
+        _ => {}
+    }
     works_through_a_turn(&place).await;
     stops_steers_and_answers(&place).await;
     waits_while_it_compacts(&place).await;
     changes_models(&place).await;
     reports_what_goes_wrong(&place).await;
+    late_prompt_receipts_remain_distinct(&place).await;
+    stop_only_returns_confirmed_steering(&place).await;
+    stop_before_a_late_queue_receipt(&place).await;
+    lost_steer_receipt_does_not_return_the_message(&place).await;
     a_prepared_process_takes_the_first_message(&place).await;
+    unused_prepared_processes_exit(&place).await;
     asks_before_what_the_user_did_not_allow(&place).await;
     child_tools_come_with_the_session(&place).await;
 }
@@ -597,7 +646,8 @@ async fn waits_while_it_compacts(place: &Place) {
     let begins = |event: &SessionEvent| matches!(event, SessionEvent::Item(item) if item.id.starts_with("compact:"));
     until(&mut events, begins).await;
     assert_eq!(session.steerable_turn(), None);
-    // One that crosses with it is refused, and Arco knows that Pi does not have it.
+    // One that crosses with it is refused. The answer says so, which is enough: to report it as
+    // unread as well would bring the words of the user back twice.
     let refused = session.steer(&turn, text("during")).await.unwrap_err();
     assert_eq!(refused.code, ErrorCode::Busy);
     let done = |event: &SessionEvent| matches!(event, SessionEvent::Item(item) if matches!(&item.kind, ItemKind::Notice { text, .. } if text == "Compacting was stopped"));
@@ -606,7 +656,7 @@ async fn waits_while_it_compacts(place: &Place) {
         seen.push(event);
     }
     let unread = |event: &SessionEvent| matches!(event, SessionEvent::Unread { .. });
-    assert!(seen.iter().any(unread), "a new try shows it again");
+    assert!(!seen.iter().any(unread));
     assert_eq!(session.steerable_turn(), Some(turn));
     session.interrupt().await.unwrap();
     session.detach().await;
@@ -702,15 +752,24 @@ async fn reports_what_goes_wrong(place: &Place) {
     );
 
     let error = session.send(text("crash")).await.unwrap_err();
+    assert_eq!(error.code, ErrorCode::DeliveryUnknown);
     assert!(error.message.contains("something broke"), "{error}");
     let closed = until(&mut events, |event| {
         matches!(event, SessionEvent::Closed { .. })
     })
     .await;
     assert!(
+        !closed
+            .iter()
+            .any(|event| matches!(event, SessionEvent::TurnConfirmed { .. }))
+    );
+    assert!(
         matches!(closed.last(), Some(SessionEvent::Closed { error: Some(reason) }) if reason.contains("something broke"))
     );
-    assert!(session.send(text("work")).await.is_err());
+    assert_eq!(
+        session.send(text("work")).await.unwrap_err().code,
+        ErrorCode::AgentUnavailable
+    );
 
     let gone = place.folder.path().join("gone");
     let (sink, _events) = unbounded_channel();
@@ -746,6 +805,166 @@ async fn reports_what_goes_wrong(place: &Place) {
     assert!(!absent.info().await.installed);
 }
 
+async fn await_late_receipt(
+    events: &mut UnboundedReceiver<SessionEvent>,
+    send: impl std::future::Future<Output = arco_agent_api::Result<()>>,
+) {
+    // Advance past ACCEPT only after the fake process has read the line.
+    let (sent, ()) = tokio::join!(send, async {
+        until(events, |event| {
+            matches!(event, SessionEvent::Item(item)
+            if item.id.starts_with("compact:"))
+        })
+        .await;
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(11)).await;
+        tokio::time::resume();
+    });
+    sent.unwrap();
+}
+
+async fn late_prompt_receipts_remain_distinct(place: &Place) {
+    for (trigger, expected) in [
+        ("crash", SubmissionReply::Unknown),
+        ("refuse receipt", SubmissionReply::Rejected),
+        ("accept receipt", SubmissionReply::Received),
+    ] {
+        let agent = place.agent(&[]);
+        let (session, mut events) = start(&agent, place.folder.path(), text("/greet")).await;
+        until(&mut events, idle).await;
+        let (sink, mut replies) = unbounded_channel();
+        let send =
+            arco_agent_api::SUBMISSION_REPLY.scope(sink, session.send(text("withhold receipt")));
+        await_late_receipt(&mut events, send).await;
+        let result = session.send(text(trigger)).await;
+        let seen = if expected == SubmissionReply::Unknown {
+            assert_eq!(result.unwrap_err().code, ErrorCode::DeliveryUnknown);
+            until(&mut events, |event| {
+                matches!(event, SessionEvent::Closed { .. })
+            })
+            .await
+        } else {
+            result.unwrap();
+            until(&mut events, idle).await
+        };
+        assert_eq!(replies.recv().await, Some(expected));
+        assert_eq!(
+            seen.iter()
+                .any(|event| matches!(event, SessionEvent::TurnConfirmed { .. })),
+            expected == SubmissionReply::Received
+        );
+        assert_eq!(
+            ended(&seen),
+            if expected == SubmissionReply::Received {
+                StopReason::EndTurn
+            } else {
+                StopReason::Error
+            }
+        );
+        session.detach().await;
+    }
+}
+
+async fn stop_only_returns_confirmed_steering(place: &Place) {
+    let agent = place.agent(&[]);
+    let (session, mut events) = start(&agent, place.folder.path(), text("wait")).await;
+    until(&mut events, |event| {
+        matches!(event, SessionEvent::Item(item)
+            if matches!(item.kind, ItemKind::AgentMessage { .. }))
+    })
+    .await;
+    let turn = session.steerable_turn().unwrap();
+    session.steer(&turn, text("later")).await.unwrap();
+    let queued = until(&mut events, |event| {
+        matches!(event, SessionEvent::Item(item) if item.kind == ItemKind::user(text("later")))
+    })
+    .await;
+    let id = items(&queued).last().unwrap().id.clone();
+    let (sink, mut replies) = unbounded_channel();
+    let send = arco_agent_api::SUBMISSION_REPLY
+        .scope(sink, session.steer(&turn, text("withhold receipt")));
+    await_late_receipt(&mut events, send).await;
+    session.interrupt().await.unwrap();
+    let stopped = until(&mut events, idle).await;
+    let unread: Vec<_> = stopped
+        .iter()
+        .filter_map(|event| match event {
+            SessionEvent::Unread { item_id } => Some(item_id.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(unread, [id]);
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(61)).await;
+    let unknown = until(&mut events, |event| {
+        matches!(event,
+        SessionEvent::Item(item) if matches!(&item.kind,
+            ItemKind::Notice { level: arco_proto::NoticeLevel::Warning, text, .. }
+            if text.contains("Pi did not confirm delivery")))
+    })
+    .await;
+    tokio::time::resume();
+    assert_eq!(replies.try_recv().unwrap(), SubmissionReply::Unknown);
+    assert!(
+        !unknown
+            .iter()
+            .any(|event| matches!(event, SessionEvent::Unread { .. }))
+    );
+    session.detach().await;
+}
+
+async fn stop_before_a_late_queue_receipt(place: &Place) {
+    let agent = place.agent(&[]);
+    let (session, mut events) = start(&agent, place.folder.path(), text("wait")).await;
+    until(&mut events, |event| {
+        matches!(event, SessionEvent::Item(item)
+            if matches!(item.kind, ItemKind::AgentMessage { .. }))
+    })
+    .await;
+    let turn = session.steerable_turn().unwrap();
+    await_late_receipt(&mut events, session.steer(&turn, text("withhold queued"))).await;
+    session.interrupt().await.unwrap();
+    let stopped = until(&mut events, idle).await;
+    assert!(
+        !stopped
+            .iter()
+            .any(|event| matches!(event, SessionEvent::Unread { .. }))
+    );
+    session.send(text("queued receipt")).await.unwrap();
+    until(&mut events, |event| {
+        matches!(event, SessionEvent::Unread { .. })
+    })
+    .await;
+    session.detach().await;
+}
+
+async fn lost_steer_receipt_does_not_return_the_message(place: &Place) {
+    let agent = place.agent(&[]);
+    let (session, mut events) = start(&agent, place.folder.path(), text("wait")).await;
+    until(&mut events, |event| {
+        matches!(event, SessionEvent::Item(item)
+        if matches!(item.kind, ItemKind::AgentMessage { .. }))
+    })
+    .await;
+    let turn = session.steerable_turn().unwrap();
+    await_late_receipt(&mut events, session.steer(&turn, text("withhold receipt"))).await;
+    let crash = session.send(text("crash")).await.unwrap_err();
+    assert_eq!(crash.code, ErrorCode::DeliveryUnknown);
+    // The core stops consuming this channel at Closed.
+    let seen = until(&mut events, |event| {
+        matches!(event, SessionEvent::Closed { .. })
+    })
+    .await;
+    assert!(
+        !seen
+            .iter()
+            .any(|event| matches!(event, SessionEvent::Unread { .. }))
+    );
+    assert!(items(&seen).iter().any(|item|
+        matches!(&item.kind, ItemKind::Notice { level: arco_proto::NoticeLevel::Warning, text, .. }
+            if text.contains("Pi did not confirm delivery"))));
+}
+
 async fn a_prepared_process_takes_the_first_message(place: &Place) {
     let agent = place.agent(&[]);
     let before = place.started().len();
@@ -767,7 +986,13 @@ async fn a_prepared_process_takes_the_first_message(place: &Place) {
             CHILD_SESSIONS_OPTION
         ]
     );
-    let (session, mut events) = start(&agent, place.folder.path(), text("/greet")).await;
+    let (sink, mut events) = unbounded_channel();
+    let request = StartRequest {
+        cwd: place.folder.path().into(),
+        content: text("/greet"),
+        options: [(ACCESS_OPTION.into(), "never".into())].into(),
+    };
+    let session = agent.start(request, sink).await.unwrap();
     assert_eq!(
         place.started().len(),
         before + 1,
@@ -790,6 +1015,49 @@ async fn a_prepared_process_takes_the_first_message(place: &Place) {
     let _kept = start(&agent, folder, text("/greet")).await;
     assert_eq!(place.started().len(), before + 1);
     agent.shutdown().await;
+}
+
+async fn unused_prepared_processes_exit(place: &Place) {
+    let agent = place.agent(&[("FAKE_LOCK", "running.lock")]);
+    let first = place.folder.path();
+    let other = first.join("other-draft");
+    fs::create_dir(&other).unwrap();
+    let running = |cwd: &Path| {
+        let file = fs::File::options()
+            .read(true)
+            .write(true)
+            .open(cwd.join("running.lock"))
+            .unwrap();
+        match file.try_lock() {
+            Ok(()) => false,
+            Err(fs::TryLockError::WouldBlock) => true,
+            Err(error) => panic!("{error}"),
+        }
+    };
+    let options = BTreeMap::new();
+    agent.warm_draft(Some(first), None, &options).await.unwrap();
+    assert!(running(first));
+    agent
+        .warm_draft(Some(&other), None, &options)
+        .await
+        .unwrap();
+    assert!(!running(first) && running(&other));
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(61)).await;
+    tokio::time::resume();
+    agent.maintain().await;
+    assert!(!running(&other));
+
+    agent.warm_draft(Some(first), None, &options).await.unwrap();
+    let (session, _events) = start(&agent, &other, text("/greet")).await;
+    assert!(!running(first) && running(&other));
+    session.detach().await;
+    agent.warm_draft(Some(first), None, &options).await.unwrap();
+    assert!(agent.forget_account().await);
+    assert!(!running(first));
+    agent.warm_draft(Some(first), None, &options).await.unwrap();
+    agent.shutdown().await;
+    assert!(!running(first));
 }
 
 async fn asks_before_what_the_user_did_not_allow(place: &Place) {

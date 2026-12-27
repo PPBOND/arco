@@ -84,12 +84,13 @@ pub(crate) struct State {
 }
 
 pub(crate) fn tilde(path: &str, home: &str) -> String {
+    let base = home.trim_end_matches(['/', '\\']);
     if !home.is_empty()
-        && path.len() >= home.len()
-        && path.is_char_boundary(home.len())
-        && path[..home.len()].eq_ignore_ascii_case(home)
+        && let Some((prefix, rest)) = path.split_at_checked(base.len())
+        && prefix.eq_ignore_ascii_case(base)
+        && (rest.is_empty() || rest.starts_with(['/', '\\']))
     {
-        format!("~{}", &path[home.len()..])
+        format!("~{rest}")
     } else {
         path.to_owned()
     }

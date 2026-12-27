@@ -271,6 +271,9 @@ fn actual_size_preserves_alternating_single_pixel_lines() {
 #[test]
 fn control_c_copies_original_pixels_at_any_zoom() {
     let mut run = open(still(800, 600), (640., 480.), false);
+    // An earlier copy is still waiting for a connection.
+    run.page.app.product.connected = false;
+    run.page.app.viewer.copying = Some(Copying::Whole(Reading::new(embedded())));
     run.context.input.shortcuts.push(Shortcut::command('c'));
     run.context.input.keys.push(Key::Copy);
     let output = run.context.frame(&mut run.target, &mut run.page);
@@ -278,10 +281,74 @@ fn control_c_copies_original_pixels_at_any_zoom() {
         .clipboard_image
         .expect("Ctrl+C should copy the image");
     assert_eq!(image.size(), (800, 600));
+    assert!(run.page.app.viewer.copying.is_none());
     assert_eq!(
         &Bitmap::from_png(image.png()).unwrap().rgba()[..4],
         &[160, 160, 160, 160]
     );
+}
+
+fn embedded() -> crate::inline_images::Key {
+    crate::inline_images::Key {
+        cwd: String::new(),
+        source: crate::inline_images::Source::Embedded {
+            thread: "fixture".into(),
+            ordinal: 2,
+            index: 0,
+        },
+        size: crate::inline_images::Size::Whole,
+    }
+}
+
+#[test]
+fn a_failed_or_reduced_original_never_copies_the_preview() {
+    let mut run = open(still(32, 32), (800., 600.), false);
+    for picture in [Rc::new(RefCell::new(Picture::Invalid)), still(128, 128)] {
+        run.page.app.viewer.whole = Some(Reading {
+            key: embedded(),
+            picture: Some(picture),
+            full_size: Some((512, 512)),
+        });
+        run.frames(2);
+        assert!(run.page.app.viewer.failed);
+        assert!(
+            run.find(Role::Button, assets::t("common.copy"))
+                .unwrap()
+                .is_disabled()
+        );
+        run.context.input.shortcuts.push(Shortcut::command('c'));
+        let output = run.context.frame(&mut run.target, &mut run.page);
+        assert!(output.clipboard_image.is_none());
+    }
+}
+
+#[test]
+fn navigation_reuses_an_original_returned_for_an_attachment() {
+    use crate::inline_images::{Preview, Size};
+    let mut images = Images::default();
+    images.begin(true, true, 1.);
+    let mut key = embedded();
+    key.size = Size::Attachment;
+    images.look(&key);
+    assert_eq!(images.requests(), [key.clone()]);
+    images.finish(
+        key.clone(),
+        Some(arco_proto::rpc::FilePreviewContent::Image {
+            mime_type: "image/png".into(),
+            base64: STANDARD.encode(include_bytes!("../../desktop/icons/128x128.png")),
+            full_size: None,
+        }),
+    );
+    let Preview::Picture(original) = images.look(&key) else {
+        panic!("missing attachment");
+    };
+    let mut viewer = Viewer {
+        slides: vec![Slide::Shown(still(1, 1)), Slide::Read(embedded())],
+        ..Viewer::default()
+    };
+    viewer.go(1, &images);
+    assert!(viewer.shows_whole());
+    assert!(Rc::ptr_eq(viewer.picture.as_ref().unwrap(), &original));
 }
 
 #[test]
@@ -428,6 +495,10 @@ fn zoom_steps_stop_at_the_ends_and_anchor_the_point_under_the_pointer() {
     assert!((y + after.view.1 / 2. - 1000.).abs() < 1., "{y}");
     let corner = anchored(before, after, (0., 0.), (0., 0.));
     assert_eq!(corner, (0., 0.));
+    let at = (middle.0 - 100., middle.1);
+    let (x, _) = anchored(before, after, (0., 0.), at);
+    let point = at.0 / before.image.0 * after.image.0;
+    assert!((point - x - after.view.0 / 2. + 100.).abs() < 0.01);
 }
 
 #[test]
@@ -460,6 +531,46 @@ fn message(ordinal: u64, (width, height): (u32, u32), [r, g, b]: [u8; 3]) -> arc
             uri: None,
         }]),
     }
+}
+
+#[test]
+fn a_tool_path_and_its_reply_share_the_first_slide() {
+    use crate::inline_images::{Size, Source};
+    use arco_proto::{Item, ItemKind};
+    let mut timeline = crate::timeline::Timeline::default();
+    let call = serde_json::json!({
+        "callId":"made", "kind":"read", "name":"imageView", "title":"View image",
+        "status":"completed", "content":[], "childThreadIds":[],
+        "locations":[{"path":r"C:\work\art.png","line":null}]
+    });
+    timeline.set(Item {
+        id: "made".into(),
+        ordinal: 1,
+        ts: None,
+        turn_id: None,
+        kind: ItemKind::ToolCall(serde_json::from_value(call).unwrap()),
+    });
+    timeline.set(message(2, (2, 2), [1, 2, 3]));
+    timeline.set(Item {
+        id: "reply".into(),
+        ordinal: 3,
+        ts: None,
+        turn_id: None,
+        kind: ItemKind::AgentMessage {
+            text: "![same](art.png) ![different](other/art.png)".into(),
+            streaming: false,
+        },
+    });
+    let found = slides(&timeline, "fixture", "C:/work");
+    assert_eq!(found.len(), 3);
+    assert!(matches!(found[1], Slide::Shown(_)));
+    let mut opening = Opening::from(still(1, 1));
+    opening.key = Some(crate::inline_images::Key {
+        cwd: "C:/work".into(),
+        source: Source::Reply("art.png".into()),
+        size: Size::Reply,
+    });
+    assert_eq!(slides::position(&found, &opening), Some(0));
 }
 
 #[test]

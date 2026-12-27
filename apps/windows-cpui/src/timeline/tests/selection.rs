@@ -1,6 +1,35 @@
 use super::*;
 
 #[test]
+fn file_link_selection_uses_visible_utf8_bytes_across_rows() {
+    let mut timeline = Timeline::default();
+    timeline.set(item(
+        1,
+        false,
+        "前缀[src/目录/lib.rs](src/目录/lib.rs#L24-L27)后缀\n\n第二行",
+    ));
+    let after = "前缀lib.rs:24-27".len();
+    let label = range([1, 0, 0], "前缀".len(), [1, 0, 0], after);
+    assert_eq!(timeline.selection_text(label), "lib.rs:24-27");
+    let across = range([1, 0, 0], after, [1, 1, 0], "第二".len());
+    assert_eq!(timeline.selection_text(across), "后缀\n第二");
+}
+
+#[test]
+fn table_selection_keeps_code_and_split_links_but_shortens_artifacts() {
+    let blocks = crate::document::markdown(
+        "| A | B | C | D |\n| --- | --- | --- | --- |\n\
+         | [`src/a.rs`](a.rs#L5) | [src/**b.rs**](b.rs#L6) \
+         | [`dist/App.zip`](dist/App.zip) | [src/c.rs](c.rs#L7) |",
+    );
+    let row = range([0, 1, 0], 0, [0, 1, 3], usize::MAX);
+    assert_eq!(
+        Timeline::selected_blocks(&blocks, row),
+        "src/a.rs\tsrc/b.rs\tApp.zip\tc.rs:7"
+    );
+}
+
+#[test]
 fn a_selected_utf8_tail_survives_a_zero_byte_chunk_at_the_4096_byte_limit() {
     let mut timeline = Timeline::default();
     timeline.set(item(1, true, ""));
@@ -47,6 +76,38 @@ fn joining_the_lines_of_a_live_paragraph_maps_the_selection_by_utf8_bytes() {
         .flatten()
         .unwrap_or(mapped);
     assert_eq!(timeline.selection_text(mapped), "中文 target");
+}
+
+#[test]
+fn reparse_preserves_the_second_occurrence_selected_in_the_live_tail() {
+    let mut timeline = Timeline::default();
+    timeline.set(item(1, true, "target\ntarget"));
+    let selected = range([1, 1, 0], 0, [1, 1, 0], 6);
+    timeline.track_selection(Some(selected));
+    // Cross the reparse threshold on the same line as the selected word.
+    timeline.delta("1", &format!(" {}\n", "x".repeat(128)));
+    let mapped = timeline.track_selection(Some(selected)).unwrap().unwrap();
+    assert_eq!(mapped, range([1, 0, 0], 7, [1, 0, 0], 13));
+    assert_eq!(timeline.selection_text(mapped), "target");
+}
+
+#[test]
+fn leaving_a_quote_keeps_the_selection_on_the_following_line() {
+    for quote in ["> target\n", "> first\n> second\n"] {
+        let mut timeline = Timeline::default();
+        timeline.set(item(1, true, &format!("{quote}>\ntarget")));
+        let tail = timeline.rows.back().unwrap().part as u64;
+        let selected = range([1, tail, 0], 0, [1, tail, 0], 6);
+        assert_eq!(timeline.selection_text(selected), "target");
+        timeline.track_selection(Some(selected));
+        timeline.delta("1", "\n");
+        let mapped = timeline
+            .track_selection(Some(selected))
+            .unwrap_or(Some(selected))
+            .unwrap();
+        assert_eq!(mapped, range([1, 1, 0], 0, [1, 1, 0], 6));
+        assert_eq!(timeline.selection_text(mapped), "target");
+    }
 }
 
 #[test]
@@ -175,11 +236,12 @@ struct SelectionPage {
 #[cfg(windows)]
 impl cpui::App for SelectionPage {
     fn ui(&mut self, ui: &mut cpui::Ui<'_>) {
+        let group = crate::timeline_view::main_document("shared");
         ui.column().p(20).gap(12).children(|ui| {
-            ui.selection_block("copy-regression", [1, 0, 0], |ui| {
+            ui.selection_block(group, [1, 0, 0], |ui| {
                 self.first_rect = ui.text(&self.first).w(320).selectable().response().rect();
             });
-            ui.selection_block("copy-regression", [2, 0, 0], |ui| {
+            ui.selection_block(group, [2, 0, 0], |ui| {
                 self.last_rect = ui
                     .text("second original")
                     .w(320)
@@ -188,7 +250,12 @@ impl cpui::App for SelectionPage {
                     .rect();
             });
         });
-        self.timeline.sync_document_selection(ui, "copy-regression");
+        // Finishing the same thread elsewhere must not clear this pane's selection.
+        ui.clear_document_selection(crate::timeline_view::child_document("shared"));
+        crate::instance::within_pane(7, || {
+            ui.clear_document_selection(crate::timeline_view::main_document("shared"));
+        });
+        self.timeline.sync_document_selection(ui, group);
     }
 }
 

@@ -84,6 +84,7 @@ impl Conversation {
     }
 
     pub(super) fn check_harnesses(&mut self) {
+        self.product.harnesses.asked = true;
         self.product.harnesses.checking = true;
         let params = json!({"check": true});
         self.fetch("harnesses.list", params, "harness-check");
@@ -101,7 +102,6 @@ impl Conversation {
             && self.product.connected
             && !self.settings_read_only()
         {
-            self.product.harnesses.asked = true;
             self.check_harnesses();
         }
     }
@@ -423,12 +423,11 @@ impl Conversation {
         if users.is_empty() {
             return;
         }
-        let several = arco_proto::ACCOUNT_HARNESSES.contains(&harness.id.as_str());
         let mut open = None;
         let mut add = false;
         ui.row().w_fill().items_center().children(|ui| {
             sub_title(ui, assets::t("settings.agents"), false);
-            if several && self.can_add_agent() {
+            if harness.installed && self.addable_harness(Some(&harness.id)).is_some() {
                 let mut theme = control_theme(ui);
                 theme.foreground = theme.accent.mix(theme.foreground, 0.2);
                 add = ui.with_theme(theme, |ui| {

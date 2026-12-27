@@ -2,6 +2,7 @@ use crate::{
     Conversation, PaintAction,
     application::{Pending, ToolLoad},
     assets,
+    reading::Place,
     timeline::Timeline,
     timeline_view, work_log, work_projection,
 };
@@ -24,21 +25,23 @@ pub(crate) struct State {
     options: Vec<arco_proto::ConfigOption>,
     opening: bool,
     preparing: bool,
-    replaying: bool,
     loading: bool,
     has_more: bool,
     seq: u64,
     snapshot_seq: u64,
     history_before: Option<u64>,
+    /// A partial page must never move the next read past rows that are still missing.
+    page_cursor: Option<(Option<u64>, bool)>,
+    replacement: Option<Box<Timeline>>,
+    clear_selection: bool,
     pending: Vec<(u64, ThreadEvent, usize)>,
     pending_bytes: usize,
     resync: bool,
     directory: Directory,
     directory_started: u64,
     cursor: Option<String>,
-    bookmark: Option<(u64, usize, f32)>,
-    restore: Option<(u64, usize, f32)>,
-    pinned: Option<((u64, usize, f32), u8)>,
+    bookmark: Option<Place>,
+    restore: Option<Place>,
     /// The epoch and timeline revision last seen at the end, as the conversation keeps them.
     seen: (u64, u64),
     upward: crate::history_load::Upward,
@@ -62,6 +65,18 @@ enum ErrorKind {
     Response(String),
 }
 impl State {
+    pub(crate) fn invalidate_prefix(&mut self) {
+        self.timeline.provisional = self.timeline.has_history();
+        self.replacement = None;
+        self.page_cursor = None;
+        self.preparing = false;
+        self.opening = false;
+        self.loading = false;
+        self.pending.clear();
+        self.pending_bytes = 0;
+        self.resync = false;
+    }
+
     pub(crate) fn new_pictures(&mut self) -> &mut Vec<String> {
         &mut self.timeline.new_pictures
     }
@@ -69,6 +84,7 @@ impl State {
         !self.id.is_empty()
             && !self.opening
             && !self.preparing
+            && self.replacement.is_none()
             && self.error_kind != Some(ErrorKind::Open)
     }
     fn fail(&mut self, kind: ErrorKind, message: String) {
@@ -81,49 +97,83 @@ impl State {
             self.error_kind = None;
         }
     }
+    fn take_page(&mut self, open: &mut arco_proto::rpc::ThreadOpenResult) {
+        // Only the page sets the cursor. Pending requests can be much older.
+        let before = open.items.first().map(|item| item.ordinal);
+        open.merge_pending_requests();
+        self.pending.retain(|(seq, event, bytes)| {
+            if *seq > open.seq {
+                return true;
+            }
+            self.pending_bytes -= bytes;
+            // An edit covered by the snapshot may be outside the page it returned.
+            let id = match event {
+                ThreadEvent::ItemAdded { item } | ThreadEvent::ItemUpdated { item } => &item.id,
+                ThreadEvent::TextDelta { item_id, .. } => item_id,
+                _ => return false,
+            };
+            if let Some(first) = before
+                && self.timeline.ordinal(id).is_some_and(|at| at < first)
+            {
+                self.timeline.provisional = true;
+            }
+            false
+        });
+        let joins = self.history_before.is_some()
+            && before.is_some_and(|first| {
+                self.timeline
+                    .joins(first, open.has_more, &open.items, |item| {
+                        (item.ordinal, item.id.as_str())
+                    })
+            });
+        if !joins && self.timeline.has_history() {
+            let mut fresh = Box::<Timeline>::default();
+            fresh.inline_requests = true;
+            self.replacement = Some(fresh);
+        }
+        if !joins || before <= self.history_before {
+            self.page_cursor = Some((before, open.has_more));
+        }
+    }
+
+    fn history_target(&mut self) -> &mut Timeline {
+        self.replacement
+            .as_deref_mut()
+            .unwrap_or(&mut self.timeline)
+    }
+
+    fn finish_page(&mut self) {
+        if let Some(cursor) = self.page_cursor.take() {
+            (self.history_before, self.has_more) = cursor;
+        }
+        if let Some(fresh) = self.replacement.take() {
+            self.timeline = *fresh;
+            self.clear_selection = true;
+            self.restore = self.restore.or(self.bookmark);
+        }
+        self.timeline.provisional = false;
+    }
+
     pub fn visible(&self) -> bool {
         !self.id.is_empty() || self.list.is_some()
     }
-    fn event(&mut self, seq: u64, event: ThreadEvent) -> bool {
-        if (self.opening || self.preparing) && !self.replaying {
-            if self.resync {
-                return false;
-            }
-            use crate::history_load::{PENDING_BYTES, PENDING_EVENTS, event_bytes};
-            let bytes = event_bytes(&event);
-            if self.pending.len() >= PENDING_EVENTS
-                || bytes.is_none_or(|n| self.pending_bytes.saturating_add(n) > PENDING_BYTES)
-            {
-                self.pending.clear();
-                self.pending_bytes = 0;
-                self.resync = true;
-                return false;
-            }
-            let bytes = bytes.unwrap();
-            self.pending_bytes += bytes;
-            self.pending.push((seq, event, bytes));
-            return false;
+    fn buffer_event(&mut self, seq: u64, event: ThreadEvent) {
+        use crate::history_load::{PENDING_BYTES, PENDING_EVENTS, event_bytes};
+        if self.resync {
+            return;
         }
-        if seq <= self.seq {
-            return false;
+        let bytes = event_bytes(&event);
+        if self.pending.len() >= PENDING_EVENTS
+            || bytes.is_none_or(|n| self.pending_bytes.saturating_add(n) > PENDING_BYTES)
+        {
+            self.pending.clear();
+            self.pending_bytes = 0;
+            self.resync = true;
+            return;
         }
-        if seq != self.seq + 1 {
-            return true;
-        }
-        self.seq = seq;
-        if self.pinned.is_none() {
-            self.pinned = self.bookmark.map(|bookmark| (bookmark, 2));
-        }
-        match event {
-            ThreadEvent::ItemAdded { item } | ThreadEvent::ItemUpdated { item } => {
-                self.timeline.set_live(item)
-            }
-            ThreadEvent::TextDelta { item_id, delta } => self.timeline.receive(&item_id, &delta),
-            ThreadEvent::Options { options } => self.options = options,
-            ThreadEvent::Queue { messages } => self.queued = messages.len(),
-            _ => {}
-        }
-        false
+        let bytes = bytes.unwrap();
+        self.pending_bytes += bytes;
+        self.pending.push((seq, event, bytes));
     }
 }
 
@@ -159,21 +209,21 @@ struct Directory {
     /// How many of them are not archived. The others follow.
     kept: usize,
     calls: HashMap<String, (u64, String)>,
-    call_revision: Option<(u64, u64)>,
-    revision: Option<(u64, u64, u64)>,
+    call_revision: Option<u64>,
+    revision: Option<u64>,
 }
 impl Directory {
     fn refresh(
         &mut self,
         parent: &str,
-        (clock, generation): (u64, u64),
+        clock: u64,
         started: u64,
         changes: &HashMap<String, u64>,
         catalog: &[arco_proto::ThreadSummary],
         timeline: &Timeline,
     ) {
-        let revision = (clock, generation, timeline.tool_revision);
-        if self.revision == Some(revision) {
+        self.refresh_calls(timeline);
+        if self.revision == Some(clock) {
             return;
         }
         let mut children: Vec<_> = catalog
@@ -186,12 +236,11 @@ impl Directory {
             .collect();
         self.kept = directory::arrange(&mut children);
         self.children = children.into_iter().map(|t| t.id.clone()).collect();
-        self.refresh_calls(timeline, generation);
-        self.revision = Some(revision);
+        self.revision = Some(clock);
     }
 
-    fn refresh_calls(&mut self, timeline: &Timeline, generation: u64) {
-        let revision = (generation, timeline.tool_revision);
+    fn refresh_calls(&mut self, timeline: &Timeline) {
+        let revision = timeline.tool_summary_key();
         if self.call_revision == Some(revision) {
             return;
         }
@@ -267,6 +316,54 @@ pub(crate) fn task_description(call: &ToolCall) -> Option<&str> {
         }
     }
     None
+}
+
+/// The words of a Markdown text, for the beginning of an answer. It can end in the middle of a mark.
+pub(crate) fn excerpt(text: &str) -> String {
+    use pulldown_cmark::{Event, Options, Parser};
+    let text = crate::document::close_marks(text);
+    let mut words = String::new();
+    for event in Parser::new_ext(
+        &text,
+        Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH,
+    ) {
+        match event {
+            Event::Text(text) | Event::Code(text) => words.push_str(&text),
+            Event::SoftBreak | Event::HardBreak | Event::Rule => words.push(' '),
+            // Emphasis and links end in the middle of a sentence.
+            Event::End(end) if !is_inline(end) => words.push(' '),
+            _ => {}
+        }
+    }
+    let mut line = String::with_capacity(words.len());
+    for word in words.split_whitespace() {
+        // Chinese and Japanese have no space behind the end of a sentence.
+        if !line.is_empty() && !line.ends_with(['。', '，', '：', '；', '！', '？', '」', '、'])
+        {
+            line.push(' ');
+        }
+        line.push_str(word);
+    }
+    line
+}
+
+fn is_inline(end: pulldown_cmark::TagEnd) -> bool {
+    use pulldown_cmark::TagEnd::{Emphasis, Image, Link, Strikethrough, Strong};
+    matches!(end, Emphasis | Strong | Strikethrough | Link | Image)
+}
+
+#[test]
+fn an_excerpt_has_the_words_without_their_marks() {
+    let text = "### 结论 **三处文案**：已改。\n\n- `a.rs` 见[文档](https://example.com)\n- 第二条 **没写完";
+    assert_eq!(
+        excerpt(text),
+        "结论 三处文案：已改。a.rs 见文档 第二条 没写完"
+    );
+    assert_eq!(
+        excerpt("| 项 | 结果 |\n|---|---|\n| 甲 | 好 |"),
+        "项 结果 甲 好"
+    );
+    assert_eq!(excerpt("  "), "");
 }
 
 /// What Codex reports about a child that it runs itself, such as "started" or "completed".
@@ -489,6 +586,13 @@ pub(crate) fn tells_user(thread: &arco_proto::ThreadSummary) -> bool {
     parent.is_none_or(|parent| parent.delegated && (parent.call_id.is_none() || began))
 }
 
+/// The conversation that this one was started from, if there is one to open. That of a workflow step
+/// is its run, and a damaged link can name the conversation itself.
+pub(crate) fn parent_session(thread: &arco_proto::ThreadSummary) -> Option<&str> {
+    let parent = thread.parent.as_ref()?.thread_id.as_str();
+    (!parent.starts_with("workflow:") && parent != thread.id).then_some(parent)
+}
+
 /// Whether a conversation can be marked as finished while nobody looked. The child of an agent gets
 /// that mark only where the user is told, and has it until they look, also while its parent goes on
 /// with it. What an agent runs inside of its own session shows nowhere else.
@@ -606,6 +710,19 @@ pub(crate) fn outcome_icon(
     draw_outcome(ui, outcome, call, failure(thread), false)
 }
 
+pub(crate) fn outcome_name(outcome: Outcome) -> &'static str {
+    assets::t(match outcome {
+        Outcome::Failed => "item.launchFailed",
+        Outcome::ChildError => "item.failed",
+        Outcome::Cancelled => "item.stop.cancelled",
+        Outcome::CutShort => "item.stop.max_tokens",
+        Outcome::Refused => "item.stop.refusal",
+        Outcome::Waiting => "status.awaiting_input",
+        Outcome::Running => "status.running",
+        Outcome::Completed => "notify.finished",
+    })
+}
+
 /// `why` says more where the mark does not. `still` is for a session that runs while its parent's
 /// own mark moves beside it.
 pub(crate) fn draw_outcome(
@@ -623,22 +740,14 @@ pub(crate) fn draw_outcome(
         }
         return Some(assets::t("status.running"));
     }
-    let (icon, token, label) = match outcome {
-        Outcome::Failed => ("circle-alert", "error", assets::t("item.launchFailed")),
-        Outcome::ChildError => ("circle-alert", "error", assets::t("item.failed")),
-        Outcome::Cancelled => ("ban", "mutedForeground", assets::t("item.stop.cancelled")),
-        Outcome::CutShort => (
-            "triangle-alert",
-            "warningForeground",
-            assets::t("item.stop.max_tokens"),
-        ),
-        Outcome::Refused => ("ban", "warningForeground", assets::t("item.stop.refusal")),
-        Outcome::Waiting => (
-            "hand",
-            "warningForeground",
-            assets::t("status.awaiting_input"),
-        ),
-        Outcome::Completed => ("circle-check", "success", assets::t("notify.finished")),
+    let label = outcome_name(outcome);
+    let (icon, token) = match outcome {
+        Outcome::Failed | Outcome::ChildError => ("circle-alert", "error"),
+        Outcome::Cancelled => ("ban", "mutedForeground"),
+        Outcome::CutShort => ("triangle-alert", "warningForeground"),
+        Outcome::Refused => ("ban", "warningForeground"),
+        Outcome::Waiting => ("hand", "warningForeground"),
+        Outcome::Completed => ("circle-check", "success"),
         Outcome::Running => unreachable!(),
     };
     let description = label;
@@ -791,14 +900,19 @@ fn month_day(ts: i64, language: &'static str) -> String {
         date
     })
 }
+
 #[cfg(not(windows))]
 fn month_day(ts: i64, _language: &'static str) -> String {
-    ts.to_string()
+    let Ok(timestamp) = jiff::Timestamp::from_millisecond(ts) else {
+        return String::new();
+    };
+    let date = timestamp.to_zoned(jiff::tz::TimeZone::system()).date();
+    format!("{:02}-{:02}", date.month(), date.day())
 }
 
 impl Conversation {
-    /// The child session that the line above the message box is about: one that needs the user, or
-    /// else one that works. How the others ended is at the steps that started them.
+    /// The child session that comes first: one that needs the user, or else one that works. How each
+    /// of them fares is at the step that started it.
     pub(crate) fn child_in_hand(&self) -> Option<&arco_proto::ThreadSummary> {
         use crate::sidebar::model::{Mark, mark};
         let catalogue = &self.product.catalogue;
@@ -808,8 +922,7 @@ impl Conversation {
             .filter(|child| !child.archived)
             .filter_map(|child| {
                 let mark = mark(child, &self.product.prefs).filter(|mark| *mark != Mark::Unread)?;
-                // The newest of several, by its start. All that work change all the time, and the
-                // line must stay with one.
+                // The newest of several, by its start.
                 let started = std::cmp::Reverse(child.created_at);
                 Some(((mark, started, &child.id), child))
             });
@@ -823,17 +936,34 @@ impl Conversation {
         }
     }
     pub(crate) fn child_earlier(&mut self) {
+        if !self.product.connected {
+            return;
+        }
         if self.child.list.is_some() {
             self.child_directory_page();
-        } else if !self.child.loading
-            && !self.child.opening
-            && !self.child.preparing
+        } else if self.child.has_more
+            && !self.child.loading
+            && self.child.ready_to_send()
             && let Some(before) = self.child.history_before
         {
-            self.child.loading = true;
-            self.child.clear_error(ErrorKind::History);
-            self.rpc("threads.items",json!({"threadId":self.child.id,"before":before,"limit":200,"snapshotSeq":self.child.snapshot_seq,"deferTerminalOutput":true}),Pending::Child{epoch:self.child.epoch,read:Read::Earlier});
+            self.request_child_page(before);
         }
+    }
+    fn request_child_page(&mut self, before: u64) {
+        self.child.loading = true;
+        self.child.clear_error(ErrorKind::History);
+        self.rpc(
+            "threads.items",
+            json!({
+                "threadId": self.child.id, "before": before,
+                "limit": crate::backend::EARLIER_PAGE_LIMIT,
+                "snapshotSeq": self.child.snapshot_seq, "deferTerminalOutput": true
+            }),
+            Pending::Child {
+                epoch: self.child.epoch,
+                read: Read::Earlier,
+            },
+        );
     }
     pub(crate) fn child_sheet(&mut self, ui: &mut Ui<'_>) {
         if self.product.workflows.popup.is_some() {

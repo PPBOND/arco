@@ -5,7 +5,7 @@ impl Panel {
         ("side-document", crate::instance::scope(), self.chat)
     }
 
-    pub(super) fn copy_selection(&self, ui: &mut Ui<'_>) {
+    pub(super) fn copy_selection(&self, ui: &mut Ui<'_>, cancelled: &str) {
         let group = self.selection_group();
         if !ui.has_overlay()
             && let Some((range, false)) = ui.document_selection(group)
@@ -34,14 +34,14 @@ impl Panel {
                 .iter()
                 .all(|p| self.entries.iter().any(|e| e.id == p.order[0]))
             {
-                ui.copy_text(self.selection_text(range));
+                ui.copy_text(self.selection_text(range, cancelled));
             } else {
                 ui.clear_document_selection(group);
             }
         }
     }
 
-    fn selection_text(&self, range: cpui::SelectionRange) -> String {
+    fn selection_text(&self, range: cpui::SelectionRange, cancelled: &str) -> String {
         let mut out = String::new();
         let mut scratch = String::new();
         let mut previous = None;
@@ -106,6 +106,8 @@ impl Panel {
                 }
             } else if let Answer::Error(error) = &entry.state {
                 push([id, u64::MAX, 0], error, false);
+            } else if matches!(entry.state, Answer::Cancelled) {
+                push([id, u64::MAX, 0], cancelled, false);
             }
         }
         out

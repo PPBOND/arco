@@ -26,12 +26,21 @@ impl Drop for Following {
     }
 }
 
+/// A provisional viewer until the RPC owns a subscription, including cancellation during open.
+pub(crate) struct ChildWatch(Arc<Thread>);
+
+impl Drop for ChildWatch {
+    fn drop(&mut self) {
+        self.0.remove_subscriber();
+    }
+}
+
 impl Core {
     /// Opens the conversation of a child at work with all that it did, and shows each step from
     /// then on. Any other conversation stays as it is.
-    pub(super) async fn follow_child(self: &Arc<Self>, id: &str) {
+    pub(super) async fn follow_child(self: &Arc<Self>, id: &str) -> Option<ChildWatch> {
         if !self.runs_child(id) {
-            return;
+            return None;
         }
         let followed = async {
             let thread = match self.sessions.get(id) {
@@ -43,20 +52,28 @@ impl Core {
                         .await
                         .map_err(internal)??;
                     let Some(summary) = indexed.filter(|child| self.child_works(child)) else {
-                        return Ok(());
+                        return Ok(None);
                     };
                     let mut state = Timeline::new(summary);
                     state.paged_history = true;
                     self.sessions.insert(Arc::new(Thread::new(self, state)))
                 }
             };
-            thread.follow().await
+            thread.add_subscriber();
+            let watch = ChildWatch(thread);
+            watch.0.follow().await?;
+            Ok(Some(watch))
         };
-        if let Err(error) = followed.await {
-            self.home.log(&format!(
-                "Following {id} failed ({:?}): {error}",
-                error.code
-            ));
+        let result: Result<_> = followed.await;
+        match result {
+            Ok(watch) => watch,
+            Err(error) => {
+                self.home.log(&format!(
+                    "Following {id} failed ({:?}): {error}",
+                    error.code
+                ));
+                None
+            }
         }
     }
 
@@ -99,7 +116,9 @@ impl Core {
         if open && self.runs_child(id) {
             let core = self.clone();
             let id = id.to_owned();
-            tokio::spawn(async move { core.follow_child(&id).await });
+            tokio::spawn(async move {
+                let _watch = core.follow_child(&id).await;
+            });
         }
     }
 

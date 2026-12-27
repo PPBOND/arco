@@ -8,20 +8,27 @@ enum LaneStep {
 
 impl Conversation {
     pub(crate) fn cancel_main_history(&mut self) {
+        // A gap or a discarded update can affect rows beyond the next snapshot's page.
+        if self.history.main_resync
+            || self.history.main_pending_bytes != 0
+            || self.history.earlier(Lane::Main).ahead(self.seq)
+        {
+            self.timeline.provisional = self.timeline.has_history();
+        }
         self.history.cancel(Lane::Main);
+        self.pending.clear();
         self.history.main_pending_bytes = 0;
         self.history.main_resync = false;
+        self.history.failed = None;
     }
 
     pub(crate) fn buffer_history_event(&mut self, seq: u64, event: ThreadEvent) {
-        if self.history.main_resync {
+        if self.history.main_resync || seq <= self.seq {
             return;
         }
         let replay = self.history.lanes[Lane::Main.index()]
             .as_ref()
-            .map_or(0, |batch| {
-                batch.replay.len() + usize::from(batch.replay_seq.is_some())
-            });
+            .map_or(0, |batch| batch.replay.len() + batch.replaying.len());
         let bytes = event_bytes(&event);
         if self.pending.len() + replay >= PENDING_EVENTS
             || bytes.is_none_or(|bytes| {
@@ -38,12 +45,44 @@ impl Conversation {
     }
 
     pub(crate) fn history_event_buffering(&self) -> bool {
-        !self.history.replaying(Lane::Main) && (self.opening || self.history.active(Lane::Main))
+        self.opening && !self.history.replaying(Lane::Main)
     }
 
     #[cfg(test)]
     pub(crate) fn begin_history_open(&mut self, generation: u64, open: ThreadOpenResult) {
         self.install_open(generation, Opening::new(open, None));
+    }
+
+    fn take_open_replay(&mut self, page: &Opening) -> VecDeque<(u64, ThreadEvent, usize)> {
+        let current = page.snapshot.seq;
+        if self.pending.first().is_none_or(|(seq, ..)| *seq > current) {
+            return VecDeque::new();
+        }
+        let mut events = VecDeque::from(std::mem::take(&mut self.pending));
+        let prefix = page
+            .before
+            .filter(|first| self.timeline.oldest.is_some_and(|at| at < *first));
+        while let Some((_, event, bytes)) = events.pop_front_if(|(seq, ..)| *seq <= current) {
+            self.history.main_pending_bytes -= bytes;
+            // The snapshot supersedes the event, but cannot refresh an edit outside its page.
+            if let Some(first) = prefix
+                && !self.timeline.provisional
+            {
+                let id = match &event {
+                    ThreadEvent::ItemAdded { item } | ThreadEvent::ItemUpdated { item } => &item.id,
+                    ThreadEvent::TextDelta { item_id, .. } => item_id,
+                    _ => continue,
+                };
+                self.timeline.provisional = self.timeline.ordinal(id).is_some_and(|at| at < first);
+            }
+        }
+        if events.is_empty() {
+            // Reuse the buffer for events that arrive during preparation.
+            self.pending = events.into();
+            VecDeque::new()
+        } else {
+            events
+        }
     }
 
     pub(crate) fn install_open(&mut self, generation: u64, page: Opening) {
@@ -54,12 +93,15 @@ impl Conversation {
             self.reopen();
             return;
         }
-        self.history_before = page.before;
+        let loaded = self.timeline.oldest;
+        let replay = self.take_open_replay(&page);
+        let joins = page.joins(&self.timeline);
+        let known = (self.timeline.newest_ordinal(), self.timeline.live_revision);
+        let cursor = (page.before, page.snapshot.has_more);
         let (open, work) = page.into_parts();
         self.opening = true;
         self.snapshot_ready = false;
         self.open_error = None;
-        self.has_more = open.has_more;
         self.seq = open.seq;
         self.snapshot_seq = open.seq;
         // The selected summary only affects project classification and parent reveal.
@@ -76,19 +118,26 @@ impl Conversation {
         if self.product.options.is_empty() {
             self.load_options(false);
         }
-        self.history
+        let batch = self
+            .history
             .install(Lane::Main, generation, Kind::Open, work);
-        if self.timeline.oldest.is_some() {
-            let mut staged = timeline::Timeline::default();
-            staged
-                .projection
-                .set_running(crate::work_projection::at_work(
-                    self.product.thread.as_ref(),
-                ));
-            self.history.lanes[Lane::Main.index()]
-                .as_mut()
-                .unwrap()
-                .staged = Some(staged);
+        batch.replay = replay;
+        if self.timeline.has_history() {
+            if !joins || cursor.0 <= self.history_before.or(loaded) {
+                batch.cursor = Some(cursor);
+            }
+            batch.known = Some(known);
+            if !joins {
+                let mut staged = timeline::Timeline::default();
+                staged
+                    .projection
+                    .set_running(crate::work_projection::at_work(
+                        self.product.thread.as_ref(),
+                    ));
+                batch.staged = Some(staged);
+            }
+        } else {
+            (self.history_before, self.has_more) = cursor;
         }
     }
 
@@ -97,20 +146,23 @@ impl Conversation {
             return;
         }
         self.loading = true;
-        self.has_more = page.has_more && !page.items.is_empty();
-        if let Some(before) = page.items.iter().map(|item| item.ordinal).min() {
-            self.history_before = Some(before);
-        }
-        // Extend the loaded range from its near edge. Overlaps and revisions
-        // must keep their wire order, as must all subsequent live events.
-        if let (Some(last), Some(oldest)) = (page.items.last(), self.timeline.oldest)
-            && last.ordinal < oldest
-            && page.items.windows(2).all(|w| w[0].ordinal < w[1].ordinal)
+        let before = page.items.iter().map(|item| item.ordinal).min();
+        let cursor = (
+            before.or(self.history_before),
+            page.has_more && before.is_some(),
+        );
+        if !self
+            .history
+            .earlier(Lane::Main)
+            .reconcile(&self.timeline, self.seq, &mut page)
         {
-            page.items.reverse();
+            self.timeline.provisional = true;
+            self.reopen();
+            return;
         }
         self.history
-            .begin(Lane::Main, generation, Kind::Earlier, page.items);
+            .begin(Lane::Main, generation, Kind::Earlier, page.items)
+            .cursor = Some(cursor);
     }
 
     pub(crate) fn start_child_history(&mut self, epoch: u64, kind: Kind, items: Vec<Item>) {
@@ -120,7 +172,9 @@ impl Conversation {
     pub(crate) fn poll_history(&mut self, waker: Waker) -> Option<Duration> {
         let main = self.timeline.poll_final_messages(&waker);
         let child = self.poll_child_final(&waker);
+        let past = self.poll_past_page(&waker);
         let delay = self.poll_history_with_clock(waker, Instant::now);
+        let delay = delay.into_iter().chain(past).min();
         if main || child {
             Some(delay.unwrap_or(APPLY_PAUSE).min(APPLY_PAUSE))
         } else {
@@ -234,22 +288,24 @@ impl Conversation {
     }
 
     fn history_error(&mut self, lane: Lane, error: String) {
-        let kind = self.history.lanes[lane.index()].as_ref().unwrap().kind;
-        self.history.cancel(lane);
+        let batch = self.history.lanes[lane.index()].as_ref().unwrap();
+        let kind = batch.kind;
         match lane {
             Lane::Main => {
-                self.loading = false;
-                if kind == Kind::Open {
-                    self.opening = false;
-                    self.open_error = Some(error.clone());
-                    self.pending.clear();
-                } else {
+                let page_failed = batch.cursor.is_some();
+                self.fail_open(&error);
+                if kind == Kind::Earlier {
                     self.reopen();
+                    // A bookmark must not keep requesting the page that just failed.
+                    if page_failed {
+                        self.history.failed = Some(error.clone());
+                    }
                 }
-                self.history.main_pending_bytes = 0;
-                self.status = error;
+                self.report(error);
             }
-            Lane::Child => self.child_history_failed(kind, error),
+            Lane::Child => {
+                self.child_history_failed(kind, error);
+            }
         }
     }
 
@@ -272,12 +328,13 @@ impl Conversation {
             && ready.is_empty()
             && batch.replay.is_empty()
             && self.pending.is_empty()
-            && batch.replay_seq.is_none();
-        let replay_seq = batch.replay_seq.take();
-        let replay_bytes = std::mem::take(&mut batch.replay_bytes);
-        if lane == Lane::Main && replay_seq.is_some() {
-            self.history.main_pending_bytes =
-                self.history.main_pending_bytes.saturating_sub(replay_bytes);
+            && batch.replaying.is_empty();
+        let replayed = batch.replaying.pop_front();
+        let replay_seq = replayed.map(|(seq, _)| seq);
+        if lane == Lane::Main
+            && let Some((_, bytes)) = replayed
+        {
+            self.history.main_pending_bytes = self.history.main_pending_bytes.saturating_sub(bytes);
         }
         match lane {
             Lane::Main => self.apply_main_history(replay_seq, prepared),
@@ -305,15 +362,12 @@ impl Conversation {
             }
             self.seq = seq;
             self.product.tools.raw.dirty = true;
-            if self.pinned.is_none() {
-                self.pinned = self
-                    .bookmarks
-                    .get(&self.selected)
-                    .copied()
-                    .map(|bookmark| (bookmark, 2));
-            }
+        } else if self.loading && !self.timeline.accepts_earlier(&item) {
+            // A live replacement overtook preparation of this page.
+            return;
         }
-        if matches!(&item.kind, arco_proto::ItemKind::Request(request) if request.resolution.is_some())
+        if let arco_proto::ItemKind::Request(request) = &item.kind
+            && request.resolution.is_some()
         {
             self.product
                 .composer
@@ -330,38 +384,57 @@ impl Conversation {
             .set_running(crate::work_projection::at_work(
                 self.product.thread.as_ref(),
             ));
-        target.set_history(item, prepared);
+        self.history.earlier[Lane::Main.index()].apply(target, item, prepared);
+    }
+
+    /// A cancelled or failed page must leave the previous cursor available for a re-open.
+    fn finish_page(&mut self) {
+        let Some(batch) = self.history.lanes[Lane::Main.index()].as_mut() else {
+            return;
+        };
+        if let Some(cursor) = batch.cursor.take() {
+            (self.history_before, self.has_more) = cursor;
+        }
+        let Some((newest, revision)) = batch.known.take() else {
+            return;
+        };
+        if let Some(staged) = batch.staged.take() {
+            // Answer revisions restart at one in a replacement index. The next frame must
+            // clear the old document selection even if thread and range have not changed.
+            self.product.composer.selection_actions = Default::default();
+            self.timeline = staged;
+            // Someone who reads further up goes on there once that is loaded again.
+            let place = self.bookmarks.get(&self.selected).copied();
+            let here = |at| self.timeline.projection.contains(at);
+            let place = place.filter(|place| place.ordinal().is_some_and(|at| !here(at)));
+            self.restore = self.restore.or(place);
+        }
+        let grown = self.timeline.newest_ordinal() > newest;
+        self.timeline.live_revision = revision + u64::from(grown);
     }
 
     fn advance_history_replay(&mut self, lane: Lane) {
-        if lane == Lane::Main
-            && let Some(staged) = self.history.lanes[Lane::Main.index()]
-                .as_mut()
-                .and_then(|batch| batch.staged.take())
-        {
-            self.timeline = staged;
+        if lane == Lane::Main {
+            self.finish_page();
         }
-        if self.history.lanes[lane.index()]
-            .as_ref()
-            .unwrap()
-            .replay
-            .is_empty()
-        {
-            let pending = match lane {
-                Lane::Main => std::mem::take(&mut self.pending),
-                Lane::Child => self.take_child_history_events(),
-            };
-            if let Some(batch) = &mut self.history.lanes[lane.index()] {
-                // Take over the allocation, including the original byte charge.
-                batch.replay = pending.into();
+        let current = match lane {
+            Lane::Main => self.seq,
+            Lane::Child => self.child_history_seq(),
+        };
+        if let Some(seq) = self.next_replay(lane, current) {
+            if seq == current + 1 {
+                self.replay_buffered_events(lane, seq);
+            } else {
+                // Something in between is missing, so preparing the rest is of no use.
+                match lane {
+                    Lane::Main => self.reopen(),
+                    Lane::Child => self.reload_child(),
+                }
             }
-        }
-        let event = self.history.lanes[lane.index()]
-            .as_mut()
-            .and_then(|batch| batch.replay.pop_front());
-        if let Some((seq, event, bytes)) = event {
-            self.replay_buffered_event(lane, seq, event, bytes);
         } else if let Some(batch) = self.history.lanes[lane.index()].take() {
+            if batch.kind == Kind::Earlier {
+                self.history.earlier(lane).finish_read();
+            }
             match lane {
                 Lane::Main => {
                     if batch.kind == Kind::Open {
@@ -378,22 +451,75 @@ impl Conversation {
         }
     }
 
-    fn replay_buffered_event(&mut self, lane: Lane, seq: u64, event: ThreadEvent, bytes: usize) {
-        if let ThreadEvent::ItemAdded { item } | ThreadEvent::ItemUpdated { item } = event {
-            let batch = self.history.lanes[lane.index()].as_mut().unwrap();
+    /// Drops the buffered events that `current` already covers, before any of them is prepared,
+    /// and gives the number of the first one that is left.
+    fn next_replay(&mut self, lane: Lane, current: u64) -> Option<u64> {
+        loop {
+            let batch = self.history.lanes[lane.index()].as_mut()?;
+            let mut covered = 0;
+            while let Some((_, _, bytes)) = batch.replay.pop_front_if(|(seq, ..)| *seq <= current) {
+                covered += bytes;
+            }
+            let next = batch.replay.front().map(|(seq, ..)| *seq);
+            if lane == Lane::Main {
+                self.history.main_pending_bytes =
+                    self.history.main_pending_bytes.saturating_sub(covered);
+            }
+            if next.is_some() {
+                return next;
+            }
+            let pending = match lane {
+                Lane::Main => std::mem::take(&mut self.pending),
+                Lane::Child => self.take_child_history_events(),
+            };
+            if pending.is_empty() {
+                return None;
+            }
+            // Take over the allocation, including the original byte charge.
+            self.history.lanes[lane.index()].as_mut()?.replay = pending.into();
+        }
+    }
+
+    /// Replays the next event, which is `first`. Items that follow each other are prepared
+    /// together. Each still applies under its own number and keeps its byte charge until then.
+    fn replay_buffered_events(&mut self, lane: Lane, first: u64) {
+        let batch = self.history.lanes[lane.index()].as_mut().unwrap();
+        let mut items = Vec::new();
+        while items.len() < REPLAY_ITEMS {
+            let expected = first + items.len() as u64;
+            let next = batch.replay.pop_front_if(|(seq, event, _)| {
+                *seq == expected
+                    && matches!(
+                        event,
+                        ThreadEvent::ItemAdded { .. } | ThreadEvent::ItemUpdated { .. }
+                    )
+            });
+            let Some((
+                seq,
+                ThreadEvent::ItemAdded { item } | ThreadEvent::ItemUpdated { item },
+                bytes,
+            )) = next
+            else {
+                break;
+            };
+            items.push(item);
+            batch.replaying.push_back((seq, bytes));
+        }
+        if !items.is_empty() {
             let (result, receiver) = oneshot::channel();
             batch.result = receiver;
             batch.waiting = Some(Job {
-                items: vec![item],
+                items,
                 cancelled: batch.cancelled.clone(),
                 result,
                 waker: None,
             });
             batch.ready = None;
-            batch.replay_seq = Some(seq);
-            batch.replay_bytes = bytes;
             return;
         }
+        let Some((seq, event, bytes)) = batch.replay.pop_front() else {
+            return;
+        };
         if lane == Lane::Main {
             self.history.main_pending_bytes = self.history.main_pending_bytes.saturating_sub(bytes);
         }

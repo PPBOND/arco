@@ -51,7 +51,7 @@ impl Conversation {
     /// The tray's left side: a new conversation picks its project and worktree, an open one
     /// shows where it runs.
     pub(crate) fn place_controls(&mut self, ui: &mut Ui<'_>, new: bool, max_width: f32) {
-        let creating = new && self.product.worktrees.draft.creating;
+        let creating = new && self.product.worktrees.draft.creating.is_some();
         ui.row()
             .w_fill()
             .max_w(max_width)

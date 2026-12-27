@@ -90,20 +90,31 @@ impl Conversation {
             let key = ("resize-chat", right);
             let cursor = ui.pointer().map(|pos| pos.0);
             let pressed = grip.pressed() && ui.input().pressed;
-            let delta = ui.local_mut(
+            let resize = |wanted: f32| {
+                let wanted = wanted.clamp(MIN, available).round();
+                ((wanted - shown).abs() > 0.5).then(|| json!(wanted))
+            };
+            let drag = ui.local_mut(
                 key,
-                || None::<(f32, f32)>,
+                || None::<(f32, f32, Option<f64>)>,
                 |start| {
                     if pressed {
-                        *start = cursor.map(|x| (x, shown));
+                        let saved = self.product.prefs["chatColumnWidth"].as_f64();
+                        *start = cursor.map(|x| (x, shown, saved));
                     }
-                    let delta = start.zip(cursor).and_then(|((x, initial), now)| {
-                        ((now - x).abs() >= 1.).then_some(initial + 2. * sign * (now - x))
+                    let next = start.zip(cursor).and_then(|((x, initial, saved), now)| {
+                        if (now - x).abs() < 1. {
+                            // The original width can be automatic or wider than this pane.
+                            let current = self.product.prefs["chatColumnWidth"].as_f64();
+                            (current != saved).then(|| json!(saved))
+                        } else {
+                            resize(initial + 2. * sign * (now - x))
+                        }
                     });
                     if !grip.pressed() {
                         *start = None;
                     }
-                    delta
+                    next
                 },
             );
             if grip.double_clicked() || ui.key_pressed_on(&grip, Key::Home) {
@@ -113,20 +124,17 @@ impl Conversation {
             }
             let step = if ui.input().shift { STEP * 4. } else { STEP };
             let next = if ui.key_pressed_on(&grip, Key::Right) {
-                Some(shown + sign * step)
+                resize(shown + sign * step)
             } else if ui.key_pressed_on(&grip, Key::Left) {
-                Some(shown - sign * step)
+                resize(shown - sign * step)
             } else if !ui.input().cancel && (grip.pressed() || grip.released()) {
-                delta
+                drag
             } else {
                 None
             };
             if let Some(wanted) = next {
-                let wanted = wanted.clamp(MIN, available).round();
-                if (wanted - shown).abs() > 0.5 {
-                    self.pane_pref("chatColumnWidth", json!(wanted));
-                    ui.request_repaint();
-                }
+                self.pane_pref("chatColumnWidth", wanted);
+                ui.request_repaint();
             }
         }
     }

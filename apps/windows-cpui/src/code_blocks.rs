@@ -9,19 +9,41 @@ pub(crate) fn code_fold(ui: &mut Ui<'_>, hidden: usize) -> bool {
             theme.font_size_sm = 12.;
             theme.control_height_sm = 24.;
             theme.foreground = theme.muted_foreground;
+            theme.muted = assets::color(&assets::current_palette()["accent"]);
             let label = assets::t(if hidden > 0 {
                 "files.more"
             } else {
                 "item.showLess"
             });
             ui.with_theme(theme, |ui| {
-                ui.button(label)
+                let button = ui
+                    .button(label)
                     .ghost()
                     .small()
+                    .truncate()
                     .expanded(hidden == 0)
-                    .clicked()
+                    .response();
+                if button.hovered() || button.focused() {
+                    // CPUI's small button reserves 1.25 spacings on each side.
+                    let room = button.rect().w - 2.5 * theme.spacing;
+                    let font = cpui::Font::ui(theme.font_size_sm);
+                    assets::tooltip_if_clipped(ui, &button, label, font, room);
+                }
+                button.clicked()
             })
         })
+    })
+}
+
+/// Draws the row of such a control in its list or quote. Says whether it was pressed, or `None`
+/// if `block` is another one.
+pub(crate) fn code_fold_row(ui: &mut Ui<'_>, block: &Block, size: f32) -> Option<bool> {
+    let Block::CodeFold(hidden) = block.content() else {
+        return None;
+    };
+    Some(match block.markup() {
+        Some(layout) => document_view::markup(ui, layout, size, |ui| code_fold(ui, *hidden)),
+        None => code_fold(ui, *hidden),
     })
 }
 
@@ -55,7 +77,7 @@ pub(crate) fn card_part<R>(
     surface: cpui::Color,
     draw: impl FnOnce(&mut Ui<'_>) -> R,
 ) -> R {
-    let border = assets::color(&assets::current_palette()["border"]);
+    let border = ui.theme().border;
     // The width of the frame on each edge, which also scales its radius.
     let (top, bottom): (f32, f32) = (if top { 1. } else { 0. }, if bottom { 1. } else { 0. });
     ui.column()
@@ -84,7 +106,7 @@ pub(super) const END: f32 = 11.;
 /// The bottom edge of a code block. Its row is lower than two corners, so the frame starts above
 /// the row and is cut off there.
 pub(super) fn code_end(ui: &mut Ui<'_>) {
-    let border = assets::color(&assets::current_palette()["border"]);
+    let border = ui.theme().border;
     ui.column()
         .w_fill()
         .h(END)
@@ -109,5 +131,42 @@ impl CodeLine {
             Some(Block::Highlighted(_) | Block::CodeFold(_) | Block::CodeEnd) => Self::Inside,
             _ => Self::Last,
         }
+    }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn quoted_code_fold_fits_a_narrow_card_and_keeps_its_accessible_name() {
+    use crate::document::{Indent, Markup};
+    use cpui::accesskit::Role;
+
+    struct Page(bool);
+    impl cpui::App for Page {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            let block = Block::Markup {
+                layout: Markup {
+                    path: (0..4).map(|id| Indent::Quote { id }).collect(),
+                    ..Markup::default()
+                },
+                block: Box::new(Block::CodeFold(if self.0 { 0 } else { 12 })),
+            };
+            ui.column().w(130).children(|ui| {
+                if code_fold_row(ui, &block, 11.) == Some(true) {
+                    self.0 = !self.0;
+                }
+            });
+        }
+    }
+
+    assets::set_current(&serde_json::json!({"language":"en"}), false);
+    let mut d = crate::test_driver::Driver::new(Page(false));
+    for (label, expanded) in [("Show more", false), ("Show less", true)] {
+        let button = d.node(Role::Button, label);
+        assert_eq!(button.is_expanded(), Some(expanded));
+        // Four quotes leave 66 px for the card, including both borders and row padding.
+        assert!(button.bounds().unwrap().width() <= 54.5);
+        d.click_node(&button);
+        d.frame();
+        assert_ne!(d.app.0, expanded);
     }
 }

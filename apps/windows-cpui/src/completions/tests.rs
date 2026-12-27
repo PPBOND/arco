@@ -1,452 +1,4 @@
 use super::*;
-use crate::application::SuggestionsRequest;
-#[cfg(windows)]
-#[test]
-fn exceptional_switch_requires_confirmation_and_preserves_the_body() {
-    use cpui::{App, accesskit::Role};
-    struct Page(Conversation);
-    impl App for Page {
-        fn ui(&mut self, ui: &mut Ui<'_>) {
-            self.0.render(ui);
-        }
-    }
-    let mut app = crate::render_tests::conversation_fixture();
-    app.product.prefs["language"] = json!("en");
-    let (backend, _commands) = crate::backend::Backend::recording();
-    app.backend = Some(backend);
-    app.product.connected = true;
-    let id = app.selected.clone();
-    let body = "  Continue here.  ";
-    let handoff = request_preview(&mut app, id, body);
-    let mut driver = crate::test_driver::Driver::with_size(Page(app), 1152., 840.);
-    for _ in 0..4 {
-        driver.frame();
-    }
-    crate::render_tests::save(&driver.r, "switch-inline");
-    assert!(!driver.nodes().iter().any(|(_, n)| n.role() == Role::Dialog));
-    assert!(!driver.nodes().iter().any(|(_, n)| {
-        n.label()
-            .or(n.value())
-            .is_some_and(|v| v.contains("ACP · Work") || v.contains("Target permissions"))
-    }));
-    driver.click(Role::Button, "Details");
-    driver.frame();
-    verify_preview(&driver);
-    driver.click(Role::Button, "Less");
-    driver.frame();
-    assert!(
-        !driver
-            .nodes()
-            .iter()
-            .any(|(_, n)| n.label() == Some("Approve and send"))
-    );
-    driver.click(Role::Button, assets::t("composer.send"));
-    assert!(
-        !driver
-            .app
-            .0
-            .product
-            .pending
-            .values()
-            .any(|p| matches!(p, crate::application::Pending::Sent { .. }))
-    );
-    driver.click(Role::Button, "Confirm and send");
-    verify_submission(&driver.app.0, body, &handoff);
-}
-
-#[cfg(windows)]
-#[test]
-fn antigravity_default_switch_sends_once_and_preserves_rejected_draft() {
-    use crate::application::Pending;
-    for case in [
-        "new", "resume", "changed", "elevated", "extra", "warning", "unknown", "other",
-    ] {
-        let mut app = crate::render_tests::conversation_fixture();
-        let (backend, _commands) = crate::backend::Backend::recording();
-        app.backend = Some(backend);
-        app.product.connected = true;
-        let id = app.selected.clone();
-        let agent = if case == "other" {
-            "claude"
-        } else {
-            "antigravity"
-        };
-        let target = serde_json::from_value(json!({
-            "agentId":agent, "account":null, "optionId":"model",
-            "model":"gemini-4-neon", "label":"Gemini 4 Neon", "version":"fixture"
-        }))
-        .unwrap();
-        let mut route = Selection::new(target, 0, String::new());
-        route.notice_shown = true;
-        app.product.continuity.routes.insert(id.clone(), route);
-        app.drafts.insert(id.clone(), "Continue".into());
-        app.send_draft();
-        let request = app.product.next;
-        let access = match case {
-            "resume" => vec!["Source · mode=default", "Target · mode=default"],
-            "elevated" => vec!["Target default · mode=bypass (elevated)"],
-            "extra" => vec!["Target default · mode=default", "Earlier source · Other"],
-            "unknown" => vec!["Target permissions unknown"],
-            _ => vec![
-                "Source · approval=on-request",
-                "Source · sandbox=workspace-write",
-                "Target default · mode=default",
-            ],
-        };
-        let destination = if case == "changed" { "Work" } else { "?" };
-        let preview = json!({
-            "source":"codex · User", "destination":format!("{agent} · {destination}"),
-            "digest":"checked", "text":"context", "tokens":4,"available":2000,"spent":0,
-            "warning":case == "warning", "truncated":false, "resume":case == "resume",
-            "requiresAccess":true, "enrolls":true, "access":access,"omissions":[],"sections":[]
-        });
-        app.receive_reply(request, preview.clone());
-        app.receive_reply(request, preview);
-        if matches!(
-            case,
-            "changed" | "elevated" | "extra" | "warning" | "unknown" | "other"
-        ) {
-            app.send_draft();
-        }
-        let sent: Vec<_> = app
-            .product
-            .pending
-            .iter()
-            .filter_map(|(key, p)| match p {
-                Pending::Sent {
-                    method: "conversations.submit",
-                    params,
-                    ..
-                } => {
-                    assert_eq!(params["target"]["model"], "gemini-4-neon");
-                    assert_eq!(params["content"][0]["text"], "Continue");
-                    assert_eq!(params["approval"], "checked");
-                    assert_eq!(params["allowAccessChange"], true);
-                    assert_eq!(params["handoff"], "context");
-                    Some(*key)
-                }
-                _ => None,
-            })
-            .collect();
-        assert_eq!(
-            sent.len(),
-            usize::from(matches!(case, "new" | "resume")),
-            "{case}"
-        );
-        if let Some(key) = sent.first() {
-            app.reject_reply(*key, "rejected".into(), "Fixture rejected".into());
-            assert_eq!(
-                app.product.continuity.routes[&id].send_error.as_deref(),
-                Some("Fixture rejected")
-            );
-        }
-        assert_eq!(app.drafts[&id], "Continue");
-    }
-}
-
-#[cfg(windows)]
-#[test]
-fn dario_switch_requires_the_exact_reviewed_permission() {
-    let target = serde_json::from_value(json!({
-        "agentId":"dario","account":null,"optionId":"model","model":"opus","label":"Opus","version":"fixture"
-    })).unwrap();
-    let mut route = Selection::new(target, 0, String::new());
-    let mut preview: arco_proto::conversation::Preview = serde_json::from_value(json!({
-        "source":"codex · User","destination":"dario · ?","digest":"checked",
-        "text":"context","tokens":4,"available":2000,"spent":0,"warning":false,
-        "truncated":false,"resume":false,"requiresAccess":true,"enrolls":true,
-        "access":["Source · approvalPolicy=","Source · mode=default","Source · permissions=","Target inherited · mode=default"],
-        "omissions":[],"sections":[]
-    })).unwrap();
-    assert!(route.can_send_without_review(&preview));
-    preview.access[3] = "Target updated · mode=default".into();
-    assert!(!route.can_send_without_review(&preview));
-    assert!(route.can_confirm_review(&preview));
-    preview.access[3] = "Target updated · mode=auto".into();
-    assert!(!route.can_confirm_review(&preview));
-    for mode in [
-        "default",
-        "plan",
-        "acceptEdits",
-        "auto",
-        "bypassPermissions",
-    ] {
-        route.target.permission_mode = Some(mode.into());
-        preview.access[3] = format!(
-            "Target selected · mode={mode}{}",
-            if mode == "bypassPermissions" {
-                " (elevated)"
-            } else {
-                ""
-            }
-        );
-        assert_eq!(
-            route.can_send_without_review(&preview),
-            matches!(mode, "default" | "plan")
-        );
-        assert!(route.can_confirm_review(&preview));
-        preview.access.push("Target selected · access=other".into());
-        assert!(!route.can_confirm_review(&preview));
-        preview.access.pop();
-        route.target.permission_mode = None;
-        assert!(!route.can_confirm_review(&preview));
-    }
-}
-
-#[cfg(windows)]
-#[test]
-fn goose_switch_accepts_only_the_reviewed_mode_and_preserves_the_draft() {
-    use crate::application::Pending;
-    for (label, direct, confirm) in [
-        ("Target inherited · mode=approve", true, true),
-        ("Target default · mode=approve", true, true),
-        ("Target · mode=approve", true, true),
-        ("Target updated · mode=approve", false, true),
-        ("Target inherited · mode=auto (elevated)", true, true),
-        ("Target default · mode=auto (elevated)", false, false),
-        ("Target inherited · mode=auto", false, false),
-        ("Target default · mode=smart_approve", false, false),
-        ("Target permissions unknown", false, false),
-    ] {
-        let mut app = crate::render_tests::conversation_fixture();
-        let (backend, _commands) = crate::backend::Backend::recording();
-        app.backend = Some(backend);
-        app.product.connected = true;
-        let id = app.selected.clone();
-        let target = serde_json::from_value(json!({
-            "agentId":"goose", "account":null, "optionId":"model",
-            "model":"opus","label":"Claude Opus 5.6","version":"fixture"
-        }))
-        .unwrap();
-        let mut route = Selection::new(target, 0, String::new());
-        route.notice_shown = true;
-        let preview: arco_proto::conversation::Preview = serde_json::from_value(json!({
-            "source":"codex · User","destination":"goose · ?","digest":"checked",
-            "text":"context","tokens":4,"available":2000,"spent":0,"warning":false,
-            "truncated":false,"resume":false,"requiresAccess":true,"enrolls":true,
-            "access":["Source · approvalPolicy=","Source · mode=default","Source · permissions=",label],
-            "omissions":[],"sections":[]
-        })).unwrap();
-        assert_eq!(route.can_send_without_review(&preview), direct, "{label}");
-        assert_eq!(route.can_confirm_review(&preview), confirm, "{label}");
-        for extra in ["Target updated · access=other", "Earlier source · Other"] {
-            let mut changed = preview.clone();
-            changed.access.push(extra.into());
-            assert!(!route.can_send_without_review(&changed));
-            assert!(!route.can_confirm_review(&changed));
-        }
-        app.product.continuity.routes.insert(id.clone(), route);
-        app.drafts.insert(id.clone(), "继续优化".into());
-        app.send_draft();
-        let request = app.product.next;
-        app.receive_reply(request, json!(preview));
-        let sends: Vec<_> = app
-            .product
-            .pending
-            .values()
-            .filter_map(|item| match item {
-                Pending::Sent {
-                    method: "conversations.submit",
-                    params,
-                    ..
-                } => Some(params),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(sends.len(), usize::from(direct), "{label}");
-        if let Some(params) = sends.first() {
-            assert_eq!(params["target"]["agentId"], "goose");
-            assert_eq!(params["target"]["model"], "opus");
-            assert_eq!(params["content"][0]["text"], "继续优化");
-        }
-    }
-}
-
-#[cfg(windows)]
-#[test]
-fn ordinary_switch_sends_once_only_for_the_original_visible_draft() {
-    use crate::application::Pending;
-    for case in [
-        "normal",
-        "inherited",
-        "changed-access",
-        "edited",
-        "reopened",
-        "elevated",
-        "extra-account",
-        "unknown",
-        "stale",
-    ] {
-        let mut app = crate::render_tests::conversation_fixture();
-        let (backend, _commands) = crate::backend::Backend::recording();
-        app.backend = Some(backend);
-        app.product.connected = true;
-        let id = app.selected.clone();
-        let target = serde_json::from_value(json!({"agentId":"claude","optionId":"model","model":"opus","label":"Opus","account":"Work","version":"fixture"})).unwrap();
-        let mut route = Selection::new(target, 0, String::new());
-        route.notice_shown = case != "stale";
-        app.product.continuity.routes.insert(id.clone(), route);
-        app.drafts.insert(id.clone(), "Continue".into());
-        app.send_draft();
-        let request = app.product.next;
-        if case == "edited" {
-            app.drafts.insert(id.clone(), "Follow up".into());
-        }
-        if case == "reopened" {
-            app.generation += 1;
-        }
-        let access = match case {
-            "elevated" => vec!["Target · permission=bypass (elevated)"],
-            "inherited" => vec!["Target inherited · approvalPolicy=never (elevated)"],
-            "changed-access" => vec!["Target updated · approvalPolicy=on-request"],
-            "unknown" => vec!["Target permissions unknown"],
-            "extra-account" => vec![
-                "Target inherited · approvalPolicy=never (elevated)",
-                "Earlier source · Other",
-            ],
-            _ => vec!["Target default · mode=default"],
-        };
-        app.receive_reply(
-            request,
-            json!({
-                "source":"codex · User","destination":"claude · Work","digest":"checked",
-                "text":"context", "tokens":4,"available":2000,"spent":0,"warning":false,
-                "truncated":false,"resume":false,"requiresAccess":true,"enrolls":true,
-                "access":access,"omissions":[],"sections":[]
-            }),
-        );
-        if matches!(
-            case,
-            "changed-access" | "elevated" | "extra-account" | "unknown"
-        ) {
-            assert!(
-                app.product.continuity.routes[&id].send_error.is_some(),
-                "{case}"
-            );
-            app.send_draft();
-            app.send_draft();
-        }
-        let sent = app
-            .product
-            .pending
-            .values()
-            .filter_map(|p| match p {
-                Pending::Sent {
-                    method: "conversations.submit",
-                    params,
-                    ..
-                } => Some(params),
-                _ => None,
-            })
-            .collect::<Vec<_>>();
-        let direct = matches!(case, "normal" | "inherited");
-        assert_eq!(sent.len(), usize::from(direct), "{case}");
-        if let Some(params) = sent.first() {
-            assert_eq!(params["approval"], "checked");
-            assert_eq!(params["handoff"], "context");
-            assert_eq!(params["approvedSources"], json!([]));
-            assert_eq!(params["currentSourceOnly"], true);
-        }
-        if !direct {
-            assert!(!app.outgoing_shown(), "stale preview for {case}");
-            assert!(!app.drafts[&id].is_empty());
-        }
-    }
-}
-
-#[cfg(windows)]
-fn request_preview(app: &mut Conversation, id: String, body: &str) -> String {
-    use crate::application::Pending;
-    let target = arco_proto::conversation::Target {
-        inference: Default::default(),
-        permission_mode: None,
-        agent_id: "claude".into(),
-        account: Some("Fixture".into()),
-        option_id: "model".into(),
-        model: "example".into(),
-        label: "Example".into(),
-        version: "fixture".into(),
-    };
-    app.drafts.insert(id.clone(), body.into());
-    app.product
-        .continuity
-        .routes
-        .insert(id.clone(), Selection::new(target, 0, "@example".into()));
-    app.send_draft();
-    let preview = app.product.next;
-    assert!(matches!(
-        app.product.pending.get(&preview),
-        Some(Pending::RoutePreview(..))
-    ));
-    let handoff = format!(
-        "{}{}\n\n",
-        arco_proto::conversation::HANDOFF_HEADER,
-        json!(["Codex", "User", "Reviewed context"])
-    );
-    assert_eq!(
-        arco_proto::conversation::split_handoff(&handoff).unwrap().1,
-        ""
-    );
-    app.receive_reply(
-            preview,
-            json!({
-                "source":"Codex", "destination":"claude · Fixture", "digest":"fixture",
-                "text":handoff, "tokens":24, "available":6000, "spent":128,
-                "warning":true, "warningAt":12, "windowRemaining":114000, "workReserve":50000, "truncated":false, "resume":true,
-                "requiresAccess":true, "enrolls":true, "access":["Target inherited · mode=default"],
-                "omissions":[], "sections":[{"source":"Codex","kind":"User","text":"Reviewed context","ordinal":1,"evidence":"fixture"}]
-            }),
-        );
-    handoff
-}
-#[cfg(windows)]
-fn verify_preview<A: cpui::App>(driver: &crate::test_driver::Driver<A>) {
-    crate::render_tests::save(&driver.r, "takeover-preview");
-    for expected in [
-        "24 context tokens",
-        "114,000 free",
-        "50,000 reserved",
-        "warning threshold",
-    ] {
-        assert!(
-            driver.nodes().iter().any(|(_, n)| n
-                .label()
-                .or(n.value())
-                .is_some_and(|v| v.contains(expected))),
-            "missing {expected}"
-        );
-    }
-    assert!(!driver.nodes().iter().any(|(_, node)| matches!(
-        node.label(),
-        Some("Handoff settings" | "Warn at tokens" | "Pause at tokens")
-    )));
-}
-#[cfg(windows)]
-fn verify_submission(app: &Conversation, body: &str, handoff: &str) {
-    use crate::application::Pending;
-    let sent = app
-        .product
-        .pending
-        .values()
-        .find_map(|p| match p {
-            Pending::Sent {
-                method: "conversations.submit",
-                params,
-                ..
-            } => Some(params),
-            _ => None,
-        })
-        .expect("one reviewed submission");
-    assert_eq!(sent["content"], json!([{"type":"text","text":body}]));
-    assert_eq!(sent["handoff"], handoff);
-    for key in ["allowance", "budget", "warning", "modelBudget"] {
-        assert!(sent.get(key).is_none());
-    }
-    assert_eq!(sent["allowAccessChange"], true);
-    assert_eq!(sent["allowTransfer"], true);
-    assert_eq!(sent["approvedSources"], json!([]));
-    assert_eq!(sent["currentSourceOnly"], true);
-}
 #[test]
 #[ignore = "repeated keyboard and layout checks for an unchanged long draft"]
 fn perf_mention_context() {
@@ -508,7 +60,7 @@ fn triggers_use_utf8_byte_carets_and_match_the_original_command_boundaries() {
     assert!(trigger("中文", 1).is_none());
 }
 #[test]
-fn model_query_removes_only_explicit_utf8_span() {
+fn a_mention_replaces_only_its_own_utf8_span() {
     let mut text = "  目标 @同名\r\n正文  ".to_owned();
     let caret = text.find('\r').unwrap();
     let t = trigger(&text, caret).unwrap();
@@ -520,33 +72,173 @@ fn model_query_removes_only_explicit_utf8_span() {
 }
 
 #[test]
-fn failed_model_catalogue_releases_literal_mentions() {
+fn agents_of_one_name_are_called_by_their_ids() {
+    let agent = |id: &str, name: &str| {
+        serde_json::from_value(json!({"id":id,"name":name,"kind":"codex","installed":true,
+            "auth":{"state":"ok","methods":[]},"capabilities":{"imageInput":true,
+            "midTurnInput":true,"resume":true,"listSessions":true}}))
+        .unwrap()
+    };
     let mut app = Conversation::default();
-    app.product.completions.epoch = 4;
-    app.product.completions.epoch_models = Some(4);
-    app.product.pending.insert(
-        12,
-        crate::application::Pending::Suggestions(SuggestionsRequest::Models(4)),
+    app.product.agents = vec![
+        agent("codex", "Codex"),
+        agent("codex-0123456789abcdef", "codex"),
+        agent("claude", "Claude Code"),
+    ];
+    let inserts = |query: &str| -> Vec<_> {
+        let choices = app.agent_choices("codex", query);
+        choices.into_iter().map(|choice| choice.insert).collect()
+    };
+    assert_eq!(
+        inserts(""),
+        ["@codex-0123456789abcdef ", "@Claude Code ", "@codex "]
     );
-    app.reject_reply(12, "internal".into(), "offline".into());
-    assert!(
-        app.product
-            .completions
-            .models
-            .as_ref()
-            .is_some_and(Vec::is_empty)
-    );
+    // Enter takes the first, so that is one whose name begins like this.
+    let named = ["@codex-0123456789abcdef ", "@codex ", "@Claude Code "];
+    assert_eq!(inserts("cod"), named);
+    // A name ends at the first space while it is typed.
+    assert_eq!(inserts("claudec"), ["@Claude Code "]);
+    assert!(inserts("agy").is_empty());
 }
+
 #[test]
-fn stale_model_catalogue_cannot_change_new_owner() {
-    let mut app = Conversation::default();
-    app.product.completions.epoch = 12;
-    app.product.pending.insert(
-        7,
-        crate::application::Pending::Suggestions(SuggestionsRequest::Models(11)),
+fn a_call_is_read_with_its_model_and_its_effort() {
+    let names = [
+        ("codex", "Codex"),
+        ("work", "Codex · Work"),
+        ("claude", "Claude Code"),
+    ];
+    // The bar is the caret. Also returns what stands behind the call.
+    let read = |text: &str| {
+        let caret = text.find('|').unwrap();
+        let text = text.replace('|', "");
+        let trigger = call(&text, caret, names.into_iter())?;
+        assert!(text[trigger.start..].starts_with('@'));
+        let rest = text[trigger.end..].to_owned();
+        Some((trigger.call.unwrap(), trigger.query, rest))
+    };
+    let complete = |text: &str, agent: &str, model: Option<&str>, effort: Option<&str>| {
+        let (call, query, rest) = read(text).unwrap();
+        let said = (call.model.as_deref(), call.effort.as_deref());
+        assert_eq!((&*call.agent, said), (agent, (model, effort)), "{text}");
+        assert_eq!((call.typing, &*query, &*rest), (None, "", ""), "{text}");
+    };
+    complete("@Codex |", "codex", None, None);
+    complete("改接口，再让@codex |", "codex", None, None);
+    complete("@Codex · Work |", "work", None, None);
+    complete("@Codex (GPT-6) |", "codex", Some("GPT-6"), None);
+    complete(
+        "@Codex (GPT-6, High) |",
+        "codex",
+        Some("GPT-6"),
+        Some("High"),
     );
-    app.receive_reply(7, json!([]));
-    assert!(app.product.completions.models.is_none());
+
+    let typing = |text: &str, model: Option<&str>, part: Part, typed: &str, behind: &str| {
+        let (call, query, rest) = read(text).unwrap();
+        assert_eq!(
+            (call.model.as_deref(), call.effort),
+            (model, None),
+            "{text}"
+        );
+        assert_eq!(
+            (call.typing, &*query, &*rest),
+            (Some(part), typed, behind),
+            "{text}"
+        );
+    };
+    typing("@Claude Code (Op|", None, Part::Model, "op", "");
+    typing("@Codex (GPT-6, h|", Some("GPT-6"), Part::Effort, "h", "");
+    // What is chosen now replaces all of the brackets that the caret stands in.
+    typing(
+        "@Codex (GP|T-6, High) 补测试",
+        None,
+        Part::Model,
+        "gp",
+        "补测试",
+    );
+    typing("@Codex (GP| 补测试", None, Part::Model, "gp", " 补测试");
+    typing(
+        "@Codex (GP| @Codex (GPT-6) ",
+        None,
+        Part::Model,
+        "gp",
+        " @Codex (GPT-6) ",
+    );
+    for text in [
+        "@Codex|",
+        "@Codex 补测试 |",
+        "@Codex (GPT-6)|",
+        "@Codex (GPT-6) 补测试|",
+        "@Codex (GPT-6, High, Fast) |",
+        "@Codex · Wo|",
+        "mail@Codex |",
+        "@Codexes |",
+        "@Pi |",
+        "Codex |",
+    ] {
+        assert!(read(text).is_none(), "{text}");
+    }
+}
+
+#[test]
+fn every_call_in_a_text_is_found_with_its_brackets() {
+    let names = ["Codex", "Codex · Work", "Claude Code", "Pi"];
+    let found = |text: &str| {
+        let calls = calls_in(text, names.into_iter());
+        let calls = calls.into_iter();
+        let calls = calls.map(|(range, name)| (text[range].to_owned(), names[name]));
+        calls.collect::<Vec<_>>()
+    };
+    let call = |said: &str, name| (said.to_owned(), name);
+    assert_eq!(
+        found("@claude code 改接口，让@Codex · Work (GPT-6, High) 评审，@pi。"),
+        [
+            call("@claude code", "Claude Code"),
+            call("@Codex · Work (GPT-6, High)", "Codex · Work"),
+            call("@pi", "Pi"),
+        ]
+    );
+    assert_eq!(found("@Codex (看 (这个)) "), [call("@Codex", "Codex")]);
+    assert_eq!(
+        found("@Codex ( @Pi (M)"),
+        [call("@Codex", "Codex"), call("@Pi (M)", "Pi")]
+    );
+    assert_eq!(found("@Codex (a, b, c)"), [call("@Codex", "Codex")]);
+    assert_eq!(found("@Codex补测试"), [call("@Codex", "Codex")]);
+    for text in [
+        "`@Codex` 是写法",
+        "```\n@Codex\n```",
+        "mail@Codex",
+        "@Codexes",
+        "@pi/notes.md",
+        "@pi.toml",
+        "@Codex-mini",
+        "@",
+    ] {
+        assert_eq!(found(text), [], "{text}");
+    }
+}
+
+#[test]
+fn a_name_can_follow_text_that_is_written_without_spaces() {
+    for text in ["让@co", "接口，@co", "これを@co", "이걸@co"] {
+        assert_eq!(trigger(text, text.len()).unwrap().query, "co", "{text}");
+    }
+    assert!(trigger("me@co", 5).is_none());
+}
+
+#[test]
+fn a_conversation_that_knows_no_options_yet_follows_the_settings() {
+    let mut app = Conversation::default();
+    for (setting, calls) in [
+        (None, Calls::Allowed),
+        (Some(true), Calls::Allowed),
+        (Some(false), Calls::Never),
+    ] {
+        app.product.child_sessions = setting;
+        assert!(app.calls() == calls, "{setting:?}");
+    }
 }
 
 #[test]
@@ -560,11 +252,64 @@ fn old_file_queries_and_new_conversation_targets_reject_late_receipts() {
     app.product.completions.request = 4;
     app.completion_reply(2, 3, true, Ok(json!({"paths":["old.rs"]})));
     assert!(app.product.completions.files.is_empty());
+    app.completion_reply(2, 0, false, Err("skills".into()));
+    app.completion_reply(2, 4, true, Err("files".into()));
+    assert_eq!(app.product.completions.file_error, "files");
     app.completion_reply(2, 4, true, Ok(json!({"paths":["current.rs"]})));
     assert_eq!(app.product.completions.files, ["current.rs"]);
+    assert!(app.product.completions.file_error.is_empty());
+    assert_eq!(app.product.completions.error, "skills");
+    app.completion_reply(2, 0, false, Ok(json!({"targets":[]})));
+    assert!(app.product.completions.error.is_empty());
     app.product.cwd = "C:/other".into();
     app.completion_reply(2, 4, true, Ok(json!({"paths":["wrong.rs"]})));
     assert_eq!(app.product.completions.files, ["current.rs"]);
     assert!(matches("src/文件.rs", "s文件"));
     assert!(!matches("src/old.rs", "new"));
+}
+
+#[test]
+fn reopened_usage_ignores_an_earlier_history_page_for_the_same_thread() {
+    use crate::application::{Pending, SuggestionsRequest};
+    let mut app = Conversation::default();
+    app.selected = "codex:thread".into();
+    let page = SuggestionsRequest::ConversationPage(app.selected.clone(), app.generation);
+    app.rpc("conversations.page", json!({}), Pending::Suggestions(page));
+    let old = app.product.next;
+    app.show_route_resolution();
+    app.receive_reply(app.product.next, json!({"status":"ready"}));
+    app.receive_reply(app.product.next, json!({"exposure":1}));
+    app.receive_reply(old, json!({"segment":4}));
+    let (_, usage) = app.product.continuity.usage.as_ref().unwrap();
+    assert!(usage.get("page").is_none());
+}
+
+#[cfg(windows)]
+#[test]
+fn ledger_reset_keeps_usage_open_for_a_refusal() {
+    use cpui::accesskit::Role;
+    struct Page(Conversation);
+    impl cpui::App for Page {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            self.0.usage_button(ui, false);
+        }
+    }
+    let mut app = crate::render_tests::conversation_fixture();
+    app.product.prefs["language"] = json!("zh");
+    let mut d = crate::test_driver::Driver::with_size(Page(app), 700., 620.);
+    d.click(Role::Button, "用量");
+    let health = d.app.0.product.next;
+    d.app.0.receive_reply(
+        health,
+        json!({"status":"recovery","affected":1,"challenge":"fixture"}),
+    );
+    for _ in 0..3 {
+        d.frame();
+    }
+    d.click(Role::Button, "归档并重置用量记录");
+    let app = &mut d.app.0;
+    let reset = app.product.next;
+    assert!(reset > health && app.product.continuity.usage.is_none());
+    app.reject_reply(reset, "busy".into(), "still in use".into());
+    assert_eq!(app.product.usage_view.error, "still in use");
 }

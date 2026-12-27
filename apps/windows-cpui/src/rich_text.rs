@@ -9,25 +9,28 @@ struct FileLabel {
     lines: Option<String>,
 }
 struct FileSpan {
+    at: usize,
     label: std::rc::Rc<FileLabel>,
     icon: Option<cpui::Bitmap>,
 }
 
 // Return only the allocation to this UI thread, never a bitmap or a link.
 thread_local! {
-    static ICONS: RefCell<Vec<Option<FileSpan>>> = const { RefCell::new(Vec::new()) };
+    static ICONS: RefCell<Vec<FileSpan>> = const { RefCell::new(Vec::new()) };
 }
 
 thread_local! {
     static TEXTS: RefCell<Option<Vec<cpui::Response>>> = const { RefCell::new(None) };
 }
 
-/// Draws and returns the texts in it that can be selected. CPUI answers a right click on such a
+/// Collects selectable texts into a buffer shared by successive rows. CPUI answers a right click on such a
 /// text with a menu of its own, unless the text itself is given another one.
-pub(super) fn with_texts<R>(draw: impl FnOnce() -> R) -> (R, Vec<cpui::Response>) {
-    let outer = TEXTS.replace(Some(Vec::new()));
+pub(super) fn with_texts<R>(texts: &mut Vec<cpui::Response>, draw: impl FnOnce() -> R) -> R {
+    texts.clear();
+    let outer = TEXTS.replace(Some(std::mem::take(texts)));
     let result = draw();
-    (result, TEXTS.replace(outer).unwrap_or_default())
+    *texts = TEXTS.replace(outer).unwrap_or_default();
+    result
 }
 
 pub(super) fn note_text(text: cpui::Response) {
@@ -53,10 +56,9 @@ pub(super) fn message_paragraph(
             heading: false,
             align: cpui::Align::Start,
             line,
-            links: metrics.links,
-            math: metrics.math,
+            metrics: Some(metrics),
         };
-        return paint_runs(ui, runs, layout, math);
+        return paint_runs(ui, runs, layout, math, None);
     }
     let text = ui.rich_text::<()>(|rich| {
         for run in runs.iter() {
@@ -133,7 +135,7 @@ pub(super) fn runs(
     math: &mut Math,
     font: cpui::FontKind,
 ) -> Option<String> {
-    runs_aligned(ui, runs, size, heading, math, font, cpui::Align::Start)
+    runs_aligned(ui, runs, size, heading, math, font, None)
 }
 
 struct TextLayout {
@@ -142,8 +144,7 @@ struct TextLayout {
     font: cpui::FontKind,
     align: cpui::Align,
     line: f32,
-    links: bool,
-    math: bool,
+    metrics: Option<typography::ParagraphMetrics>,
 }
 
 pub(super) fn runs_aligned(
@@ -153,19 +154,18 @@ pub(super) fn runs_aligned(
     heading: bool,
     math: &mut Math,
     font: cpui::FontKind,
-    align: cpui::Align,
+    cell: Option<(cpui::Align, f32)>,
 ) -> Option<String> {
     let line = typography::line(size, font, runs);
     let layout = TextLayout {
         size,
         font,
         heading,
-        align,
+        align: cell.map_or(cpui::Align::Start, |(align, _)| align),
         line,
-        links: runs.iter().any(|run| run.link.is_some()),
-        math: runs.iter().any(|run| run.math),
+        metrics: None,
     };
-    paint_runs(ui, runs, layout, math)
+    paint_runs(ui, runs, layout, math, cell.map(|(_, width)| width))
 }
 
 fn paint_runs(
@@ -173,6 +173,7 @@ fn paint_runs(
     runs: &[Run],
     layout: TextLayout,
     math: &mut Math,
+    cell_width: Option<f32>,
 ) -> Option<String> {
     // Plain paragraphs and headings need no rich spans, link targets or inline images.
     if let [run] = runs
@@ -180,7 +181,7 @@ fn paint_runs(
     {
         let text = ui
             .text(&run.text)
-            .w_fill()
+            .w(cell_width.map_or(cpui::Sizing::FILL, cpui::Sizing::Fixed))
             .font(layout.font)
             .text_size(layout.size)
             .font_weight(typography::weight(run, layout.heading))
@@ -190,7 +191,14 @@ fn paint_runs(
         note_text(text.response());
         return None;
     }
-    paint_rich(ui, runs, layout, math)
+    // Rich runs measure available space for wrapping and formulas in their parent.
+    if let Some(width) = cell_width {
+        ui.column()
+            .w(width)
+            .children(|ui| paint_rich(ui, runs, layout, math))
+    } else {
+        paint_rich(ui, runs, layout, math)
+    }
 }
 
 fn paint_rich(
@@ -199,56 +207,42 @@ fn paint_rich(
     layout: TextLayout,
     math: &mut Math,
 ) -> Option<String> {
-    let mut web = false;
-    let mut files = false;
-    if layout.links {
-        for link in runs.iter().filter_map(|r| r.link.as_deref()) {
-            if is_web(link) {
-                web = true;
-            } else {
-                files = true;
-            }
-        }
-    }
-    let mark = web.then(|| web_mark(ui, layout.size));
+    // CPUI references add 5 px. Keep the same total advance as document_table::measure_cell.
+    let icon_size = (layout.size * 16. / 15.).round() + 1.;
+    let content = inline_content(ui, runs, layout.metrics, icon_size);
+    let mark = content.web.then(|| web_mark(ui, layout.size));
     let single_line = !layout.heading
         && (fits_code_line(ui, runs, layout.size, layout.font)
             || mark
                 .as_ref()
                 .is_some_and(|(_, size)| fits_reference(ui, runs, &layout, *size)));
-    let style = InlineStyle::new(ui, layout.size, layout.heading, files);
-    let mut icons = if files {
-        file_icons(ui, runs, style.icon_size)
-    } else {
-        Vec::new()
-    };
+    let style = InlineStyle::new(ui, &layout, icon_size, content.files.is_some());
+    let icons = content.files.as_deref().unwrap_or_default();
     // A bitmap cannot break across lines. CPUI can repeat the whole image on
     // each fragment when its backing string wraps. Keep oversized expressions
     // selectable as source and let them reflow with the surrounding paragraph.
-    let math_room = layout.math.then(|| ui.available_width());
-    let secondary = ui.input().secondary || ui.input().middle_released;
-    let mut preview = None;
-    let mut over_link = false;
+    let formula = content.math.then(|| {
+        let (em, scale) = Math::metrics(ui, layout.size);
+        (ui.available_width(), em, scale)
+    });
+    let secondary = ui.input().secondary;
+    let touch = ui.input().touch;
+    let mut hovered = None;
     let label = ui
         .rich_text::<&str>(|rich| {
+            let mut spans = icons.iter().peekable();
             for (at, run) in runs.iter().enumerate() {
-                let file = icons.get(at).and_then(Option::as_ref);
+                let file = spans.next_if(|span| span.at == at);
                 let icon = file.and_then(|span| span.icon.as_ref());
-                if !style.embed(rich, run, icon, math, math_room) {
+                if !style.embed(rich, run, math, formula) {
                     let label = file
                         .filter(|_| !adjacent_link(run, runs.get(at + 1)))
                         .map(|span| span.label.as_ref());
                     let leading = mark
                         .as_ref()
                         .filter(|_| at == 0 || !adjacent_link(run, runs.get(at - 1)));
-                    style.draw(rich, run, label, leading);
-                    over_link |= run.link.is_some() && rich.last_link_hover().is_some();
-                    if web
-                        && let Some(url) = run.link.as_deref()
-                        && let Some(hit) = rich.last_link_hover()
-                        && is_web(url)
-                    {
-                        preview = Some((hit, url));
+                    if let Some(hit) = style.draw(rich, run, label, icon, leading) {
+                        hovered = Some(hit);
                     }
                 }
             }
@@ -261,22 +255,28 @@ fn paint_rich(
         .selectable();
     // Skip wrapping only when every token fits in the current column.
     let label = if single_line { label.truncate() } else { label };
-    let clicked = if secondary && over_link {
-        // A link has a menu of its own.
-        crate::web_links::target(label.pointer_key())
+    // A long press has a secondary target but no hover. For a mouse over plain
+    // text, keep the paragraph's own secondary response for the preview menu.
+    let (link, text) = if secondary && (touch || hovered.is_some()) {
+        label.pointer_key()
     } else {
-        let (link, text) = label.key_with_response();
-        note_text(text);
-        link.map(str::to_owned)
+        label.key_with_response()
     };
-    if let Some((hit, url)) = preview {
+    if !secondary || link.is_none() {
+        note_text(text);
+    }
+    if let Some((hit, url)) = hovered
+        && is_web(url)
+    {
         address_hint(ui, &hit, url);
     }
-    if !icons.is_empty() && icons.capacity() <= 256 {
+    if let Some(mut icons) = content.files
+        && icons.capacity() <= 256
+    {
         icons.clear();
         ICONS.set(icons);
     }
-    clicked
+    crate::web_links::target((link, text))
 }
 
 /// Keep syntax colors and selection even when wrapping can be skipped.
@@ -355,17 +355,34 @@ fn adjacent_link(run: &Run, other: Option<&Run>) -> bool {
     run.link.is_some() && other.is_some_and(|other| other.link == run.link)
 }
 
-fn file_label(ui: &mut Ui<'_>, at: usize, run: &Run) -> Option<std::rc::Rc<FileLabel>> {
-    let link = run.link.as_deref()?;
-    if is_web(link) {
-        return None;
-    }
+/// Measure, draw and select the same file name and line range.
+pub(crate) fn file_caption<'a>(
+    text: &'a str,
+    path: &'a str,
+    lines: Option<&str>,
+) -> (&'a str, Option<String>) {
+    let name = document::file_link_label(text, path);
+    let lines = lines
+        .or_else(|| document::label_lines(text))
+        .map(|s| format!(":{}", document::lines_text(s)));
+    // Labels without a path separator or extension can still say "Dockerfile:24".
+    let name = lines
+        .as_deref()
+        .and_then(|suffix| name.strip_suffix(suffix))
+        .filter(|base| !base.is_empty())
+        .unwrap_or(name);
+    (name, lines)
+}
+
+fn file_label(
+    ui: &mut Ui<'_>,
+    link: &str,
+    text: &str,
+    cache: bool,
+) -> Option<std::rc::Rc<FileLabel>> {
     let build = || {
         let (path, lines) = document::file_link(link)?;
-        let name = document::file_link_label(&run.text, path);
-        let lines = lines
-            .or_else(|| document::label_lines(&run.text))
-            .map(|s| format!(":{}", document::lines_text(s)));
+        let (name, lines) = file_caption(text, path, lines);
         Some(std::rc::Rc::new(FileLabel {
             path: path.into(),
             name: name.into(),
@@ -373,37 +390,67 @@ fn file_label(ui: &mut Ui<'_>, at: usize, run: &Run) -> Option<std::rc::Rc<FileL
         }))
     };
     // Keep only visible-row text. Theme, font, image and click target are live.
-    if at < 32 && link.len() + run.text.len() <= 2048 {
-        ui.local(("file-label", link, &run.text), build)
+    if cache && link.len() + text.len() <= 2048 {
+        ui.local(("file-label", link, text), build)
     } else {
         build()
     }
 }
 
-fn file_icons(ui: &mut Ui<'_>, runs: &[Run], icon_size: f32) -> Vec<Option<FileSpan>> {
-    let mut icons = ICONS.take();
-    icons.extend((0..runs.len()).map(|at| {
-        let r = &runs[at];
-        let starts = at == 0 || !adjacent_link(r, runs.get(at - 1));
-        if !starts || r.code {
-            return None;
+#[derive(Default)]
+struct InlineContent {
+    web: bool,
+    math: bool,
+    files: Option<Vec<FileSpan>>,
+}
+
+// Collect everything that needs the UI before the rich text closure borrows it.
+fn inline_content(
+    ui: &mut Ui<'_>,
+    runs: &[Run],
+    metrics: Option<typography::ParagraphMetrics>,
+    icon_size: f32,
+) -> InlineContent {
+    let mut content = InlineContent::default();
+    if let Some(metrics) = metrics
+        && !metrics.links
+    {
+        content.math = metrics.math;
+        return content;
+    }
+    let mut candidates = 0;
+    for (at, r) in runs.iter().enumerate() {
+        content.math |= r.math;
+        let Some(link) = r.link.as_deref() else {
+            continue;
+        };
+        if is_web(link) {
+            content.web = true;
+            continue;
         }
-        let label = file_label(ui, at, r)?;
+        let icons = content.files.get_or_insert_with(|| ICONS.take());
+        if r.code || (at > 0 && adjacent_link(r, runs.get(at - 1))) {
+            continue;
+        }
+        // Count file candidates, including rejected targets, rather than unrelated text runs.
+        candidates += 1;
+        let Some(label) = file_label(ui, link, &r.text, candidates <= 32) else {
+            continue;
+        };
         let icon = if r.math {
             None
         } else {
-            assets::file_icon(ui, &label.path, icon_size, 6.)
+            assets::file_icon(ui, &label.path, icon_size, 0.)
         };
-        Some(FileSpan { label, icon })
-    }));
-    icons
+        icons.push(FileSpan { at, label, icon });
+    }
+    content
 }
 
 struct InlineStyle {
     size: f32,
     heading: bool,
     color: cpui::Color,
-    scale: f32,
     dark: bool,
     chip: cpui::Color,
     link_color: cpui::Color,
@@ -411,26 +458,21 @@ struct InlineStyle {
     icon_size: f32,
 }
 impl InlineStyle {
-    fn new(ui: &Ui<'_>, size: f32, heading: bool, links: bool) -> Self {
+    fn new(ui: &Ui<'_>, layout: &TextLayout, icon_size: f32, files: bool) -> Self {
         let color = ui.theme().foreground;
-        let scale = ui.scale_factor() * ui.zoom();
         let dark = ui.theme().is_dark();
         // Inline code keeps the ink of its sentence and stands on a faint wash of it.
         let chip = color.alpha(if dark { 0.14 } else { 0.07 });
-        let link_color = if links {
+        let link_color = if files {
             work_header::token("infoForeground")
         } else {
             color
         };
         let muted = ui.theme().muted_foreground;
-        // A link to a file starts with its type's icon, 16 pixels at the 15-pixel text with 6 after
-        // it, and sits a little above the baseline as the text's middle does.
-        let icon_size = (size * 16. / 15.).round();
         Self {
-            size,
-            heading,
+            size: layout.size,
+            heading: layout.heading,
             color,
-            scale,
             dark,
             chip,
             link_color,
@@ -443,17 +485,11 @@ impl InlineStyle {
         &self,
         rich: &mut cpui::RichTextUi<'_, '_, &'a str>,
         r: &'a Run,
-        icon: Option<&cpui::Bitmap>,
         math: &mut Math,
-        math_room: Option<f32>,
+        formula: Option<(f32, f32, f32)>,
     ) -> bool {
         let Self {
-            size,
-            scale,
-            muted,
-            color,
-            icon_size,
-            ..
+            size, muted, color, ..
         } = *self;
         if r.annotation {
             rich.text(&r.text)
@@ -462,23 +498,17 @@ impl InlineStyle {
                 .text_color(muted);
             return true;
         }
-        if let Some(icon) = icon {
-            // An image run needs text to be laid out; a word joiner keeps the icon on the
-            // name's line and copies as nothing visible.
-            rich.inline_image(
-                "\u{2060}",
-                icon,
-                icon_size + 6.,
-                icon_size,
-                icon_size * 0.75,
-            );
-        }
         if r.math
-            && let Some(image) = math.get(&r.text, size * 1.21, scale, color, false)
-            && image.width <= math_room.unwrap_or_default()
+            && let Some((room, em, scale)) = formula
+            && let Some(image) = math.get(&r.text, em, scale, color, false)
+            && image.width <= room
         {
+            // CPUI splits even image runs at newlines and tabs. Keep the bitmap
+            // in one piece without shifting byte offsets in the document.
+            let breaks = ['\r', '\n', '\t'];
+            let flat = r.text.contains(breaks).then(|| r.text.replace(breaks, " "));
             rich.inline_image(
-                &r.text,
+                flat.as_deref().unwrap_or(&r.text),
                 &image.bitmap,
                 image.width,
                 image.height,
@@ -494,36 +524,58 @@ impl InlineStyle {
         rich: &mut cpui::RichTextUi<'_, '_, &'a str>,
         r: &'a Run,
         file: Option<&FileLabel>,
+        icon: Option<&cpui::Bitmap>,
         mark: Option<&(cpui::Bitmap, f32)>,
-    ) {
-        let Self {
-            size,
-            chip,
-            heading,
-            dark,
-            ..
-        } = *self;
-        let mut run = if r.code && r.link.is_none() {
-            rich.code(&r.text)
-                .bg(chip)
-                .text_size(size * typography::INLINE_SCALE)
-        } else if let Some(link) = r.link.as_deref() {
-            if is_web(link) {
+    ) -> Option<(cpui::Response, &'a str)> {
+        let run = match r.link.as_deref() {
+            Some(link) if is_web(link) => {
                 let reference =
                     rich.reference(&r.text, link, mark.map(|(icon, size)| (icon, *size)));
                 if r.code {
-                    reference.mono().text_size(size * typography::INLINE_SCALE)
+                    reference
+                        .mono()
+                        .text_size(self.size * typography::INLINE_SCALE)
                 } else {
                     reference
                 }
-            } else {
-                self.link(rich, r, link, file)
             }
-        } else {
-            rich.text(&r.text)
+            Some(link) if r.code => rich
+                .link(&r.text, link)
+                .mono()
+                .bg(self.chip)
+                .text_color(self.link_color)
+                .text_size(self.size * typography::INLINE_SCALE),
+            Some(link) => {
+                let text = file.map_or(&r.text, |file| &file.name);
+                // A reference reserves space for the icon without adding selectable bytes.
+                if let Some(icon) = icon {
+                    rich.reference(text, link, Some((icon, self.icon_size)))
+                } else {
+                    rich.link(text, link)
+                }
+                .text_color(self.link_color)
+            }
+            None if r.code => rich
+                .code(&r.text)
+                .bg(self.chip)
+                .text_size(self.size * typography::INLINE_SCALE),
+            None => rich.text(&r.text),
         };
-        if r.bold || heading || r.heading {
-            run = run.font_weight(typography::weight(r, heading));
+        self.decorate(run, r);
+
+        let link = r.link.as_deref()?;
+        // CPUI reports hover only for the last link. Keep the name's hit before adding the range.
+        let mut hit = rich.last_link_hover();
+        if let Some(lines) = file.and_then(|file| file.lines.as_ref()) {
+            self.decorate(rich.link(lines, link).text_color(self.muted), r);
+            hit = hit.or_else(|| rich.last_link_hover());
+        }
+        hit.map(|hit| (hit, link))
+    }
+
+    fn decorate(&self, mut run: cpui::TextRun<'_>, r: &Run) {
+        if r.bold || self.heading || r.heading {
+            run = run.font_weight(typography::weight(r, self.heading));
         }
         if r.italic {
             run = run.italic();
@@ -531,55 +583,11 @@ impl InlineStyle {
         if r.strike {
             run = run.line_through();
         }
-        if let Some(color) = r.role.and_then(|role| crate::syntax::color(role, dark)) {
+        if let Some(color) = r
+            .role
+            .and_then(|role| crate::syntax::color(role, self.dark))
+        {
             run.text_color(color);
-        }
-    }
-
-    fn link<'a, 'r>(
-        &self,
-        rich: &'r mut cpui::RichTextUi<'_, '_, &'a str>,
-        r: &'a Run,
-        link: &'a str,
-        file: Option<&FileLabel>,
-    ) -> cpui::TextRun<'r> {
-        let Self {
-            size,
-            heading,
-            link_color,
-            muted,
-            chip,
-            ..
-        } = *self;
-        match file {
-            // A file reads as its name, then the lines it points at in a quieter ink.
-            Some(file) => {
-                let label = &file.name;
-                match &file.lines {
-                    Some(lines) => {
-                        {
-                            let name = rich.link(label, link).text_color(link_color);
-                            let name = if r.bold || heading || r.heading {
-                                name.font_weight(cpui::FontWeight::SEMIBOLD)
-                            } else {
-                                name
-                            };
-                            if r.italic {
-                                name.italic();
-                            }
-                        }
-                        rich.link(lines, link).text_color(muted)
-                    }
-                    None => rich.link(label, link).text_color(link_color),
-                }
-            }
-            None if r.code => rich
-                .link(&r.text, link)
-                .mono()
-                .bg(chip)
-                .text_color(link_color)
-                .text_size(size * typography::INLINE_SCALE),
-            None => rich.link(&r.text, link).text_color(link_color),
         }
     }
 }

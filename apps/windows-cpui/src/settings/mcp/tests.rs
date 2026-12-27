@@ -2,7 +2,7 @@
 //! picture for review.
 use super::*;
 use crate::{
-    backend::{Backend, Command},
+    backend::{Backend, Command, Update},
     settings::gallery_tests::{Gallery, app},
     test_driver::Driver,
 };
@@ -125,6 +125,40 @@ impl Scene {
         }
         self.settle();
         params
+    }
+
+    /// The host refuses the oldest request of this kind.
+    fn refuse(&mut self, method: &str, code: &str, message: &str) {
+        self.serve();
+        let known = self
+            .waiting
+            .iter()
+            .position(|(_, asked, _)| *asked == method);
+        let known = known.unwrap_or_else(|| panic!("no {method} in {:?}", self.waiting));
+        let (id, ..) = self.waiting.remove(known);
+        let app = &mut self.driver.app.app;
+        app.reject_reply(id, code.into(), message.into());
+        self.settle();
+    }
+
+    /// The connection to the host breaks and comes back. Nothing on its way is answered.
+    fn reconnect(&mut self) {
+        self.serve();
+        let app = &mut self.driver.app.app;
+        for (id, ..) in self.waiting.drain(..) {
+            app.reject_reply(id, "delivery_unknown".into(), "Connection lost".into());
+        }
+        app.update_model(Update::Disconnected("Connection lost".into()));
+        self.settle();
+        let app = &mut self.driver.app.app;
+        let info = app.product.host.app_info.clone().unwrap();
+        app.update_model(Update::Connected(info));
+        self.settle();
+    }
+
+    fn leave(&mut self) {
+        self.driver.app.app.product.settings_page = None;
+        self.settle();
     }
 
     fn labels(&self) -> Vec<String> {
@@ -313,12 +347,65 @@ fn the_page_of_a_server_switches_edits_and_removes_it_for_its_agents() {
     scene.confirm();
     let requests = scene.requests();
     let methods: Vec<_> = requests.iter().map(|(method, _)| *method).collect();
-    assert_eq!(methods, ["settings.update", "agents.setMcpKeys"]);
-    assert_eq!(requests[1].1["keys"], json!({GITHUB: ""}));
+    assert_eq!(methods, ["settings.update"]);
+    // The host already forgot the key. Only the latest snapshot can replace the cached names.
+    scene.answer("agents.mcpKeys", Ok(json!({"stored":{"github":[GITHUB]}})));
+    scene.answer("agents.mcpKeys", Ok(json!({"stored":{}})));
+    assert!(scene.center().unwrap().stored.is_empty());
     assert_eq!(scene.page(), "mcp");
     for agent in ["codex", "claude"] {
         assert!(scene.servers(agent).iter().all(|s| s.name != "github"));
     }
+}
+
+#[test]
+fn losing_the_last_server_of_a_disabled_agent_refreshes_stored_names() {
+    let mut app = app("en", false, 1.);
+    let mut state = Center::default();
+    app.product.settings["agents"] = json!({
+        "codex": {"enabled":false, "mcpServers":some_servers()["codex"]}
+    });
+    state.sync(&app.product);
+    assert!(state.targets.iter().any(|target| target.id == "codex"));
+    state.keys_asked = true;
+    app.product.settings["agents"]["codex"]["mcpServers"] = json!([]);
+    app.supersede_fetch("settings");
+    state.sync(&app.product);
+    assert!(!state.targets.iter().any(|target| target.id == "codex"));
+    assert!(!state.keys_asked);
+}
+
+#[test]
+fn a_server_checks_accounts_again_only_for_agents_switched_back_on() {
+    let mut scene = Scene::open(some_servers(), "mcp/server/codex/linear");
+    scene.answer("agents.mcpAccount", Ok(account("signed_in")));
+    scene.answer("agents.mcpAccount", Ok(account("signed_out")));
+    scene.click(Role::Switch, "Claude Code");
+    scene.confirm();
+    let linear = scene.servers("codex")[2].clone();
+    assert!(
+        scene
+            .center()
+            .unwrap()
+            .accounts
+            .get(&linear, "claude")
+            .is_none()
+    );
+    scene.click(Role::Switch, "Claude Code");
+    scene.confirm();
+    let asked = scene.answer("agents.mcpAccount", Ok(account("signed_in")));
+    assert_eq!(asked["agentId"], "claude");
+    assert!(
+        !scene
+            .waiting
+            .iter()
+            .any(|(_, method, _)| *method == "agents.mcpAccount")
+    );
+    scene.click(Role::Button, "检查");
+    let refused = json!({"tools": [], "tunnel": null, "cleanupFailed": false, "failure": {"kind": "unauthorized"}});
+    scene.answer("agents.checkMcp", Ok(refused));
+    scene.click(Role::Button, "MCP");
+    assert!(scene.has("Linear · mcp.linear.app"));
 }
 
 #[test]
@@ -513,6 +600,35 @@ fn names_are_made_safe_and_variables_start_with_a_letter() {
 }
 
 #[test]
+fn a_new_host_scan_replaces_its_connector_and_missing_keys_immediately() {
+    let mut scene = Scene::open(some_servers(), "mcp");
+    let mut host = scene.host.clone();
+    let state = scene.center().unwrap();
+    host.connector = Some(McpServer {
+        name: "hindsight-vm".into(),
+        command: "example".into(),
+        ..Default::default()
+    });
+    host.variables.push(GITHUB.into());
+    let connector = |listing: &Listing| listing.id == "hindsight-vm";
+    let github = |server: &&Installed| server.server.name == "github";
+    state.read(host);
+    assert!(state.listings.iter().any(connector));
+    assert!(
+        state
+            .servers
+            .iter()
+            .find(github)
+            .unwrap()
+            .missing
+            .is_empty()
+    );
+    state.read(McpHostResult::default());
+    assert!(!state.listings.iter().any(connector));
+    assert_eq!(state.servers.iter().find(github).unwrap().missing, [GITHUB]);
+}
+
+#[test]
 fn an_agent_with_another_folder_has_its_file_read_again() {
     let mut scene = Scene::open(some_servers(), "mcp");
     let looks = |scene: &mut Scene| {
@@ -639,5 +755,118 @@ fn mcp_frame_cost() {
             "MCP {scenario} n=100 first_us={first} p50_us={} p95_us={} rpc=0",
             times[49], times[94]
         );
+    }
+}
+
+/// An agent begins to sign in to a server.
+fn beginning() -> Scene {
+    let mut scene = Scene::open(some_servers(), "mcp/server/codex/linear");
+    for _ in ["codex", "claude"] {
+        scene.answer("agents.mcpAccount", Ok(account("signed_out")));
+    }
+    scene.click(Role::Button, "登录");
+    scene
+}
+
+/// The host names the sign-in and its page, which the agent's program has opened there.
+fn begun() -> Value {
+    json!({"id": "one", "page": "https://mcp.linear.app/authorize?x=1", "opened": true})
+}
+
+fn account(state: &str) -> Value {
+    json!({"state": state, "tools": []})
+}
+
+/// The browser asks the user for the account.
+fn signing_in() -> Scene {
+    let mut scene = beginning();
+    scene.answer("agents.mcpSignIn", Ok(begun()));
+    scene.requests();
+    scene
+}
+
+#[test]
+fn a_sign_in_goes_on_without_its_page() {
+    let mut scene = signing_in();
+    scene.leave();
+    // For a paired computer, the port that the browser comes back to stays open for as long.
+    assert!(scene.center().is_some_and(|center| center.signing_in()));
+    scene.answer("agents.mcpSignInEnd", Ok(account("signed_in")));
+    // The idle conversations take up the new account.
+    let restart = json!({"server": "linear", "keys": {}});
+    assert_eq!(scene.requests(), [("agents.setMcpKeys", restart)]);
+    assert!(scene.center().is_none());
+}
+
+#[test]
+fn a_sign_in_that_fails_tells_a_user_who_left_the_page() {
+    let failure = "linear · 登录没有完成 · Access was denied";
+    for (leaves, cancels) in [(true, false), (false, false), (true, true)] {
+        let mut scene = signing_in();
+        if cancels {
+            scene.click(Role::Button, "取消");
+        }
+        if leaves {
+            scene.leave();
+        }
+        scene.refuse("agents.mcpSignInEnd", "auth_required", "Access was denied");
+        let told = scene.driver.app.app.status == failure;
+        assert_eq!(told, leaves && !cancels, "{leaves} {cancels}");
+        // The page itself says why.
+        assert_eq!(scene.has("Access was denied"), !leaves);
+        assert!(scene.requests().is_empty());
+    }
+}
+
+/// The user gives up while the agent's program is still on its way to the page.
+#[test]
+fn a_sign_in_that_is_given_up_at_once_is_stopped_on_the_host() {
+    for leaves in [false, true] {
+        let mut scene = beginning();
+        scene.click(Role::Button, "取消");
+        assert!(!scene.center().unwrap().signing_in());
+        assert!(!scene.has("取消") && scene.has("登录"));
+        if leaves {
+            scene.leave();
+        }
+        // The host names what it had begun by then. That ends, and nobody waits for it.
+        scene.answer("agents.mcpSignIn", Ok(begun()));
+        let given_up = scene.answer("agents.cancelMcpSignIn", Ok(json!({})));
+        assert_eq!(given_up, json!({"id": "one"}));
+        let mut waiting = scene.waiting.iter();
+        assert!(!waiting.any(|(_, method, _)| *method == "agents.mcpSignInEnd"));
+        assert_eq!(scene.center().is_none(), leaves);
+    }
+}
+
+#[test]
+fn a_sign_in_goes_on_after_the_connection_was_lost() {
+    for leaves in [false, true] {
+        let mut scene = signing_in();
+        if leaves {
+            scene.leave();
+        }
+        scene.reconnect();
+        assert!(scene.center().is_some_and(|center| center.signing_in()));
+        assert_eq!(scene.driver.app.app.status, "");
+        let end = scene.answer("agents.mcpSignInEnd", Ok(account("signed_in")));
+        assert_eq!(end, json!({"id": "one"}));
+        let restart = json!({"server": "linear", "keys": {}});
+        assert_eq!(scene.requests(), [("agents.setMcpKeys", restart)]);
+    }
+}
+
+/// The host started again meanwhile, or its answer was lost with the connection.
+#[test]
+fn the_agent_says_how_a_sign_in_ended_that_the_host_no_longer_knows() {
+    for (state, failed) in [("signed_in", false), ("signed_out", true)] {
+        let mut scene = signing_in();
+        scene.leave();
+        scene.reconnect();
+        scene.refuse("agents.mcpSignInEnd", "bad_request", "This sign-in is over");
+        let asked = scene.answer("agents.mcpAccount", Ok(account(state)));
+        assert_eq!(asked["agentId"], "codex");
+        let told = scene.driver.app.app.status == "linear · 登录没有完成";
+        assert_eq!((told, scene.requests().is_empty()), (failed, failed));
     }
 }

@@ -29,7 +29,7 @@ impl Conversation {
         match self.settings_category() {
             "harnesses" => self.load_harnesses(),
             "remote" => self.fetch("remote.status", json!({}), "remote"),
-            "voice" => self.fetch("voice.status", json!({}), "voice"),
+            "voice" if !self.awaits(&["voice"]) => self.fetch("voice.status", json!({}), "voice"),
             _ => {}
         }
     }
@@ -291,7 +291,12 @@ impl Conversation {
             "agents" => {
                 refresh = !read_only
                     && assets::button(ui, "refresh-cw", assets::t("settings.refreshAgents"));
-                add = Self::settings_action(ui, "plus", "agents.add", self.can_add_agent());
+                add = Self::settings_action(
+                    ui,
+                    "plus",
+                    "agents.add",
+                    self.addable_harness(None).is_some(),
+                );
             }
             "harnesses" if !read_only => self.harness_check_button(ui),
             _ => {}

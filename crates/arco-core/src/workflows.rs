@@ -173,6 +173,23 @@ impl Core {
         Ok(run)
     }
 
+    /// The link of a session is saved before its run. When the run was not, because Arco ended or
+    /// the write failed, the link still says which session has the work of a step.
+    fn recover_session(&self, run: &mut WorkflowRun, step: &str) {
+        let known = run.steps.iter_mut().find(|s| s.step_id == step);
+        let Some(state) = known.filter(|s| s.thread_id.is_none()) else {
+            return;
+        };
+        state.thread_id = self.home.read_state(|home| {
+            let mut threads = home.threads.iter();
+            let own = threads.find(|(_, overlay)| {
+                let link = overlay.workflow.as_ref();
+                link.is_some_and(|link| link.run == run.id && link.step == step)
+            });
+            own.map(|(id, _)| id.clone())
+        });
+    }
+
     pub(crate) async fn start_workflow(
         self: &Arc<Self>,
         params: WorkflowStartParams,
@@ -248,7 +265,10 @@ impl Core {
         if timeout.timed_out() {
             return Err(crate::conversation::busy());
         }
-        self.apply(&params.run_id, |machine| machine.resume(&params.step_id))
+        self.apply(&params.run_id, |machine| {
+            self.recover_session(machine.run, &params.step_id);
+            machine.resume(&params.step_id)
+        })
     }
 
     pub(crate) fn stop_workflow_step(
@@ -519,6 +539,10 @@ fn check_shape(template: &WorkflowTemplate) -> Result<()> {
     }
     check_reachable(template, &index)?;
     for step in steps {
+        let starts = template.start.contains(&step.id);
+        if step.send_back.is_empty() && !starts {
+            continue;
+        }
         let earlier = engine::ancestors(steps, &step.id);
         let unique: HashSet<_> = step.send_back.iter().collect();
         if unique.len() != step.send_back.len()
@@ -528,7 +552,7 @@ fn check_shape(template: &WorkflowTemplate) -> Result<()> {
                 "Send-back targets must be distinct earlier steps",
             ));
         }
-        if !earlier.is_empty() && template.start.contains(&step.id) {
+        if starts && !earlier.is_empty() {
             return Err(bad_request(
                 "Only steps without predecessors can start a workflow",
             ));
@@ -549,6 +573,11 @@ fn check_reachable(template: &WorkflowTemplate, index: &HashMap<&str, usize>) ->
     }
     // Kahn's algorithm: all steps are visited exactly when `next` has no cycle.
     let mut ready: Vec<usize> = (0..steps.len()).filter(|&i| incoming[i] == 0).collect();
+    // In a DAG every step is reachable from a root, and no other step can reach a root.
+    let missing_root = !template.start.is_empty()
+        && ready
+            .iter()
+            .any(|&i| !template.start.contains(&steps[i].id));
     let mut visited = 0;
     while let Some(at) = ready.pop() {
         visited += 1;
@@ -565,27 +594,8 @@ fn check_reachable(template: &WorkflowTemplate, index: &HashMap<&str, usize>) ->
             "Steps cannot lead back to themselves; use send-back instead",
         ));
     }
-    let roots: Vec<usize> = if template.start.is_empty() {
-        steps
-            .iter()
-            .enumerate()
-            .filter(|(_, s)| !steps.iter().any(|o| o.next.contains(&s.id)))
-            .map(|(i, _)| i)
-            .collect()
-    } else {
-        template.start.iter().map(|id| index[id.as_str()]).collect()
-    };
-    let mut reached = vec![false; steps.len()];
-    let mut queue = roots;
-    while let Some(at) = queue.pop() {
-        if std::mem::replace(&mut reached[at], true) {
-            continue;
-        }
-        queue.extend(steps[at].next.iter().map(|id| index[id.as_str()]));
+    if missing_root {
+        return Err(bad_request("Every step must be reachable from the start"));
     }
-    if reached.iter().all(|r| *r) {
-        Ok(())
-    } else {
-        Err(bad_request("Every step must be reachable from the start"))
-    }
+    Ok(())
 }

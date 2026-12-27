@@ -3,7 +3,36 @@ use super::{
     Timeline, live_index,
 };
 
+/// Routing and receipts need a consistent cursor, not a copy of the last message and catalogue.
+pub(crate) struct ThreadHeader {
+    pub thread: ThreadSummary,
+    pub queued: bool,
+    pub seq: u64,
+    pub next_ordinal: u64,
+    pub last_turn: Option<arco_proto::TokenUsage>,
+}
+
 impl Thread {
+    pub(crate) fn header(&self) -> ThreadHeader {
+        let mut state = self.state.lock().unwrap();
+        state.last_access = std::time::Instant::now();
+        ThreadHeader {
+            thread: self.core().overlay(state.summary.clone()),
+            queued: !state.queue.is_empty(),
+            seq: state.seq,
+            next_ordinal: state
+                .items
+                .last()
+                .map_or(0, |i| i.ordinal.saturating_add(1)),
+            last_turn: state.usage.last_turn.clone(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn subscriber_count(&self) -> usize {
+        self.state.lock().unwrap().subscribers
+    }
+
     pub(crate) fn add_subscriber(&self) {
         self.state.lock().unwrap().subscribers += 1;
     }
@@ -19,15 +48,13 @@ impl Thread {
     pub(crate) fn events_after(&self, seq: u64) -> Option<Vec<Arc<ServerEvent>>> {
         let state = self.state.lock().unwrap();
         let count = state.seq.saturating_sub(seq) as usize;
-        let start = state.events.len().checked_sub(count)?;
-        Some(state.events.iter().skip(start).cloned().collect())
+        state.events.last(count)
     }
 
     pub(super) fn new(core: &Arc<Core>, state: Timeline) -> Self {
         Self {
             operations: AsyncMutex::new(()),
             route_gate: Default::default(),
-            changed_access: Default::default(),
             reservation: Default::default(),
             cancel_route: tokio::sync::watch::channel(0).0,
             state: Mutex::new(state),

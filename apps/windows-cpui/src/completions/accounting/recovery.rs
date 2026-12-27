@@ -30,7 +30,7 @@ impl Conversation {
                 );
                 self.product.continuity.usage = None;
             } else if ui.button(tr("关闭", "Close")).small().clicked() {
-                self.product.continuity.usage = None;
+                ui.close_popover();
             }
             return true;
         }
@@ -52,7 +52,7 @@ impl Conversation {
                 .clicked()
             {
                 self.action("conversations.cancel", json!({"threadId":self.selected}));
-                self.product.continuity.usage = None;
+                ui.close_popover();
                 return true;
             }
             if data["stopped"] == true
@@ -68,7 +68,7 @@ impl Conversation {
                     "conversations.resumeTakeover",
                     json!({"threadId":self.selected}),
                 );
-                self.product.continuity.usage = None;
+                ui.close_popover();
                 return true;
             }
         } else if data["stopped"] == true
@@ -81,7 +81,7 @@ impl Conversation {
                 .clicked()
         {
             self.action("conversations.resume", json!({"threadId":self.selected}));
-            self.product.continuity.usage = None;
+            ui.close_popover();
             return true;
         }
         false
@@ -107,7 +107,7 @@ impl Conversation {
                 .clicked()
             {
                 let id = active.to_owned();
-                self.product.continuity.usage = None;
+                ui.close_popover();
                 self.open(id);
                 return true;
             }
@@ -124,7 +124,7 @@ impl Conversation {
         {
             let params = json!({"threadId":self.selected,"expectedActive":active});
             self.action("conversations.chooseRoute", params);
-            self.product.continuity.usage = None;
+            ui.close_popover();
             return true;
         }
         false
@@ -170,7 +170,7 @@ impl Conversation {
                     "conversations.recoverEntry",
                     json!({"threadId":self.selected,"seq":seq,"discard":true}),
                 );
-                self.product.continuity.usage = None;
+                ui.close_popover();
                 return true;
             }
         }
@@ -241,7 +241,7 @@ impl Conversation {
             }
             if let Some(chosen) = choice {
                 self.action("conversations.acknowledgeUnknown",json!({"threadId":self.selected,"checkedHistory":true,"seq":seq,"chosenThreadId":chosen}));
-                self.product.continuity.usage = None;
+                ui.close_popover();
                 return true;
             }
         }
@@ -270,7 +270,7 @@ impl Conversation {
                 .clicked()
             {
                 self.rpc("conversations.prepareResend",json!({"threadId":self.selected,"chosenThreadId":self.selected,"seq":seq,"checkedHistory":true,"duplicateRiskAccepted":true}),crate::application::Pending::RecoveredBody(self.selected.clone()));
-                self.product.continuity.usage = None;
+                ui.close_popover();
                 return true;
             }
         }

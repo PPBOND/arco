@@ -71,13 +71,16 @@ pub(crate) fn closed(text: &str) -> Cow<'_, str> {
 
 /// Closes what is open at the end: emphasis, code and links. A mark with nothing after it yet goes,
 /// and of a link only the label shows until its address is whole.
-pub(super) fn close_marks(text: &str) -> Cow<'_, str> {
+pub(crate) fn close_marks(text: &str) -> Cow<'_, str> {
     if !text.contains(['*', '`', '~', '[']) {
         return Cow::Borrowed(text);
     }
     let bytes = text.as_bytes();
     // Each open mark: its character and how many there are.
     let mut open: Vec<(u8, usize)> = Vec::new();
+    let mut stars = 0usize;
+    let mut tildes = 0usize;
+    let mut next_bracket = 0;
     let mut end = text.len();
     let mut at = 0;
     while at < bytes.len() {
@@ -111,16 +114,26 @@ pub(super) fn close_marks(text: &str) -> Cow<'_, str> {
                 let after = text[at + count..].chars().next();
                 let before = text[..at].chars().next_back();
                 let closes = before.is_some_and(|c| !c.is_whitespace());
-                let opened = open.iter().rposition(|(kind, _)| *kind == mark);
-                if let Some(index) = opened.filter(|_| closes) {
-                    let wanted = open[index].1;
-                    open.truncate(index);
-                    if count < wanted && after.is_none() {
+                let (same, other) = if mark == b'*' {
+                    (&mut stars, &mut tildes)
+                } else {
+                    (&mut tildes, &mut stars)
+                };
+                // A literal '~' must not scan a whole stack of open emphasis marks.
+                if closes && *same > 0 {
+                    while open.last().is_some_and(|(kind, _)| *kind != mark) {
+                        open.pop();
+                        *other -= 1;
+                    }
+                    let wanted = &mut open.last_mut().unwrap().1;
+                    if count >= *wanted {
+                        open.pop();
+                        *same -= 1;
+                    } else if after.is_none() {
                         // Half of the closing mark has arrived.
                         end = at;
-                        open.push((mark, wanted));
-                    } else if count < wanted {
-                        open.push((mark, wanted - count));
+                    } else {
+                        *wanted -= count;
                     }
                 } else if after.is_none() {
                     end = at;
@@ -129,10 +142,11 @@ pub(super) fn close_marks(text: &str) -> Cow<'_, str> {
                     && (mark == b'*' || count == 2)
                 {
                     open.push((mark, count));
+                    *same += 1;
                 }
                 at += count;
             }
-            b'[' => match link(text, at) {
+            b'[' => match link(text, at, &mut next_bracket) {
                 Link::Open(label) => {
                     let image = at > 0 && bytes[at - 1] == b'!';
                     let mut shown = text[..at - usize::from(image)].to_owned();
@@ -193,15 +207,20 @@ enum Link<'a> {
 }
 
 /// What the bracket at `at` starts. One at the end of the text most often becomes a link.
-fn link(text: &str, at: usize) -> Link<'_> {
+fn link<'a>(text: &'a str, at: usize, next_bracket: &mut usize) -> Link<'a> {
     let rest = &text[at + 1..];
-    let Some(label) = rest.find(']') else {
+    // Nested or unmatched '[' characters share the same search for the next ']'.
+    if *next_bracket <= at {
+        *next_bracket = rest.find(']').map_or(text.len(), |end| at + 1 + end);
+    }
+    if *next_bracket == text.len() {
         return if rest.contains(['[', '\n']) {
             Link::Text
         } else {
             Link::Open(rest)
         };
-    };
+    }
+    let label = *next_bracket - at - 1;
     let after = &rest[label + 1..];
     match (after.strip_prefix('('), after.is_empty()) {
         (Some(address), _) => match address.find(')') {
@@ -284,6 +303,27 @@ mod tests {
         assert_eq!(shown("**see [the guide](https://exa"), "<b:see the guide>");
         assert_eq!(shown("![chart](docs/ch"), "raw:");
         assert_eq!(shown("| a | b"), "a|b");
+    }
+
+    #[test]
+    fn literal_tildes_leave_emphasis_open_and_nested_closers_discard_inner_marks() {
+        let text = format!("{}{}", "*a ".repeat(1024), "b~ ".repeat(1024));
+        assert_eq!(
+            close_marks(&text),
+            format!("{}{}", text.trim_end(), "*".repeat(1024))
+        );
+        assert_eq!(close_marks("**a ~~b** ~~c"), "**a ~~b** ~~c~~");
+        assert_eq!(close_marks("~~a **b~~ **c"), "~~a **b~~ **c**");
+    }
+
+    #[test]
+    fn unmatched_brackets_keep_the_last_partial_label_after_complete_links() {
+        let prefix = format!("[one](a) {}[two](b) ", "[x] ".repeat(128));
+        let nested = "[".repeat(2048);
+        assert_eq!(
+            close_marks(&format!("{prefix}{nested}[文档")),
+            format!("{prefix}{nested}文档")
+        );
     }
 
     #[test]

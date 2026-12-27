@@ -1,10 +1,11 @@
 //! What a child session runs on: an agent, its model and its reasoning effort. The user speaks of
 //! them by the names that Arco shows, and the agents know them by others.
-use super::child_access::{Access, effort_key};
+use super::child_access::effort_key;
 use super::{
     Arc, BTreeMap, ConfigCategory, ConfigChoice, ConfigOption, Core, Duration, Result, Session,
     ThreadSummary, bad_request, internal,
 };
+use crate::access::{Access, unasked};
 use arco_proto::{harness_of, rpc::AgentOptionsParams};
 use serde_json::{Value, json};
 
@@ -305,7 +306,13 @@ pub(super) fn child_options(
     let saved = &preferences["agentOptions"][target];
     let offered = with_model(catalogues, model.as_deref()).or(catalogues.last());
     let offered = offered.map(Vec::as_slice).unwrap_or_default();
-    let mut options = access.options(target, offered).ok_or_else(|| {
+    let free = access == Access::Everything;
+    let options = if free {
+        Some(unasked(target, offered))
+    } else {
+        access.options(target, offered)
+    };
+    let mut options = options.ok_or_else(|| {
         bad_request(format!(
             "Arco cannot keep {target} to what this conversation may do. Start it from a conversation with full access"
         ))
@@ -382,7 +389,7 @@ impl Core {
     }
 
     /// What an agent offers when it is asked now.
-    pub(super) async fn offered_now(&self, agent: &str, cwd: Option<&str>) -> Option<Catalogue> {
+    pub(crate) async fn offered_now(&self, agent: &str, cwd: Option<&str>) -> Option<Catalogue> {
         let params = AgentOptionsParams {
             agent_id: agent.into(),
             cwd: cwd.map(str::to_owned),

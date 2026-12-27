@@ -33,14 +33,24 @@ impl Conversation {
             ] {
                 ui.column().w_fill().gap(4).children(|ui| {
                     ui.text(label).text_size(12.).muted();
-                    ui.text_input(field)
+                    if ui
+                        .text_input(field)
                         .aria_label(label)
                         .placeholder("Tokens")
                         .w_fill()
-                        .response();
+                        .response()
+                        .changed()
+                    {
+                        self.product.usage_view.invalid_budget = false;
+                    }
                 });
             }
         });
+        if self.product.usage_view.invalid_budget {
+            ui.text(tr("请输入非负整数", "Enter whole token amounts"))
+                .text_sm()
+                .w_fill();
+        }
     }
 
     pub(super) fn budget_buttons(&mut self, ui: &mut Ui<'_>, zh: bool) -> (bool, bool) {
@@ -73,6 +83,7 @@ impl Conversation {
             {
                 self.product.usage_view.edit = false;
                 self.product.usage_view.confirm_reset = false;
+                self.product.usage_view.invalid_budget = false;
             }
             save = ui
                 .button(if zh { "保存预算" } else { "Save budget" })
@@ -242,7 +253,7 @@ impl Conversation {
         }
     }
 
-    pub(super) fn save_budget(&mut self, zh: bool, reset: bool) {
+    pub(super) fn save_budget(&mut self, reset: bool) {
         let parse = |s: &str| {
             if s.trim().is_empty() {
                 Ok(None)
@@ -252,8 +263,10 @@ impl Conversation {
         };
         let [warn, limit] = &self.product.continuity.policy_fields;
         if let (Ok(warning), Ok(limit)) = (parse(warn), parse(limit)) {
+            self.product.continuity.usage = None;
             self.product.usage_view.edit = false;
             self.product.usage_view.confirm_reset = false;
+            self.product.usage_view.invalid_budget = false;
             let mut params =
                 json!({"threadId":self.selected,"limit":limit,"warning":warning,"reset":reset});
             let method = if let Some((agent, model)) = self.product.usage_view.model.take() {
@@ -272,12 +285,20 @@ impl Conversation {
                 ),
             );
         } else {
-            self.product.usage_view.error = if zh {
-                "请输入非负整数"
-            } else {
-                "Enter whole token amounts"
-            }
-            .into();
+            self.product.usage_view.invalid_budget = true;
         }
     }
+}
+
+#[test]
+fn invalid_model_budget_stays_in_the_editor_without_reloading_thread_limits() {
+    let mut app = Conversation::default();
+    app.product.usage_view.edit = true;
+    app.product.usage_view.model = Some(("codex".into(), "model".into()));
+    app.product.continuity.policy_fields = ["bad".into(), "90000".into()];
+    app.save_budget(false);
+    let view = &app.product.usage_view;
+    assert!(view.invalid_budget && view.edit && view.model.is_some());
+    assert!(view.error.is_empty() && app.product.pending.is_empty());
+    assert_eq!(app.product.continuity.policy_fields, ["bad", "90000"]);
 }

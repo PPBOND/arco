@@ -134,6 +134,26 @@ fn final_receipts_are_drained_and_saved_before_the_writer_can_stop() {
 }
 
 #[test]
+fn shutdown_saves_a_recent_reading_place_before_the_barrier_without_typing() {
+    use crate::reading::{Place, Spot};
+    let mut app = Conversation::default();
+    let writes = recording_writer(&mut app);
+    app.open("codex:a".into());
+    let place = Place {
+        spot: Spot::Past(1, 2, 0),
+        above: 4.,
+    };
+    app.bookmarks.insert("codex:a".into(), place);
+    app.remember_places(false);
+    assert!(app.product.composer.drafts.moved.is_some());
+    app.request_shutdown();
+    assert!(!app.poll_shutdown());
+    assert!(!app.poll_shutdown());
+    assert!(matches!(writes.try_recv(), Ok(Command::RememberPlaces(p)) if p["codex:a"] == place));
+    assert!(matches!(writes.try_recv(), Ok(Command::Barrier(_))));
+}
+
+#[test]
 fn shutdown_waits_for_the_latest_draft_write_acknowledgement() {
     let mut app = Conversation::default();
     app.product.composer.drafts.latest.insert("owner".into(), 7);
@@ -284,6 +304,8 @@ fn png(data: &str) -> ContentBlock {
     }
 }
 
+#[path = "tests/closing.rs"]
+mod closing;
 #[path = "tests/delivery.rs"]
 mod delivery;
 #[path = "tests/files.rs"]

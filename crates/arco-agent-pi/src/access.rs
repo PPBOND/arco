@@ -114,8 +114,7 @@ impl Call {
     /// script makes are decided one by one.
     pub fn only_reads(&self) -> bool {
         let tools = ["read", "grep", "find", "ls", "codemode", "tool_search"];
-        tools.contains(&self.tool.as_str())
-            || arco_agent_api::children::tool_named(&self.tool).is_some()
+        tools.contains(&self.tool.as_str()) || arco_agent_api::children::is_own(&self.tool)
     }
 
     pub fn edits(&self) -> bool {
@@ -299,6 +298,14 @@ mod tests {
         std::os::unix::fs::symlink(place.path(), folder.join("out")).unwrap();
         assert!(!leads_into(&folder, "out/a.txt"));
         assert!(leads_into(&folder, "out/work/a.txt"));
+    }
+
+    #[test]
+    fn a_tool_that_is_only_named_like_one_of_arco_is_asked_about() {
+        for own in ["arco_start_child", "mcp__arco__arco_start_child"] {
+            assert!(call(json!({"tool": own})).only_reads(), "{own}");
+        }
+        assert!(!call(json!({"tool": "mcp__other__arco_start_child"})).only_reads());
     }
 
     #[test]

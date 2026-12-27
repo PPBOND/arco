@@ -11,6 +11,41 @@ struct HistoryInput {
     transfer: Transfer,
 }
 
+/// How many earlier members are read at the same time. All readers of histories share two places.
+const EARLIER_READS: usize = 2;
+
+/// Waits for all of them, a few at a time. The results keep the order of the members.
+async fn read_together<T>(reads: Vec<impl Future<Output = T>>) -> Vec<T> {
+    use futures_util::StreamExt;
+    let reads = futures_util::stream::iter(reads);
+    reads.buffered(EARLIER_READS).collect().await
+}
+
+/// An earlier member, or why its history cannot go along.
+type Earlier<T> = std::result::Result<T, &'static str>;
+
+fn verify_earlier(
+    db: &rusqlite::Connection,
+    id: &str,
+    sample: ThreadOpenResult,
+    profile: Option<&str>,
+) -> Result<Earlier<EarlierSource>> {
+    if !same_source(db, id, &source_scope(&sample.thread, profile)?)? {
+        return Ok(Err("Earlier profile changed or unverified"));
+    }
+    let cold = sample.items.is_empty();
+    let saved = if cold {
+        scoped_history(db, &sample.thread, profile)?
+    } else {
+        None
+    };
+    let prefixes = prior_prefixes(db, id)?;
+    if cold && saved.is_none() {
+        return Ok(Err("Earlier source unavailable"));
+    }
+    Ok(Ok((sample, prefixes, saved)))
+}
+
 impl Core {
     async fn earlier_sources(
         self: &Arc<Self>,
@@ -18,49 +53,44 @@ impl Core {
         source: &ThreadOpenResult,
         omissions: &mut Vec<String>,
     ) -> Result<Vec<EarlierSource>> {
-        let mut earlier_sources = Vec::new();
-        for previous in &r.earlier {
-            let Ok(earlier) = self.handoff_sample(previous, 32, false).await else {
-                omissions.push("Earlier source unavailable".into());
-                continue;
+        if r.earlier.is_empty() {
+            return Ok(Vec::new());
+        }
+        let reads = r.earlier.iter();
+        let reads: Vec<_> = reads.map(|id| self.handoff_sample(id, 32, false)).collect();
+        let samples = read_together(reads).await;
+        let samples = r.earlier.iter().cloned().zip(samples);
+        let samples = samples.map(|(id, sample)| {
+            let Ok(sample) = sample else {
+                return Err("Earlier source unavailable");
             };
-            if earlier.thread.cwd != source.thread.cwd {
-                omissions.push("Different workspace".into());
-                continue;
+            if sample.thread.cwd != source.thread.cwd {
+                return Err("Different workspace");
             }
-            let key = previous.clone();
-            let summary = earlier.thread.clone();
-            let cold = earlier.items.is_empty();
-            let profile = self
-                .target_account(&summary.agent_id)
-                .flatten()
-                .filter(|s| !s.is_empty());
-            if profile.is_none() {
-                omissions.push("Earlier profile unavailable".into());
-                continue;
-            }
-            let verified = self
-                .ledger(move |db| {
-                    if !same_source(db, &key, &source_scope(&summary, profile.as_deref())?)? {
-                        return Ok(None);
+            // Not every agent names its account. What counts is that nothing about it changed since
+            // the conversation left it.
+            let profile = self.target_account(&sample.thread.agent_id).flatten();
+            Ok((id, sample, profile))
+        });
+        let samples: Vec<Earlier<_>> = samples.collect();
+        // The ledger has one place for everybody, so all of them are checked in one turn.
+        let verified = self
+            .ledger(move |db| {
+                let samples = samples.into_iter().map(|sample| match sample {
+                    Ok((id, sample, profile)) => {
+                        verify_earlier(db, &id, sample, profile.as_deref())
                     }
-                    let saved = if cold {
-                        scoped_history(db, &summary, profile.as_deref())?
-                    } else {
-                        None
-                    };
-                    Ok(Some((prior_prefixes(db, &key)?, saved)))
-                })
-                .await?;
-            let Some((prefixes, saved)) = verified else {
-                omissions.push("Earlier profile changed or unverified".into());
-                continue;
-            };
-            if cold && saved.is_none() {
-                omissions.push("Earlier source unavailable".into());
-                continue;
+                    Err(reason) => Ok(Err(reason)),
+                });
+                samples.collect::<Result<Vec<_>>>()
+            })
+            .await?;
+        let mut earlier_sources = Vec::with_capacity(verified.len());
+        for earlier in verified {
+            match earlier {
+                Ok(earlier) => earlier_sources.push(earlier),
+                Err(reason) => omissions.push(reason.into()),
             }
-            earlier_sources.push((earlier, prefixes, saved));
         }
         Ok(earlier_sources)
     }
@@ -247,4 +277,29 @@ impl HistoryInput {
         }
         Ok(history)
     }
+}
+
+/// Each pair can only end together, so this waits forever where one read follows the other.
+#[tokio::test]
+async fn earlier_members_are_read_two_at_a_time_and_keep_their_order() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let pair = &tokio::sync::Barrier::new(EARLIER_READS);
+    let (running, most) = (&AtomicUsize::new(0), &AtomicUsize::new(0));
+    let read = |member: usize| async move {
+        let now = running.fetch_add(1, Ordering::Relaxed) + 1;
+        most.fetch_max(now, Ordering::Relaxed);
+        pair.wait().await;
+        // The first of a pair ends last.
+        for _ in member % 2..2 {
+            tokio::task::yield_now().await;
+        }
+        running.fetch_sub(1, Ordering::Relaxed);
+        member
+    };
+    // No more than four members are ever asked for.
+    let reads = read_together((0..4).map(read).collect());
+    let limit = std::time::Duration::from_secs(5);
+    let members = tokio::time::timeout(limit, reads).await.unwrap();
+    assert_eq!(members, [0, 1, 2, 3]);
+    assert_eq!(most.load(Ordering::Relaxed), EARLIER_READS);
 }

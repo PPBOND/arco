@@ -50,6 +50,7 @@ impl Core {
                     prefixes,
                     model_room,
                     model_warn_room,
+                    usual: Vec::new(),
                 })
             })
             .await?;

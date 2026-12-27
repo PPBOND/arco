@@ -9,7 +9,7 @@ pub(crate) enum Change {
     Hunk,
 }
 pub(crate) fn hunk_lengths(line: &str) -> Option<(u64, u64)> {
-    let mut ranges = line.strip_prefix("@@ ")?.split(' ');
+    let mut ranges = line.strip_prefix("@@ ")?.split_whitespace();
     let old = ranges.next()?.strip_prefix('-')?;
     let new = ranges.next()?.strip_prefix('+')?;
     let length = |range: &str| match range.split_once(',') {
@@ -19,20 +19,28 @@ pub(crate) fn hunk_lengths(line: &str) -> Option<(u64, u64)> {
     Some((length(old)?, length(new)?))
 }
 fn aligned<'a>(old: &'a str, new: &'a str, mut emit: impl FnMut(Change, &'a str)) {
-    let a: Vec<_> = old.split('\n').collect();
-    let b: Vec<_> = new.split('\n').collect();
-    let (mut start, mut ae, mut be) = (0, a.len(), b.len());
-    while start < ae && start < be && a[start] == b[start] {
-        emit(Change::Context, a[start]);
-        start += 1;
+    let mut a = old.split('\n').peekable();
+    let mut b = new.split('\n').peekable();
+    while let Some(&line) = a.peek()
+        && b.next_if_eq(&line).is_some()
+    {
+        emit(Change::Context, line);
+        a.next();
     }
-    while ae > start && be > start && a[ae - 1] == b[be - 1] {
-        ae -= 1;
-        be -= 1;
+    // Keep the common tail as a slice, including a possible final empty line.
+    let mut a = a.rev().peekable();
+    let mut b = b.rev().peekable();
+    let mut suffix = old.len() + 1;
+    while let Some(&line) = a.peek()
+        && b.next_if_eq(&line).is_some()
+    {
+        suffix -= line.len() + 1;
+        a.next();
     }
-    let anchors = unique_anchors(&a[..ae], &b[..be], start);
-    let (mut i, mut j) = (start, start);
-    let mut gap = |end_a: usize, end_b: usize, emit: &mut dyn FnMut(Change, &'a str)| {
+    let a: Vec<_> = a.rev().collect();
+    let b: Vec<_> = b.rev().collect();
+    let (mut i, mut j) = (0, 0);
+    let mut gap = |end_a: usize, end_b: usize| {
         while i < end_a && j < end_b && a[i] == b[j] {
             emit(Change::Context, a[i]);
             i += 1;
@@ -60,21 +68,24 @@ fn aligned<'a>(old: &'a str, new: &'a str, mut emit: impl FnMut(Change, &'a str)
         j = end_b;
     };
     // Every gap includes its next unique anchor, so the closure advances both cursors.
-    for (end_a, end_b) in anchors {
-        gap(end_a, end_b, &mut emit);
-        gap(end_a + 1, end_b + 1, &mut emit);
+    for (end_a, end_b) in unique_anchors(&a, &b) {
+        gap(end_a + 1, end_b + 1);
     }
-    gap(ae, be, &mut emit);
-    for text in &a[ae..] {
-        emit(Change::Context, text)
+    gap(a.len(), b.len());
+    if let Some(tail) = old.get(suffix..) {
+        for line in tail.split('\n') {
+            emit(Change::Context, line);
+        }
     }
 }
 
-fn unique_anchors<'a>(a: &[&'a str], b: &[&'a str], start: usize) -> Vec<(usize, usize)> {
-    let (ae, be) = (a.len(), b.len());
-    let unique = |lines: &[&'a str], end: usize| {
+fn unique_anchors<'a>(a: &[&'a str], b: &[&'a str]) -> Vec<(usize, usize)> {
+    if a.is_empty() || b.is_empty() {
+        return Vec::new();
+    }
+    let unique = |lines: &[&'a str]| {
         let mut positions = HashMap::new();
-        for (at, &text) in lines.iter().enumerate().take(end).skip(start) {
+        for (at, &text) in lines.iter().enumerate() {
             positions
                 .entry(text)
                 .and_modify(|p| *p = None)
@@ -82,12 +93,12 @@ fn unique_anchors<'a>(a: &[&'a str], b: &[&'a str], start: usize) -> Vec<(usize,
         }
         positions
     };
-    let left = unique(a, ae);
-    let right = unique(b, be);
+    let left = unique(a);
+    let right = unique(b);
     let mut pairs = Vec::<(usize, usize)>::new();
     let mut tails = Vec::<usize>::new();
     let mut previous = Vec::<Option<usize>>::new();
-    for (at, &text) in a.iter().enumerate().take(ae).skip(start) {
+    for (at, &text) in a.iter().enumerate() {
         if left[&text] != Some(at) {
             continue;
         }
@@ -124,10 +135,15 @@ pub(crate) fn visit<'a>(content: &'a ToolContent, mut emit: impl FnMut(Change, &
     };
     if let Some(text) = unified.as_deref().filter(|s| !s.is_empty()) {
         visit_unified(text, emit);
+    } else if let (Some(old), Some(new)) = (old_text, new_text) {
+        aligned(old, new, emit)
     } else if let Some(old) = old_text {
-        aligned(old, new_text.as_deref().unwrap_or(""), emit)
-    } else {
-        for line in new_text.as_deref().unwrap_or("").split('\n') {
+        // A deleted file has no new side to align with an empty line.
+        for line in old.split_terminator('\n') {
+            emit(Change::Delete, line)
+        }
+    } else if let Some(new) = new_text {
+        for line in new.split('\n') {
             emit(Change::Add, line)
         }
     }
@@ -249,6 +265,26 @@ mod tests {
         );
     }
     #[test]
+    fn deleted_files_have_no_new_side_or_synthetic_context() {
+        for text in ["old", "old\n", "old\n\n"] {
+            let block = diff(Some(text), None, None);
+            let mut rows = Vec::new();
+            visit(&block, |kind, line| rows.push((kind, line)));
+            let mut expected = vec![(Change::Delete, "old")];
+            if text.ends_with("\n\n") {
+                expected.push((Change::Delete, ""));
+            }
+            assert_eq!(rows, expected);
+        }
+        let summary = summarize(&[
+            diff(Some("old"), None, None),
+            diff(None, None, None),
+            diff(Some(""), None, None),
+        ]);
+        assert_eq!(summary.parts, [(0, 0, 1), (1, 0, 0), (2, 0, 0)]);
+        assert_eq!(summary.total, (0, 1));
+    }
+    #[test]
     fn hunk_lines_that_look_like_file_headers_stay_changes() {
         let patch = "diff --git a/x b/x\nindex 1..2 100644\n--- a/x\n+++ b/x\n@@ -1,2 +1,2 @@\n--- i;\n+++ j;\n keep\n\\ No newline at end of file\ndiff --git a/y b/y\n--- a/y\n+++ b/y\n@@ -1 +1 @@\n-old\n+new\n";
         let block = diff(None, None, Some(patch));
@@ -258,6 +294,10 @@ mod tests {
         assert!(rows.contains(&(Change::Add, "++ j;".into())));
         assert!(!rows.iter().any(|(_, text)| text.contains("a/y")));
         assert_eq!(counts(&[block]), (2, 2));
+        assert_eq!(
+            counts(&[diff(None, None, Some("@@ -1  +1 @@\n--- old\n+++ new\n"))]),
+            (1, 1)
+        );
         assert_eq!(
             counts(&[diff(None, None, Some("@@\n--- lone\n+added\n"))]),
             (1, 1)
@@ -285,6 +325,35 @@ mod tests {
                 (Change::Context, "tail".into())
             ]
         );
+    }
+    #[test]
+    fn aligned_edges_preserve_both_texts_including_empty_and_unicode_lines() {
+        let samples = [
+            "",
+            "\n",
+            "中",
+            "中\n",
+            "中\n\n尾",
+            "中\nx\n尾",
+            "x\n尾",
+            "\r\n尾",
+        ];
+        for old in samples {
+            for new in samples {
+                let mut before = Vec::new();
+                let mut after = Vec::new();
+                aligned(old, new, |kind, text| {
+                    if kind != Change::Add {
+                        before.push(text);
+                    }
+                    if kind != Change::Delete {
+                        after.push(text);
+                    }
+                });
+                assert_eq!(before, old.split('\n').collect::<Vec<_>>());
+                assert_eq!(after, new.split('\n').collect::<Vec<_>>());
+            }
+        }
     }
     #[test]
     fn large_unique_and_repeated_files_keep_both_end_contexts() {

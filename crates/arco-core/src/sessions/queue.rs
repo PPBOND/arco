@@ -1,18 +1,91 @@
 use super::{
-    AgentError, Arc, Core, ErrorCode, NoticeLevel, Result, SteerQueueGuard, Thread, Timeline,
-    take_ready_reply,
+    AgentError, Arc, Core, ErrorCode, HashMap, ItemDraft, ItemKind, NoticeLevel, QueuedMessage,
+    Result, SteerQueueGuard, Thread, Timeline, take_ready_reply,
 };
-use crate::workflows::Lang;
+use crate::{transcript::user_text, workflows::Lang};
+use std::sync::{
+    Weak,
+    atomic::{AtomicBool, Ordering},
+};
+
+/// What the user says while a turn runs. The agent can accept it and never read it, because the turn
+/// is over before that.
+#[derive(Default)]
+pub(super) struct Guidance {
+    /// The user stopped the last turn and has not written since.
+    pub stopped: bool,
+    /// The queued message that they wrote after that. It goes before all others.
+    pub since_stop: Option<String>,
+    /// A stop can win while the driver is waiting for the thread operation lock.
+    pub(super) workflow: Weak<AtomicBool>,
+    /// Where the messages stood that came back, by their IDs in the queue.
+    pub(super) returned: HashMap<String, usize>,
+}
+
+impl Guidance {
+    pub(super) fn workflow_cancelled(&self) -> bool {
+        self.workflow
+            .upgrade()
+            .is_some_and(|stop| stop.load(Ordering::Acquire))
+    }
+
+    /// The items are gone.
+    pub fn forget_items(&mut self) {
+        self.returned.clear();
+    }
+}
+
+/// How much of a message a notice about it quotes.
+const NAMED: usize = 200;
 
 impl Timeline {
     pub(super) fn ready_to_send(&self) -> bool {
         self.session.is_some() && !self.queue.is_empty() && !self.queue_held && !self.active()
     }
 
+    /// Closing the session drops what the user queued. Only what rests since a stop outlives it, so
+    /// the user decides about the rest before that.
+    pub(super) fn check_detach(&self) -> Result<()> {
+        let managed = !self.queue_ops.is_empty() || self.managed && !self.queue.is_empty();
+        if managed {
+            return Err(AgentError::new(
+                ErrorCode::Busy,
+                "Resolve queued messages before detaching the managed session",
+            ));
+        }
+        if self.session.is_some() && !self.queue.is_empty() && !self.queue_rests {
+            return Err(AgentError::new(
+                ErrorCode::Busy,
+                "Send or remove the queued messages before releasing the agent process",
+            ));
+        }
+        Ok(())
+    }
+
+    /// A workflow, budget or takeover requires an explicit resume, even for late returns.
+    pub(super) fn hold_stopped_queue(&mut self, core: &Core) {
+        self.guidance.workflow = Weak::new();
+        self.queue_stopped = true;
+        self.queue_rests = false;
+        if self.queue.is_empty() || std::mem::replace(&mut self.queue_held, true) {
+            return;
+        }
+        self.wake_route_if_ready();
+        let notice = self.notice_with_level(
+            NoticeLevel::Warning,
+            "Stopped. Resume or discard held messages before sending again.".into(),
+        );
+        self.emit(core, notice);
+    }
+
     /// Keeps what the user queued when the conversation is stopped. Nothing of it goes out by
     /// itself then. It follows their next message, which can say something else than they had
     /// planned before.
     pub(super) fn rest_queue(&mut self, core: &Core) {
+        if self.queue_stopped {
+            self.hold_stopped_queue(core);
+            return;
+        }
         if self.queue.is_empty() {
             return;
         }
@@ -32,15 +105,105 @@ impl Timeline {
     /// The user goes on, and what rested follows. Returns whether that can go out at once, because
     /// nothing runs any more that it has to wait for.
     pub(super) fn wake_queue(&mut self) -> bool {
+        self.guidance.stopped = false;
         if !std::mem::take(&mut self.queue_rests) {
             return false;
         }
         self.queue_held = false;
         self.ready_to_send()
     }
+
+    /// Puts a message of the user back that the agent had accepted and never read, because its turn
+    /// was over before that. It waits before what they had queued, but after what they wrote since
+    /// they stopped the turn. The timeline says so in its place.
+    pub(super) fn return_unread(&mut self, core: &Core, item: &str) {
+        let Some(&at) = self.by_id.get(item) else {
+            return;
+        };
+        let shown = &self.items[at];
+        let ItemKind::UserMessage {
+            content,
+            from: None,
+        } = &shown.kind
+        else {
+            return;
+        };
+        let text = user_text(content);
+        let mut line: String = text.trim().chars().take(NAMED).collect();
+        if text.trim().chars().nth(NAMED).is_some() {
+            line.push('…');
+        }
+        let lang = core.interface_language();
+        let say = |rest: &str| match (lang, line.is_empty()) {
+            (Lang::Zh, true) => format!("这一轮结束前，智能体没有读到这条消息，{rest}。"),
+            (Lang::Zh, false) => {
+                format!("这一轮结束前，智能体没有读到这条消息，{rest}：{line}")
+            }
+            (Lang::En, true) => {
+                format!("The agent did not read this message before its turn ended. {rest}.")
+            }
+            (Lang::En, false) => {
+                format!("The agent did not read this message before its turn ended. {rest}: {line}")
+            }
+        };
+        if self.managed {
+            // Every message of a conversation with a budget has a receipt, and this one is used up.
+            let text = say(match lang {
+                Lang::Zh => "需要的话请重新发送",
+                Lang::En => "Send it again if you still need it",
+            });
+            let notice = self.notice_with_level(NoticeLevel::Warning, text);
+            self.emit(core, notice);
+            return;
+        }
+        let text = say(match lang {
+            Lang::Zh => "已放回队列",
+            Lang::En => "It is back in the queue",
+        });
+        // The local echo still has the original blocks until the agent reads this item.
+        let content = Arc::new(content.clone());
+        let notice = ItemDraft {
+            id: item.to_owned(),
+            ts: shown.ts,
+            turn_id: shown.turn_id.clone(),
+            kind: ItemKind::Notice {
+                level: NoticeLevel::Warning,
+                text,
+                detail: None,
+            },
+        };
+        let event = self.item(notice);
+        self.emit(core, event);
+        self.queue_seq += 1;
+        let id = format!("q:{}", self.queue_seq);
+        let queue = &self.queue;
+        let returned = &mut self.guidance.returned;
+        let first = queue.front().map(|entry| &entry.id);
+        let since = usize::from(first.is_some() && first == self.guidance.since_stop.as_ref());
+        let earlier = |entry: &&QueuedMessage| {
+            let stood = returned.get(&entry.id);
+            stood.is_some_and(|stood| *stood < at)
+        };
+        let place = since + queue.iter().skip(since).take_while(earlier).count();
+        returned.insert(id.clone(), at);
+        self.queue.insert(place, QueuedMessage { id, content });
+        if self.queue_stopped {
+            self.hold_stopped_queue(core);
+        } else if self.guidance.stopped {
+            self.rest_queue(core);
+        }
+        self.emit_queue(core);
+    }
 }
 
 impl Thread {
+    pub(crate) fn watch_workflow_stop(&self, first: usize, cancelled: &Arc<AtomicBool>) {
+        let mut state = self.state.lock().unwrap();
+        if !state.workflow_ended(first) {
+            state.guidance.workflow = Arc::downgrade(cancelled);
+        }
+    }
+
     pub(super) fn ready_to_send(&self) -> bool {
         self.state.lock().unwrap().ready_to_send()
     }
@@ -58,28 +221,46 @@ impl Thread {
     pub(super) async fn send_queued(&self) {
         let _operation = self.operations.lock().await;
         if let Some(core) = self.core.upgrade() {
-            self.drain_queue(&core).await;
+            // Nobody asked for this one, and the timeline tells of a failure.
+            let _ = self.drain_queue(&core).await;
         }
     }
 
-    /// Sends the next queued message. The agent may have received a message whose delivery is
-    /// unknown, so it leaves the queue and is never sent twice; after any other failure it goes
-    /// back to the front and the queue is held until the user sends again.
-    pub(super) async fn drain_queue(&self, core: &Arc<Core>) {
+    /// Sends the next queued message, and returns whether one went out. The agent may have received
+    /// a message whose delivery is unknown, so it leaves the queue and is never sent twice; after
+    /// any other failure it goes back to the front and the queue is held until the user sends again.
+    pub(super) async fn drain_queue(&self, core: &Arc<Core>) -> Result<bool> {
+        self.send_from_queue(core, None).await
+    }
+
+    /// `chosen` is the message that the user wants to go out now. The others follow it, even if the
+    /// queue was held.
+    async fn send_from_queue(&self, core: &Arc<Core>, chosen: Option<&str>) -> Result<bool> {
         let (session, queued, seq) = {
             let mut state = self.state.lock().unwrap();
-            if state.active() || state.queue_held {
-                return;
+            if state.guidance.workflow_cancelled() {
+                state.hold_stopped_queue(core);
+            }
+            if state.active() || state.queue_held && (state.queue_stopped || chosen.is_none()) {
+                return Ok(false);
             }
             let Some(session) = state.session.clone() else {
-                return;
+                return Ok(false);
             };
             if session.has_active_turn() {
-                return;
+                return Ok(false);
             }
-            let Some(queued) = state.queue.pop_front() else {
-                return;
+            let at = match chosen {
+                Some(id) => state.queue.iter().position(|entry| entry.id == id),
+                None => Some(0),
             };
+            let Some(queued) = at.and_then(|at| state.queue.remove(at)) else {
+                return Ok(false);
+            };
+            if chosen.is_some() {
+                state.queue_rests = false;
+                state.queue_held = false;
+            }
             state.emit_queue(core);
             let seq = state.queue_ops.get(&queued.id).copied();
             (session, queued, seq)
@@ -97,7 +278,7 @@ impl Thread {
                 state.queue.push_front(queued);
                 state.queue_held = true;
                 state.emit_queue(core);
-                return;
+                return Ok(false);
             }
         }
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
@@ -115,24 +296,26 @@ impl Thread {
             self.record_queued_delivery(core, seq, &result, &trace, rx)
                 .await;
         }
-        self.finish_delivery(core, queued, result);
+        self.finish_delivery(core, queued, &result);
+        result
     }
 
-    fn finish_delivery(&self, core: &Core, queued: super::QueuedMessage, result: Result<bool>) {
-        let Err(error) = result else {
-            let mut state = self.state.lock().unwrap();
-            state.queue_ops.remove(&queued.id);
-            return;
-        };
+    fn finish_delivery(&self, core: &Core, queued: QueuedMessage, result: &Result<bool>) {
         let mut state = self.state.lock().unwrap();
-        if error.code != ErrorCode::DeliveryUnknown {
+        if result
+            .as_ref()
+            .is_err_and(|e| e.code != ErrorCode::DeliveryUnknown)
+        {
             state.queue.push_front(queued);
             state.emit_queue(core);
         } else {
             state.queue_ops.remove(&queued.id);
+            state.guidance.returned.remove(&queued.id);
         }
-        state.queue_held = !state.queue.is_empty();
-        state.wake_route_if_ready();
+        if result.is_err() {
+            state.queue_held = !state.queue.is_empty();
+            state.wake_route_if_ready();
+        }
     }
 
     async fn record_queued_delivery(
@@ -166,7 +349,14 @@ impl Thread {
         }
     }
 
-    pub(crate) async fn cancel_queued(&self, queue_id: &str) -> Result<bool> {
+    pub(crate) async fn cancel_queued(self: &Arc<Self>, queue_id: &str) -> Result<bool> {
+        let removed = self.take_queued(queue_id).await?;
+        // What Arco has to say here may have waited for that message.
+        self.check_inbox();
+        Ok(removed)
+    }
+
+    async fn take_queued(&self, queue_id: &str) -> Result<bool> {
         // Native edit and cancel must be able to see steering_queue while
         // the send holds operations. Test and remove under one state lock.
         {
@@ -176,15 +366,24 @@ impl Thread {
             }
         }
         let _operation = self.operations.lock().await;
-        let (seq, removed) = {
+        let seq = {
             let mut state = self.state.lock().unwrap();
+            let waits = state.queue.iter().any(|entry| entry.id == queue_id);
             let seq = state.queue_ops.get(queue_id).copied();
-            (seq, self.remove_queue_entry(&mut state, queue_id)?)
+            match seq.filter(|_| waits) {
+                Some(seq) => seq,
+                None => return self.remove_queue_entry(&mut state, queue_id),
+            }
         };
-        if removed && let Some(seq) = seq {
-            self.core().queued_transition(seq, None).await?;
+        // The receipt goes first. If that fails, the message still waits here with its budget, and
+        // the user can try again.
+        let core = self.core();
+        core.queued_transition(seq, None).await?;
+        let mut state = self.state.lock().unwrap();
+        if state.queue_ops.get(queue_id) == Some(&seq) {
+            state.remove_queued(&core, queue_id);
         }
-        Ok(removed)
+        Ok(true)
     }
 
     fn remove_queue_entry(&self, state: &mut Timeline, queue_id: &str) -> Result<bool> {
@@ -253,7 +452,7 @@ impl Thread {
             state.wake_queue()
         };
         if ended {
-            self.drain_queue(&core).await;
+            self.send_from_queue(&core, Some(queue_id)).await?;
         }
         Ok(())
     }
@@ -272,10 +471,10 @@ impl Thread {
 
     /// Begins a turn with a queued message, and the others follow it.
     async fn begin_with_queued(self: &Arc<Self>, core: &Arc<Core>, queue_id: &str) -> Result<bool> {
-        let place = |state: &Timeline| state.queue.iter().position(|q| q.id == queue_id);
+        let waits = |state: &Timeline| state.queue.iter().any(|q| q.id == queue_id);
         {
             let state = self.state.lock().unwrap();
-            if place(&state).is_none() {
+            if !waits(&state) {
                 return Ok(false);
             }
             if state.managed || state.queue_stopped {
@@ -285,29 +484,13 @@ impl Thread {
                 ));
             }
         }
-        let session = self.attach(None).await?;
-        {
-            let mut state = self.state.lock().unwrap();
-            // The session can turn out to be at work.
-            if state.active() || session.has_active_turn() {
-                return Err(stays_queued());
-            }
-            // The user can have taken the message back meanwhile.
-            let Some(entry) = place(&state).and_then(|at| state.queue.remove(at)) else {
-                return Ok(false);
-            };
-            state.queue.push_front(entry);
-            state.queue_rests = false;
-            state.queue_held = false;
+        self.attach(None).await?;
+        let sent = self.send_from_queue(core, Some(queue_id)).await?;
+        // The session can turn out to be at work, or the user has taken the message back meanwhile.
+        if !sent && waits(&self.state.lock().unwrap()) {
+            return Err(stays_queued());
         }
-        self.drain_queue(core).await;
-        if place(&self.state.lock().unwrap()).is_some() {
-            return Err(AgentError::new(
-                ErrorCode::Busy,
-                "The message was not sent. It remains queued.",
-            ));
-        }
-        Ok(true)
+        Ok(sent)
     }
 
     async fn deliver_queued(self: &Arc<Self>, queue_id: &str) -> Result<bool> {

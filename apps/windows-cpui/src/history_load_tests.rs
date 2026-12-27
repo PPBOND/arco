@@ -279,6 +279,7 @@ fn prepended_page_preserves_rows_projection_and_steering_ticks() {
     app.begin_history_earlier(
         1,
         ThreadItemsResult {
+            seq: None,
             items: page,
             has_more: false,
         },
@@ -332,6 +333,7 @@ fn earlier_preparation_cannot_overwrite_a_newer_live_replacement() {
     app.begin_history_earlier(
         1,
         ThreadItemsResult {
+            seq: None,
             items: vec![item(1, "Older", false), item(10, "Snapshot old", false)],
             has_more: true,
         },
@@ -457,7 +459,7 @@ fn event_overflow_requests_a_fresh_snapshot_without_unbounded_growth() {
     let mut app = fixture();
     app.opening = true;
     let generation = app.generation;
-    for seq in 1..=600 {
+    for seq in 1..=PENDING_EVENTS as u64 + 88 {
         app.event(
             seq,
             ThreadEvent::TextDelta {

@@ -90,7 +90,7 @@ fn windows_move_paths_preserve_utf16_and_verbatim_and_normalize_relative_and_unc
 fn takeover_file_round_trip_keeps_destination_and_exact_body() {
     let fixture = Fixture::new();
     let key = "codex:source";
-    let target = serde_json::json!({"agentId":"claude","optionId":"model","model":"opus","label":"Opus","account":"Work","version":"fixture"});
+    let target = serde_json::json!({"agentId":"claude","optionId":"model","model":"opus","label":"Opus","account":"Work","version":"fixture","permissionMode":"bypassPermissions"});
     let content = serde_json::json!([{"type":"text","text":"  \r\n中文 "},{"type":"file","path":"note.md","name":"note.md"},{"type":"text","text":"last "}]);
     let params = serde_json::json!({"threadId":key,"target":target,"content":content,"clientMessageId":"r1"});
     save(
@@ -116,7 +116,11 @@ fn takeover_file_round_trip_keeps_destination_and_exact_body() {
     let mut app = Conversation::default();
     app.import_drafts(vec![(key.into(), Some(data))]);
     assert_eq!(app.product.continuity.routes[key].target.model, "opus");
-    assert!(app.product.continuity.routes[key].preview.is_none());
+    // The access comes from the conversation now, and nothing is sent by itself.
+    let target = &app.product.continuity.routes[key].target;
+    assert!(target.permission_mode.is_none());
+    assert!(app.product.continuity.routes[key].sending.is_none());
+    assert!(app.product.pending.is_empty());
     assert_eq!(app.product.recovery[key].1, params);
     assert_eq!(app.drafts[key], "newer draft");
 }
@@ -192,6 +196,36 @@ fn a_future_or_mismatched_record_is_preserved_for_manual_recovery() {
             .blocked
             .contains_key(&filename("a"))
     );
+}
+
+#[test]
+fn malformed_receipts_block_only_their_own_draft() {
+    let fixture = Fixture::new();
+    let good = Saved {
+        text: "unsent".into(),
+        ..Default::default()
+    };
+    save(&fixture.0, "good", &good, 1).unwrap();
+    let mut child = attempt("", "child");
+    child.params["parentId"] = "codex:parent".into();
+    let mut broken = attempt("bad", "broken");
+    broken.params = serde_json::json!(42);
+    for (key, receipt) in [("", child), ("bad", broken)] {
+        let file = File {
+            version: 2,
+            key: key.into(),
+            draft: Saved {
+                attempt: Some(receipt),
+                ..Default::default()
+            },
+        };
+        let bytes = serde_json::to_vec(&file).unwrap();
+        fs::write(fixture.0.join(filename(key)), bytes).unwrap();
+    }
+    let loaded = load(&fixture.0).unwrap();
+    assert_eq!(loaded.drafts["good"].text, "unsent");
+    assert!(loaded.blocked.contains_key(&filename("bad")));
+    assert!(loaded.blocked.contains_key(&filename("")));
 }
 
 #[test]

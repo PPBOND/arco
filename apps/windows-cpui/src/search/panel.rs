@@ -27,6 +27,8 @@ impl Conversation {
         let search = &mut self.product.search;
         search.limit = limit;
         search.waiting = true;
+        // Only a successful full page can trigger another expansion.
+        search.more = false;
         let params = json!({
             "query":search.query.trim(),
             "interactive":true,
@@ -90,7 +92,6 @@ impl Conversation {
             }
         }
         ui.row().w_fill().h(1).bg(theme.border).children(|_| {});
-        let reset = std::mem::take(&mut self.product.search.reset_scroll);
         let search = &self.product.search;
         if search.results.is_empty() {
             let loading = search.waiting || search.due.is_some();
@@ -109,6 +110,7 @@ impl Conversation {
             });
             return None;
         }
+        let reset = std::mem::take(&mut self.product.search.reset_scroll);
         self.search_results(ui, height, move_to, reset)
     }
 
@@ -214,7 +216,7 @@ impl Conversation {
         let search = &self.product.search;
         let epoch = crate::wall_time::now_ms();
         Self::search_header(ui, search);
-        let count = search.results.len() + usize::from(search.more);
+        let count = search.results.len() + usize::from(search.more || search.waiting);
         let available = height.min(count as f32 * 58.);
         let mut expand = false;
         let mut selected = None;
@@ -277,7 +279,7 @@ impl Conversation {
                 }))
                 .text_size(12.)
                 .muted();
-                let suffix = if search.more || search.due.is_some() {
+                let suffix = if search.more || search.waiting || search.due.is_some() {
                     "+"
                 } else {
                     ""
@@ -355,10 +357,15 @@ impl Conversation {
                 .map(|span| row.text[span.clone()].to_owned()),
         );
         let id = thread.id.clone();
-        self.cancel_find_reveal();
         self.upsert(vec![thread]);
         self.product.settings_page = None;
         self.open(id);
+        // Opening a hit may have moved focus to a different pane.
+        if self.selected != self.product.search.results[at].hit.thread.id {
+            return;
+        }
+        self.cancel_find_reveal();
+        self.supersede_fetch("find");
         self.search_jump = target;
         if self.snapshot_ready {
             self.resolve_search_jump();
@@ -374,19 +381,13 @@ impl Conversation {
         if let Some(ordinal) = self.timeline.ordinal(&item) {
             self.reveal_search_item(ordinal, &needle);
         } else if self.has_more {
-            self.search_jump = Some((item, needle.clone()));
-            self.fetch(
-                "threads.find",
-                json!({"threadId":self.selected,"query":needle}),
-                "search-item",
-            );
+            let params = json!({"threadId":self.selected,"query":needle});
+            self.search_jump = Some((item, needle));
+            self.fetch("threads.find", params, "search-item");
         }
     }
 
     pub(crate) fn reveal_search_item(&mut self, ordinal: u64, needle: &str) {
-        let part = self.timeline.find_part(ordinal, needle, 0);
-        self.find_reveal = Some(ordinal);
-        self.restore = Some((ordinal, part, 0.));
-        self.pinned = None;
+        self.reveal_match(ordinal, Some(needle), 0);
     }
 }

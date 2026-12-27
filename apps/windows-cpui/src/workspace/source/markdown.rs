@@ -1,25 +1,31 @@
 use super::*;
 
 use crate::document::Block;
-type SelectionGroup = (&'static str, u64);
+type SelectionGroup = (&'static str, (u64, usize));
 struct Preview<'a> {
     blocks: &'a [Block],
     group: SelectionGroup,
     base: &'a str,
     info: cpui::Color,
     accent: cpui::Color,
+    note_icon: std::cell::OnceCell<cpui::Bitmap>,
+    last_line: Option<u64>,
 }
-fn selected_text(blocks: &[Block], range: cpui::SelectionRange) -> String {
-    let mut timeline = crate::timeline::Timeline::default();
-    let rows = blocks.iter().cloned().enumerate();
-    let rows = rows.map(|(part, block)| crate::timeline::Row {
-        ordinal: 0,
-        part,
-        block,
-    });
-    timeline.rows = rows.collect();
-    timeline.selection_text(range)
+
+#[test]
+fn copying_later_markdown_blocks_keeps_the_selected_utf8_offsets() {
+    let blocks = crate::document::markdown("skip\n\none 甲\n\n乙 two\n\nskip");
+    let point = |part, byte| cpui::SelectionPoint {
+        order: [0, part, 0],
+        byte,
+    };
+    let range = cpui::SelectionRange {
+        start: point(1, "one ".len()),
+        end: point(2, "乙".len()),
+    };
+    assert_eq!(crate::Timeline::selected_blocks(&blocks, range), "甲\n乙");
 }
+
 struct Annotation {
     range: Option<(u32, u32)>,
     active: bool,
@@ -30,8 +36,7 @@ struct Annotation {
 impl Conversation {
     pub(super) fn markdown_preview(&mut self, ui: &mut Ui<'_>) {
         let blocks = std::mem::take(&mut self.workspace.markdown);
-        let count = blocks.len();
-        let group = ("workspace-markdown", self.workspace.detail_revision);
+        let group = ("workspace-markdown", self.workspace.selection_generation());
         self.markdown_selection(ui, group, &blocks);
         let base = self.workspace.markdown_base();
         let mut clicked_link = None;
@@ -42,19 +47,40 @@ impl Conversation {
             base: &base,
             info: assets::color(&palette["info"]),
             accent: assets::color(&palette["accent"]),
+            note_icon: Default::default(),
+            last_line: self.workspace.file["review"]["lastLine"].as_u64(),
         };
-        let list = crate::code_view::preview_scrollbar(ui.list(blocks.len()))
+        let mut texts = Vec::new();
+        let list = crate::code_view::preview_list(ui, blocks.len())
             .estimated_row_height(24)
-            .fill()
             .show(|ui, i| {
-                self.markdown_row(ui, i, &preview, &mut clicked_link);
+                self.markdown_row(ui, i, &preview, &mut clicked_link, &mut texts);
             });
         self.workspace.markdown = blocks;
-        if count > 0
-            && let Some(anchor) = self.workspace.markdown_anchor.take()
-            && let Some(row) = self.workspace.heading_row(&anchor)
-        {
-            ui.set_top_row(&list, row, 0.);
+        if let Some(anchor) = self.workspace.markdown_anchor.as_deref() {
+            let input = ui.input();
+            let scrolling = crate::history_load::ScrollInput::for_list(ui, &list, false).wheel
+                != 0.
+                || (input.pressed || input.touch_scroll)
+                    && ui
+                        .pointer()
+                        .is_some_and(|(x, y)| list.rect().contains(x, y));
+            // A cached heading can move. Locate it once in each version until confirmed.
+            let pending = self.workspace.file_unsettled();
+            if !scrolling
+                && (!pending
+                    || !ui.local_mut(
+                        ("preview-anchor", group),
+                        || false,
+                        |seen| std::mem::replace(seen, true),
+                    ))
+                && let Some(row) = self.workspace.heading_row(anchor)
+            {
+                ui.set_top_row(&list, row, 0.);
+            }
+            if scrolling || !pending {
+                self.workspace.markdown_anchor = None;
+            }
         }
         if let Some(link) = clicked_link
             && !self.web_link(ui, &link)
@@ -63,18 +89,13 @@ impl Conversation {
             ui.set_top_row(&list, row, 0.);
         }
     }
-    fn annotation(&self, i: usize) -> Annotation {
+    fn annotation(&self, i: usize, last_line: Option<u64>) -> Annotation {
         let range = self
             .workspace
             .markdown_ranges
             .get(i)
             .copied()
-            .filter(|(start, end)| {
-                *start > 0
-                    && self.workspace.file["review"]["lastLine"]
-                        .as_u64()
-                        .is_some_and(|last| *end as u64 <= last)
-            });
+            .filter(|(start, end)| *start > 0 && last_line.is_some_and(|last| *end as u64 <= last));
         let active = range.is_some_and(|(start, end)| {
             self.workspace
                 .selection
@@ -106,6 +127,7 @@ impl Conversation {
         i: usize,
         preview: &Preview<'_>,
         clicked_link: &mut Option<String>,
+        texts: &mut Vec<cpui::Response>,
     ) {
         let Annotation {
             range,
@@ -113,68 +135,72 @@ impl Conversation {
             marked,
             head,
             shown,
-        } = self.annotation(i);
-        let Preview {
-            blocks,
-            info,
-            accent,
-            ..
-        } = *preview;
+        } = self.annotation(i, preview.last_line);
+        let Preview { blocks, info, .. } = *preview;
         let count = blocks.len();
         let (top, bottom) = Self::block_spacing(blocks, i, count);
-        ui.column()
+        let row = ui
+            .column()
             .w(cpui::Sizing::Percent(1.))
             .px(20)
             .pt(top)
-            .pb(bottom)
-            .children(|ui| {
-                let (texts, block) = ui
-                    .column()
+            .pb(bottom);
+        let paint = |ui: &mut Ui<'_>| {
+            crate::rich_text::with_texts(texts, || {
+                self.paint_markdown(ui, i, preview, clicked_link);
+            });
+            if active || marked {
+                ui.column()
+                    .absolute()
+                    .left(0)
+                    .top(0)
+                    .bottom(0)
+                    .w(2)
+                    .bg(info.alpha(if active { 1. } else { 0.6 }))
+                    .children(|_| {});
+            }
+            if let Some((start, end)) = head {
+                self.markdown_note_button(ui, start, end, shown, preview);
+            }
+        };
+        // Only an annotatable row needs a separate inset highlight and hover target.
+        let (_, block) = if range.is_some() {
+            row.children(|ui| {
+                ui.column()
                     .w_fill()
-                    .when(range.is_some(), |block| block.pl(10).pr(20))
+                    .pl(10)
+                    .pr(20)
                     .rounded(4)
                     .bg(info.alpha(if active { 0.15 } else { 0. }))
-                    .children_with_response(|ui| {
-                        let (_, texts) = crate::rich_text::with_texts(|| {
-                            self.paint_markdown(ui, i, preview, clicked_link);
-                        });
-                        if active || marked {
-                            ui.column()
-                                .absolute()
-                                .left(0)
-                                .top(0)
-                                .bottom(0)
-                                .w(2)
-                                .bg(info.alpha(if active { 1. } else { 0.6 }))
-                                .children(|_| {});
-                        }
-                        if let Some((start, end)) = head {
-                            self.markdown_note_button(ui, start, end, shown, accent);
-                        }
-                        texts
-                    });
-                for target in texts.iter().chain([&block]) {
-                    self.markdown_menu(ui, target, range, preview);
-                }
-                if active
-                    && let Some((start, end)) = range
-                    && self
-                        .workspace
-                        .selection
-                        .as_ref()
-                        .is_some_and(|(_, a, b)| (start..=end).contains(&(*a).max(*b)))
-                {
-                    self.workspace.note_anchor = Some(block);
-                }
-                // Selectable text and the comment button can own the pointer.
-                let hovered = ui
-                    .pointer()
-                    .is_some_and(|(x, y)| block.rect().contains(x, y));
-                if hovered != (self.workspace.markdown_hover == Some(i)) {
-                    self.workspace.markdown_hover = hovered.then_some(i);
-                    ui.request_repaint();
-                }
-            });
+                    .children_with_response(paint)
+            })
+        } else {
+            row.children_with_response(paint)
+        };
+        for target in texts.iter().chain([&block]) {
+            self.markdown_menu(ui, target, range, preview);
+        }
+        if range.is_none() {
+            return;
+        }
+        if active
+            && let Some((start, end)) = range
+            && self
+                .workspace
+                .selection
+                .as_ref()
+                .is_some_and(|(_, a, b)| (start..=end).contains(&(*a).max(*b)))
+        {
+            self.workspace.note_anchor = Some(block);
+        }
+        // Selectable text and the comment button can own the pointer.
+        let hovered = ui
+            .pointer()
+            .is_some_and(|(x, y)| block.rect().contains(x, y));
+        if hovered != (self.workspace.markdown_hover == Some(i)) {
+            self.workspace.markdown_hover = hovered.then_some(i);
+            ui.request_repaint();
+        }
     }
     fn markdown_menu(
         &mut self,
@@ -192,7 +218,7 @@ impl Conversation {
             if assets::context_action(ui, "copy", copy, selected.is_some(), false)
                 && let Some(range) = selected
             {
-                ui.copy_text(selected_text(preview.blocks, range));
+                ui.copy_text(crate::Timeline::selected_blocks(preview.blocks, range));
             }
         });
     }
@@ -246,14 +272,21 @@ impl Conversation {
         start: u32,
         end: u32,
         shown: bool,
-        accent: cpui::Color,
+        preview: &Preview<'_>,
     ) {
         let label = format!("{} · {}–{}", assets::t("review.add"), start, end);
-        let muted = ui.theme().muted_foreground;
-        let icon = assets::icon_color_at(ui, "message-square-text", false, muted, 14.);
+        let icon = preview.note_icon.get_or_init(|| {
+            assets::icon_color_at(
+                ui,
+                "message-square-text",
+                false,
+                ui.theme().muted_foreground,
+                14.,
+            )
+        });
         let mut theme = ui.theme();
         theme.control_height_sm = 24.;
-        theme.muted = accent;
+        theme.muted = preview.accent;
         let clicked = ui
             .row()
             .absolute()
@@ -264,7 +297,7 @@ impl Conversation {
             .children(|ui| {
                 ui.with_theme(theme, |ui| {
                     ui.button(&label)
-                        .icon(&icon)
+                        .icon(icon)
                         .icon_only()
                         .icon_size(14.)
                         .ghost()
@@ -279,7 +312,7 @@ impl Conversation {
     }
     fn markdown_selection(&mut self, ui: &mut Ui<'_>, group: SelectionGroup, blocks: &[Block]) {
         if let Some(range) = ui.take_selection_copy(group) {
-            ui.copy_text(selected_text(blocks, range));
+            ui.copy_text(crate::Timeline::selected_blocks(blocks, range));
         }
         // CPUI finishes the drag after layout, after this frame's UI has run.
         // Consume the release once, against the same file snapshot, on the next pass.

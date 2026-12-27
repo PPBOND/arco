@@ -75,6 +75,25 @@ pub(crate) fn child_roots(parent: &Value, cwd: &Path) -> Value {
     }
 }
 
+/// Where the commands of a child in `cwd` run: in the environments of its parent. One with a folder
+/// of its own has that in each of them in the place of the parent's, which Codex would add to the
+/// folders that it may write in.
+pub(crate) fn child_environments(parent: &Value, cwd: &Path) -> Value {
+    let mut environments = parent["environments"].clone();
+    if is_folder(&parent["cwd"], cwd) {
+        return environments;
+    }
+    for environment in environments.as_array_mut().into_iter().flatten() {
+        if environment["cwd"] == parent["cwd"] {
+            environment["cwd"] = json!(cwd);
+            if let Some(roots) = environment.get_mut("runtimeWorkspaceRoots") {
+                *roots = json!([cwd]);
+            }
+        }
+    }
+    environments
+}
+
 /// Whether Codex started a child in `cwd` with the access of its parent. A folder of its own takes
 /// the place of the parent's folders, and it may write in no other that the parent may not.
 pub(crate) fn has_access_of(parent: &Value, reply: &Value, cwd: &Path) -> bool {
@@ -95,6 +114,22 @@ pub(crate) fn has_access_of(parent: &Value, reply: &Value, cwd: &Path) -> bool {
             }
             child["sandbox"]["writableRoots"] = parent["sandbox"]["writableRoots"].clone();
         }
+        let own = child["environments"].as_array_mut().into_iter().flatten();
+        let parents = parent["environments"].as_array().into_iter().flatten();
+        for (own, parents) in own.zip(parents) {
+            if parents["cwd"] != parent["cwd"] {
+                continue;
+            }
+            let roots = own["runtimeWorkspaceRoots"].as_array();
+            if !there(&own["cwd"]) || roots.is_some_and(|roots| !roots.iter().all(there)) {
+                return false;
+            }
+            for field in ["cwd", "runtimeWorkspaceRoots"] {
+                if let Some(value) = own.get_mut(field) {
+                    *value = parents[field].clone();
+                }
+            }
+        }
         for field in ["cwd", "runtimeWorkspaceRoots"] {
             child[field] = parent[field].clone();
         }
@@ -104,10 +139,13 @@ pub(crate) fn has_access_of(parent: &Value, reply: &Value, cwd: &Path) -> bool {
 
 #[test]
 fn a_child_with_its_own_folder_cannot_write_in_that_of_its_parent() {
-    // As Codex 0.179.0 answers `thread/start`.
+    // As Codex 0.179.0 answers `thread/start`. Without a list of environments it takes the usual one.
     let reply = |cwd: &str, roots: Value, writable: Value, profile: &str| {
+        let environment = json!({"environmentId": "local", "cwd": roots[0],
+            "runtimeWorkspaceRoots": roots});
         json!({"cwd": cwd, "runtimeWorkspaceRoots": roots, "approvalPolicy": "on-request",
-            "approvalsReviewer": "user", "modelProvider": "openai", "thread": {},
+            "approvalsReviewer": "user", "modelProvider": "openai",
+            "thread": {"environments": [environment]},
             "activePermissionProfile": {"id": profile, "extends": null},
             "sandbox": {"type": "workspaceWrite", "writableRoots": writable, "networkAccess": false,
                 "excludeTmpdirEnvVar": false, "excludeSlashTmp": false}})
@@ -142,15 +180,65 @@ fn a_child_with_its_own_folder_cannot_write_in_that_of_its_parent() {
     assert!(has_access_of(&parent, &apart, own));
 }
 
+#[test]
+fn a_child_works_in_the_environments_of_its_parent() {
+    let local = |folder: &str| json!({"environmentId": "local", "cwd": folder, "runtimeWorkspaceRoots": [folder]});
+    let remote = json!({"environmentId": "remote", "cwd": "/srv", "runtimeWorkspaceRoots": []});
+    let reply = |cwd: &str, environments: Value| {
+        json!({"cwd": cwd, "runtimeWorkspaceRoots": [cwd], "approvalPolicy": "on-request",
+            "approvalsReviewer": "user", "modelProvider": "openai",
+            "thread": {"environments": environments}, "sandbox": {"type": "dangerFullAccess"}})
+    };
+    let (work, own) = (Path::new("/work"), Path::new("/own"));
+    for (parents, childs) in [
+        (json!([local("/work")]), json!([local("/own")])),
+        (
+            json!([local("/work"), remote]),
+            json!([local("/own"), remote]),
+        ),
+        // An early version of Codex does not name the folders of an environment, or none at all.
+        (
+            json!([{"environmentId": "local", "cwd": "/work"}]),
+            json!([{"environmentId": "local", "cwd": "/own"}]),
+        ),
+        (json!([]), json!([])),
+        (Value::Null, Value::Null),
+    ] {
+        let parent = launch_policy(&reply("/work", parents.clone()), "sandbox").unwrap();
+        assert_eq!(child_environments(&parent, work), parents);
+        assert_eq!(child_environments(&parent, own), childs);
+        assert!(
+            has_access_of(&parent, &reply("/own", childs), own),
+            "{parents}"
+        );
+        // One more, or another one, is not what the parent has.
+        for other in [
+            json!([local("/own"), local("/own"), local("/own")]),
+            json!([{"environmentId": "other", "cwd": "/own", "runtimeWorkspaceRoots": ["/own"]}]),
+        ] {
+            assert!(
+                !has_access_of(&parent, &reply("/own", other), own),
+                "{parents}"
+            );
+        }
+    }
+    // The folder of the parent stays out of reach.
+    let parent = launch_policy(&reply("/work", json!([local("/work")])), "sandbox").unwrap();
+    assert!(!has_access_of(
+        &parent,
+        &reply("/own", json!([local("/work")])),
+        own
+    ));
+}
+
 impl super::State {
     pub(super) fn allows_child_edits(&self) -> bool {
         self.selected.get("mode").is_none_or(|m| m == "default")
-            && self.child_policy.as_ref().is_some_and(|policy| {
-                matches!(
-                    policy["sandbox"]["type"].as_str(),
-                    Some("workspaceWrite" | "dangerFullAccess")
-                )
-            })
+            // One that Codex did not report, or that Arco does not know, keeps no child from work.
+            && self
+                .child_policy
+                .as_ref()
+                .is_none_or(|policy| policy["sandbox"]["type"] != "readOnly")
     }
 
     pub(super) fn activate_child_policy(&mut self, turn: String) {
@@ -165,7 +253,10 @@ impl super::State {
 fn cross_agent_edits_require_a_writable_parent_for_the_entire_turn() {
     let mut state = super::State::default();
     state.activate_child_policy("initial".into());
-    assert!(!state.child_edits_at_start);
+    assert!(
+        state.child_edits_at_start,
+        "an unknown policy limits nothing"
+    );
     state.child_policy =
         Some(json!({"sandbox":{"type":"readOnly"},"activePermissionProfile":{"id":"custom"}}));
     state.activate_child_policy("a".into());

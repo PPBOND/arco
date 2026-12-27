@@ -175,7 +175,9 @@ impl Conversation {
                         Self::custom_details(ui, agent);
                         let open = editing && agent["id"].as_str() == Some(editing_id);
                         ui.row().disabled(disabled).children(|ui| {
-                            if assets::button(ui, "pencil", assets::t("thread.rename")) {
+                            if ui.row().disabled(editing).children(|ui| {
+                                assets::button(ui, "pencil", assets::t("thread.rename"))
+                            }) {
                                 edit = Some(agent.clone());
                             }
                             if ui.row().disabled(open).children(|ui| {

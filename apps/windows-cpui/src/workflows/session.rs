@@ -30,6 +30,7 @@ impl Conversation {
             return;
         };
         state.selected = Some(id);
+        state.reveal_step = step.kind == WorkflowStepKind::Human;
         if step.kind == WorkflowStepKind::Agent {
             state.popup = Some(Box::default());
         }
@@ -44,16 +45,15 @@ impl Conversation {
     fn close_step_session(&mut self, ui: &mut Ui<'_>) {
         ui.close_dialog(KEY);
         self.product.workflows.popup = None;
-        let refresh = !self.child.id.is_empty() && self.child.id == self.selected;
         self.close_child();
-        if refresh {
+        if self.behind {
             self.reopen();
         }
     }
 
     fn attach_step_thread(&mut self, thread: &str) {
         if thread == self.selected {
-            // The child owns incoming events until close_step_session refreshes the main view.
+            // The child owns incoming events. The main view is read again once it shows.
             self.child.id = thread.to_owned();
             self.reload_child();
         } else {
@@ -489,14 +489,11 @@ impl Popup {
     ) -> bool {
         let mut close = false;
         let (model, effort) = canvas::option_labels(def);
-        let mut detail = canvas::display_model(
-            model
-                .as_deref()
-                .or(def.agent_id.as_deref())
-                .unwrap_or_default(),
-        );
+        let mut detail =
+            canvas::display_model(model.or(def.agent_id.as_deref()).unwrap_or_default());
         if let Some(e) = effort {
-            detail.push_str(&format!(" · {}", canvas::first_upper(&e)));
+            detail.push_str(" · ");
+            detail.push_str(&canvas::first_upper(e));
         }
         if step.rounds > 0 {
             detail.push_str(" · ");

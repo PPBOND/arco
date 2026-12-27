@@ -22,24 +22,26 @@ impl Conversation {
                         .product
                         .thread
                         .as_ref()
-                        .and_then(|t| t.parent.as_ref())
-                        .filter(|p| {
-                            !p.thread_id.starts_with("workflow:") && p.thread_id != self.selected
-                        })
+                        .and_then(crate::child::parent_session)
                         && header_button(ui, "arrow-left", assets::t("thread.openParent"))
                     {
-                        self.open_from(ui, parent.thread_id.clone());
+                        self.open_from(ui, parent.to_owned());
                         return;
                     }
-                    if let Some((agent, project)) = self.header_place() {
+                    if let Some(thread) = &self.product.thread {
                         const PROJECT_MAX: f32 = 104.;
                         const PARENT_MAX: f32 = 176.;
-                        let place = match self.header_parent() {
-                            Some(parent) => Some((parent, PARENT_MAX)),
-                            None => project.map(|project| (project, PROJECT_MAX)),
+                        let min_room = if split { 500. } else { 380. };
+                        let place = if room < min_room {
+                            None
+                        } else if let Some(parent) = self.header_parent() {
+                            Some((parent, PARENT_MAX))
+                        } else {
+                            self.header_place()
+                                .and_then(|(_, project)| project)
+                                .map(|project| (project, PROJECT_MAX))
                         };
-                        let place = place.filter(|_| room >= if split { 500. } else { 380. });
-                        Self::breadcrumb(ui, &agent, place);
+                        Self::breadcrumb(ui, &thread.agent_id, place);
                     }
                     let title = self.product.thread.as_ref().map_or_else(
                         || self.untitled().into(),
@@ -53,30 +55,42 @@ impl Conversation {
                 if room >= 345. {
                     self.worktree_button(ui, room >= 560.);
                 }
-                if room >= 345.
-                    && let Some(count) = self
-                        .product
-                        .thread
-                        .as_ref()
-                        .map(|t| t.child_count)
-                        .filter(|n| *n > 0)
-                {
-                    let icon = assets::icon(ui, "layers", false);
-                    let label = assets::t("thread.subSessions").replace("{n}", &count.to_string());
-                    if ui
-                        .button(count.to_string())
-                        .small()
-                        .icon(&icon)
-                        .ghost()
-                        .tooltip(label)
-                        .clicked()
-                    {
-                        self.open_children(self.selected.clone());
-                    }
-                }
+                self.children_button(ui, room);
                 self.header_controls(ui, compact);
             });
     }
+    /// Leads to the children, and tells what they need. The card of such a child can be far up in the
+    /// conversation, so that shows in a narrow window as well.
+    fn children_button(&mut self, ui: &mut Ui<'_>, room: f32) {
+        use crate::sidebar::model::{Mark, mark};
+        let count = self.product.thread.as_ref().map_or(0, |t| t.child_count);
+        if count == 0 {
+            return;
+        }
+        let first = self.child_in_hand();
+        let urgent = match first.and_then(|child| mark(child, &self.product.prefs)) {
+            Some(Mark::Input) => Some(("hand", "warningForeground", "status.awaiting_input")),
+            Some(Mark::Error) => Some(("circle-alert", "error", "item.failed")),
+            _ => None,
+        };
+        if room < 345. && urgent.is_none() {
+            return;
+        }
+        let label = assets::t("thread.subSessions").replace("{n}", &count.to_string());
+        let (icon, label) = match urgent {
+            Some((icon, token, state)) => {
+                let ink = crate::work_header::token(token);
+                let icon = assets::icon_color_at(ui, icon, false, ink, 16.);
+                (icon, format!("{label} · {}", assets::t(state)))
+            }
+            None => (assets::icon(ui, "layers", false), label),
+        };
+        let button = ui.button(count.to_string()).small().icon(&icon).ghost();
+        if button.tooltip(label).clicked() {
+            self.open_children(self.selected.clone());
+        }
+    }
+
     /// Says in which folder of its own a child works, and opens that.
     fn worktree_button(&mut self, ui: &mut Ui<'_>, named: bool) {
         let child = self.product.thread.as_ref();
@@ -107,6 +121,16 @@ impl Conversation {
         } else {
             assets::t("sidebar.newThread")
         }
+    }
+
+    /// The conversation that a control is for, when others beside it have the same control. A
+    /// screen reader says it after the name of the control.
+    pub(crate) fn told_apart(&self) -> &str {
+        if !self.split.many() {
+            return "";
+        }
+        let thread = self.product.thread.as_ref();
+        thread.map_or(self.untitled(), |thread| &*self.title_owner(thread).title)
     }
 
     fn breadcrumb(ui: &mut Ui<'_>, agent: &str, place: Option<(String, f32)>) {

@@ -1,5 +1,6 @@
 mod layout;
 mod markdown;
+mod preview;
 mod refresh;
 mod reviews;
 mod source;

@@ -57,23 +57,26 @@ pub(crate) struct Book {
 }
 impl Book {
     pub fn read(prefs: &Value) -> Self {
+        let mut seen = HashSet::new();
         let recent = prefs["sshRecent"]
             .as_array()
             .into_iter()
             .flatten()
             .filter_map(Value::as_str)
-            .filter(|s| s.len() <= 255)
+            .filter(|s| !s.is_empty() && s.len() <= 255 && seen.insert(*s))
             .take(6)
             .map(str::to_owned)
             .collect();
-        let raw = prefs["sshLogins"].as_object();
-        let logins = raw
+        let mut logins: Vec<_> = prefs["sshLogins"]
+            .as_object()
             .into_iter()
             .flatten()
-            .skip(raw.map_or(0, |m| m.len().saturating_sub(32)))
-            .filter(|(target, _)| target.len() <= 255)
+            .rev()
+            .filter(|(target, _)| !target.is_empty() && target.len() <= 255)
             .filter_map(|(target, value)| Login::read(value).map(|login| (target.clone(), login)))
+            .take(32)
             .collect();
+        logins.reverse();
         Self { recent, logins }
     }
     pub fn login(&self, target: &str) -> Option<&Login> {
@@ -127,36 +130,28 @@ pub(crate) fn rows(query: &str, hosts: &[Host], recent: &[String]) -> Vec<Row> {
         .collect();
     let mut seen = HashSet::new();
     let mut result = Vec::new();
-    if !typed.is_empty()
-        && !typed.chars().any(char::is_whitespace)
-        && !recent.iter().any(|target| target == typed)
-        && !details.contains_key(typed)
-    {
-        result.push(Row {
-            target: typed.into(),
-            detail: String::new(),
-            typed: true,
-            removable: false,
-        });
-    }
-    for target in recent
-        .iter()
-        .map(String::as_str)
+    // Enter defaults to the exact target even when an earlier recent host also matches.
+    let exact = (!typed.is_empty() && !typed.chars().any(char::is_whitespace)).then_some(typed);
+    for target in exact
+        .into_iter()
+        .chain(recent.iter().map(String::as_str))
         .chain(hosts.iter().map(|host| host.alias.as_str()))
     {
         if !seen.insert(target) {
             continue;
         }
-        let detail = details.get(target).copied().unwrap_or("");
-        if needle.is_empty()
+        let detail = details.get(target).copied();
+        if target == typed
+            || needle.is_empty()
             || target.to_lowercase().contains(&needle)
-            || detail.to_lowercase().contains(&needle)
+            || detail.is_some_and(|s| s.to_lowercase().contains(&needle))
         {
+            let manual = target == typed && detail.is_none() && !recent.iter().any(|s| s == target);
             result.push(Row {
                 target: target.into(),
-                detail: detail.into(),
-                typed: false,
-                removable: !details.contains_key(target),
+                detail: detail.unwrap_or_default().into(),
+                typed: manual,
+                removable: !manual && detail.is_none(),
             });
         }
     }
@@ -226,6 +221,38 @@ mod tests {
         let restored = Book::read(&serde_json::from_str::<Value>(&saved.to_string()).unwrap());
         assert_eq!(restored.logins, book.logins);
     }
+    #[test]
+    fn restore_counts_only_distinct_recent_hosts_and_recognized_logins() {
+        let mut prefs = json!({"sshRecent":["", "a", "a", "b", "c", "d", "e", "f", "g"]});
+        for i in 0..33 {
+            prefs["sshLogins"][format!("host-{i}")] = json!({"auth":"private_key"});
+        }
+        prefs["sshLogins"]["unknown"] = json!({"auth":"unknown"});
+        let book = Book::read(&prefs);
+        assert_eq!(book.recent, ["a", "b", "c", "d", "e", "f"]);
+        assert_eq!(book.logins.len(), 32);
+        assert_eq!(book.logins.first().unwrap().0, "host-1");
+        assert_eq!(book.logins.last().unwrap().0, "host-32");
+    }
+
+    #[test]
+    fn exact_target_precedes_partial_matches_without_losing_its_origin() {
+        let recent = vec!["nas-backup".into(), "nas".into()];
+        let hosts = [Host {
+            alias: "nas".into(),
+            detail: "user@nas".into(),
+        }];
+        let found = rows(" nas ", &hosts, &recent);
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0].target, "nas");
+        assert_eq!(found[0].detail, "user@nas");
+        assert!(!found[0].typed && !found[0].removable);
+        assert_eq!(found[1].target, "nas-backup");
+        let recent_only = rows("nas", &[], &recent);
+        assert_eq!(recent_only[0].target, "nas");
+        assert!(!recent_only[0].typed && recent_only[0].removable);
+    }
+
     #[test]
     fn hosts_merge_recent_first_filter_details_and_only_forget_own_records() {
         let hosts = vec![

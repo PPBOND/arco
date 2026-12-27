@@ -19,6 +19,8 @@ pub(crate) struct Harnesses(std::sync::Mutex<State>);
 struct State {
     latest: BTreeMap<String, (Option<String>, i64)>,
     tasks: BTreeMap<String, Task>,
+    // Only one command runs at a time, but a cancelled one can still be renewing agents.
+    serial: u64,
 }
 
 struct Task {
@@ -28,8 +30,39 @@ struct Task {
 }
 
 impl State {
-    fn running(&self) -> bool {
-        self.tasks.values().any(|task| task.stop.is_some())
+    fn start(&mut self, id: &str, action: HarnessAction) -> Result<(u64, oneshot::Receiver<()>)> {
+        if self.tasks.values().any(|task| task.stop.is_some()) {
+            return Err(AgentError::new(
+                ErrorCode::Busy,
+                "Another installation is still running",
+            ));
+        }
+        let (stop, stopped) = oneshot::channel();
+        let task = Task {
+            shown: HarnessTask {
+                action,
+                output: None,
+                error: None,
+            },
+            stop: Some(stop),
+        };
+        self.serial += 1;
+        self.tasks.insert(id.to_owned(), task);
+        Ok((self.serial, stopped))
+    }
+
+    fn finish(&mut self, id: &str, serial: u64, error: Option<String>) {
+        if self.serial != serial {
+            return;
+        }
+        if let Some(error) = error {
+            if let Some(task) = self.tasks.get_mut(id) {
+                task.stop = None;
+                task.shown.error = Some(error);
+            }
+        } else {
+            self.tasks.remove(id);
+        }
     }
 }
 
@@ -152,26 +185,7 @@ impl Core {
         let source = program.map(|program| harness::source(maker, program));
         let command = harness::command(maker, source.as_ref().zip(program), action)
             .ok_or_else(|| bad_request("Arco does not know how to do this for this harness"))?;
-        let (stop, stopped) = oneshot::channel();
-        {
-            let mut state = self.harnesses.0.lock().unwrap();
-            if state.running() {
-                return Err(AgentError::new(
-                    ErrorCode::Busy,
-                    "Another installation is still running",
-                ));
-            }
-            let shown = HarnessTask {
-                action,
-                output: None,
-                error: None,
-            };
-            let task = Task {
-                shown,
-                stop: Some(stop),
-            };
-            state.tasks.insert(id.clone(), task);
-        }
+        let (serial, stopped) = self.harnesses.0.lock().unwrap().start(&id, action)?;
         let users: Vec<_> = agents
             .iter()
             .filter(|agent| harness_of(&agent.id) == id)
@@ -185,7 +199,7 @@ impl Core {
         let leases = match leases {
             Ok(leases) => leases,
             Err(error) => {
-                self.harnesses.0.lock().unwrap().tasks.remove(&id);
+                self.harnesses.0.lock().unwrap().finish(&id, serial, None);
                 return Err(error);
             }
         };
@@ -194,22 +208,12 @@ impl Core {
         tokio::spawn(async move {
             let ended = tokio::select! {
                 _ = stopped => None,
-                ended = core.run_command(&id, &name, command) => Some(ended),
+                ended = core.run_command(&id, serial, &name, command) => Some(ended),
             };
             core.renew_agents(&users, leases).await;
-            {
+            if let Some(result) = ended {
                 let mut state = core.harnesses.0.lock().unwrap();
-                match ended {
-                    Some(Err(error)) => {
-                        if let Some(task) = state.tasks.get_mut(&id) {
-                            task.stop = None;
-                            task.shown.error = Some(error);
-                        }
-                    }
-                    Some(Ok(())) => drop(state.tasks.remove(&id)),
-                    // `cancel_harness` has removed it, and another one may have begun.
-                    None => {}
-                }
+                state.finish(&id, serial, result.err());
             }
             core.publish_harnesses().await;
         });
@@ -287,6 +291,7 @@ impl Core {
     async fn run_command(
         self: &Arc<Self>,
         id: &str,
+        serial: u64,
         name: &str,
         command: Command,
     ) -> std::result::Result<(), String> {
@@ -314,7 +319,7 @@ impl Core {
                 }
                 if tokio::time::Instant::now() >= next {
                     next = tokio::time::Instant::now() + PACE;
-                    self.show_harness_output(id, line).await;
+                    self.show_harness_output(id, serial, line).await;
                 }
             }
             process.wait().await
@@ -341,9 +346,12 @@ impl Core {
         }
     }
 
-    async fn show_harness_output(self: &Arc<Self>, id: &str, line: &str) {
+    async fn show_harness_output(self: &Arc<Self>, id: &str, serial: u64, line: &str) {
         {
             let mut state = self.harnesses.0.lock().unwrap();
+            if state.serial != serial {
+                return;
+            }
             let Some(task) = state.tasks.get_mut(id) else {
                 return;
             };
@@ -351,4 +359,18 @@ impl Core {
         }
         self.publish_harnesses().await;
     }
+}
+
+#[test]
+fn late_completion_keeps_restarted_installation() {
+    let mut state = State::default();
+    let (old, _first) = state.start("codex", HarnessAction::Install).unwrap();
+    state.tasks.remove("codex");
+    let (new, _second) = state.start("codex", HarnessAction::Install).unwrap();
+    state.finish("codex", old, Some("old failure".into()));
+    assert!(state.tasks["codex"].shown.error.is_none());
+    state.finish("codex", old, None);
+    assert!(state.tasks["codex"].stop.is_some());
+    state.finish("codex", new, None);
+    assert!(state.tasks.is_empty());
 }

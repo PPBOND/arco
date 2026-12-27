@@ -81,6 +81,8 @@ enum State {
     Queued {
         replies: Receiver<Reply>,
         size: Option<(f32, f32)>,
+        /// Only a sole viewer can cancel this job on resize. Shared jobs expire when unseen.
+        owner: Option<u64>,
         /// Dropping the entry drops this, which tells the thread to skip a job not started.
         _alive: Arc<()>,
     },
@@ -110,7 +112,7 @@ impl Entry {
 #[derive(Default)]
 struct Cache {
     /// Entries by source, so a lookup allocates nothing.
-    entries: HashMap<String, Vec<Entry>>,
+    entries: HashMap<Arc<str>, Vec<Entry>>,
     clock: u64,
 }
 
@@ -130,15 +132,25 @@ pub(crate) fn get(ui: &mut Ui<'_>, source: &str, room: f32) -> Shown {
         scale,
         width: ((device / WIDTH_STEP).floor() * WIDTH_STEP).max(WIDTH_STEP) as u32,
     };
-    let shown = CACHE.with(|cache| cache.borrow_mut().get(source, style, || ui.waker()));
-    if let Shown::Pending { retry: true, .. } = shown {
-        ui.request_repaint_after(RETRY);
-    }
-    shown
+    CACHE.with_borrow_mut(|cache| {
+        // The first lookup gives this row an identity independent of the source and pane width.
+        let row = ui.local("diagram-row", || cache.clock);
+        let shown = cache.get(source, style, row, || ui.waker());
+        if let Shown::Pending { retry: true, .. } = shown {
+            ui.request_repaint_after(RETRY);
+        }
+        cache.or_previous(source, style, shown)
+    })
 }
 
 impl Cache {
-    fn get(&mut self, source: &str, style: Style, waker: impl FnOnce() -> Waker) -> Shown {
+    fn get(
+        &mut self,
+        source: &str,
+        style: Style,
+        row: u64,
+        waker: impl FnOnce() -> Waker,
+    ) -> Shown {
         self.clock += 1;
         let now = Instant::now();
         if let Some(entry) = self
@@ -148,18 +160,24 @@ impl Cache {
         {
             entry.used = self.clock;
             entry.seen = now;
-            let queued = matches!(entry.state, State::Queued { .. });
+            let State::Queued { owner, .. } = &mut entry.state else {
+                return entry.shown();
+            };
+            if *owner != Some(row) {
+                *owner = None;
+            }
             let shown = entry.poll();
-            if queued && matches!(shown, Shown::Ready { .. }) {
+            if matches!(shown, Shown::Ready { .. }) {
                 self.prune();
             }
-            return self.or_previous(source, style, shown);
+            return shown;
         }
         self.forget_unseen(now);
         let alive = Arc::new(());
         let (sender, replies) = mpsc::sync_channel(2);
+        let source = Arc::<str>::from(source);
         let job = Job {
-            source: source.to_owned(),
+            source: source.clone(),
             style,
             alive: Arc::downgrade(&alive),
             replies: sender,
@@ -175,32 +193,26 @@ impl Cache {
             }
             Err(Rejected::Stopped) => return Shown::Failed,
         }
-        let entries = self.entries.entry(source.to_owned()).or_default();
-        // A diagram wanted at another width no longer needs drawing at the old one.
-        entries.retain(|entry| {
-            !matches!(entry.state, State::Queued { .. })
-                || entry.style.dark != style.dark
-                || entry.style.scale != style.scale
-        });
+        let entries = self.entries.entry(source).or_default();
+        entries.retain(
+            |entry| !matches!(entry.state, State::Queued { owner: Some(id), .. } if id == row),
+        );
         entries.push(Entry {
             style,
             state: State::Queued {
                 replies,
                 size: None,
+                owner: Some(row),
                 _alive: alive,
             },
             used: self.clock,
             seen: now,
         });
         self.prune();
-        self.or_previous(
-            source,
-            style,
-            Shown::Pending {
-                size: None,
-                retry: false,
-            },
-        )
+        Shown::Pending {
+            size: None,
+            retry: false,
+        }
     }
 
     /// While a diagram is drawn for a new width, the one drawn for another width in the same theme
@@ -326,7 +338,7 @@ impl Entry {
 }
 
 struct Job {
-    source: String,
+    source: Arc<str>,
     style: Style,
     alive: Weak<()>,
     replies: SyncSender<Reply>,
@@ -368,8 +380,9 @@ fn work(jobs: Receiver<Job>) {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| draw(&job, &mut fonts)))
                 .ok()
                 .flatten();
-        let _ = job.replies.try_send(Reply::Done(bitmap));
-        job.waker.wake();
+        if job.replies.try_send(Reply::Done(bitmap)).is_ok() {
+            job.waker.wake();
+        }
     }
 }
 
@@ -403,9 +416,9 @@ fn draw(job: &Job, fonts: &mut Option<Arc<resvg::usvg::fontdb::Database>>) -> Op
         (width * fit).floor().max(1.) as u32,
         (height * fit).floor().max(1.) as u32,
     );
-    let _ = job
-        .replies
-        .try_send(Reply::Size(w as f32 / scale, h as f32 / scale));
+    job.replies
+        .try_send(Reply::Size(w as f32 / scale, h as f32 / scale))
+        .ok()?;
     job.waker.wake();
     if job.alive.strong_count() == 0 {
         return None;

@@ -28,26 +28,35 @@ impl Projection {
     }
 
     pub fn set(&mut self, ordinal: u64, mut record: Metadata, rows: usize) {
-        record.stats.rows = if record.hidden { 0 } else { rows };
-        let before = self.records.get(ordinal).cloned();
+        // An echoed answer or a Markdown reference definition may produce no rows.
+        // Keep the ordinal for pagination, but only explicit turn boundaries can stand alone.
+        record.hidden |= rows == 0 && !record.user && !record.end;
+        let before = self.records.get(ordinal);
+        if record.hidden {
+            record.stats = Totals::default();
+            record.settled = false;
+            record.folded = false;
+        } else {
+            record.stats.rows = rows;
+            record.folded = if let Some(old) = before.filter(|old| !old.hidden) {
+                old.folded
+            } else if let Some((_, span)) =
+                self.spans.floor(ordinal).filter(|(_, s)| s.end >= ordinal)
+            {
+                span.work
+            } else {
+                record.base
+            };
+        }
+        // A text-only replacement is already in the timeline.
+        if before == Some(&record) {
+            return;
+        }
+        let before = before.cloned();
         if record.stats.images > 0 {
             self.pictures.insert(ordinal);
         } else {
             self.pictures.remove(&ordinal);
-        }
-        if let Some(old) = before.as_ref().filter(|old| !old.hidden) {
-            record.folded = old.folded;
-            // A text-only replacement is already in the timeline. It cannot
-            // change spans, boundaries or the live marker.
-            if record == *old {
-                return;
-            }
-        } else if let Some((_, span)) = self
-            .spans
-            .floor(ordinal)
-            .filter(|(_, span)| span.end >= ordinal)
-        {
-            record.folded = span.work;
         }
         self.records.insert(ordinal, record.clone());
         if record.settled {
@@ -66,17 +75,13 @@ impl Projection {
 
     fn update_folding(
         &mut self,
-        mut record: Metadata,
+        record: Metadata,
         ordinal: u64,
         before: Option<crate::work_projection::Metadata>,
     ) {
         if record.hidden {
-            record.folded = false;
-            self.records.insert(ordinal, record.clone());
             if before.as_ref().is_some_and(|old| !old.hidden) {
                 self.repartition(ordinal, None);
-            } else {
-                self.refresh_containing(ordinal);
             }
         } else if self
             .spans
@@ -85,8 +90,7 @@ impl Projection {
         {
             self.refresh_containing(ordinal);
         } else {
-            self.make_span(ordinal, ordinal, record.folded, false);
-            self.merge(ordinal);
+            self.insert_span(ordinal, Some(record.folded), false);
         }
         let user_changed = before
             .as_ref()
@@ -111,10 +115,9 @@ impl Projection {
         {
             self.insert_boundary(boundary, false);
         }
-        self.refresh_turn(ordinal);
-        let fold =
-            record.base || record.settled && self.limit(ordinal).is_some_and(|end| ordinal < end);
+        let limit = self.refresh_turn(ordinal);
         if !record.hidden {
+            let fold = record.base || record.settled && limit.is_some_and(|end| ordinal < end);
             self.fold(ordinal, fold);
         }
         self.sync_live();
@@ -137,8 +140,8 @@ impl Projection {
         if let Some(mut record) = self
             .records
             .get(ordinal)
-            .cloned()
             .filter(|r| r.hidden && r.reasoning && !text.trim().is_empty())
+            .cloned()
         {
             record.hidden = false;
             record.stats = Totals {
@@ -223,8 +226,7 @@ impl Projection {
         !matches!((turn(ordinal), turn(end)), (Some(a), Some(b)) if a != b)
     }
 
-    pub(super) fn limit(&self, ordinal: u64) -> Option<u64> {
-        let (start, end) = self.bounds(ordinal);
+    fn limit(&self, start: u64, end: u64) -> Option<u64> {
         let total = self.records.range(start, end);
         if end == u64::MAX && self.running && total.end.is_none() {
             return None;
@@ -232,11 +234,12 @@ impl Projection {
         Some(total.work?.min(total.answer?))
     }
 
-    pub(super) fn refresh_turn(&mut self, ordinal: u64) {
+    fn refresh_turn(&mut self, ordinal: u64) -> Option<u64> {
         let (start, end) = self.bounds(ordinal);
-        let limit = self.limit(ordinal);
+        let limit = self.limit(start, end);
         let before = self.thresholds.insert(start, limit).flatten();
         self.reclassify(start, end, before, limit);
+        limit
     }
 
     pub(super) fn reclassify(
@@ -330,7 +333,7 @@ impl Projection {
             return;
         }
         let (start, end) = self.bounds(ordinal);
-        let limit = self.limit(ordinal);
+        let limit = self.limit(start, end);
         self.thresholds.remove(&ordinal);
         self.thresholds.insert(start, limit);
         if let Some(left_end) = ordinal.checked_sub(1) {
@@ -384,16 +387,13 @@ impl Projection {
     }
 
     pub(super) fn fold(&mut self, ordinal: u64, folded: bool) {
-        let Some(mut record) = self.records.get(ordinal).cloned() else {
+        let Some(record) = self.records.get(ordinal) else {
             return;
         };
-        if record.hidden {
+        if record.hidden || record.folded == folded {
             return;
         }
-        if record.folded == folded {
-            self.refresh_containing(ordinal);
-            return;
-        }
+        let mut record = record.clone();
         record.folded = folded;
         self.records.insert(ordinal, record);
         self.repartition(ordinal, Some(folded));
@@ -405,7 +405,7 @@ impl Projection {
             .floor(ordinal)
             .filter(|(_, s)| s.end >= ordinal)
             .map(|(n, s)| (n, s.clone()));
-        let expanded = container.as_ref().is_some_and(|(_, s)| s.expanded);
+        let expanded = folded.is_some() && container.as_ref().is_some_and(|(_, s)| s.expanded);
         if let Some((start, span)) = container {
             self.spans.remove(start);
             if start < ordinal {
@@ -420,48 +420,30 @@ impl Projection {
                 }
             }
         }
-        if let Some(folded) = folded {
-            self.make_span(ordinal, ordinal, folded, expanded);
-            self.merge(ordinal);
-        } else if let Some(left) = ordinal
-            .checked_sub(1)
-            .and_then(|n| self.spans.floor(n))
-            .map(|(n, _)| n)
-        {
-            self.merge(left);
-        }
+        self.insert_span(ordinal, folded, expanded);
     }
 
-    pub(super) fn merge(&mut self, ordinal: u64) {
-        let Some((mut start, mut span)) = self.spans.floor(ordinal).map(|(n, s)| (n, s.clone()))
-        else {
-            return;
-        };
-        if !span.work {
+    // Build the final group once. A hidden item only joins two existing groups.
+    fn insert_span(&mut self, ordinal: u64, folded: Option<bool>, mut expanded: bool) {
+        if folded == Some(false) {
+            self.make_span(ordinal, ordinal, false, expanded);
             return;
         }
-        if let Some((left, previous)) = start
-            .checked_sub(1)
-            .and_then(|n| self.spans.floor(n))
-            .filter(|(_, s)| s.work)
-            .map(|(n, s)| (n, s.clone()))
-        {
-            self.spans.remove(start);
-            self.spans.remove(left);
-            span.expanded |= previous.expanded;
+        let (mut start, mut end) = (ordinal, ordinal);
+        if let Some((left, previous)) = self.spans.floor(ordinal).filter(|(_, s)| s.work) {
             start = left;
+            expanded |= previous.expanded;
+        } else if folded.is_none() {
+            return;
         }
-        if let Some((right, next)) = self
-            .spans
-            .next(start)
-            .filter(|(_, s)| s.work)
-            .map(|(n, s)| (n, s.clone()))
-        {
+        if let Some((right, next)) = self.spans.next(ordinal).filter(|(_, s)| s.work) {
+            end = next.end;
+            expanded |= next.expanded;
             self.spans.remove(right);
-            span.end = next.end;
-            span.expanded |= next.expanded;
+        } else if folded.is_none() {
+            return;
         }
-        self.make_span(start, span.end, span.work, span.expanded);
+        self.make_span(start, end, true, expanded);
     }
 
     pub(super) fn sync_live(&mut self) {
@@ -491,7 +473,8 @@ impl Projection {
         } else {
             None
         };
-        for start in [self.live, next].into_iter().flatten() {
+        let previous = self.live.filter(|&start| Some(start) != next);
+        for start in [previous, next].into_iter().flatten() {
             if let Some(mut span) = self.spans.get(start).cloned() {
                 span.live = next == Some(start);
                 span.tail = span.live && !self.aside;

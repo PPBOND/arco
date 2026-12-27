@@ -1,8 +1,7 @@
 use super::{
     AgentError, Arc, ConfigCategory, ConfigOption, ContentBlock, Core, ErrorCode, Item, ItemDraft,
-    ItemKind, NEXT_FAILURE, NoticeLevel, Ordering, QueuedMessage, RETAINED_EVENTS,
-    RequestResolution, Result, ServerEvent, StopReason, ThreadEvent, ThreadStatus, Timeline,
-    ToolStatus, now,
+    ItemKind, NEXT_FAILURE, NoticeLevel, Ordering, QueuedMessage, RequestResolution, Result,
+    ServerEvent, StopReason, ThreadEvent, ThreadStatus, Timeline, ToolStatus, now,
 };
 
 impl Timeline {
@@ -32,9 +31,22 @@ impl Timeline {
                     .insert(call.call_id.clone(), call.child_thread_ids.clone());
             }
         }
-        self.decorate(&mut draft.kind);
         let next = self.items.len();
         let index = *self.by_id.entry(draft.id.clone()).or_insert(next);
+        if emit
+            && !from_history
+            && self.session.is_some()
+            && let ItemKind::UserMessage { content, from } = &mut draft.kind
+        {
+            // The user can write the same words as Arco or a parent, so the text does not tell.
+            let known = self.items.get(index).and_then(|item| match &item.kind {
+                ItemKind::UserMessage { from, .. } => from.clone(),
+                _ => None,
+            });
+            *from = known.or_else(|| self.inbox.arrived(&draft.id, content));
+        } else {
+            self.decorate(&mut draft.kind);
+        }
         if from_history
             && self.items.get(index).is_some_and(|item| {
                 item.kind == draft.kind && item.ts == draft.ts && item.turn_id == draft.turn_id
@@ -120,6 +132,10 @@ impl Timeline {
             if update_turn_status {
                 if !from_history {
                     self.relay.turn = None;
+                    // A normal end retires its stop signal. A winning stop still owns late Unread.
+                    if !self.guidance.workflow_cancelled() {
+                        self.guidance.workflow = Default::default();
+                    }
                 }
                 self.status = if *stop_reason == StopReason::Error {
                     ThreadStatus::Error
@@ -135,10 +151,19 @@ impl Timeline {
 
     pub(super) fn delta(&mut self, item_id: String, delta: String) -> Option<ThreadEvent> {
         let index = *self.by_id.get(&item_id)?;
-        let checkpoint = match &mut Arc::make_mut(&mut self.items)[index].kind {
-            ItemKind::AgentMessage { text, .. } => {
+        let item = &mut Arc::make_mut(&mut self.items)[index];
+        let checkpoint = match &mut item.kind {
+            ItemKind::AgentMessage { text, streaming } => {
                 let previous_size = text.len().max(32).ilog2();
                 text.push_str(&delta);
+                // Clients release the streaming parser on a final snapshot. A late
+                // correction must replace that snapshot, not append to a closed stream.
+                if !*streaming {
+                    if self.following.is_none() {
+                        self.index_pending.item(index, true);
+                    }
+                    return Some(ThreadEvent::ItemUpdated { item: item.clone() });
+                }
                 // Checkpoint at doubling sizes while text is arriving, then flush its final tail.
                 Some(text.len().max(32).ilog2() != previous_size)
             }
@@ -164,9 +189,10 @@ impl Timeline {
             return false;
         };
         self.queue_ops.remove(queue_id);
+        self.guidance.returned.remove(queue_id);
         let _ = self.queue.remove(index);
+        // Keep queue_stopped for further Unread events until the next turn begins.
         self.queue_held &= !self.queue.is_empty();
-        self.queue_stopped &= self.queue_held;
         self.queue_rests &= self.queue_held;
         self.emit_queue(core);
         true
@@ -178,6 +204,10 @@ impl Timeline {
         content: Vec<ContentBlock>,
         attempt: Option<(String, String)>,
     ) -> Result<()> {
+        // A late return can hold the queue while send is awaiting the adapter.
+        if self.queue_stopped && self.queue_held {
+            return Err(crate::conversation::busy());
+        }
         if self.queue.len() >= 32 {
             return Err(AgentError::new(
                 ErrorCode::Busy,
@@ -186,6 +216,10 @@ impl Timeline {
         }
         self.queue_seq += 1;
         let id = format!("q:{}", self.queue_seq);
+        if self.guidance.stopped {
+            self.guidance.since_stop = Some(id.clone());
+        }
+        let content = Arc::new(content);
         let entry = QueuedMessage { id, content };
         if std::mem::take(&mut self.queue_rests) {
             // They may have stopped the turn to say this. What they had queued follows it.
@@ -205,6 +239,7 @@ impl Timeline {
         self.queue_rests = false;
         if !self.queue.is_empty() {
             self.queue_ops.clear();
+            self.guidance.returned.clear();
             self.queue.clear();
             self.emit_queue(core);
         }
@@ -349,10 +384,7 @@ impl Timeline {
             seq: self.seq,
             event,
         });
-        if self.events.len() == RETAINED_EVENTS {
-            self.events.pop_front();
-        }
-        self.events.push_back(event.clone());
+        self.events.push(event.clone());
         core.broadcast(event);
     }
 

@@ -49,6 +49,11 @@ impl<'c> Starts<'c> {
     /// Reads the item of a row, which came without its JSON if that is long.
     pub fn item(&mut self, row: &Row<'_>, defer: bool) -> Result<Option<ItemDraft>> {
         if row.get_ref(0).map_err(internal)? != rusqlite::types::ValueRef::Null {
+            #[cfg(test)]
+            tests::count(
+                self.conn.path(),
+                row.get_ref(0).unwrap().as_bytes().unwrap(),
+            );
             return projection_item(row, defer);
         }
         let at: i64 = row.get(6).map_err(internal)?;
@@ -72,7 +77,42 @@ impl<'c> Starts<'c> {
             .map_err(internal)?;
         let mut rows = whole.query([at]).map_err(internal)?;
         let row = rows.next().map_err(internal)?;
-        row.map_or(Ok(None), |row| projection_item(row, defer))
+        let Some(row) = row else { return Ok(None) };
+        #[cfg(test)]
+        tests::count(
+            self.conn.path(),
+            row.get_ref(0).unwrap().as_bytes().unwrap(),
+        );
+        projection_item(row, defer)
+    }
+
+    /// The id of an item if `item` shows it. The JSON of a long one is left out here too.
+    pub fn shown_id(&mut self, row: &Row<'_>) -> Result<Option<String>> {
+        /// Whatever else they say, a reader sees these.
+        const ALWAYS: [&str; 4] = [
+            "commandExecution",
+            "mcpToolCall",
+            "reasoning",
+            "imageGeneration",
+        ];
+        let json = row.get_ref(0).map_err(internal)?;
+        let mut start = Start::default();
+        let text = if json == rusqlite::types::ValueRef::Null {
+            self.read(row.get(6).map_err(internal)?, 512)
+        } else {
+            json.as_bytes().ok()
+        };
+        if let Some(text) = text {
+            let _ = start.deserialize(&mut serde_json::Deserializer::from_slice(text));
+        }
+        let kind = start.kind.as_deref().unwrap_or_default();
+        let id = start.id.filter(|id| !id.trim().is_empty());
+        if ALWAYS.contains(&kind)
+            && let Some(id) = id
+        {
+            return Ok(Some(id));
+        }
+        Ok(self.item(row, true)?.map(|item| item.id))
     }
 
     fn read(&mut self, row: i64, size: usize) -> Option<&[u8]> {
@@ -92,6 +132,8 @@ impl<'c> Starts<'c> {
         let start = (&mut items).take(size as u64);
         { start }.read_to_end(&mut self.bytes).ok()?;
         self.items = Some(items);
+        #[cfg(test)]
+        tests::count(self.conn.path(), &self.bytes);
         Some(&self.bytes)
     }
 }

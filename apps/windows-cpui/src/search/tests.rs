@@ -81,8 +81,11 @@ fn snippets_decode_escaped_text_once_and_mark_only_real_hits() {
 fn opening_a_body_hit_reveals_the_known_message_and_clears_old_results() {
     let mut app = crate::render_tests::conversation_fixture();
     app.snapshot_ready = true;
+    app.submit_find();
+    let previous = app.product.next;
     app.product.search.receive(hits(&app));
     app.open_search_result(1);
+    app.receive_reply(previous, json!({"matches":[{"ordinal":0}]}));
     assert_eq!(app.find_reveal, Some(3));
     app.reset_search();
     assert!(app.product.search.results.is_empty());
@@ -110,6 +113,21 @@ fn search_pages_preserve_selection_and_reject_late_title_replies() {
     app.receive_reply(app.product.next, serde_json::to_value(next).unwrap());
     assert_eq!(app.product.search.active, 3);
     assert!(!app.product.search.more);
+}
+
+#[test]
+fn a_failed_search_expansion_keeps_the_results_without_requesting_more() {
+    let mut app = crate::render_tests::conversation_fixture();
+    app.product.search.query = "nas".into();
+    app.request_search(false, 7);
+    let results = serde_json::to_value(hits(&app)).unwrap();
+    app.receive_reply(app.product.next, results);
+    assert!(app.product.search.more);
+    app.request_search(false, 14);
+    app.reject_reply(app.product.next, "busy".into(), "Busy".into());
+    let search = &app.product.search;
+    assert_eq!(search.results.len(), 7);
+    assert!(!search.waiting && !search.more);
 }
 
 #[test]

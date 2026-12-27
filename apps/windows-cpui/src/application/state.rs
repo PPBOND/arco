@@ -126,6 +126,12 @@ pub(crate) struct Host {
     /// window shows or Settings opens. A host without a desktop has nothing to say.
     pub autostart: Option<Option<bool>>,
     pub voice: Value,
+    /// How far the download of a speech model is, or why the last one failed.
+    #[cfg(windows)]
+    pub voice_progress: Value,
+    /// The state of the models changed while it was being read.
+    #[cfg(windows)]
+    pub voice_again: bool,
     pub badge: u32,
     pub applied_badge: Option<u32>,
     pub language: Option<&'static str>,

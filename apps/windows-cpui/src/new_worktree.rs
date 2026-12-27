@@ -36,7 +36,8 @@ pub(crate) struct State {
     branches: Option<(String, Result<GitBranchesResult, String>)>,
     branches_pending: Option<(String, u64)>,
     created: Option<Created>,
-    pub(crate) creating: bool,
+    /// The request that creates a worktree for this page.
+    pub(crate) creating: Option<u64>,
     pub(crate) first_send: Option<Box<crate::application::FirstSend>>,
     /// The run location menu is open.
     menu: bool,
@@ -45,8 +46,14 @@ pub(crate) struct State {
 }
 
 impl State {
-    pub(crate) fn project_changed(&mut self) {
+    fn leave_creation(&mut self) {
+        // The old request can still refresh its repository, but cannot hold this composer.
+        self.creating = None;
         self.first_send = None;
+    }
+
+    pub(crate) fn project_changed(&mut self) {
+        self.leave_creation();
         self.base = None;
         self.error = None;
         self.branches = None;

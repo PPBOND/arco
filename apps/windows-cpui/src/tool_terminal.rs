@@ -11,6 +11,7 @@ const LINE_HEIGHT: f32 = 21.;
 struct Layout {
     viewport: f32,
     geometry: Option<(u32, u32, u64)>,
+    cursor: Option<(u64, usize)>,
 }
 
 pub(crate) struct Terminal {
@@ -182,12 +183,21 @@ pub(crate) fn unwrap_shell(command: &str) -> &str {
         };
         (&quoted[..end], &quoted[end + 1..])
     } else {
+        // Allow spaces in unquoted Windows paths, but stop at the executable.
+        // A shell passed to ssh or another program is an argument.
+        let windows_path = text.as_bytes().get(1) == Some(&b':') || text.starts_with("\\\\");
         let Some(at) = text
             .char_indices()
             .take_while(|(_, c)| *c != '"')
             .filter(|(_, c)| c.is_whitespace())
             .map(|(at, _)| at)
-            .find(|&at| shell_name(&text[..at]))
+            .find(|&at| {
+                !windows_path
+                    || shell_name(&text[..at])
+                    || text.as_bytes()[..at]
+                        .last_chunk::<4>()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case(b".exe"))
+            })
         else {
             return command;
         };
@@ -348,32 +358,42 @@ fn plumbing(word: &str) -> bool {
         })
 }
 
+const QUOTES: [char; 2] = ['"', '\''];
+
+fn quoted(quote: &mut Option<char>, c: char) -> bool {
+    match *quote {
+        Some(open) if open == c => *quote = None,
+        Some(_) => {}
+        None if QUOTES.contains(&c) => *quote = Some(c),
+        None => return false,
+    }
+    true
+}
+
+// Keep an assignment's entire quoted value out of the program name.
+fn first_word(text: &str) -> Option<&str> {
+    let mut quote = None;
+    text.split(|c| !quoted(&mut quote, c) && c.is_whitespace())
+        .next()
+        .filter(|word| !word.is_empty())
+}
+
 /// The commands of a script, in the order they stand: each starts where a shell looks for one.
 /// Text in quotes is left out, apart from a program whose path is in quotes.
-fn commands(script: &str) -> Vec<&str> {
-    let mut parts = Vec::new();
-    let (mut start, mut quote) = (0, None);
-    for (at, c) in script.char_indices() {
-        match (quote, c) {
-            (Some(open), _) if c == open => quote = None,
-            (Some(_), _) => {}
-            (None, '"' | '\'') => quote = Some(c),
-            (None, ';' | '\n' | '|' | '&' | '{' | '}' | '(' | ')') => {
-                parts.push(&script[start..at]);
-                start = at + 1;
-            }
-            _ => {}
-        }
-    }
-    parts.push(&script[start..]);
-    parts.into_iter().filter_map(command).collect()
+fn commands(script: &str) -> impl Iterator<Item = &str> {
+    let mut quote = None;
+    script
+        .split(move |c| {
+            !quoted(&mut quote, c) && matches!(c, ';' | '\n' | '|' | '&' | '{' | '}' | '(' | ')')
+        })
+        .filter_map(command)
 }
 
 /// The command in one part of a script, without what stands before it.
 fn command(part: &str) -> Option<&str> {
     let mut text = part.trim_start();
     loop {
-        let word = text.split_whitespace().next()?;
+        let word = first_word(text)?;
         let rest = text[word.len()..].trim_start();
         if CLAUSES.contains(&word) || word.starts_with(['#', '[', '-', '<', '>']) {
             return None;
@@ -399,25 +419,28 @@ fn command(part: &str) -> Option<&str> {
 /// A bounded, display-only summary. Never put arbitrary arguments, paths,
 /// environment assignments or a script body into the collapsed row.
 fn command_caption(command: &str) -> String {
-    let head = &command[..command.floor_char_boundary(4096)];
-    let all = commands(unwrap_shell(head));
-    let named = |text: &&str| {
+    let head = unwrap_shell(&command[..command.floor_char_boundary(4096)]);
+    let mut fallback = None;
+    for text in commands(head) {
         let name = program(text);
-        !name.is_empty() && !plumbing(name)
-    };
-    let chosen = all.iter().find(|text| named(text));
-    let chosen = chosen.or_else(|| all.iter().find(|text| !program(text).is_empty()));
-    let caption = chosen.map(|text| described(text)).unwrap_or_default();
-    if caption.is_empty() && unwrap_shell(head).trim_start().starts_with('$') {
+        if name.is_empty() {
+            continue;
+        }
+        if !plumbing(name) {
+            return described(text);
+        }
+        fallback.get_or_insert(text);
+    }
+    if fallback.is_none() && head.trim_start().starts_with('$') {
         return "PowerShell".into();
     }
-    caption
+    fallback.map(described).unwrap_or_default()
 }
 
 /// Whether a statement only sets the stage for the next: it goes to a folder or sets a variable.
 fn prepares(statement: &str) -> bool {
     let text = statement.trim();
-    let Some(word) = text.split_whitespace().next() else {
+    let Some(word) = first_word(text) else {
         return true;
     };
     const STAGE: &[&str] = &[
@@ -436,7 +459,6 @@ fn prepares(statement: &str) -> bool {
     let assigns = word.starts_with('$') && text[1..].contains('=');
     (STAGE.contains(&word) || assigns || variable && alone)
         && commands(text)
-            .into_iter()
             .map(program)
             .all(|name| name.is_empty() || plumbing(name))
 }
@@ -445,13 +467,13 @@ fn prepares(statement: &str) -> bool {
 fn essential(script: &str) -> &str {
     let (mut from, mut depth, mut quote) = (0, 0_usize, None);
     for (at, c) in script.char_indices() {
-        match (quote, c) {
-            (Some(open), _) if c == open => quote = None,
-            (Some(_), _) => {}
-            (None, '"' | '\'') => quote = Some(c),
-            (None, '(' | '[' | '{') => depth += 1,
-            (None, ')' | ']' | '}') => depth = depth.saturating_sub(1),
-            (None, ';' | '\n' | '&') if depth == 0 => {
+        if quoted(&mut quote, c) {
+            continue;
+        }
+        match c {
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth = depth.saturating_sub(1),
+            ';' | '\n' | '&' if depth == 0 => {
                 if !prepares(&script[from..at]) {
                     return &script[from..];
                 }
@@ -602,34 +624,104 @@ fn script(call: &ToolCall) -> Option<&str> {
         .or_else(|| call.input.as_ref()?.get("command")?.as_str())
 }
 
+/// Where the value begins in a word that names an `Authorization` header. The value is the next
+/// word when that is the end of this one.
+fn authorization(lower: &str) -> Option<usize> {
+    let name = "authorization";
+    let end = lower.find(name)? + name.len();
+    let rest = lower[end..].trim_start_matches(QUOTES);
+    let value = rest.strip_prefix([':', '='])?;
+    let bare = value.trim_start_matches(QUOTES);
+    // A quoted name by itself is something to search for.
+    (value.is_empty() || !bare.is_empty()).then(|| lower.len() - bare.len())
+}
+
+fn open_quote(mut quote: Option<char>, word: &str) -> Option<char> {
+    for c in word.chars() {
+        quoted(&mut quote, c);
+    }
+    quote
+}
+
 /// The command on one line, for a step that the reader opened: from the statement on that it is
 /// about, as the opened step has all of it. What follows a name such as
-/// `password` or `token` stays out of it.
+/// `password` or `token` stays out of it,
+/// and so does the value of an `Authorization` header behind its scheme.
 pub(crate) fn command_line(call: &ToolCall) -> String {
     const SECRET: &[&str] = &[
         "password", "passwd", "secret", "token", "apikey", "api-key", "api_key",
     ];
+    const SCHEMES: &[&str] = &["basic", "bearer", "digest", "token"];
     let Some(text) = script(call) else {
         return String::new();
     };
     let head = &text[..text.floor_char_boundary(2048)];
     let mut line = String::new();
-    let mut hide = false;
-    for word in essential(unwrap_shell(head)).split_whitespace() {
+    let (mut hide, mut header, mut quote) = (false, false, None);
+    let mut words = essential(unwrap_shell(head)).split_whitespace().peekable();
+    while let Some(word) = words.next() {
         if line.len() >= 240 {
             break;
         }
         if !line.is_empty() {
             line.push(' ');
         }
+        // A value can itself look like an assignment, or span several quoted words.
+        if hide {
+            line.push_str("•••");
+            quote = open_quote(quote, word);
+            hide = quote.is_some();
+            continue;
+        }
         let lower = word.to_ascii_lowercase();
         let named = SECRET.iter().any(|name| lower.contains(name));
+        let mut word = word;
+        let auth_name = lower.trim_end_matches(QUOTES).ends_with("authorization");
+        let begun = std::mem::take(&mut header);
+        let value = if begun {
+            Some(word.len() - word.trim_start_matches(QUOTES).len())
+        } else if (auth_name || named)
+            && !lower.trim_start_matches("$env:").contains(['=', ':'])
+            && let Some(separator) = words.next_if(|s| s.starts_with(['=', ':']))
+        {
+            line.push_str(word);
+            line.push(' ');
+            quote = open_quote(None, word);
+            word = separator;
+            auth_name.then(|| word.len() - word[1..].trim_start_matches(QUOTES).len())
+        } else {
+            authorization(&lower)
+        };
+        if let Some(at) = value {
+            let (name, value) = word.split_at(at);
+            line.push_str(name);
+            quote = open_quote(quote, word);
+            if value.is_empty() {
+                header = true;
+            } else if SCHEMES
+                .iter()
+                .any(|known| value.eq_ignore_ascii_case(known))
+            {
+                line.push_str(value);
+                hide = true;
+            } else {
+                line.push_str("•••");
+                hide = quote.is_some() || begun && !value.contains(QUOTES);
+            }
+            continue;
+        }
         match word.split_once(['=', ':']).filter(|_| named) {
+            Some((_, "")) => {
+                line.push_str(word);
+                quote = open_quote(quote, word);
+                hide = true;
+            }
             Some((name, _)) => {
                 line.push_str(name);
                 line.push_str("=•••");
+                quote = open_quote(quote, word);
+                hide = quote.is_some();
             }
-            None if std::mem::take(&mut hide) => line.push_str("•••"),
             None => {
                 line.push_str(word);
                 hide = named && word.starts_with('-') || lower == "bearer";
@@ -681,6 +773,8 @@ mod tests {
                 "Get-Content main.rs",
             ),
             ("git diff --password=private", "git diff"),
+            ("TOKEN='one private two' cargo test", "cargo test"),
+            ("TOKEN='one private two'", ""),
             ("bash -lc 'cargo check --locked'", "cargo check"),
             ("echo private", "echo"),
             ("cat ~/.ssh/id_rsa", "cat"),
@@ -728,6 +822,72 @@ mod tests {
     }
 
     #[test]
+    fn a_key_in_a_header_stays_hidden() {
+        for (command, shown) in [
+            (
+                "curl -H 'x-api-key: one-key' https://a.test",
+                "curl -H 'x-api-key: ••• https://a.test",
+            ),
+            (
+                "curl -H \"Authorization: token one-key\" https://a.test",
+                "curl -H \"Authorization: token ••• https://a.test",
+            ),
+            (
+                "curl -H 'Authorization: Basic one-key' https://a.test",
+                "curl -H 'Authorization: Basic ••• https://a.test",
+            ),
+            (
+                "curl -H 'Authorization: one-key' https://a.test",
+                "curl -H 'Authorization: ••• https://a.test",
+            ),
+            (
+                "curl -H Authorization:one-key https://a.test",
+                "curl -H Authorization:••• https://a.test",
+            ),
+            (
+                "curl -H 'Authorization: Custom one-key' https://a.test",
+                "curl -H 'Authorization: ••• ••• https://a.test",
+            ),
+            (
+                "irm https://a.test -Headers @{Authorization=\"Bearer one-key\"}",
+                "irm https://a.test -Headers @{Authorization=\"Bearer •••",
+            ),
+            (
+                "irm -Headers @{Authorization = 'Basic token-part=='} https://a.test",
+                "irm -Headers @{Authorization = 'Basic ••• https://a.test",
+            ),
+            (
+                "curl -H 'Authorization: Digest username=one, response=two' https://a.test",
+                "curl -H 'Authorization: Digest ••• ••• https://a.test",
+            ),
+            (
+                "run --token token-part== --password 'two words' --verbose",
+                "run --token ••• --password ••• ••• --verbose",
+            ),
+            (
+                "run --password=\"two words\" --verbose",
+                "run --password=••• ••• --verbose",
+            ),
+            ("$env:TOKEN = 'two words'", "$env:TOKEN = ••• •••"),
+            // These words are not secrets by themselves.
+            ("rg token src/", "rg token src/"),
+            ("rg \"Authorization:\" src/", "rg \"Authorization:\" src/"),
+            (
+                "git commit -m \"fix token refresh\"",
+                "git commit -m \"fix token refresh\"",
+            ),
+        ] {
+            let call: ToolCall = serde_json::from_value(serde_json::json!({
+                "callId":"call","kind":"execute","title":"Run","status":"completed",
+                "content":[{"type":"terminal","command":command,"output":""}],
+                "locations":[],"childThreadIds":[]
+            }))
+            .unwrap();
+            assert_eq!(command_line(&call), shown);
+        }
+    }
+
+    #[test]
     fn shell_wrappers_keep_original_arguments_and_only_strip_one_layer() {
         for (input, expected) in [
             (
@@ -744,6 +904,16 @@ mod tests {
             ),
             ("cmd.EXe /c echo one && echo two", "echo one && echo two"),
             ("zsh -c bash -c echo", "bash -c echo"),
+            (r"C:\Program Files\PowerShell\7\pwsh.exe -c pwd", "pwd"),
+            (
+                "ssh host /bin/bash -lc 'pwd'",
+                "ssh host /bin/bash -lc 'pwd'",
+            ),
+            (
+                r"C:\tools\ssh.exe host /bin/sh -c pwd",
+                r"C:\tools\ssh.exe host /bin/sh -c pwd",
+            ),
+            ("echo /bin/sh -c test", "echo /bin/sh -c test"),
             ("echo fixture", "echo fixture"),
             ("pwsh -File fixture.ps1", "pwsh -File fixture.ps1"),
             ("powershell -Command", "powershell -Command"),
@@ -910,10 +1080,27 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn copying_the_empty_running_cursor_writes_no_cursor_text() {
+        let mut d = select_through_cursor("");
+        d.ctx.input.keys.push(cpui::Key::Copy);
+        assert_eq!(d.frame().clipboard, Some(String::new()));
+    }
+    #[cfg(windows)]
+    #[test]
+    fn selection_through_cursor_does_not_capture_later_output() {
+        let mut d = select_through_cursor("old");
+        let before = d.app.output.len();
+        d.app.output.push_str("new");
+        d.app.terminal.append(&d.app.output, before);
+        d.frame();
+        d.ctx.input.keys.push(cpui::Key::Copy);
+        assert_eq!(d.frame().clipboard.as_deref(), Some("old"));
+    }
+    #[cfg(windows)]
+    fn select_through_cursor(output: &str) -> crate::test_driver::Driver<Page> {
         let mut d = crate::test_driver::Driver::with_size(
             Page {
-                terminal: Terminal::new(None, ""),
-                output: String::new(),
+                terminal: Terminal::new(None, output),
+                output: output.into(),
                 running: true,
             },
             500.,
@@ -938,13 +1125,12 @@ mod tests {
         d.ctx.input.pressed = true;
         d.ctx.input.down = true;
         d.frame();
-        d.ctx.input.pointer = Some((rect.x0 as f32 + 20., y));
+        d.ctx.input.pointer = Some((rect.x0 as f32 + 80., y));
         d.frame();
         d.ctx.input.released = true;
         d.ctx.input.down = false;
         d.frame();
-        d.ctx.input.keys.push(cpui::Key::Copy);
-        assert_eq!(d.frame().clipboard, Some(String::new()));
+        d
     }
     #[cfg(windows)]
     #[test]

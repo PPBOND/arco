@@ -1,5 +1,14 @@
 use super::*;
 
+/// A child's text shows inside the call that started it, so each update carries everything that the
+/// child did. New text waits until there is this much of it, or an eighth of what shows already.
+/// The updates then stay in proportion to the text, however small its pieces are.
+const TEXT_STEP: usize = 256;
+
+fn is_text_delta(row: &Value) -> bool {
+    row["type"] == "stream_event" && row["event"]["type"] == "content_block_delta"
+}
+
 impl Timeline {
     pub fn for_history() -> Self {
         Self {
@@ -182,6 +191,39 @@ impl Timeline {
         );
     }
 
+    /// Shows all that the children wrote before a row that is more than another piece of text.
+    pub fn before(&mut self, row: &Value, events: &mut Vec<SessionEvent>) {
+        if !is_text_delta(row) {
+            self.show_text(events);
+        }
+    }
+
+    /// Whether a child wrote something that does not show yet.
+    pub fn text_waits(&self) -> bool {
+        self.text_waits
+    }
+
+    /// Brings the calls up to date with what their children wrote.
+    pub fn show_text(&mut self, events: &mut Vec<SessionEvent>) {
+        if !std::mem::take(&mut self.text_waits) {
+            return;
+        }
+        let mut waiting = Vec::new();
+        for (parent, stream) in &mut self.streams {
+            let Some(parent) = parent else { continue };
+            for block in stream.blocks.values_mut().filter(|block| block.emitted) {
+                let written = block.text_len();
+                if written > block.shown {
+                    block.shown = written;
+                    waiting.push((parent.clone(), block.draft.clone()));
+                }
+            }
+        }
+        for (parent, draft) in waiting {
+            self.emit(draft, Some(&parent), events);
+        }
+    }
+
     pub fn stream(&mut self, row: &Value, events: &mut Vec<SessionEvent>) {
         let parent = string(row, "parent_tool_use_id");
         let parent_key = parent.map(str::to_owned);
@@ -221,6 +263,7 @@ impl Timeline {
                 StreamBlock {
                     draft: draft.clone(),
                     emitted,
+                    shown: 0,
                 },
             );
             if emitted {
@@ -266,8 +309,16 @@ impl Timeline {
         if self.historical && parent.is_some() && block.emitted {
             return;
         }
+        if parent.is_some() && block.emitted && block.shown > 0 {
+            let waiting = block.text_len() - block.shown;
+            if waiting < TEXT_STEP.max(block.shown / 8) {
+                self.text_waits = true;
+                return;
+            }
+        }
         if !block.emitted || parent.is_some() {
             block.emitted = true;
+            block.shown = block.text_len();
             let draft = block.draft.clone();
             self.emit(draft, parent, events);
         } else {
@@ -310,6 +361,15 @@ impl Timeline {
             ts,
             turn_id: self.turn.clone(),
             kind,
+        }
+    }
+}
+
+impl StreamBlock {
+    fn text_len(&self) -> usize {
+        match &self.draft.kind {
+            ItemKind::AgentMessage { text, .. } | ItemKind::Reasoning { text, .. } => text.len(),
+            _ => 0,
         }
     }
 }

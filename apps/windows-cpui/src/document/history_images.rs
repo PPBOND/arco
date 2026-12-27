@@ -38,7 +38,7 @@ fn stored_size(mime: &str, base64: &str) -> Option<(u32, u32)> {
     use base64::{Engine, engine::general_purpose::STANDARD};
     // Most name their size at once. A photo can carry a small copy of itself in front.
     [4 * 1024, 256 * 1024].into_iter().find_map(|head| {
-        let head = base64.get(..head).unwrap_or(base64);
+        let head = &base64.as_bytes()[..base64.len().min(head)];
         let data = STANDARD.decode(head).ok()?;
         arco_core::workspace::embedded_size(mime, &data)
     })

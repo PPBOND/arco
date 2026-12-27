@@ -165,7 +165,7 @@ fn queued(thread: &Arc<Thread>) -> Vec<Vec<ContentBlock>> {
     state
         .queue
         .iter()
-        .map(|entry| entry.content.clone())
+        .map(|entry| entry.content.to_vec())
         .collect()
 }
 
@@ -809,7 +809,7 @@ async fn a_slow_start_goes_on_after_its_call_was_answered() {
     let child = family.thread("antigravity:s2");
     until(|| {
         let state = child.state.lock().unwrap();
-        state.asks.get(1).is_some_and(|ask| ask.tell)
+        state.asks.get(1).is_some_and(|ask| ask.tell())
     })
     .await;
     family.end(&child, "It is large").await;
@@ -1043,4 +1043,86 @@ fn the_limits_never_wait_for_a_file_that_is_being_written() {
         assert_eq!(wakes, Ok(20), "it waited for a file");
     });
     assert_eq!(core.child_limits().wakes, 3);
+}
+
+/// Arco has no entry for a conversation that was begun in another program, so its choice is that of
+/// the settings.
+#[tokio::test]
+async fn a_conversation_from_another_program_can_start_children() {
+    let family = Family::new("bypassPermissions").await;
+    let project = family.setup.project.path().to_string_lossy().into_owned();
+    let mut old = new_summary("claude", "old", "Old work".into(), Some(project));
+    old.source = arco_proto::ThreadSource::Cli;
+    family.core().store.attached(&old, "Old work").unwrap();
+    let thread = family.core().thread("claude:old").await.unwrap();
+    let ask = words("Have it reviewed");
+    thread.send(ask, None, None).await.unwrap();
+    let setting = async |on: bool| {
+        let patch = json!({"patch": {"childSessions": on}});
+        let params = serde_json::from_value(patch).unwrap();
+        family.core().update_settings(params).await.unwrap();
+    };
+    let start = async |call: &str| {
+        family.setup.calls("old", call, "arco_start_child");
+        let task = json!({"title":call,"prompt":"Read it","agent":"agy","wait":false});
+        family.setup.call("old", "arco_start_child", task).await
+    };
+    setting(false).await;
+    let (text, failed) = start("one").await;
+    assert!(failed && text.contains("turned off"), "{text}");
+    setting(true).await;
+    let (text, failed) = start("two").await;
+    assert!(!failed, "{text}");
+    let child = report(&text)["id"].as_str().unwrap().to_owned();
+    let parent = family.core().thread(&child).await.unwrap();
+    let parent = parent.state.lock().unwrap().summary.parent.clone();
+    assert_eq!(parent.unwrap().thread_id, "claude:old");
+}
+
+/// Codex keeps the tools that a conversation began with, so the core refuses what sets a child to
+/// work. The agent can still finish what it has begun.
+#[tokio::test]
+async fn nothing_sets_a_child_to_work_once_the_user_turned_that_off() {
+    let family = Family::new("bypassPermissions").await;
+    let child = family.child("Review").await;
+    let other = family.child("Tests").await;
+    family.end(&child, "Fine.").await;
+    let off = family.core().home.change_state(|state| {
+        let options = &mut state.threads.get_mut("claude:s1").unwrap().options;
+        options.insert("arcoChildSessions".into(), "disabled".into());
+    });
+    off.unwrap();
+    let refused = family.start("Other", json!({})).await.unwrap_err();
+    assert!(refused.contains("turned off"), "{refused}");
+    let message = json!({"id": id(&child), "text": "Go on", "wait": false});
+    let refused = family.ask("arco_message_child", message).await.unwrap_err();
+    assert!(refused.contains("turned off"), "{refused}");
+    assert!(family.setup.world.sent.lock().unwrap().is_empty());
+    assert_eq!(family.read(&child).await["reply"], "Fine.");
+    assert_eq!(family.stop(&other, false).await["status"], "stopped");
+    assert_eq!(family.list().await.len(), 2);
+    let archived = family.archive(json!({"ids": [id(&child)]})).await;
+    assert_eq!(archived["archived"], json!([id(&child)]));
+}
+
+/// A child can go on by itself after a turn that its parent has read. That it did is not read yet.
+#[tokio::test]
+async fn all_read_leaves_a_child_that_went_on_by_itself() {
+    let family = Family::new("bypassPermissions").await;
+    let child = family.child("Tests").await;
+    family.end(&child, "They run in the background.").await;
+    family.read(&child).await;
+    let running = SessionEvent::Status(ThreadStatus::Running);
+    family.setup.emit("s2", running);
+    family.answer(&child, "They fail.");
+    until(|| child.state.lock().unwrap().asks.unread.len() == 1).await;
+    let list = family.list().await;
+    assert_eq!(list[0]["unread_turns"], json!([2]));
+    let archived = family.archive(json!({"all_read": true})).await;
+    assert_eq!(archived["archived"], json!([]));
+    assert_eq!(
+        archived["skipped"][0]["reason"],
+        "You have not read its reply"
+    );
+    assert_eq!(family.read(&child).await["reply"], "They fail.");
 }

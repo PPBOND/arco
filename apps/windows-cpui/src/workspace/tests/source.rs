@@ -269,6 +269,95 @@ fn traced_commit_file_opens_at_its_original_source_line() {
             .any(|(_, node)| node.label() == Some("traced line 101")
                 || node.value() == Some("traced line 101"))
     );
+    d.app.0.workspace.note_jump = Some(("new".into(), 301));
+    d.app.0.workspace.context_pending = true;
+    d.frame();
+    assert!(d.app.0.workspace.note_jump.is_some());
+    d.app.0.workspace.context_pending = false;
+    d.frame();
+    assert!(d.app.0.workspace.note_jump.is_none());
+}
+
+/// A long file shows at once, and a worker then colors it from its first line on. That moves
+/// neither the rows nor the selection, and also reaches rows after a jump and in a narrow window.
+#[cfg(windows)]
+#[test]
+fn a_long_file_gets_its_colors_in_order_without_moving_rows_or_the_selection() {
+    struct Page(Conversation);
+    impl cpui::App for Page {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            self.0.source_ui(ui);
+        }
+    }
+    type Driver = crate::test_driver::Driver<Page>;
+    fn colored(d: &mut Driver, row: usize) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        loop {
+            d.frame();
+            if let Some(role) = d.app.0.workspace.code.source.read_role(row) {
+                assert_eq!(role, 1, "row {row} is inside a comment");
+                return;
+            }
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(8));
+        }
+    }
+    fn bounds(d: &Driver, text: &str) -> cpui::accesskit::Rect {
+        let mut nodes = d.nodes().into_iter();
+        let row = nodes.find(|(_, n)| n.label() == Some(text) || n.value() == Some(text));
+        row.expect(text).1.bounds().unwrap()
+    }
+    if !spare_cores() {
+        return;
+    }
+    let mut text = String::from("/* opening\n");
+    for i in 1..3000 {
+        text.push_str(&["let inside", &i.to_string(), "\n"].concat());
+    }
+    for width in [260., 900.] {
+        let mut app = Conversation::default();
+        app.read_file("long.rs".into());
+        let content = FilePreviewContent::Text {
+            text: text.clone(),
+            language: Some("rust".into()),
+            truncated: false,
+        };
+        app.receive_reply(app.product.next, file("long.rs", content));
+        let mut d = Driver::with_size(Page(app), width, 400.);
+        let before = bounds(&d, "let inside3");
+        let middle = ((before.y0 + before.y1) / 2.) as f32;
+        d.ctx.input.pointer = Some((before.x0 as f32 + 1., middle));
+        (d.ctx.input.pressed, d.ctx.input.down) = (true, true);
+        d.frame();
+        d.ctx.input.pointer = Some((before.x0 as f32 + 60., middle));
+        d.frame();
+        (d.ctx.input.released, d.ctx.input.down) = (true, false);
+        d.frame();
+
+        // The file starts over with the selection in place, however fast its first worker was.
+        d.app.0.workspace.code.source(&text, "rust");
+        colored(&mut d, 3);
+        let after = bounds(&d, "let inside3");
+        assert_eq!((before.x0, before.y0), (after.x0, after.y0), "{width}");
+        d.ctx.input.keys.push(cpui::Key::Copy);
+        let copy = d.frame().clipboard.or(d.frame().clipboard);
+        assert!(
+            copy.as_deref().is_some_and(|text| text.contains("ins")),
+            "{width}: {copy:?}"
+        );
+
+        d.ctx.input.pointer = Some((width / 2., 200.));
+        d.ctx.input.scroll = 30_000.;
+        d.frame();
+        d.frame();
+        let shown = d.nodes().into_iter().filter_map(|(_, n)| {
+            let text = n.label().or(n.value())?;
+            text.strip_prefix("let inside")?.parse::<usize>().ok()
+        });
+        let row = shown.max().expect("rows after the jump");
+        assert!(row > 500, "{width}: {row}");
+        colored(&mut d, row);
+    }
 }
 
 #[test]
@@ -406,6 +495,11 @@ fn file_history_and_blame_paths_are_relative_to_the_repository_not_thread_subdir
     );
     assert!(repo_file_path("C:\\repo", "C:\\repo", "D:\\elsewhere.rs").is_none());
     assert!(repo_file_path("C:\\repo", "C:\\repo", "C:\\repository\\other.rs").is_none());
+    assert!(repo_file_path("/repo", "/repo", "/Repo/other.rs").is_none());
+    assert_eq!(
+        repo_file_path("C:/repo", "C:/repo", "c:/Repo/file.rs").as_deref(),
+        Some("file.rs")
+    );
     let mut app = Conversation::default();
     app.workspace.cwd = "C:\\repo\\src".into();
     app.workspace.path = "中文.rs".into();

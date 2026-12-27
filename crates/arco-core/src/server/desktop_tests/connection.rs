@@ -458,4 +458,8 @@ async fn remote_access_comes_back_once_after_an_update_that_another_device_asked
         "the device that updated Arco gets back in"
     );
     assert!(!launched().await, "that counted for one launch");
+
+    state.core.keep_remote_access().unwrap();
+    state.core.home.forget_remote_return().unwrap();
+    assert!(!launched().await, "the update never restarted Arco");
 }

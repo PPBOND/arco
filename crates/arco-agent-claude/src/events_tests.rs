@@ -2,6 +2,7 @@ use super::*;
 
 fn feed(timeline: &mut Timeline, row: &Value, events: &mut Vec<SessionEvent>) {
     let parent = row["parent_tool_use_id"].as_str();
+    timeline.before(row, events);
     match row["type"].as_str() {
         Some("assistant" | "user") => timeline.message(row, parent, events),
         Some("system") => timeline.notice(row, parent, events),
@@ -155,6 +156,120 @@ fn a_chunked_historical_child_text_keeps_one_snapshot_and_matches_the_complete_m
         &mut expected,
     );
     assert_eq!(actual, items(expected));
+}
+
+fn child_stream(parent: &str, event: Value) -> Value {
+    json!({"type":"stream_event","parent_tool_use_id":parent,"event":event})
+}
+
+fn begin_child_text(timeline: &mut Timeline, parent: &str, events: &mut Vec<SessionEvent>) {
+    for event in [
+        json!({"type":"message_start","message":{"id":format!("api-text-{parent}")}}),
+        json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+    ] {
+        feed(timeline, &child_stream(parent, event), events);
+    }
+}
+
+fn child_text(parent: &str, text: &str) -> Value {
+    child_stream(
+        parent,
+        json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":text}}),
+    )
+}
+
+/// The text of the only child in each snapshot of its call.
+fn shown(events: &[SessionEvent]) -> Vec<(String, String)> {
+    let snapshot = |event: &SessionEvent| {
+        let SessionEvent::Item(ItemDraft {
+            id,
+            kind: ItemKind::ToolCall(call),
+            ..
+        }) = event
+        else {
+            return None;
+        };
+        let text = call.output.as_ref()?["subagentItems"][0]["kind"]["text"].as_str()?;
+        Some((id.clone(), text.to_owned()))
+    };
+    events.iter().filter_map(snapshot).collect()
+}
+
+#[test]
+fn live_child_text_is_copied_in_proportion_to_its_length() {
+    let mut timeline = Timeline::default();
+    let mut events = Vec::new();
+    feed(&mut timeline, &opened("outer", None), &mut events);
+    begin_child_text(&mut timeline, "outer", &mut events);
+    events.clear();
+    let chunk = "Preserved 中文 delta. ";
+    let (mut snapshots, mut copied, mut last) = (0, 0, 0);
+    for i in 1..=4096 {
+        feed(&mut timeline, &child_text("outer", chunk), &mut events);
+        for (_, text) in shown(&std::mem::take(&mut events)) {
+            assert!(text.len() > last && chunk.repeat(i).starts_with(&text));
+            (snapshots, copied, last) = (snapshots + 1, copied + text.len(), text.len());
+        }
+        let waits = chunk.len() * i - last;
+        assert!(
+            waits <= 256.max(last / 8),
+            "{waits} bytes wait after {last}"
+        );
+    }
+    let whole = chunk.repeat(4096);
+    // One snapshot per piece copied 2,048 times the text.
+    assert!(snapshots <= 64, "{snapshots} snapshots");
+    assert!(copied <= 10 * whole.len(), "{copied} bytes copied");
+
+    feed(
+        &mut timeline,
+        &child_stream("outer", json!({"type":"content_block_stop","index":0})),
+        &mut events,
+    );
+    assert_eq!(shown(&events), [("outer".to_owned(), whole.clone())]);
+    timeline.finish_streams(&mut events);
+    let mut complete = Timeline::default();
+    let mut expected = Vec::new();
+    feed(&mut complete, &opened("outer", None), &mut expected);
+    feed(
+        &mut complete,
+        &json!({"type":"assistant","uuid":"child","parent_tool_use_id":"outer","message":{"id":"api-text-outer","content":[{"type":"text","text":whole}]}}),
+        &mut expected,
+    );
+    assert_eq!(items(events), items(expected));
+}
+
+#[test]
+fn all_child_text_shows_before_anything_but_more_text() {
+    let mut timeline = Timeline::default();
+    let mut events = Vec::new();
+    for id in ["A", "B"] {
+        feed(&mut timeline, &opened(id, None), &mut events);
+        begin_child_text(&mut timeline, id, &mut events);
+    }
+    events.clear();
+    for id in ["A", "B"] {
+        feed(&mut timeline, &child_text(id, "First"), &mut events);
+        assert_eq!(
+            shown(&std::mem::take(&mut events)),
+            [(id.to_owned(), "First".to_owned())],
+            "the first words show at once"
+        );
+        feed(&mut timeline, &child_text(id, " and more"), &mut events);
+        assert!(events.is_empty() && timeline.text_waits());
+    }
+    timeline.before(
+        &json!({"type":"control_request","request_id":"ask"}),
+        &mut events,
+    );
+    let mut all = shown(&events);
+    all.sort();
+    let whole = |id: &str| (id.to_owned(), "First and more".to_owned());
+    assert_eq!(all, [whole("A"), whole("B")]);
+    assert!(!timeline.text_waits());
+    events.clear();
+    timeline.before(&json!({"type":"result"}), &mut events);
+    assert!(events.is_empty(), "nothing shows twice");
 }
 
 #[test]

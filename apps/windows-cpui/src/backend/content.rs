@@ -147,12 +147,61 @@ impl Reads {
 
     /// The main circuit ended, so nothing asked here will be answered either.
     pub(super) async fn reject(mut self, mailbox: &Mailbox, reason: &str) {
-        let sent = self.pending.into_values().map(|(command, _)| command);
-        for command in sent.chain(self.held) {
-            connection::reject(mailbox, command, "delivery_unknown", reason).await;
+        for (id, (command, _)) in self.pending {
+            let code = if id == client::UNSENT {
+                "not_sent"
+            } else {
+                "delivery_unknown"
+            };
+            connection::reject(mailbox, &command, code, reason).await;
+        }
+        for command in self.held {
+            connection::reject(mailbox, &command, "not_sent", reason).await;
         }
         while let Ok(command) = self.asked.try_recv() {
-            connection::reject(mailbox, command, "delivery_unknown", reason).await;
+            connection::reject(mailbox, &command, "not_sent", reason).await;
         }
     }
+}
+
+#[tokio::test]
+async fn a_cancelled_busy_rejection_still_settles_the_unsent_read() {
+    let (tx, updates) = mail::channel();
+    let mailbox = Mailbox {
+        tx,
+        scheduled: Arc::new(AtomicBool::new(false)),
+        waker: Waker::new(|| {}),
+    };
+    mailbox.post(Update::Failed("x".repeat(4 << 20))).await;
+    let (outgoing, requests) = queue::unbounded_channel();
+    let socket = || Socket::Channel {
+        incoming: queue::unbounded_channel().1,
+        outgoing: outgoing.clone(),
+    };
+    let mut reads = Reads::attach(&mut Client::new(socket(), &mailbox));
+    let mut content = Client::new(socket(), &mailbox);
+    for id in 1..=33 {
+        reads
+            .held
+            .push_back(Command::Rpc(id, "threads.readImage", json!({})));
+    }
+    {
+        let work = reads.exchange(&mut content);
+        tokio::pin!(work);
+        assert!(futures_util::poll!(&mut work).is_pending());
+    }
+    assert_eq!(requests.len(), 32);
+    assert!(matches!(updates.try_recv(), Ok(Update::Failed(_))));
+    reads.reject(&mailbox, "lost").await;
+    let mut unsent = Vec::new();
+    let mut sent = 0;
+    for update in updates.try_iter() {
+        match update {
+            Update::Rejected(id, code, _) if code == "not_sent" => unsent.push(id),
+            Update::Rejected(_, code, _) if code == "delivery_unknown" => sent += 1,
+            _ => panic!("expected a read failure"),
+        }
+    }
+    assert_eq!(unsent, [33]);
+    assert_eq!(sent, 32);
 }

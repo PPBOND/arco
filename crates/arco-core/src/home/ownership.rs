@@ -143,3 +143,43 @@ fn tightens_existing_directory_and_creates_private_files() {
         );
     }
 }
+
+#[cfg(all(test, unix))]
+#[test]
+fn programs_in_the_home_stay_executable_when_arco_starts_again() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let parent = tempfile::tempdir().unwrap();
+    let root = parent.path().join(".arco");
+    let change = |path: &Path, mode| {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    };
+    let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    let home = Home::open(root.clone(), parent.path().into()).unwrap();
+    let folders = [
+        home.create_worktree_slot().unwrap(),
+        home.create_scratch_dir("Quick").unwrap(),
+        root.join("agents").join("claude-work"),
+        root.join("voice").join("engine"),
+    ];
+    for folder in &folders {
+        fs::create_dir_all(folder).unwrap();
+        for (name, mode) in [("run.sh", 0o755), ("text", 0o644)] {
+            fs::write(folder.join(name), "").unwrap();
+            change(&folder.join(name), mode);
+        }
+        change(folder, 0o755);
+        change(folder.parent().unwrap(), 0o755);
+    }
+    let log = root.join("raw").join("log");
+    fs::write(&log, "").unwrap();
+    change(&log, 0o644);
+    drop(home);
+    let _again = Home::open(root, parent.path().into()).unwrap();
+    for folder in &folders {
+        let place = folder.parent().unwrap();
+        let modes = [place, folder, &folder.join("run.sh"), &folder.join("text")].map(mode);
+        assert_eq!(modes, [0o700, 0o755, 0o755, 0o644], "{}", folder.display());
+    }
+    assert_eq!(mode(&log), 0o600);
+}

@@ -66,6 +66,36 @@ fn disconnect_dialog_cancel_and_confirm_follow_the_requested_session() {
     assert!(d.app.0.ssh.confirm_close.is_none());
 }
 #[test]
+fn switching_sessions_with_enter_does_not_send_it_to_the_new_terminal() {
+    use cpui::accesskit::{Action, ActionRequest, TreeId};
+    let mut app = fixture();
+    app.product.prefs["sshSessionList"] = serde_json::json!(false);
+    let mut d = crate::test_driver::Driver::with_size(Page(app), 1152., 720.);
+    d.click(Role::Button, assets::t("ssh.switchHost"));
+    d.frame();
+    let row = d.id(Role::Button, "same (2)");
+    assert!(d.ctx.accessibility_action(ActionRequest {
+        action: Action::Focus,
+        target_tree: TreeId::ROOT,
+        target_node: row,
+        data: None,
+    }));
+    d.frame();
+    d.ctx.input.push_shortcut(cpui::Shortcut::new(Key::Enter));
+    d.frame();
+    assert_eq!(d.app.0.ssh.selected, 1);
+    assert!(d.app.0.ssh.tabs[1].inputs.is_empty());
+    d.ctx.input.push_shortcut(cpui::Shortcut::new(Key::Enter));
+    d.frame();
+    assert_eq!(d.app.0.ssh.tabs[1].inputs, [("\r".into(), false)]);
+    d.ctx
+        .input
+        .push_shortcut(cpui::Shortcut::new(Key::Tab).ctrl());
+    d.ctx.input.push_shortcut(cpui::Shortcut::new(Key::Enter));
+    d.frame();
+    assert_eq!(d.app.0.ssh.tabs[1].inputs.len(), 1);
+}
+#[test]
 fn session_ordinals_remain_stable_and_reuse_only_a_closed_slot() {
     let mut app = fixture();
     assert_eq!(app.ssh.free_ordinal("same"), 3);

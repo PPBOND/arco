@@ -13,10 +13,37 @@ pub(crate) struct Activity {
     pub(super) task: Option<String>,
     /// Counts the turns that were seen to start, so that a late Stop hits none that came after.
     turn: u32,
-    /// Its parent does not hear of the end of this turn: the user stopped one of them.
+    /// Its parent does not hear of the end of this turn: the user stopped the parent.
     quiet: bool,
-    /// The user is stopping this turn.
-    stopping: bool,
+    /// The turns of it that the user is stopping.
+    stops: Vec<Stop>,
+}
+
+/// What became of the Stops of one turn. It outlives the turn as long as the agent has one to answer.
+#[derive(Clone, PartialEq, Eq)]
+struct Stop {
+    turn: u32,
+    /// How many of them the agent has not answered.
+    asked: usize,
+    /// The parent needs to hear nothing more of this turn.
+    settled: bool,
+    /// How the turn ended while they waited, and how many items the parent had then.
+    ended: Option<(ThreadStatus, usize)>,
+}
+
+/// One Stop that the agent has to answer, see [`Timeline::answer_stop`].
+pub(super) struct AskedStop {
+    child: String,
+    generation: u64,
+    /// `None` for a child whose work nobody has reported.
+    turn: Option<u32>,
+}
+
+pub(super) fn turn_result(status: ThreadStatus) -> ChildTurnResult {
+    match status {
+        ThreadStatus::Error => ChildTurnResult::Failed,
+        _ => ChildTurnResult::Ended,
+    }
 }
 
 /// What an observation of a child changed.
@@ -46,8 +73,9 @@ impl Activity {
     }
 
     /// Names the turn that runs, for a Stop from another device.
-    pub(super) fn turn(&self) -> Option<String> {
-        self.works().then(|| format!("child:{}", self.turn))
+    pub(super) fn turn(&self, native: &str) -> Option<String> {
+        self.works()
+            .then(|| format!("child:{}:{native}", self.turn))
     }
 
     pub(crate) fn apply_summary(&self, thread: &mut ThreadSummary) {
@@ -158,16 +186,84 @@ impl Timeline {
         {
             child.quiet = true;
         }
+        // Whatever the agent answers to a Stop that is under way.
+        for stop in self
+            .child_activity
+            .values_mut()
+            .flat_map(|child| &mut child.stops)
+        {
+            stop.settled = true;
+            stop.ended = None;
+        }
     }
 
-    /// The user is stopping this child, so the end that follows is no news to its parent.
-    /// Returns false for a second click on Stop.
-    pub(super) fn expect_stop(&mut self, child: &str) -> bool {
-        let Some(child) = self.child_activity.get_mut(child) else {
-            return true;
+    /// This conversation is stopped as well, so the end of a child is no news to it.
+    pub(super) fn quiet_native_child(&mut self, child: &str) {
+        if let Some(child) = self.child_activity.get_mut(child) {
+            child.quiet = true;
+        }
+    }
+
+    /// What a child does in the session that is here now.
+    pub(super) fn native_child(&self, child: &str) -> Option<&Activity> {
+        let child = self.child_activity.get(child);
+        child.filter(|child| child.generation == self.generation)
+    }
+
+    /// The user is stopping this child. Until the agent answers, the end of the turn is kept from
+    /// the parent, because it depends on the answer what that end means.
+    pub(super) fn ask_stop(&mut self, child: &str) -> AskedStop {
+        let generation = self.generation;
+        let known = self.child_activity.get_mut(child);
+        let turn = known.filter(|c| c.generation == generation).map(|known| {
+            let turn = known.turn;
+            match known.stops.iter_mut().find(|stop| stop.turn == turn) {
+                Some(stop) => stop.asked += 1,
+                None => known.stops.push(Stop {
+                    turn,
+                    asked: 1,
+                    settled: false,
+                    ended: None,
+                }),
+            }
+            turn
+        });
+        AskedStop {
+            child: child.into(),
+            generation,
+            turn,
+        }
+    }
+
+    /// The agent took a Stop or refused it. Returns whether the parent has yet to hear that this
+    /// turn was stopped. After a refusal, an end that was kept from the parent is news again.
+    pub(super) fn answer_stop(&mut self, asked: &AskedStop, taken: bool) -> bool {
+        if self.generation != asked.generation {
+            return false;
+        }
+        let Some(child) = self.child_activity.get_mut(&asked.child) else {
+            return taken;
         };
-        child.quiet = true;
-        !std::mem::replace(&mut child.stopping, true)
+        let runs = child.works().then_some(child.turn);
+        let of_turn = |stop: &Stop| Some(stop.turn) == asked.turn;
+        let Some(at) = child.stops.iter().position(of_turn) else {
+            return taken;
+        };
+        let stop = &mut child.stops[at];
+        stop.asked -= 1;
+        let news = taken && !stop.settled;
+        if taken {
+            stop.settled = true;
+            stop.ended = None;
+        }
+        if stop.asked == 0 && (!stop.settled || runs != Some(stop.turn)) {
+            let stop = child.stops.remove(at);
+            if let Some((status, read)) = stop.ended {
+                let id = format!("{}:{}", self.summary.agent_id, asked.child);
+                self.unread_children.push((id, turn_result(status), read));
+            }
+        }
+        news
     }
 
     pub(super) fn observe_child(
@@ -181,7 +277,8 @@ impl Timeline {
         let reports = &mut self.child_activity;
         if reports.len() >= 256 && !reports.contains_key(&id) {
             reports.retain(|_, a| {
-                a.generation == self.generation && a.status == Some(ThreadStatus::Running)
+                a.generation == self.generation
+                    && (a.status == Some(ThreadStatus::Running) || !a.stops.is_empty())
             });
             if reports.len() >= 256 {
                 return None;
@@ -200,17 +297,26 @@ impl Timeline {
             Some(ThreadStatus::Running | ThreadStatus::AwaitingInput)
         );
         let started = works && !working;
-        let ended = status.filter(|_| {
+        let mut ended = status.filter(|_| {
             working && !works && update.status.is_some() && !previous.is_some_and(|a| a.quiet)
         });
+        let turn = previous.map_or(0, |a| a.turn) + u32::from(started);
+        let mut stops = previous.map(|a| a.stops.clone()).unwrap_or_default();
+        if ended.is_some()
+            && let Some(stop) = stops.iter_mut().find(|stop| stop.turn == turn)
+        {
+            let ended = ended.take().filter(|_| !stop.settled);
+            stop.ended = ended.map(|status| (status, self.items.len()));
+        }
+        stops.retain(|stop| stop.asked > 0 || works && stop.turn == turn);
         let activity = Activity {
             generation: self.generation,
             input: update
                 .input
                 .unwrap_or_else(|| previous.map(|a| a.input).unwrap_or_default()),
-            turn: previous.map_or(0, |a| a.turn) + u32::from(started),
+            turn,
             quiet: works && !started && previous.is_some_and(|a| a.quiet),
-            stopping: works && !started && previous.is_some_and(|a| a.stopping),
+            stops,
             status,
             model: update.model.or_else(|| previous?.model.clone()),
             effort: update.effort.or_else(|| {
@@ -336,8 +442,16 @@ impl Core {
             }
             return current.cloned();
         }
-        state.observe_child(child.native_id.clone(), read?);
-        state.child_activity.get(&child.native_id).cloned()
+        let observed = state.observe_child(child.native_id.clone(), read?);
+        let activity = state.child_activity.get(&child.native_id).cloned();
+        drop(state);
+        // The event that reports the same end changes nothing any more, so the parent hears now.
+        if let Some(observed) = observed
+            && let Some(status) = observed.ended
+        {
+            parent.native_child_ended(observed.id, status);
+        }
+        activity
     }
 
     /// Returns false for a child that no list shows yet.

@@ -141,7 +141,7 @@ pub(super) fn signed_version(comment: &str, version: &str) -> Result<()> {
 pub(super) fn verify_installer(
     download: Download,
     candidate: Candidate,
-    guard: Installing,
+    guard: Arc<Installing>,
     publish: Publish,
     bytes: u64,
     launch: Launch,
@@ -182,7 +182,7 @@ pub(super) fn verify_installer(
     Ok(Installer {
         _file: file,
         download,
-        _installing: guard,
+        installing: guard,
         publish,
         bytes,
         core: launch.core,
@@ -190,5 +190,6 @@ pub(super) fn verify_installer(
         runtime: launch.runtime,
         prepared: false,
         agreed: launch.agreed,
+        remote: None,
     })
 }

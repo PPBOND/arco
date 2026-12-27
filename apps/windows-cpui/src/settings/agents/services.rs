@@ -239,15 +239,18 @@ impl Conversation {
         let Some(mut draft) = self.product.accounts.service.take() else {
             return;
         };
-        if !ui.is_dialog_open(DIALOG) || draft.done {
+        if draft.done {
             ui.close_dialog(DIALOG);
-            if let Some(sent) = draft.sent.filter(|_| !draft.connected && !draft.done) {
-                self.product.accounts.given_up.push(sent);
-            }
             return;
         }
         let program = harness_name(&draft.agent).unwrap_or("Pi");
         let busy = draft.sent.is_some();
+        // A cancelled connection can still succeed and need a disconnect before a retry.
+        let pending = self.product.pending.values().any(|request| {
+            matches!(request, crate::application::Pending::Action {
+                method: "agents.connectService" | "agents.disconnectService", params, ..
+            } if params["agentId"] == draft.agent)
+        });
         let (mut send, mut cancel) = (false, false);
         ui.dialog(DIALOG)
             .title(&draft.title)
@@ -263,9 +266,9 @@ impl Conversation {
                 });
                 let filled = !draft.name.trim().is_empty() && !draft.address.trim().is_empty();
                 let named = !draft.unlisted || !draft.models.trim().is_empty();
-                let ready = filled && named && !busy && self.product.connected;
+                let ready = filled && named && !busy && !pending && self.product.connected;
                 dialog_footer(ui, |ui| {
-                    if busy {
+                    if busy || pending {
                         crate::activity::loading(ui, 15.);
                     }
                     cancel = ui.button(assets::t("common.cancel")).ghost().clicked();
@@ -279,16 +282,20 @@ impl Conversation {
                 });
                 send &= ready;
             });
-        if send {
+        if cancel || !ui.is_dialog_open(DIALOG) {
+            ui.close_dialog(DIALOG);
+            if let Some(sent) = draft.sent.filter(|_| !draft.connected) {
+                self.product.accounts.given_up.push(sent);
+            }
+        } else if send {
             let params = draft.params();
             draft.error = None;
             draft.sent = Some(params.clone());
+            self.product.accounts.service = Some(draft);
             self.action("agents.connectService", params);
+        } else {
+            self.product.accounts.service = Some(draft);
         }
-        if cancel {
-            ui.close_dialog(DIALOG);
-        }
-        self.product.accounts.service = Some(draft);
     }
 
     pub(super) fn services_group(&mut self, ui: &mut Ui<'_>, agent: &AgentInfo, read_only: bool) {

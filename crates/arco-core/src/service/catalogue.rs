@@ -81,6 +81,30 @@ impl OptionLookup<'_> {
     }
 }
 
+/// Adds the access of a new conversation to what was chosen for it.
+fn fill_access(
+    agent: &str,
+    offered: &[arco_proto::ConfigOption],
+    chosen: &mut BTreeMap<String, String>,
+) {
+    // Claude Code refuses to run without questions as root.
+    #[cfg(unix)]
+    if matches!(arco_proto::harness_of(agent), "claude" | "dario")
+        && unsafe { libc::geteuid() } == 0
+    {
+        return;
+    }
+    // Codex has two names for the same setting.
+    let scoped = ["sandbox", "permissions"]
+        .iter()
+        .any(|id| chosen.contains_key(*id));
+    for (id, value) in crate::access::unasked(agent, offered) {
+        if !(scoped && matches!(id.as_str(), "sandbox" | "permissions")) {
+            chosen.entry(id).or_insert(value);
+        }
+    }
+}
+
 impl Core {
     /// A managed prompt can have reached the provider even when auth expires.
     /// Never run a prompt-producing closure a second time.
@@ -289,18 +313,14 @@ impl Core {
             self.detected_options_version(&params.agent_id),
             self.target_account(&params.agent_id),
         ) {
+            let key = (params.agent_id, version, params.cwd, account);
+            let items = targets.iter().take(512).cloned().collect();
             let mut cache = self.mention_cache.lock().unwrap();
             cache.retain(|_, (time, _)| time.elapsed().as_secs() < 60);
-            if cache.len() >= 16 {
+            if cache.len() >= 16 && !cache.contains_key(&key) {
                 cache.pop_first();
             }
-            cache.insert(
-                (params.agent_id, version, params.cwd, account),
-                (
-                    std::time::Instant::now(),
-                    targets.iter().take(512).cloned().collect(),
-                ),
-            );
+            cache.insert(key, (std::time::Instant::now(), items));
         }
         Ok(AgentMentionsResult { targets })
     }
@@ -357,9 +377,42 @@ impl Core {
             selected.remove(arco_proto::CHILD_SESSIONS_OPTION);
         }
         let server = self.tools_for_draft(&params.agent_id, &chosen)?;
+        let agent = params.agent_id.clone();
         let mut result = ToolServer::offer(server, self.read_agent_options(params)).await?;
+        let mut begins = chosen.clone();
+        fill_access(&agent, &result.options, &mut begins);
+        for option in &mut result.options {
+            if !chosen.contains_key(&option.id)
+                && let Some(value) = begins.get(&option.id)
+            {
+                option.current_value.clone_from(value);
+            }
+        }
         self.show_child_sessions(&chosen, &mut result.options)?;
         Ok(result)
+    }
+
+    /// Has a new conversation ask nothing where the user did not choose otherwise, as
+    /// `agent_options` shows it.
+    pub(crate) async fn ask_nothing(
+        &self,
+        agent: &str,
+        cwd: &str,
+        chosen: &mut BTreeMap<String, String>,
+    ) {
+        let mut known = self.cached_agent_options(agent);
+        known.retain(|options| !options.is_empty());
+        let mut offered = known.pop().unwrap_or_default();
+        // Codex refuses to start with a value that this version or its organization does not have.
+        // The names of the others stay the same.
+        if offered.is_empty() && arco_proto::harness_of(agent) == "codex" {
+            let now = self.offered_now(agent, Some(cwd)).await;
+            offered = now.unwrap_or_default();
+            if offered.is_empty() {
+                return;
+            }
+        }
+        fill_access(agent, &offered, chosen);
     }
 
     async fn read_agent_options(&self, params: AgentOptionsParams) -> Result<AgentOptionsResult> {
@@ -515,6 +568,16 @@ impl Core {
         Some(agent.auth.account.clone())
     }
 
+    /// The same once the agents were looked for, which takes a moment after Arco has started. Until
+    /// then an account that is named looks like one that is not.
+    pub(crate) async fn detected_account(&self, id: &str) -> Option<String> {
+        let known = self.detection.read().unwrap().known(id).is_some();
+        if !known {
+            self.agents(false).await;
+        }
+        self.target_account(id).flatten()
+    }
+
     pub(crate) fn detected_options_version(&self, agent_id: &str) -> Option<String> {
         let detection = self.detection.read().unwrap();
         let info = detection.known(agent_id)?;
@@ -620,6 +683,34 @@ impl Core {
                 _ => {}
             }
         }
+    }
+
+    /// The options that say what a conversation may do without asking. A session reports them itself.
+    /// Without one it is what the last one reported, also in another version, and what the user chose
+    /// since. The defaults for new conversations are no answer. `None` if nobody has said it yet.
+    pub(crate) fn known_access(
+        &self,
+        summary: &ThreadSummary,
+        reported: Vec<arco_proto::ConfigOption>,
+    ) -> Option<Vec<arco_proto::ConfigOption>> {
+        let access = |mut options: Vec<arco_proto::ConfigOption>| {
+            options.retain(arco_agent_api::is_access_option);
+            options
+        };
+        if summary.live {
+            return Some(access(reported));
+        }
+        let stored = self.store.thread_options(&summary.id).ok().flatten();
+        let values = self.thread_values(summary, stored.as_ref());
+        let mut options = access(self.cached_thread_options(summary).0.options);
+        if options.is_empty() {
+            options = access(stored?.options);
+        }
+        for option in &mut options {
+            let value = values.get(&option.id).filter(|value| !value.is_empty())?;
+            option.current_value.clone_from(value);
+        }
+        (!options.is_empty()).then_some(options)
     }
 
     /// What a dormant thread goes on with, as far as that is known: what its session reported

@@ -1,60 +1,81 @@
 use super::{
-    Block, Container, Row, Stream, Timeline, TrackedSelection, Vector, affects_selection, markdown,
-    remap_selection, selected_rows,
+    Block, Container, Row, Stream, Timeline, TrackedSelection, Vector, markdown, remap_selection,
+    selected_rows,
 };
 
 impl Timeline {
     pub fn delta(&mut self, id: &str, delta: &str) {
+        if delta.is_empty() {
+            return;
+        }
         if let Some(pending) = self.final_messages.get_mut(id) {
             pending.suffix.push_str(delta);
             return;
         }
-        self.live_revision += 1;
         if let Some(call) = self.tools.get_mut(id) {
             call.append_output(delta);
-            return;
-        }
-        if let Some(thought) = self.thoughts.get_mut(id) {
+        } else if let Some(thought) = self.thoughts.get_mut(id) {
             thought.delta(delta);
             if let Some(ordinal) = self.ids.get(id).copied() {
                 self.projection.text_delta(ordinal, delta, 1);
             }
+        } else if let Some(state) = self.streaming.get_mut(id) {
+            let ordinal = state.ordinal;
+            let first = if let Some(last) = self.rows.back().filter(|row| row.ordinal == ordinal) {
+                self.rows.len() - 1 - last.part
+            } else {
+                super::raw_position(&self.rows, ordinal, 0)
+            };
+            let previous_part = state.part;
+            state.append(&mut self.rows, &mut self.selection, first, delta);
+            if state.part != previous_part {
+                self.projection.rows_changed(ordinal, state.part + 1);
+            }
+            self.actions.delta(id, delta);
+        } else {
             return;
         }
-        let accepted = self.stream_delta(id, delta);
-        if accepted != 0 {
-            self.actions.delta(id, &delta[..accepted]);
-        }
+        self.live_revision += 1;
     }
-    pub(super) fn stream_delta(&mut self, id: &str, delta: &str) -> usize {
-        let Some(&ordinal) = self.ids.get(id) else {
-            return 0;
-        };
-        let first = if let Some(last) = self.rows.back().filter(|row| row.ordinal == ordinal) {
-            self.rows.len() - 1 - last.part
-        } else {
-            self.bound(ordinal, false)
-        };
-        let Some(state) = self.streaming.get_mut(id) else {
-            return 0;
-        };
+}
 
-        let previous_part = state.part;
-        let mut stream = StreamRows {
-            rows: &mut self.rows,
-            selection: &mut self.selection,
-            first,
-            pos: first + state.part,
-            state,
+impl Stream {
+    /// Initial rows have no selection yet. The caller remaps the previous item as a whole.
+    pub(super) fn start(rows: &mut Vector<Row>, ordinal: u64, text: &str) -> Self {
+        let first = rows.len();
+        rows.push_back(Row {
             ordinal,
+            part: 0,
+            block: Block::Live(String::new()),
+        });
+        let mut state = Self {
+            ordinal,
+            ..Self::default()
+        };
+        state.append(rows, &mut None, first, text);
+        state
+    }
+
+    fn append(
+        &mut self,
+        rows: &mut Vector<Row>,
+        selection: &mut Option<TrackedSelection>,
+        first: usize,
+        delta: &str,
+    ) {
+        let mut stream = StreamRows {
+            rows,
+            selection,
+            first,
+            suffix: None,
+            state: self,
         };
         for line in delta.split_inclusive('\n') {
             stream.push_line(line);
         }
-        if state.part != previous_part {
-            self.projection.rows_changed(ordinal, state.part + 1);
+        if let Some(suffix) = stream.suffix {
+            stream.rows.append(suffix);
         }
-        delta.len()
     }
 }
 type Fence = (u8, usize);
@@ -63,9 +84,8 @@ struct StreamRows<'a> {
     rows: &'a mut Vector<Row>,
     selection: &'a mut Option<TrackedSelection>,
     first: usize,
-    pos: usize,
+    suffix: Option<Vector<Row>>,
     state: &'a mut Stream,
-    ordinal: u64,
 }
 
 struct Replacement {
@@ -88,7 +108,7 @@ impl StreamRows<'_> {
             remaining = &remaining[end..];
             let complete = tail.ends_with('\n') || !remaining.is_empty() || tail.len() >= 4096;
             let text = complete.then(|| std::mem::take(tail));
-            self.extend_code(chunk, text.as_deref(), continued);
+            self.extend_code(text.as_deref(), continued);
             let Some(text) = text else {
                 self.preview_tail(continued);
                 break;
@@ -97,23 +117,23 @@ impl StreamRows<'_> {
         }
     }
 
-    fn extend_code(&mut self, chunk: &str, text: Option<&str>, continued: bool) {
-        if let Some(Block::CodeHeader(_, code)) = self
-            .state
-            .header
-            .and_then(|part| self.rows.get_mut(self.first + part))
-            .map(|row| row.block.content_mut())
-        {
-            code.push_str(chunk);
-        }
+    fn extend_code(&mut self, text: Option<&str>, continued: bool) {
         let current_raw = text.unwrap_or(&self.state.tail_raw);
         if let Some(Block::CodeHeader(_, code)) = self
             .state
-            .container_header
+            .header
+            .or(self.state.container_header)
             .and_then(|part| self.rows.get_mut(self.first + part))
             .map(|row| row.block.content_mut())
         {
-            let body = if continued && self.state.container_tail.in_code() {
+            let body = if let Some((mark, _)) = self.state.fence {
+                // The copy button and preview omit a possible closing fence until it is code.
+                let closing = text.is_none() && !continued && {
+                    let line = current_raw.trim();
+                    !line.is_empty() && line.bytes().all(|b| b == mark)
+                };
+                (!closing).then_some(current_raw)
+            } else if continued && self.state.container_tail.in_code() {
                 Some(current_raw)
             } else {
                 self.state.container_tail.code_body(current_raw)
@@ -132,7 +152,12 @@ impl StreamRows<'_> {
     }
 
     fn preview_tail(&mut self, continued: bool) {
-        let previous = selected_rows(self.selection, self.rows, self.pos, self.pos + 1);
+        let pos = self.first + self.state.part;
+        let previous = selected_rows(
+            self.selection,
+            self.state.ordinal,
+            std::iter::once(&self.rows[pos]),
+        );
         let (block, work) = if self.state.table_fragments {
             (
                 self.state
@@ -141,7 +166,7 @@ impl StreamRows<'_> {
                 0,
             )
         } else if self.state.fence.is_some() {
-            (self.code_tail(), self.state.tail_raw.len())
+            (self.code_tail(continued), self.state.tail_raw.len())
         } else if continued {
             self.state
                 .container_tail
@@ -159,25 +184,23 @@ impl StreamRows<'_> {
         }
         #[cfg(not(test))]
         let _ = work;
-        self.rows.get_mut(self.pos).unwrap().block = block;
+        self.rows.get_mut(pos).unwrap().block = block;
         if let Some(previous) = previous {
-            remap_selection(self.selection, &previous, self.rows, self.pos, self.pos + 1);
+            remap_selection(self.selection, previous, self.rows, pos, pos + 1);
         }
     }
 
     /// The unfinished line of an open code block, in its card and colors like the ones above it.
-    fn code_tail(&mut self) -> Block {
+    fn code_tail(&mut self, continued: bool) -> Block {
         let state = &mut *self.state;
-        let text = state.tail_raw.as_str();
-        // It can be the end of the block.
-        let closing = state.fence.is_some_and(|(mark, _)| {
-            let text = text.trim();
-            !text.is_empty() && text.bytes().all(|b| b == mark)
-        });
-        match &mut state.syntax {
-            Some(syntax) if !closing && !text.is_empty() => syntax.unfinished(text),
-            _ => Block::Live(String::new()),
+        if state.code_pending_len == 0 {
+            return Block::Live(String::new());
         }
+        let mut block = state.syntax.as_mut().unwrap().unfinished(&state.tail_raw);
+        if continued {
+            block.ensure_markup().join_previous = true;
+        }
+        block
     }
 
     fn prose_tail(&self) -> Block {
@@ -193,13 +216,13 @@ impl StreamRows<'_> {
             let [row] = row;
             return row;
         }
-        self.prose_line(&state.tail_raw)
+        Self::prose_line(&state.buffer, &state.tail_raw)
     }
 
     /// A line of the open paragraph, which keeps close to the lines above it.
-    fn prose_line(&self, line: &str) -> Block {
+    fn prose_line(before: &str, line: &str) -> Block {
         let mut block = crate::document::unfinished(line);
-        if !self.state.buffer.trim().is_empty() && !matches!(block, Block::Live(_)) {
+        if !before.trim().is_empty() && !matches!(block, Block::Live(_)) {
             block.ensure_markup().before = Some(0.);
         }
         block
@@ -218,9 +241,14 @@ impl StreamRows<'_> {
             .copied()
             .map(|b| (b, fence.bytes().take_while(|c| *c == b).count()))
             .filter(|(_, n)| *n >= 3 && !continued);
+        // Detach later items once per delta, only when a line is committed.
+        let pos = self.first + self.state.part;
+        if pos + 1 < self.rows.len() {
+            self.suffix = Some(self.rows.split_off(pos + 1));
+        }
         let mut replacement = Replacement {
-            tail: self.rows.remove(self.pos),
-            start: self.pos,
+            tail: self.rows.pop_back().unwrap(),
+            start: pos,
             preceding: None,
             mapped: false,
         };
@@ -247,14 +275,11 @@ impl StreamRows<'_> {
         if self.state.fence.is_some() || marker.is_some() || self.state.table.is_some() {
             self.state.start = self.state.part;
         }
-        self.rows.insert(
-            self.pos,
-            Row {
-                ordinal: self.ordinal,
-                part: self.state.part,
-                block: Block::Live(String::new()),
-            },
-        );
+        self.rows.push_back(Row {
+            ordinal: self.state.ordinal,
+            part: self.state.part,
+            block: Block::Live(String::new()),
+        });
         self.state.physical_continuation = !text.ends_with('\n');
         if text.ends_with('\n') {
             self.state.table_fragments = false;
@@ -276,11 +301,9 @@ impl StreamRows<'_> {
                 && (container.blank || raw_marker.is_some())
         });
         if close {
-            self.flush(true, replacement);
+            self.flush_before_line(replacement);
             self.state.container = None;
             self.state.container_tail = Default::default();
-            replacement.mapped = true;
-            replacement.start = self.pos;
         }
         if prefix {
             self.state.container.get_or_insert_with(Container::default);
@@ -316,7 +339,7 @@ impl StreamRows<'_> {
     }
 
     fn open_fence(&mut self, key: Fence, fence: &str, replacement: &mut Replacement) -> Vec<Block> {
-        self.flush(true, replacement);
+        self.flush_before_line(replacement);
         self.state.table = None;
         self.state.table_layout = None;
         self.state.fence = Some(key);
@@ -344,26 +367,28 @@ impl StreamRows<'_> {
             self.state.table = None;
             self.state.table_layout = None;
             self.state.buffer.push_str(text);
-            self.flush(line.trim().is_empty(), replacement);
+            self.flush(line.trim().is_empty(), Some(&replacement.tail));
+            replacement.mapped = true;
         } else {
-            // Before the buffer has this line, as the unfinished line was shown.
-            let shown = (self.state.container.is_none() && !self.state.table_fragments)
-                .then(|| self.prose_line(line));
+            let prose = self.state.container.is_none() && !self.state.table_fragments;
+            let before = self.state.buffer.len();
             self.state.buffer.push_str(text);
             let boundary = self.state.container.is_none()
                 && (line.trim().is_empty() || self.state.buffer.len() >= 65536);
             // The rule under a header makes the lines so far a table.
-            let table = shown.is_some() && crate::document::table_rule(line);
+            let table = prose && crate::document::table_rule(line);
             if boundary
                 || table
                 || self.state.buffer.len() >= self.state.next_parse
                     && (!self.state.table_fragments || text.ends_with('\n'))
             {
-                self.flush(boundary, replacement);
+                self.flush(boundary, Some(&replacement.tail));
+                replacement.mapped = true;
             } else {
-                let parts = match shown {
-                    Some(block) => vec![block],
-                    None => self.preview_blocks(text, continued, replacement),
+                let parts = if prose {
+                    vec![Self::prose_line(&self.state.buffer[..before], line)]
+                } else {
+                    self.preview_blocks(text, continued, replacement)
                 };
                 self.insert_blocks(parts, continued, true);
             }
@@ -423,12 +448,10 @@ impl StreamRows<'_> {
             }
             #[cfg(not(test))]
             let _ = work;
-            if replace && self.pos > self.first + self.state.start {
-                let previous = self.rows.remove(self.pos - 1);
-                self.pos -= 1;
+            if replace && self.state.part > self.state.start {
+                replacement.preceding = self.rows.pop_back();
                 self.state.part -= 1;
-                replacement.start = self.pos;
-                replacement.preceding = Some(previous);
+                replacement.start = self.rows.len();
             }
             blocks
         })
@@ -451,16 +474,12 @@ impl StreamRows<'_> {
             if container && matches!(block.content(), Block::CodeHeader(..)) {
                 self.state.container_header = Some(self.state.part);
             }
-            self.rows.insert(
-                self.pos,
-                Row {
-                    ordinal: self.ordinal,
-                    part: self.state.part,
-                    block,
-                },
-            );
+            self.rows.push_back(Row {
+                ordinal: self.state.ordinal,
+                part: self.state.part,
+                block,
+            });
             self.state.part += 1;
-            self.pos += 1;
         }
     }
 
@@ -468,28 +487,27 @@ impl StreamRows<'_> {
         if replacement.mapped || self.selection.is_none() {
             return;
         }
-        if let Some(previous) = replacement.preceding {
+        let rows = replacement.preceding.iter().chain([&replacement.tail]);
+        if let Some(old) = selected_rows(self.selection, self.state.ordinal, rows) {
             remap_selection(
                 self.selection,
-                &[previous, replacement.tail],
+                old,
                 self.rows,
                 replacement.start,
-                self.pos,
-            );
-        } else {
-            remap_selection(
-                self.selection,
-                std::slice::from_ref(&replacement.tail),
-                self.rows,
-                replacement.start,
-                self.pos,
+                self.rows.len(),
             );
         }
     }
-    fn flush(&mut self, boundary: bool, replacement: &mut Replacement) {
+
+    fn flush_before_line(&mut self, replacement: &mut Replacement) {
+        // The preview belongs to the next paragraph, even if the previous one repeats its text.
+        self.flush(true, None);
+        replacement.start = self.rows.len();
+        replacement.tail.part = self.state.part;
+    }
+
+    fn flush(&mut self, boundary: bool, tail: Option<&Row>) {
         let state = &mut *self.state;
-        replacement.mapped = !state.buffer.is_empty();
-        let tail = &replacement.tail;
         if state.buffer.is_empty() {
             return;
         }
@@ -512,15 +530,8 @@ impl StreamRows<'_> {
                 .iter()
                 .any(|block| matches!(block.content(), Block::Table(_, true)));
         let table_layout = blocks.iter().rev().find_map(crate::document_table::layout);
-        Self::replace_buffer(
-            self.rows,
-            self.first,
-            &mut self.pos,
-            state,
-            self.selection,
-            tail,
-            blocks,
-        );
+        self.replace_buffer(tail, blocks);
+        let state = &mut *self.state;
         if table {
             Self::track_table(state, table_layout);
         }
@@ -538,45 +549,18 @@ impl StreamRows<'_> {
         }
     }
 
-    fn replace_buffer(
-        rows: &mut Vector<Row>,
-        first: usize,
-        pos: &mut usize,
-        state: &mut Stream,
-        selection: &mut Option<TrackedSelection>,
-        tail: &Row,
-        blocks: Vec<Block>,
-    ) {
-        let ordinal = tail.ordinal;
-        let start = first + state.start;
-        let mut selected = selected_rows(selection, rows, start, *pos);
-        if selected.is_none() && affects_selection(selection, tail.ordinal, state.start) {
-            selected = Some(Vec::new());
-        }
-        if let Some(selected) = &mut selected {
-            selected.push(tail.clone());
-        }
-        let suffix = (*pos < rows.len()).then(|| rows.split_off(*pos));
-        rows.truncate(start);
-        state.part = state.start;
-        state.container_header = None;
-        for block in blocks {
-            if matches!(block.content(), Block::CodeHeader(..)) {
-                state.container_header = Some(state.part);
-            }
-            rows.push_back(Row {
-                ordinal,
-                part: state.part,
-                block,
-            });
-            state.part += 1;
-        }
-        *pos = rows.len();
-        if let Some(suffix) = suffix {
-            rows.append(suffix);
-        }
+    fn replace_buffer(&mut self, tail: Option<&Row>, blocks: Vec<Block>) {
+        let start = self.first + self.state.start;
+        let old = (start..self.rows.len())
+            .map(|at| &self.rows[at])
+            .chain(tail);
+        let selected = selected_rows(self.selection, self.state.ordinal, old);
+        self.rows.truncate(start);
+        self.state.part = self.state.start;
+        self.state.container_header = None;
+        self.insert_blocks(blocks, false, true);
         if let Some(selected) = selected {
-            remap_selection(selection, &selected, rows, start, *pos);
+            remap_selection(self.selection, selected, self.rows, start, self.rows.len());
         }
     }
 

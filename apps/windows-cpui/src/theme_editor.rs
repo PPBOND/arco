@@ -1,32 +1,53 @@
 use crate::{Conversation, assets, colors};
 use cpui::Ui;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 impl Conversation {
     /// Removes a custom theme; the default takes its place only if it was the one in use.
     pub(crate) fn delete_custom_theme(&mut self, id: &str) {
+        let Some(themes) = self.product.prefs["customThemes"].as_array() else {
+            return;
+        };
+        let kept: Vec<_> = themes.iter().filter(|t| t["id"] != id).cloned().collect();
+        if kept.len() == themes.len() {
+            return;
+        }
+        let mut patch = Map::from_iter([("customThemes".into(), Value::Array(kept))]);
+        if self.product.prefs["themeId"] == id {
+            patch.insert("themeId".into(), json!("default"));
+        }
+        self.apply_pref_patch(patch);
+    }
+
+    pub(crate) fn save_custom_theme(&mut self, theme: Value) {
+        let id = theme["id"].clone();
         let mut themes = self.product.prefs["customThemes"]
             .as_array()
             .cloned()
             .unwrap_or_default();
-        themes.retain(|theme| theme["id"] != id);
-        self.pref("customThemes", json!(themes));
-        if self.product.prefs["themeId"] == id {
-            self.pref("themeId", json!("default"));
+        if let Some(saved) = themes.iter_mut().find(|t| t["id"] == id) {
+            *saved = theme;
+        } else {
+            themes.push(theme);
         }
+        self.apply_pref_patch(Map::from_iter([
+            ("customThemes".into(), Value::Array(themes)),
+            ("themeId".into(), id),
+        ]));
     }
+
     fn preview_theme(&mut self, theme: &Value) {
-        let mut prefs = self.product.prefs.clone();
-        let mut themes = prefs["customThemes"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default();
-        themes.retain(|t| t["id"] != theme["id"]);
-        themes.push(theme.clone());
-        prefs["customThemes"] = json!(themes);
-        prefs["themeId"] = theme["id"].clone();
-        prefs["theme"] = json!(self.product.theme.variant);
-        self.product.theme.preview = Some(prefs);
+        // The frame and paper grain need only this draft and the window's display preferences.
+        let prefs = &self.product.prefs;
+        self.product.theme.preview = Some(json!({
+            "customThemes": [theme],
+            "themeId": theme["id"],
+            "theme": self.product.theme.variant,
+            "language": prefs["language"],
+            "fontStyle": prefs["fontStyle"],
+            "chatFontSize": assets::chat_size(prefs),
+            "paperGrain": prefs["paperGrain"]
+        }));
     }
     pub(crate) fn edit_theme_named(&mut self, ui: &mut Ui<'_>, selected: &str, fresh: bool) {
         let custom = self.product.prefs["customThemes"]
@@ -71,10 +92,11 @@ impl Conversation {
         if fresh {
             theme["id"] = json!(format!("custom-{}", uuid::Uuid::new_v4().simple()));
             theme["name"] = json!(assets::text(&self.product.prefs, "theme.untitled"));
-            for (mode, other) in [("light", "dark"), ("dark", "light")] {
-                if !theme[mode].is_object() {
-                    theme[mode] = theme[other].clone();
-                }
+        }
+        // A single-mode import can switch to both and be saved without visiting the other tab.
+        for (mode, other) in [("light", "dark"), ("dark", "light")] {
+            if !theme[mode].is_object() {
+                theme[mode] = theme[other].clone();
             }
         }
         self.product.theme.variant = match theme["appearance"].as_str() {
@@ -91,54 +113,45 @@ impl Conversation {
         let Some(mut theme) = self.product.theme.editing.take() else {
             return;
         };
-        if !ui.is_dialog_open("theme-editor") {
-            self.product.theme.preview = None;
-            return;
-        }
-        let (mut changed, mut save, mut cancel, mut delete) = (false, false, false, false);
+        let (mut changed, mut save, mut cancel) = (false, false, false);
         ui.dialog("theme-editor")
-            .title(assets::text(&self.product.prefs, "theme.editor.title"))
+            .title(assets::t("theme.editor.title"))
             .children(|ui| {
-                self.theme_name(ui, &mut theme);
+                Self::theme_name(ui, &mut theme);
                 changed |= self.appearance_fields(ui, &mut theme);
                 changed |= self.seed_colors(ui, &mut theme);
-                (cancel, save) = self.theme_actions(ui, &theme);
+                (cancel, save) = Self::theme_actions(ui, &theme);
             });
-        let confirm = ui
-            .alert_dialog(
-                "delete-theme",
-                assets::text(&self.product.prefs, "theme.delete"),
-            )
-            .description(format!(
+        if !ui.is_dialog_open("theme-editor") {
+            self.product.theme.preview = None;
+            ui.request_repaint();
+            return;
+        }
+        let delete = ui
+            .alert_dialog("delete-theme", assets::t("theme.delete"))
+            .description(format_args!(
                 "{} · {}",
                 theme["name"].as_str().unwrap_or_default(),
                 theme["id"].as_str().unwrap_or_default()
             ))
-            .confirm(assets::text(&self.product.prefs, "theme.delete"))
-            .danger();
-        delete |= confirm.confirmed();
+            .confirm(assets::t("theme.delete"))
+            .danger()
+            .confirmed();
         if delete {
             self.delete_custom_theme(theme["id"].as_str().unwrap_or_default());
         } else if save {
-            let mut themes = self.product.prefs["customThemes"]
-                .as_array()
-                .cloned()
-                .unwrap_or_default();
-            themes.retain(|t| t["id"] != theme["id"]);
-            themes.push(theme.clone());
-            self.pref("customThemes", Value::Array(themes));
-            self.pref("themeId", theme["id"].clone());
-        }
-        if save || cancel || delete {
-            self.product.theme.preview = None;
-            ui.close_dialog("theme-editor");
-        } else {
+            self.save_custom_theme(theme);
+        } else if !cancel {
             if changed {
                 self.preview_theme(&theme);
                 ui.request_repaint();
             }
             self.product.theme.editing = Some(theme);
+            return;
         }
+        self.product.theme.preview = None;
+        ui.close_dialog("theme-editor");
+        ui.request_repaint();
     }
 
     fn field(ui: &mut Ui<'_>, key: &'static str) {
@@ -148,13 +161,14 @@ impl Conversation {
             .font_medium();
     }
 
-    fn theme_name(&self, ui: &mut Ui<'_>, theme: &mut Value) {
+    fn theme_name(ui: &mut Ui<'_>, theme: &mut Value) {
         if let Value::String(name) = &mut theme["name"] {
             ui.column().w_fill().gap(6).children(|ui| {
                 Self::field(ui, "theme.editor.name");
                 ui.text_input(name)
+                    .max_length(60)
                     .w_fill()
-                    .aria_label(assets::text(&self.product.prefs, "theme.editor.name"));
+                    .aria_label(assets::t("theme.editor.name"));
             });
         }
     }
@@ -211,22 +225,16 @@ impl Conversation {
         let mut changed = false;
         Self::field(ui, "theme.editor.colors");
         let mode = self.product.theme.variant.as_str();
-        if !theme[mode].is_object() {
-            theme[mode] = theme[if mode == "dark" { "light" } else { "dark" }].clone();
-        }
         for role in colors::SEEDS {
             ui.row().w_fill().gap(16).items_center().children(|ui| {
-                ui.text(assets::text(
-                    &self.product.prefs,
-                    &format!("theme.role.{role}"),
-                ))
-                .muted()
-                .w_fill();
+                let key = format!("theme.role.{role}");
+                let label = assets::localized(&key);
+                ui.text(label).muted().w_fill();
                 let mut color = theme[mode][role]
                     .as_str()
                     .and_then(colors::css)
                     .unwrap_or(cpui::Color::hex(0));
-                if ui.color_picker(&mut color).changed() {
+                if ui.color_picker(&mut color).aria_label(label).changed() {
                     theme[mode][role] = json!(colors::string(color));
                     if let Some(overrides) = theme["overrides"][mode].as_object_mut() {
                         overrides.remove(role);
@@ -247,38 +255,29 @@ impl Conversation {
         changed
     }
 
-    fn theme_actions(&self, ui: &mut Ui<'_>, theme: &Value) -> (bool, bool) {
+    fn theme_actions(ui: &mut Ui<'_>, theme: &Value) -> (bool, bool) {
         let (mut cancel, mut save) = (false, false);
         ui.row()
             .w_fill()
             .gap(8)
             .pt(4)
+            .flex_wrap()
             .items_center()
             .children(|ui| {
-                if ui
-                    .button(assets::text(&self.product.prefs, "theme.export"))
-                    .ghost()
-                    .clicked()
-                {
+                if ui.button(assets::t("theme.export")).ghost().clicked() {
                     let mut export = theme.clone();
                     export["version"] = json!(1);
                     ui.copy_text(serde_json::to_string_pretty(&export).unwrap_or_default());
                 }
-                if ui
-                    .button(assets::text(&self.product.prefs, "theme.delete"))
-                    .ghost()
-                    .clicked()
-                {
+                if ui.button(assets::t("theme.delete")).ghost().clicked() {
                     ui.open_dialog("delete-theme");
                 }
                 ui.spacer();
-                cancel = ui
-                    .button(assets::text(&self.product.prefs, "common.cancel"))
-                    .ghost()
-                    .clicked();
+                cancel = ui.button(assets::t("common.cancel")).ghost().clicked();
                 save = ui
-                    .button(assets::text(&self.product.prefs, "common.save"))
+                    .button(assets::t("common.save"))
                     .primary()
+                    .disabled(theme["name"].as_str().is_none_or(|s| s.trim().is_empty()))
                     .clicked();
             });
         (cancel, save)
@@ -307,6 +306,7 @@ mod tests {
             let theme = json!({"id":"custom-work","name":"Work theme","appearance":"both",
                 "light":{},"dark":{},"overrides":{"light":{},"dark":{}}});
             app.product.prefs["customThemes"] = json!([theme]);
+            app.preview_theme(&theme);
             app.product.theme.editing = Some(theme);
             let mut d = Driver::with_size(Page(app, true), width, 900.);
             for _ in 0..3 {
@@ -334,6 +334,69 @@ mod tests {
                 d.last(Role::Dialog).label(),
                 Some(assets::t("theme.editor.title"))
             );
+            d.node(Role::ComboBox, assets::t("theme.role.primary"));
+            assert!(d.app.0.product.theme.preview.is_some());
+            d.key(Key::Escape);
+            assert!(d.app.0.product.theme.editing.is_none());
+            assert!(d.app.0.product.theme.preview.is_none());
+        }
+    }
+
+    #[test]
+    fn theme_preview_keeps_only_the_draft_and_display_settings() {
+        let mut app = Conversation::default();
+        let prefs = json!({
+            "themeId":"other", "customThemes":[{"id":"other"}], "language":"en",
+            "fontScale":"large", "fontStyle":"mono", "paperGrain":true, "unrelated":[1,2]
+        });
+        app.product.prefs = prefs.clone();
+        let draft = json!({"id":"draft","appearance":"both"});
+        app.product.theme.variant = "dark".into();
+        app.preview_theme(&draft);
+        let preview = app.product.theme.preview.as_ref().unwrap();
+        assert_eq!(preview["customThemes"], json!([draft]));
+        assert_eq!(preview["themeId"], "draft");
+        assert_eq!(assets::appearance(preview), cpui::Appearance::Dark);
+        assert_eq!(assets::chat_size(preview), assets::chat_size(&prefs));
+        for key in ["language", "paperGrain", "fontStyle"] {
+            assert_eq!(preview[key], prefs[key]);
+        }
+        assert!(preview.get("unrelated").is_none());
+        assert_eq!(app.product.prefs, prefs);
+    }
+
+    #[test]
+    fn theme_edits_write_the_gallery_and_selection_together() {
+        use crate::backend::{Backend, Command};
+        let mut app = Conversation::default();
+        let (backend, mut commands) = Backend::recording();
+        app.backend = Some(backend);
+        app.product.ready = true;
+        app.product.connected = true;
+        app.product.prefs = json!({"themeId":"b","customThemes":[{"id":"a"},{"id":"b"}]});
+        let mut check_write = |app: &mut Conversation, selected: &str| {
+            let Command::Rpc(id, "prefs.set", params) = commands.try_recv().unwrap() else {
+                panic!("expected one preference write");
+            };
+            assert_eq!(params["prefs"]["themeId"], selected);
+            assert_eq!(params["prefs"], app.product.prefs);
+            app.receive_reply(id, json!({}));
+            assert!(commands.try_recv().is_err());
+        };
+        app.save_custom_theme(json!({"id":"a","name":"Edited"}));
+        check_write(&mut app, "a");
+        assert_eq!(app.product.prefs["customThemes"][0]["name"], "Edited");
+        app.delete_custom_theme("a");
+        check_write(&mut app, "default");
+        assert_eq!(app.product.prefs["customThemes"], json!([{"id":"b"}]));
+        #[cfg(windows)]
+        {
+            let (send, receive) = std::sync::mpsc::channel();
+            app.theme_import = Some(receive);
+            send.send(Some(Ok(json!({"id":"imported"})))).unwrap();
+            app.finish_theme_import();
+            check_write(&mut app, "imported");
+            assert_eq!(app.product.prefs["customThemes"][1]["id"], "imported");
         }
     }
 

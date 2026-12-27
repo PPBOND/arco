@@ -1,6 +1,19 @@
 use super::*;
 
 #[test]
+fn reopening_rejects_a_prefix_id_moved_past_the_loaded_tail() {
+    let mut timeline = Timeline::default();
+    timeline.set(item(1, false, "prefix"));
+    timeline.set(item(2, false, "tail"));
+    for first in [2, 3] {
+        let mut page: Vec<_> = (first..=3).map(|at| (at, at.to_string())).collect();
+        assert!(timeline.joins(first, true, &page, |(at, id)| (*at, id.as_str())));
+        page.last_mut().unwrap().1 = "1".into();
+        assert!(!timeline.joins(first, true, &page, |(at, id)| (*at, id.as_str())));
+    }
+}
+
+#[test]
 fn growing_live_snapshots_preserve_the_prefix_but_replacements_reparse() {
     let mut timeline = Timeline::default();
     let first = "第一段 **中文**\n\n```rust\nlet x = ";
@@ -227,6 +240,30 @@ fn live_tool_summary_runs_off_thread_and_keeps_output_during_alignment() {
     timeline.poll_final_messages(&waker);
     timeline.set_live(item(1, false, "newer"));
     assert!(!timeline.has_pending_final());
+    assert!(timeline.tools.is_empty() && timeline.tool_rows.is_empty());
+}
+
+#[test]
+fn replacement_routes_deltas_to_the_new_body_and_ignored_deltas_stay_unseen() {
+    let mut t = Timeline::default();
+    let mut thought = item(1, true, "");
+    thought.kind = ItemKind::Reasoning {
+        text: "thinking".into(),
+        streaming: true,
+    };
+    t.set_live(thought);
+    t.set_live(item(1, true, "first"));
+    assert!(t.thoughts.is_empty() && t.thought_rows.is_empty());
+    let revision = t.live_revision;
+    t.receive("1", " more");
+    assert_eq!(t.last_text(), "first more");
+    assert_eq!(t.live_revision, revision + 1);
+    t.set_live(item(1, false, "final"));
+    let revision = t.live_revision;
+    t.receive("1", "late");
+    t.receive("unknown", "ignored");
+    assert_eq!(t.live_revision, revision);
+    assert_eq!(t.last_text(), "final");
 }
 
 #[test]
@@ -267,8 +304,11 @@ fn prepared_stream_and_interleaved_tail_keep_projection_in_sync_after_reparse() 
     let first = item(2, true, "- first\n- next");
     let prepared = prepare_history(&first);
     t.set_history(first, prepared);
+    assert!(t.streams_last("2"));
     t.set(item(3, true, "last"));
     t.set(item(1, false, &"older\n\n".repeat(128)));
+    assert!(!t.streams_last("2"));
+    assert!(t.streams_last("3"));
     let more = "- more\n".repeat(256);
     for (id, text) in [
         ("2", " item\n"),
@@ -349,9 +389,25 @@ fn copying_an_incomplete_code_line_includes_it_once_and_excludes_the_closing_fen
     t.delta("1", "let val");
     t.delta("1", "ue = 42;");
     assert!(matches!(&t.rows[0].block,Block::CodeHeader(_,text) if text=="let value = 42;"));
-    t.delta("1", "\n");
-    t.delta("1", "```\n");
+    t.delta("1", "\n`");
+    t.delta("1", "``");
     assert!(matches!(&t.rows[0].block,Block::CodeHeader(_,text) if text=="let value = 42;\n"));
+    t.delta("1", "\n");
+    assert!(matches!(&t.rows[0].block,Block::CodeHeader(_,text) if text=="let value = 42;\n"));
+}
+
+#[test]
+fn code_copy_restores_a_false_fence_and_joins_unfinished_utf8_fragments() {
+    let mut t = Timeline::default();
+    t.set(item(1, true, "```text\n```"));
+    t.delta("1", "literal\n");
+    let prefix = "x".repeat(4095);
+    t.delta("1", &prefix);
+    t.delta("1", "中");
+    let expected = format!("```literal\n{prefix}中");
+    assert!(matches!(&t.rows[0].block, Block::CodeHeader(_, text) if text == &expected));
+    let selected = range([1, 1, 0], 0, [1, 3, 0], usize::MAX);
+    assert_eq!(t.selection_text(selected), expected);
 }
 
 #[test]

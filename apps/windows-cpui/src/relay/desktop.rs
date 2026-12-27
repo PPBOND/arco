@@ -8,13 +8,17 @@ pub(crate) struct Computers {
     pub(super) directory: Workspace,
     /// Opened computers, each a complete view with its own relay backend.
     pub(crate) guests: HashMap<String, Box<Conversation>>,
+    /// Closed computers whose drafts are still on their way to disk.
+    pub(super) leaving: HashMap<String, super::closing::Leaving>,
     // None is local. An empty id selects the invitation and card management form.
     pub(crate) active: Option<String>,
     /// The view the window showed last, so leaving it can hide its native page.
     pub(super) last_shown: Option<String>,
-    pub(super) limit: bool,
-    /// A computer forgotten while its view still ran. The directory removes its card next.
-    forget: Option<String>,
+    /// Computers forgotten while their views still ran. The directory removes each card once the
+    /// view has saved its drafts, so that a failure keeps its row and its retry.
+    forget: Vec<String>,
+    /// The directory still lists this card until the removal reply arrives.
+    removing: Option<String>,
     /// A computer whose access this device asks to revoke, once confirmed in the form.
     pub(super) revoking: Option<String>,
     /// The shown computer while its own frame renders, when its view is out of `guests`.
@@ -25,6 +29,8 @@ pub(crate) struct Computers {
     restored: bool,
     /// The set of opened computers changed, for the local view to remember it.
     pub(super) changed: bool,
+    /// The microphones of closed views that have not stopped yet.
+    pub(super) voice: crate::voice::Voice,
 }
 
 /// What the device list shows about a computer whose view is rendering.
@@ -58,15 +64,17 @@ impl Computers {
             directory: Workspace::new(&home),
             home,
             guests: HashMap::new(),
+            leaving: HashMap::new(),
             active: None,
             last_shown: None,
-            limit: false,
-            forget: None,
+            forget: Vec::new(),
+            removing: None,
             revoking: None,
             shown: None,
             closing: None,
             restored: false,
             changed: false,
+            voice: Default::default(),
         }
     }
 
@@ -77,7 +85,10 @@ impl Computers {
         // longer be modified by the directory worker.
         self.directory.rename = None;
         self.directory.confirm = None;
-        self.limit = self.guests.len() >= MAX_OPEN;
+    }
+
+    fn full(&self) -> bool {
+        self.guests.len() + usize::from(self.shown.is_some()) >= MAX_OPEN
     }
 
     /// An opened computer, including the one whose own frame is rendering.
@@ -89,7 +100,11 @@ impl Computers {
     /// window switches away, so switching back is immediate. A card whose pairing reply was lost
     /// first goes through the directory, which may still confirm it and is its only writer.
     pub(super) fn select(&mut self, id: &str) {
-        if !self.opened(id) && self.guests.len() >= MAX_OPEN {
+        if self.removing(id) && !self.leaving.contains_key(id) {
+            return;
+        }
+        let known = self.opened(id) || self.leaving.contains_key(id);
+        if !known && self.full() {
             self.add();
             return;
         }
@@ -112,15 +127,14 @@ impl Computers {
 
     /// Closes a computer's view and its circuit. Its drafts stay on this PC.
     pub(super) fn disconnect(&mut self, id: &str) {
-        if let Some(mut guest) = self.guests.remove(id) {
-            guest.flush_shutdown_drafts();
+        if let Some(guest) = self.guests.remove(id) {
+            self.close(id.to_owned(), guest);
         } else if self.shown.as_ref().is_some_and(|shown| shown.id == id) {
             self.closing = Some(id.to_owned());
         }
         if self.active.as_deref() == Some(id) {
             self.active = None;
         }
-        self.limit = false;
         self.changed = true;
     }
 
@@ -147,26 +161,73 @@ impl Computers {
             return;
         };
         for id in ids.iter().filter_map(Value::as_str) {
+            if self.full() {
+                break;
+            }
             let Some(host) = self.directory.view.hosts.iter().find(|h| h.id == id) else {
                 continue;
             };
             let usable = !host.detail.starts_with("Pending")
                 && !(host.title == "Locked" && host.detail == "Forget and pair again");
-            if usable && self.guests.len() < MAX_OPEN && !self.guests.contains_key(id) {
+            if usable
+                && !self.guests.contains_key(id)
+                && !self.leaving.contains_key(id)
+                && !self.removing(id)
+            {
                 let view = Conversation::computer(id, &host.title, &self.home, prefs, ui.waker());
                 self.guests.insert(id.to_owned(), view);
             }
         }
     }
 
-    /// The computer revoked this device. Close its view and remove the local card.
+    /// Forget locally or after the host confirmed revocation. Keep the row for draft retries.
     pub(super) fn forget(&mut self, id: &str) {
-        self.disconnect(id);
-        self.forget = Some(id.to_owned());
+        if self.opened(id) {
+            self.disconnect(id);
+        }
+        if !self.removing(id) {
+            self.forget.push(id.to_owned());
+        }
+    }
+
+    pub(super) fn removing(&self, id: &str) -> bool {
+        self.removing.as_deref() == Some(id) || self.forget.iter().any(|queued| queued == id)
+    }
+
+    pub(super) fn removing_cards(&self) -> bool {
+        self.removing.is_some() || !self.forget.is_empty()
+    }
+
+    pub(super) fn poll_directory(&mut self, closing: bool) {
+        self.directory.poll();
+        // Only the directory can remove cards. Leave pairing alone until the window closes.
+        if !self.directory.view.origin.is_empty() {
+            if closing && !self.forget.is_empty() {
+                self.directory = Workspace::new(&self.home);
+            }
+            return;
+        }
+        if self.directory.loading() {
+            return;
+        }
+        self.removing = None;
+        let saved = |id: &String| !self.leaving.contains_key(id);
+        if let Some(at) = self.forget.iter().position(saved) {
+            let id = self.forget.remove(at);
+            self.active.take_if(|active| *active == id);
+            self.directory.submit(Operation::Forget { id: id.clone() });
+            if self.directory.busy {
+                self.removing = Some(id);
+            }
+        }
     }
 
     pub(super) fn poll(&mut self, ui: &mut Ui<'_>, prefs: &Value, settled: bool) {
-        let mut interactive = self.directory.poll();
+        self.voice.reap(ui);
+        if self.saving() {
+            ui.request_repaint_after(super::closing::PAUSE);
+        }
+        self.poll_directory(false);
         if settled {
             self.restore(ui, prefs);
         }
@@ -182,17 +243,18 @@ impl Computers {
                 self.active = Some(id);
             }
         }
-        if let Some(id) = self.forget.take_if(|_| !self.directory.loading()) {
-            self.directory.submit(Operation::Forget { id });
-        }
-        if let Some(id) = self.active.clone().filter(|id| !id.is_empty())
-            && !self.guests.contains_key(&id)
+        if let Some(id) = self.active.as_deref().filter(|id| !id.is_empty())
+            && !self.guests.contains_key(id)
+            && !self.leaving.contains_key(id)
         {
             match self.directory.view.hosts.iter().find(|h| h.id == id) {
+                _ if self.removing(id) => self.active = None,
+                // Restoration can fill the last slot during pairing or a draft save.
+                Some(_) if self.full() => self.add(),
                 Some(host) => {
                     let view =
-                        Conversation::computer(&id, &host.title, &self.home, prefs, ui.waker());
-                    self.guests.insert(id, view);
+                        Conversation::computer(id, &host.title, &self.home, prefs, ui.waker());
+                    self.guests.insert(id.to_owned(), view);
                     self.changed = true;
                 }
                 None if self.directory.view.generation != 0 && !self.directory.busy => {
@@ -202,16 +264,16 @@ impl Computers {
                 None => {}
             }
         }
-        if self.directory.view.generation == 0 || self.directory.busy {
-            interactive |= self.directory.loading();
-            ui.request_repaint_after(Duration::from_millis(if interactive { 40 } else { 250 }));
+        if self.directory.loading() {
+            ui.request_repaint_after(Duration::from_millis(40));
         }
     }
 
     /// The pairing and card management form, shown in place of the local view.
     pub(crate) fn content(&mut self, ui: &mut Ui<'_>) {
-        match self.active.as_deref() {
+        match self.active.clone().as_deref() {
             Some("") => {}
+            Some(id) if self.leaving_page(ui, id) => return,
             Some(_) => {
                 // A just paired card opens once the directory lists it, a moment later.
                 ui.column().fill().gap(0).children(|ui| {
@@ -224,6 +286,7 @@ impl Computers {
             }
             None => return,
         }
+        let full = self.full();
         let work = &mut self.directory;
         let mut local = false;
         let mut op = None;
@@ -288,7 +351,7 @@ impl Computers {
                                         work.confirm = None;
                                     }
                                 });
-                            } else if self.limit && work.rename.is_none() {
+                            } else if full && work.rename.is_none() && work.view.origin.is_empty() {
                                 ui.text(tr(
                                     "已打开 8 台电脑，请先断开一台。",
                                     "Eight computers are open. Disconnect one first.",
@@ -301,14 +364,13 @@ impl Computers {
                     });
             });
         });
-        if let Some(op) = op {
-            if let Operation::Forget { id } = &op {
-                // A forgotten card's view must not keep a circuit open with it.
-                if let Some(mut guest) = self.guests.remove(id) {
-                    guest.flush_shutdown_drafts();
-                }
+        match op {
+            Some(Operation::Forget { id }) => {
+                self.forget(&id);
+                ui.request_repaint();
             }
-            self.directory.submit(op);
+            Some(op) => self.directory.submit(op),
+            None => {}
         }
         if let Some(confirmed) = revoke
             && let Some(id) = self.revoking.take()
@@ -381,13 +443,11 @@ impl Workspace {
         }
     }
 
-    fn poll(&mut self) -> bool {
-        let mut changed = false;
+    fn poll(&mut self) {
         for _ in 0..16 {
             let Some(batch) = self.client.try_batch() else {
                 break;
             };
-            changed = true;
             if batch.completed {
                 self.busy = false
             }
@@ -399,7 +459,6 @@ impl Workspace {
                 self.view = next;
             }
         }
-        changed
     }
 
     pub(super) fn loading(&self) -> bool {
@@ -412,4 +471,54 @@ impl Workspace {
         }
         self.busy = self.client.submit(self.view.generation, op);
     }
+}
+
+#[test]
+fn the_shown_computer_counts_toward_the_limit_even_during_its_frame() {
+    let home = tempfile::tempdir().unwrap();
+    let mut c = Computers::new(home.path().to_string_lossy().into_owned());
+    for i in 1..MAX_OPEN {
+        c.guests.insert(i.to_string(), Box::default());
+    }
+    c.shown = Some(Shown::of("shown", &Conversation::default()));
+    c.select("ninth");
+    assert_eq!(c.active.as_deref(), Some(""));
+    c.select("shown");
+    assert_eq!(c.active.as_deref(), Some("shown"));
+    c.select("1");
+    assert_eq!(c.active.as_deref(), Some("1"));
+}
+
+#[test]
+fn a_forgotten_computer_stays_closed_until_its_card_is_removed_even_at_quit() {
+    let home = tempfile::tempdir().unwrap();
+    let id = uuid::Uuid::new_v4().to_string();
+    let vault = LocalVault(home.path().join("controllers-v1"));
+    assert!(vault.store(id.clone(), b"fixture".to_vec()));
+    let mut window = Conversation::sample_window(home.path());
+    let c = window.relay.computers.as_mut().unwrap();
+    c.sample_computer(Conversation::sample_computer(
+        &id,
+        "Studio",
+        home.path(),
+        Conversation::default(),
+    ));
+    c.forget(&id);
+    c.forget(&id);
+    assert_eq!(c.forget.len(), 1);
+    c.select(&id);
+    assert_eq!(c.active.as_deref(), Some(id.as_str()), "draft retry page");
+    window.request_shutdown();
+    let until = std::time::Instant::now() + Duration::from_secs(5);
+    while window.computers_closing() {
+        assert!(std::time::Instant::now() < until);
+        window.poll_closed_computers(cpui::Waker::new(|| {}));
+        let c = window.relay.computers.as_mut().unwrap();
+        if c.removing.is_some() {
+            c.select(&id);
+            assert!(c.active.is_none());
+        }
+        std::thread::yield_now();
+    }
+    assert!(vault.ids().unwrap().is_empty());
 }

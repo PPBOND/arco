@@ -1,9 +1,11 @@
 //! Local desktop extension. Existing native RPC payloads stay unchanged.
 use crate::ContentBlock;
 use serde::{Deserialize, Serialize};
+use ts_rs::TS;
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
+#[ts(export, rename = "ConversationTarget")]
 pub struct Target {
     pub agent_id: String,
     pub account: Option<String>,
@@ -12,14 +14,18 @@ pub struct Target {
     pub label: String,
     pub version: String,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    #[ts(as = "Option<std::collections::BTreeMap<String, String>>", optional)]
     pub inference: std::collections::BTreeMap<String, String>,
-    /// Explicit destination permission choice, bound to the preview digest.
+    /// The mode that the user picked for Dario on an older desktop. Newer ones leave the access to
+    /// the core.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     pub permission_mode: Option<String>,
 }
 
 /// Display metadata is not part of a saved selection or its approval digest.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, TS)]
+#[ts(export)]
 pub struct ModelTarget {
     #[serde(flatten)]
     pub target: Target,
@@ -30,6 +36,7 @@ pub struct ModelTarget {
         rename = "accessMode",
         skip_serializing_if = "Option::is_none"
     )]
+    #[ts(optional)]
     pub access_mode: Option<crate::ConfigOption>,
     #[serde(default)]
     pub active: bool,
@@ -61,6 +68,10 @@ pub struct Intent {
     pub approved_sources: Vec<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub current_source_only: bool,
+    /// The client takes whatever access the core carries over. Without this the core keeps to the
+    /// modes of Goose and Dario that an older desktop does not ask about.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub carry_access: bool,
     pub content: Vec<ContentBlock>,
     #[serde(default)]
     pub budget: Option<u64>,
@@ -104,6 +115,10 @@ pub struct Preview {
     pub requires_access: bool,
     #[serde(default)]
     pub enrolls: bool,
+    /// The core makes sure that the destination can do no more without asking than the source. An
+    /// older one does not say so, and its client has to compare `access`.
+    #[serde(default)]
+    pub access_checked: bool,
     pub omissions: Vec<String>,
     pub sections: Vec<Section>,
 }
@@ -174,17 +189,21 @@ pub struct Health {
     pub challenge: Option<String>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, TS)]
+#[ts(export, rename = "ConversationRow")]
 pub struct Row {
     pub role: String,
     pub text: String,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
+#[ts(export, rename = "ConversationPage")]
 pub struct Page {
     pub thread_id: String,
+    #[ts(type = "number")]
     pub segment: i64,
+    #[ts(type = "number | null")]
     pub before: Option<u64>,
     pub rows: Vec<Row>,
 }
@@ -328,28 +347,70 @@ pub struct Binding {
     pub members: Vec<String>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
+#[ts(export)]
 pub struct TimelineRequest {
     pub thread_id: String,
+    #[ts(type = "number", optional)]
     pub revision: Option<u64>,
+    #[ts(type = "number", optional)]
     pub segment: Option<i64>,
+    #[ts(type = "number", optional)]
     pub before: Option<u64>,
+    // Older hosts still send rows to clients that only need the ordinal range.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub bounds_only: Option<bool>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, TS)]
+#[ts(export)]
 pub struct TimelinePage {
     pub root: String,
+    #[ts(type = "number")]
     pub revision: u64,
+    /// The ordinal with which the active segment begins in its own thread.
+    #[ts(type = "number")]
     pub first: u64,
     pub model: Option<String>,
+    #[ts(type = "number | null")]
     pub next: Option<i64>,
     pub page: Page,
+    /// The whole segment of `page` lies in its thread from this ordinal up to but not including
+    /// `end`, so `threads.items` reads its items there. A core that sends neither has only `rows`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(type = "number", optional)]
+    pub start: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(type = "number", optional)]
+    pub end: Option<u64>,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_request_asks_for_the_range_alone_only_by_choice() {
+        let older = serde_json::json!({"threadId":"a","segment":2});
+        let mut request: TimelineRequest = serde_json::from_value(older).unwrap();
+        assert_eq!(request.bounds_only, None);
+        let sent = serde_json::to_value(&request).unwrap();
+        assert!(sent.get("boundsOnly").is_none());
+        request.bounds_only = Some(true);
+        assert_eq!(serde_json::to_value(request).unwrap()["boundsOnly"], true);
+    }
+    #[test]
+    fn a_page_without_the_range_of_its_segment_is_still_one() {
+        let older = serde_json::json!({"root":"a","revision":1,"first":4,"model":null,"next":null,
+            "page":{"threadId":"a","segment":2,"before":null,"rows":[]}});
+        let mut page: TimelinePage = serde_json::from_value(older.clone()).unwrap();
+        assert_eq!((page.start, page.end), (None, None));
+        assert_eq!(serde_json::to_value(&page).unwrap(), older);
+        (page.start, page.end) = (Some(0), Some(4));
+        let page = serde_json::to_value(page).unwrap();
+        assert_eq!((&page["start"], &page["end"]), (&0.into(), &4.into()));
+    }
     #[test]
     fn idle_is_not_unknown_delivery() {
         let status = ReservationStatus {

@@ -35,6 +35,17 @@ impl ChildNews {
     }
 }
 
+/// News as it waits for its conversation, also in the state file.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub(crate) struct KeptNews {
+    #[serde(flatten)]
+    pub news: ChildNews,
+    /// When it came, in milliseconds. Two turns of a child can have the same number, because its
+    /// history was read again in between. A message from before this time was about the other one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<i64>,
+}
+
 /// One piece of news with what it takes to put it into words. Titles come from the parent's own
 /// call or from the user, never from the child.
 pub(super) struct Told {
@@ -245,6 +256,27 @@ fn own_message(lang: Lang, results: bool, lines: &[String]) -> Option<String> {
             listed(format!("Arco: {count} children have ended. {hint}"), lines)
         }
     })
+}
+
+/// For the user, where a conversation has gone on with another agent: children of the one before
+/// have ended.
+pub(super) fn elsewhere(lang: Lang, news: &[Told]) -> String {
+    let name = |told: &Told| match (lang, &told.title) {
+        (Lang::Zh, Some(title)) => format!("「{title}」"),
+        (Lang::En, Some(title)) => format!("\"{title}\""),
+        (_, None) => told.news.child.clone(),
+    };
+    let names: Vec<_> = news.iter().map(name).collect();
+    match lang {
+        Lang::Zh => format!(
+            "子会话{}已结束。它是这个对话之前的智能体派出的，结果留在那里，等你换回它时再送达。",
+            names.join("、")
+        ),
+        Lang::En => format!(
+            "Ended: {}. The agent that this conversation had before started it, and hears of the result once you are back with that agent.",
+            names.join(", ")
+        ),
+    }
 }
 
 /// The turns that a message of Arco is about. `None` for any other text.

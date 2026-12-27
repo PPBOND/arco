@@ -227,7 +227,6 @@ fn takeover_profile_and_saved_target_cannot_be_relabelled() {
         agent: "A".into(),
         account: account.clone(),
         model: "approved".into(),
-        access: Some(vec![]),
     };
     db.execute(
         "INSERT INTO member_guard VALUES('a',?)",

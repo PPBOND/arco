@@ -16,7 +16,8 @@ pub(crate) fn for_each_bare<'a>(text: &'a str, mut found: impl FnMut(usize, &'a 
     // original slices with the URL parser before making them clickable.
     let mut scan = std::borrow::Cow::Borrowed(text);
     if text.contains('#') {
-        scan = std::borrow::Cow::Owned(text.replace('#', "?"));
+        // A '?' would make linkify trim the entire '#/' of a hash router's home link.
+        scan = std::borrow::Cow::Owned(text.replace('#', "/"));
     }
     for (start, _) in text.match_indices("://[") {
         let at = start + 3;
@@ -196,6 +197,7 @@ mod windows {
     }
 
     fn local(host: &str) -> bool {
+        let host = host.strip_suffix('.').unwrap_or(host);
         matches!(host, "localhost" | "[::1]" | "0.0.0.0")
             || host.ends_with(".localhost")
             || host
@@ -283,6 +285,7 @@ mod windows {
         }
 
         fn launch_link(&mut self, ui: &mut Ui<'_>, req: Request) {
+            let local = local(req.url.host_str().unwrap());
             match req.destination {
                 System => {
                     if let Err(error) = crate::shell::open_url(req.url.as_str()) {
@@ -290,9 +293,9 @@ mod windows {
                         return;
                     }
                 }
-                Internal => self.show_browser(ui, Some(req.url.to_string())),
+                Internal => self.show_browser(ui, Some(req.url.into())),
             }
-            if local(req.url.host_str().unwrap()) {
+            if local {
                 return;
             }
             let (key, value) = if req.remember {
@@ -472,12 +475,16 @@ mod windows {
                         }
                     });
                     ui.row().items_center().w_fill().gap(10).children(|ui| {
-                        ui.column().w_fill().children(|ui| {
-                            ui.checkbox(
-                                &mut req.remember,
-                                t("links.remember").replace("{}", &req.site),
-                            );
-                        });
+                        if local(req.url.host_str().unwrap()) {
+                            ui.spacer();
+                        } else {
+                            ui.column().w_fill().children(|ui| {
+                                ui.checkbox(
+                                    &mut req.remember,
+                                    t("links.remember").replace("{}", &req.site),
+                                );
+                            });
+                        }
                         cancel = ui.button(t("common.cancel")).ghost().small().clicked();
                     });
                     if cancel || chosen.is_some() {
@@ -520,7 +527,9 @@ mod windows {
             );
             for host in [
                 "localhost",
+                "localhost.",
                 "app.localhost",
+                "app.localhost.",
                 "127.0.0.3",
                 "[::1]",
                 "0.0.0.0",
@@ -536,6 +545,8 @@ mod windows {
         fn bare_links_preserve_fragments_ipv6_and_query_brackets() {
             for url in [
                 "https://example.org#section",
+                "https://example.org/#/",
+                "http://[::1]:3000#/",
                 "http://[::1]:3000/",
                 "https://example.org/?ids[]=42",
             ] {
@@ -620,6 +631,25 @@ mod windows {
             assert!(d.app.0.browser.is_none());
             d.click(Role::Button, t("common.cancel"));
             assert_eq!(d.app.0.product.prefs["linkSites"]["example.org"], "session");
+        }
+
+        #[test]
+        fn local_fallback_does_not_offer_to_save_an_ignored_choice() {
+            struct Local(Conversation);
+            impl cpui::App for Local {
+                fn ui(&mut self, ui: &mut Ui<'_>) {
+                    if self.0.link_ui.prompt.is_none() {
+                        self.0.web_link(ui, "http://localhost:3000/");
+                    }
+                    self.0.link_popups(ui);
+                }
+            }
+            let mut app = Conversation::default();
+            app.link_ui.available = Some(false);
+            let mut d = Driver::with_size(Local(app), 720., 480.);
+            d.frame();
+            d.node(Role::Button, System.label());
+            assert!(!d.nodes().iter().any(|(_, n)| n.role() == Role::CheckBox));
         }
 
         #[test]

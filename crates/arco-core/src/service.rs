@@ -70,6 +70,7 @@ pub struct Core {
     #[cfg(feature = "codex")]
     pub(crate) projections: Arc<crate::history::ProjectionCache>,
     pub(crate) native_reads: Arc<crate::history::ReadCache>,
+    pub(crate) usage: Arc<crate::usage::Usage>,
     pub(crate) file_finder: Arc<Mutex<files::Finder>>,
     git_context: review::ContextCache,
     git: Arc<git::Caches>,
@@ -90,6 +91,8 @@ pub struct Core {
     pub(crate) presence: crate::presence::Presence,
     pub(crate) project_refresh_requested: AtomicBool,
     shutting_down: AtomicBool,
+    /// Everything was stopped for an update, and the user has written nothing since.
+    updating: AtomicBool,
     voice: VoiceManager,
     updater: RwLock<Arc<dyn UpdateDriver>>,
     login_item: RwLock<Option<Arc<LoginItem>>>,
@@ -193,7 +196,16 @@ impl Core {
         let badge = watch::channel(0).0;
         Self::restore_thread_origins(&store, &home);
         store.list_added_agents(registry.all().map(|agent| agent.id()));
+        #[cfg(any(feature = "claude", feature = "codex"))]
+        for line in crate::mcp::left_out(&home.settings_snapshot(), home.root()) {
+            home.log(&line);
+        }
         let external_rate_limits = rate_limits::load(home.root()).unwrap_or_default();
+        let events = broadcast::channel(1024).0;
+        let told = events.clone();
+        home.on_settings_changed(move || {
+            let _ = told.send(Arc::new(ServerEvent::SettingsChanged {}));
+        });
         let core = Arc::new(Self {
             #[cfg(feature = "codex")]
             cli_switch: Mutex::new(()),
@@ -219,12 +231,13 @@ impl Core {
             #[cfg(feature = "codex")]
             projections: Arc::default(),
             native_reads: Arc::default(),
+            usage: Arc::default(),
             file_finder: Arc::default(),
             git_context: review::ContextCache::default(),
             git: Arc::default(),
             #[cfg(feature = "codex")]
             codex_rollouts: RwLock::default(),
-            events: broadcast::channel(1024).0,
+            events,
             detection: RwLock::new(Detection {
                 external_rate_limits,
                 ..Detection::default()
@@ -241,6 +254,7 @@ impl Core {
             presence: crate::presence::Presence::default(),
             project_refresh_requested: AtomicBool::new(false),
             shutting_down: AtomicBool::new(false),
+            updating: AtomicBool::new(false),
             voice: VoiceManager::default(),
             login_item: Default::default(),
             updater: RwLock::new(Arc::new(GithubReleasesUpdater)),
@@ -282,6 +296,16 @@ impl Core {
 
     pub(crate) fn is_shutting_down(&self) -> bool {
         self.shutting_down.load(Ordering::Acquire)
+    }
+
+    /// Whether what Arco has to say to an agent is only kept, because Arco is about to end.
+    pub(crate) fn keeps_messages(&self) -> bool {
+        self.is_shutting_down() || self.updating.load(Ordering::Acquire)
+    }
+
+    /// The user goes on, so there is no update after all.
+    pub(crate) fn goes_on(&self) {
+        self.updating.store(false, Ordering::Release);
     }
 
     pub fn theme_watch(&self) -> watch::Receiver<WindowTheme> {
@@ -511,13 +535,21 @@ impl Core {
     }
 
     pub async fn prepare_for_update(&self) {
+        // That a child is stopped now is no reason to set its parent to work.
+        self.updating.store(true, Ordering::Release);
         let mut tasks = tokio::task::JoinSet::new();
         for thread in self.sessions.snapshot() {
+            thread.expect_no_turns();
             tasks.spawn(async move { thread.shutdown().await });
         }
         while tasks.join_next().await.is_some() {}
         for actor in self.sessions.snapshot() {
-            match tokio::task::spawn_blocking(move || actor.flush_index(true)).await {
+            match tokio::task::spawn_blocking(move || {
+                actor.flush_family();
+                actor.flush_index(true)
+            })
+            .await
+            {
                 Ok(Ok(changes)) => self.publish_history(changes),
                 Ok(Err(error)) => self.home.log(&format!("Final live index write: {error}")),
                 Err(error) => self

@@ -20,6 +20,7 @@ impl Conversation {
                     .clicked()
                 {
                     self.product.usage_view.confirm_close = None;
+                    self.product.continuity.usage = None;
                     self.rpc("conversations.closeEstimate",json!({"threadId":self.selected,"seq":seq,"expected":cost,"confirmed":true}),crate::application::Pending::ConversationUsage(self.selected.clone(),self.generation));
                     return true;
                 }
@@ -261,6 +262,8 @@ impl Conversation {
             self.turn_page(ui, zh);
         });
         if let Some((segment, before)) = page {
+            self.discard_usage_page();
+            self.product.usage_view.history_page = 0;
             self.rpc(
                 "conversations.page",
                 json!({"threadId":self.selected,"segment":segment,"before":before}),
@@ -270,11 +273,18 @@ impl Conversation {
                 )),
             );
         }
-        if open.is_some() {
-            self.product.continuity.usage = None;
-        }
         if let Some(id) = open {
+            ui.close_popover();
             self.open(id)
         }
+    }
+
+    pub(in crate::completions) fn discard_usage_page(&mut self) {
+        // Replies carry the conversation generation, shared by every page of this popover.
+        self.product.pending.retain(|_, pending| {
+            !matches!(pending,
+                crate::application::Pending::Suggestions(SuggestionsRequest::ConversationPage(id, generation))
+                if id == &self.selected && *generation == self.generation)
+        });
     }
 }

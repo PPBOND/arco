@@ -3,6 +3,7 @@ use arco_proto::{ContentBlock, Item, ItemKind, MessageSource};
 use cpui::Ui;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::ops::Bound::{Excluded, Included, Unbounded};
 
 #[cfg(all(test, windows))]
 #[path = "history_actions_view_tests.rs"]
@@ -30,6 +31,7 @@ struct Answer {
 #[derive(Default)]
 pub(crate) struct Index {
     first: Option<(u64, Option<String>)>,
+    last: u64,
     users: BTreeMap<u64, std::sync::Arc<Item>>,
     turns: HashMap<String, BTreeSet<u64>>,
     openers: BTreeSet<u64>,
@@ -54,12 +56,15 @@ impl Index {
         self.answer_ids.shrink_to_fit();
         self.openers = self.openers.split_off(&first);
         self.turns.retain(|_, users| {
-            *users = users.split_off(&first);
-            if let Some(&opener) = users.first() {
-                self.openers.insert(opener);
-                return true;
+            if users.last().is_none_or(|&last| last < first) {
+                return false;
             }
-            false
+            // Only a turn straddling the cut needs a new opener.
+            if users.first().is_some_and(|&opener| opener < first) {
+                *users = users.split_off(&first);
+                self.openers.insert(*users.first().unwrap());
+            }
+            true
         });
         self.turns.shrink_to_fit();
     }
@@ -123,37 +128,32 @@ impl Index {
 
     /// User messages newer than `after`, oldest first, with their original content.
     pub(crate) fn users_after(&self, after: Option<u64>) -> impl Iterator<Item = &Item> + '_ {
-        let start = after.map_or(0, |after| after.saturating_add(1));
-        self.users.range(start..).map(|(_, item)| item.as_ref())
+        self.users
+            .range((after.map_or(Unbounded, Excluded), Unbounded))
+            .map(|(_, item)| item.as_ref())
+    }
+
+    fn last_user_id(&self) -> &str {
+        self.users
+            .last_key_value()
+            .map_or("", |(_, item)| item.id.as_str())
     }
 
     pub(crate) fn set_user(&mut self, item: std::sync::Arc<Item>) {
         self.update_work(&item);
-        self.openers.remove(&item.ordinal);
-        if let Some(old) = self
-            .users
-            .insert(item.ordinal, std::sync::Arc::clone(&item))
-            .and_then(|old| old.turn_id.clone())
-            && let Some(users) = self.turns.get_mut(&old)
-        {
-            if let Some(first) = users.first() {
-                self.openers.remove(first);
-            }
-            users.remove(&item.ordinal);
-            if let Some(first) = users.first() {
-                self.openers.insert(*first);
-            }
-        }
         if let Some(turn) = &item.turn_id {
             let users = self.turns.entry(turn.clone()).or_default();
-            if let Some(first) = users.first() {
-                self.openers.remove(first);
+            if let Some(&first) = users.first()
+                && item.ordinal < first
+            {
+                self.openers.remove(&first);
             }
             users.insert(item.ordinal);
             self.openers.insert(*users.first().unwrap());
         } else {
             self.openers.insert(item.ordinal);
         }
+        self.users.insert(item.ordinal, item);
     }
 
     pub(crate) fn set_prepared(
@@ -224,24 +224,51 @@ impl Index {
                 streaming,
                 replacement,
             },
-        ) {
+        ) && previous.streaming
+        {
             self.answer_ids.remove(&previous.id);
         }
-        self.answer_ids.insert(id.to_owned(), ordinal);
+        if streaming {
+            self.answer_ids.insert(id.to_owned(), ordinal);
+        }
     }
 
-    fn update_work(&mut self, item: &Item) {
-        if !matches!(&item.kind, ItemKind::AgentMessage { .. }) {
-            if let Some(previous) = self.answers.remove(&item.ordinal) {
+    fn remove_replaced(&mut self, item: &Item) {
+        // An unread steering message can become a notice at the same ordinal.
+        if let Some(old) = self.users.remove(&item.ordinal) {
+            let opener = self.openers.remove(&item.ordinal);
+            if let Some(turn) = &old.turn_id
+                && let Some(users) = self.turns.get_mut(turn)
+            {
+                users.remove(&item.ordinal);
+                if users.is_empty() {
+                    self.turns.remove(turn);
+                } else if opener {
+                    self.openers.insert(*users.first().unwrap());
+                }
+            }
+        }
+        if !matches!(item.kind, ItemKind::TurnEnd { .. }) {
+            self.ends.remove(&item.ordinal);
+        }
+        if !matches!(item.kind, ItemKind::AgentMessage { .. })
+            && let Some(previous) = self.answers.remove(&item.ordinal)
+        {
+            if previous.streaming {
                 self.answer_ids.remove(&previous.id);
             }
             self.settled.remove(&item.ordinal);
         }
-        if self
-            .first
-            .as_ref()
-            .is_none_or(|(first, _)| item.ordinal <= *first)
-        {
+    }
+
+    fn update_work(&mut self, item: &Item) {
+        // Pages appended or prepended in order cannot replace any indexed row.
+        let first = self.first.as_ref().map(|(ordinal, _)| *ordinal);
+        if item.ordinal <= self.last && first.is_some_and(|n| n <= item.ordinal) {
+            self.remove_replaced(item);
+        }
+        self.last = self.last.max(item.ordinal);
+        if first.is_none_or(|n| item.ordinal <= n) {
             self.first = Some((item.ordinal, item.turn_id.clone()));
         }
         let unsettled = match &item.kind {
@@ -328,44 +355,20 @@ impl Index {
             && follows(self.users.keys().next_back())
     }
     fn fallback(&self, ordinal: u64, running: bool) -> bool {
-        let Some(answer) = self.answers.get(&ordinal) else {
-            return false;
-        };
-        if answer.streaming || answer.text.as_str().trim().is_empty() {
+        if !self.settled.contains(&ordinal) {
             return false;
         }
-        let next_user = self
-            .openers
-            .range((
-                std::ops::Bound::Excluded(ordinal),
-                std::ops::Bound::Unbounded,
-            ))
-            .next()
-            .copied()
-            .unwrap_or(u64::MAX);
-        if self
-            .unsettled
-            .range(self.start(ordinal)..next_user)
-            .next()
-            .is_some()
-        {
-            return false;
-        }
-        if self.ends.range(ordinal..next_user).next().is_some() {
-            return false;
-        }
-        if self
-            .answers
-            .range((
-                std::ops::Bound::Excluded(ordinal),
-                std::ops::Bound::Excluded(next_user),
-            ))
-            .next()
-            .is_some()
-        {
-            return false;
-        }
-        next_user != u64::MAX || !running
+        let after = Excluded(ordinal);
+        let next_user = self.openers.range((after, Unbounded)).next().copied();
+        let end = next_user.map_or(Unbounded, Excluded);
+        (next_user.is_some() || !running)
+            && self.ends.range((Included(ordinal), end)).next().is_none()
+            && self.settled.range((after, end)).next().is_none()
+            && self
+                .unsettled
+                .range((Included(self.start(ordinal)), end))
+                .next()
+                .is_none()
     }
 }
 #[derive(Clone)]
@@ -448,7 +451,14 @@ impl Index {
         match stop_reason {
             StopReason::Cancelled => Some(Incomplete::Interrupted),
             StopReason::Error => Some(Incomplete::Failed),
-            StopReason::EndTurn if last_work.max(user) > answer => Some(Incomplete::NoAnswer),
+            StopReason::EndTurn if last_work.max(user) > answer => {
+                // Codex finishes live streams before TurnEnd. The UI may still be revealing one.
+                let flowing = may_be_running
+                    && self.answers.last_key_value().is_some_and(|(&at, message)| {
+                        message.streaming && Some(at) > activity && Some(at) < boundary
+                    });
+                (!flowing).then_some(Incomplete::NoAnswer)
+            }
             _ => None,
         }
     }
@@ -490,27 +500,26 @@ fn format_tokens(value: Option<u64>) -> String {
     }
 }
 pub(crate) fn quote(text: &str) -> String {
-    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    let text = text.trim();
+    let mut quoted = String::with_capacity(text.len());
     let mut blank = false;
-    normalized
-        .trim()
-        .lines()
-        .filter_map(|line| {
-            let empty = line.trim().is_empty();
-            let skip = empty && blank;
-            blank = empty;
-            if skip {
-                None
-            } else {
-                Some(if empty {
-                    ">".into()
-                } else {
-                    format!("> {line}")
-                })
-            }
-        })
-        .collect::<Vec<String>>()
-        .join("\n")
+    // lines() already handles CRLF. Split only the remaining bare carriage returns.
+    for line in text.lines().flat_map(|line| line.split('\r')) {
+        let empty = line.trim().is_empty();
+        if empty && blank {
+            continue;
+        }
+        blank = empty;
+        if !quoted.is_empty() {
+            quoted.push('\n');
+        }
+        quoted.push('>');
+        if !empty {
+            quoted.push(' ');
+            quoted.push_str(line);
+        }
+    }
+    quoted
 }
 
 #[path = "history_actions/tests.rs"]

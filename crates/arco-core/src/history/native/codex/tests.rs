@@ -45,6 +45,9 @@ mod kept;
 mod lineage;
 #[path = "tests/mail.rs"]
 mod mail;
+#[path = "tests/outline.rs"]
+mod outline;
+pub(crate) use outline::{Counted, bytes_read, count};
 #[path = "tests/paging.rs"]
 mod paging;
 #[path = "tests/projection.rs"]

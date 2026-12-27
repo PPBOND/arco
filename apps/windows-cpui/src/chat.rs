@@ -6,11 +6,13 @@ use serde_json::json;
 use std::time::{Duration, Instant};
 
 mod switch_menu;
-pub(crate) use switch_menu::{SwitchMenu, switch_row_link};
+pub(crate) use switch_menu::{SwitchMenu, carry_settings, switch_row_link};
 
 pub(crate) struct DraftWarmup {
     generation: u64,
-    agent: String,
+    pub(crate) agent: String,
+    native: Option<String>,
+    switch_version: Option<String>,
     cwd: String,
     options: std::collections::BTreeMap<String, String>,
     at: Instant,
@@ -40,6 +42,15 @@ impl Conversation {
         let cwd = thread
             .and_then(|t| t.cwd.as_ref())
             .unwrap_or(&self.product.cwd);
+        let native = native.map(|t| &t.native_id);
+        let last = self.draft_warmup.as_ref().filter(|last| {
+            last.generation == self.generation
+                && last.agent == agent.id
+                && last.cwd == *cwd
+                && last.native.as_ref() == native
+                && last.switch_version.as_ref() == destination.map(|t| &t.version)
+                && last.at.elapsed() < Duration::from_secs(30)
+        });
         // A new scratch directory is only known after Send. Never resume a saved Claude
         // session or start inside a worktree that has not yet been created.
         let options = if let Some(target) = destination {
@@ -50,9 +61,11 @@ impl Conversation {
             {
                 return;
             }
+            if last.is_some_and(|last| last.matches_switch(target)) {
+                return;
+            }
             // A returning Claude member will resume its own process. Do not start a spare.
             let claude = arco_proto::harness_of(&agent.id) == "claude";
-            let own = format!("{}:", agent.id);
             if claude
                 && self
                     .product
@@ -60,7 +73,12 @@ impl Conversation {
                     .logical
                     .by_id
                     .get(&self.selected)
-                    .is_some_and(|group| group.members.iter().any(|id| id.starts_with(&own)))
+                    .is_some_and(|group| {
+                        group.members.iter().any(|id| {
+                            id.strip_prefix(&agent.id)
+                                .is_some_and(|rest| rest.starts_with(':'))
+                        })
+                    })
             {
                 return;
             }
@@ -73,21 +91,17 @@ impl Conversation {
         } else {
             Default::default()
         };
-        if self.draft_warmup.as_ref().is_some_and(|last| {
-            last.generation == self.generation
-                && last.agent == agent.id
-                && last.cwd == *cwd
-                && last.options == options
-                && last.at.elapsed() < Duration::from_secs(30)
-        }) {
+        if last.is_some_and(|last| last.options == options) {
             return;
         }
         let id = agent.id.clone();
-        let native = native.map(|t| t.native_id.clone());
+        let native = native.cloned();
         let cwd = cwd.clone();
         self.draft_warmup = Some(DraftWarmup {
             generation: self.generation,
             agent: id.clone(),
+            native: native.clone(),
+            switch_version: destination.map(|t| t.version.clone()),
             cwd: cwd.clone(),
             options: options.clone(),
             at: Instant::now(),
@@ -122,11 +136,26 @@ impl Conversation {
     }
 }
 
+const SWITCH_SETTINGS: [&str; 3] = ["speed", "effort", "ultracode"];
+
+impl DraftWarmup {
+    fn matches_switch(&self, target: &arco_proto::conversation::Target) -> bool {
+        self.options.get("model") == Some(&target.model)
+            && SWITCH_SETTINGS
+                .iter()
+                .all(|&id| self.options.get(id) == target.inference.get(id))
+    }
+}
+
 fn switch_warmup_options(
     target: &arco_proto::conversation::Target,
 ) -> std::collections::BTreeMap<String, String> {
-    let mut choices = target.inference.clone();
-    choices.retain(|key, _| matches!(key.as_str(), "speed" | "effort" | "ultracode"));
+    let mut choices = std::collections::BTreeMap::new();
+    for id in SWITCH_SETTINGS {
+        if let Some(value) = target.inference.get(id) {
+            choices.insert(id.into(), value.clone());
+        }
+    }
     choices.insert("model".into(), target.model.clone());
     choices
 }
@@ -169,14 +198,16 @@ fn picked_attachment_files(ui: &Ui<'_>, owner: &str) -> Vec<std::path::PathBuf> 
 }
 
 mod ratings;
+pub(crate) use ratings::rated;
 use ratings::{
-    ModelChip, chip_model, group_label, model_description, model_rating, name_parts, split_models,
+    ModelChip, about_model, chip_model, group_label, model_description, model_rating, name_parts,
+    split_models,
 };
 
 mod picker;
 use picker::{
-    PickerEntry, PickerLook, flyout_row, flyout_width, more_row, picker_head, picker_row,
-    picker_width,
+    PickerEntry, PickerLook, field_row, flyout_row, flyout_width, more_row, picker_head,
+    picker_loading, picker_row, picker_title, picker_width,
 };
 
 mod model_catalog;
@@ -184,9 +215,12 @@ pub(crate) use model_catalog::ModelCatalog;
 use model_catalog::{MoreModels, more_models};
 
 mod controls;
-use controls::{access_control, effort_control, picker_foot, switch_row};
+use controls::{access_control, effort_control, picker_foot, picker_keys, switch_row};
 
-fn capitalized(text: &str) -> String {
+mod call_panel;
+pub(crate) use call_panel::{CallAction, CallPanel, Known};
+
+pub(crate) fn capitalized(text: &str) -> String {
     let mut chars = text.chars();
     chars
         .next()

@@ -71,26 +71,45 @@ fn default_version() -> u32 {
 
 /// The one rule for which limits an agent shows. A feed entry marked `override` always wins.
 /// Otherwise the newer of the native reading and the feed entry wins, and either one fills in
-/// when the other is missing.
+/// when the other is missing. Returns whether the displayed limits changed.
 pub(crate) fn resolve(
     info: &mut AgentInfo,
     native: Vec<RateLimit>,
     native_at: Option<i64>,
     external: Option<&ExternalAgentRateLimits>,
-) {
+) -> bool {
     if let Some(ext) = external
         .filter(|ext| ext.override_native || native.is_empty() || ext.updated_at >= native_at)
     {
-        info.rate_limits = ext.limits.clone();
+        // Native usage can change repeatedly while the same override stays visible.
+        let limits_changed = info.rate_limits != ext.limits;
+        if !limits_changed
+            && info.rate_limits_updated_at == ext.updated_at
+            && info.rate_limits_source == ext.source
+            && info.rate_limits_external
+        {
+            return false;
+        }
+        if limits_changed {
+            info.rate_limits.clone_from(&ext.limits);
+        }
         info.rate_limits_updated_at = ext.updated_at;
-        info.rate_limits_source = ext.source.clone();
+        info.rate_limits_source.clone_from(&ext.source);
         info.rate_limits_external = true;
-        return;
+        return true;
+    }
+    if !info.rate_limits_external
+        && info.rate_limits_source.is_none()
+        && info.rate_limits_updated_at == native_at
+        && info.rate_limits == native
+    {
+        return false;
     }
     info.rate_limits = native;
     info.rate_limits_updated_at = native_at;
     info.rate_limits_source = None;
     info.rate_limits_external = false;
+    true
 }
 
 fn text(value: String, max: usize) -> Option<String> {
@@ -145,6 +164,10 @@ fn open_plain(path: &Path) -> std::io::Result<fs::File> {
 
 /// One malformed agent entry or limit is dropped without discarding the rest of the feed.
 pub(crate) fn parse(bytes: &[u8], now: i64) -> Option<Feed> {
+    // Serde also accepts positional arrays for structs, so [] would clear a valid feed.
+    if !bytes.trim_ascii_start().starts_with(b"{") {
+        return None;
+    }
     let raw = serde_json::from_slice::<RawFeed>(bytes).ok()?;
     if raw.version != 1 {
         return Some(Feed::new());
@@ -154,14 +177,15 @@ pub(crate) fn parse(bytes: &[u8], now: i64) -> Option<Feed> {
         raw.agents
             .into_iter()
             .filter_map(|(id, entry)| {
-                let id = id.trim().to_owned();
-                let entry = serde_json::from_value::<RawAgentLimits>(entry).ok()?;
-                if id.is_empty() {
+                let id = id.trim();
+                if id.is_empty() || !entry.is_object() {
                     return None;
                 }
+                let entry = serde_json::from_value::<RawAgentLimits>(entry).ok()?;
                 let limits: Vec<RateLimit> = entry
                     .limits
                     .into_iter()
+                    .filter(Value::is_object)
                     .filter_map(|limit| {
                         let limit = serde_json::from_value::<RateLimit>(limit).ok()?;
                         if !limit.used_percent.is_finite() {
@@ -180,7 +204,7 @@ pub(crate) fn parse(bytes: &[u8], now: i64) -> Option<Feed> {
                     return None;
                 }
                 Some((
-                    id,
+                    id.to_owned(),
                     ExternalAgentRateLimits {
                         limits,
                         updated_at: millis(entry.updated_at)
@@ -268,12 +292,14 @@ mod tests {
                     "limits": [
                         {"label": "5h", "usedPercent": 8.5, "resetsAt": 1700010000000, "detail": "Plus 1: 94%"},
                         {"label": "7d", "usedPercent": 150.0, "resetsAt": 1700010000},
-                        {"label": "bad", "usedPercent": "x"}
+                        {"label": "bad", "usedPercent": "x"},
+                        ["array", 8, null]
                     ]
                 },
                 "claude": {"updatedAt": 1700000000, "limits": [{"label": "5h", "usedPercent": 1, "resetsAt": null}]},
                 "kiro": {"updatedAt": 4000000000000, "limits": [{"label": "Monthly", "usedPercent": 1, "resetsAt": null}]},
                 "broken": {"limits": "nope"},
+                "array": [null, null, true, [{"label": "5h", "usedPercent": 10}]],
                 "empty": {"limits": []}
             }
         }"#;
@@ -307,6 +333,8 @@ mod tests {
             Some(Feed::new())
         );
         assert_eq!(parse(b"not json", NOW), None);
+        assert_eq!(parse(b"[]", NOW), None);
+        assert_eq!(parse(b" \n {}", NOW), Some(Feed::new()));
         assert_eq!(
             parse(br#"{"version": 1, "agents": {"codex": {"li"#, NOW),
             None
@@ -403,5 +431,15 @@ mod tests {
             feed_wins(None)
         );
         assert_eq!(shown(Vec::new(), None, None), (None, None, None, false));
+
+        let mut info = crate::registry::disabled_info("codex");
+        let mut ext = feed(Some(10), true);
+        assert!(resolve(&mut info, native(), Some(20), Some(&ext)));
+        let label = info.rate_limits[0].label.as_ptr();
+        assert!(!resolve(&mut info, native(), Some(21), Some(&ext)));
+        assert_eq!(info.rate_limits[0].label.as_ptr(), label);
+        ext.limits[0].used_percent = 11.0;
+        assert!(resolve(&mut info, native(), Some(22), Some(&ext)));
+        assert_eq!(info.rate_limits, ext.limits);
     }
 }

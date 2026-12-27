@@ -61,7 +61,7 @@ fn selecting_visible_files_reuses_both_trees_and_scrolls_each_to_its_own_row() {
     root(&mut browser, json!(entries));
     browser
         .changes
-        .receive(json!({
+        .receive(&json!({
             "isRepo":true,"root":"C:/repo","branch":"main","dirty":true,
             "files":[
                 {"path":"f10","status":"modified","additions":1,"deletions":0},
@@ -207,6 +207,37 @@ fn search_receipts_preserve_the_newer_query_and_its_pending_state() {
     assert!(browser.search_ready);
 }
 #[test]
+fn opening_a_search_result_retires_the_keyboard_selection() {
+    let mut app = Conversation::default();
+    app.workspace.files.term = "a".into();
+    app.workspace.files.search_ready = true;
+    app.workspace.files.search_paths.push("a.rs".into());
+    app.files_open("a.rs".into(), None);
+    assert!(app.workspace.files.term.is_empty());
+    assert!(!app.workspace.files.search_ready);
+    assert!(app.workspace.files.search_paths.is_empty());
+}
+
+#[test]
+fn deleted_paths_follow_status_even_in_collapsed_folders() {
+    let mut browser = Browser::default();
+    let path = "src/file.rs";
+    let mut status = json!({"isRepo":true,"dirty":true,"branch":"main",
+        "files":[{"path":path,"status":"deleted"}]});
+    browser.changes.receive(&status).unwrap();
+    browser.changes.rebuild();
+    assert!(!browser.changes.paths.contains_key(path));
+    assert!(browser.deleted(path));
+    status["branch"] = json!("next");
+    browser.changes.receive(&status).unwrap();
+    assert!(!browser.changes.dirty);
+    assert_eq!(browser.changes.branch.as_deref(), Some("next"));
+    status["files"][0]["status"] = json!("modified");
+    browser.changes.receive(&status).unwrap();
+    assert!(!browser.deleted(path));
+}
+
+#[test]
 fn collapsed_directory_cache_is_bounded_without_evicting_the_working_set() {
     let mut browser = Browser::default();
     browser.start(1);
@@ -247,7 +278,7 @@ fn changed_files_compact_deep_paths_without_recursion_or_copied_prefix_nodes() {
         .collect::<Vec<_>>()
         .join("/");
     let path = format!("{prefix}/file.rs");
-    changes.receive(json!({"isRepo":true,"root":"C:/repo","branch":"main","dirty":true,"files":[{"path":path,"status":"renamed","oldPath":"old.rs","additions":2,"deletions":1}]})).unwrap();
+    changes.receive(&json!({"isRepo":true,"root":"C:/repo","branch":"main","dirty":true,"files":[{"path":path,"status":"renamed","oldPath":"old.rs","additions":2,"deletions":1}]})).unwrap();
     changes.reveal(&path);
     changes.rebuild();
     assert_eq!(changes.nodes.len(), 2001);
@@ -283,7 +314,7 @@ fn a_compacted_child_navigates_left_to_its_displayed_parent() {
     let mut changes = Changes::default();
     changes
         .receive(
-            json!({"isRepo":true,"root":"C:/repo","branch":null,"dirty":true,"files":[
+            &json!({"isRepo":true,"root":"C:/repo","branch":null,"dirty":true,"files":[
             {"path":"a/b/root.rs","status":"modified","additions":null,"deletions":null},
             {"path":"a/b/x/y/child.rs","status":"added","additions":1,"deletions":0}]}),
         )

@@ -146,24 +146,6 @@ impl Conversation {
                 .is_some_and(|r| r.target.agent_id == agent)
     }
 
-    pub(super) fn switch_access_control(&mut self, ui: &mut Ui<'_>, owner: &str, room: f32) {
-        let Some(route) = self.product.continuity.routes.get_mut(owner) else {
-            return;
-        };
-        let Some(mode) = &mut route.access_mode else {
-            return;
-        };
-        let (choice, _) = access_control(ui, std::slice::from_ref(mode), &[0], None, 0, room);
-        if let Some((_, value)) = choice {
-            mode.current_value.clone_from(&value);
-            route.target.permission_mode = Some(value);
-            route.dismiss_review();
-            route.send_error = None;
-            self.mark_draft(owner);
-            self.product.composer.request_focus = true;
-        }
-    }
-
     pub(super) fn option_controls(&mut self, ui: &mut Ui<'_>, budget: f32) {
         let options = &self.product.options;
         let chip = composer_style::chip(options);

@@ -58,6 +58,33 @@ fn preview(text: &str) -> &str {
         .map_or(start, |(at, _)| &start[..at])
 }
 
+fn reason_and_body(detail: &str) -> (&str, &str) {
+    // Only a single line of at most 160 bytes can precede the command.
+    let prefix = &detail[..detail.floor_char_boundary(161)];
+    if let Some(at) = prefix.find('\n')
+        && let Some(body) = detail[at..].strip_prefix("\n\n")
+        && !body.is_empty()
+    {
+        return (&detail[..at], body);
+    }
+    ("", detail)
+}
+
+#[test]
+fn a_permission_reason_ends_within_160_bytes_and_keeps_the_full_command() {
+    let reason = "a".repeat(160);
+    let body = "操作".repeat(500);
+    let detail = format!("{reason}\n\n{body}");
+    assert_eq!(reason_and_body(&detail), (reason.as_str(), body.as_str()));
+    for detail in [
+        format!("{reason}地\n\ncmd"),
+        "a\nb\n\ncmd".into(),
+        "a\n\n".into(),
+    ] {
+        assert_eq!(reason_and_body(&detail), ("", detail.as_str()));
+    }
+}
+
 pub(super) fn card(
     ui: &mut Ui<'_>,
     request: &InteractionRequest,
@@ -68,27 +95,24 @@ pub(super) fn card(
     let zh = assets::current_language().starts_with("zh");
     let theme = ui.theme();
     let icon = assets::icon_color_at(ui, "lock", false, theme.foreground, 14.);
-    let mut heading = title(&request.title);
     let mut detail = request.detail.as_deref().unwrap_or("");
-    // ACP providers can put the entire command in the title.
-    let long_title = heading.contains('\n') || heading.chars().nth(44).is_some();
-    let extra = if long_title {
-        heading = if zh {
+    // ACP can put the whole command in the title. Only localize what could fit.
+    let heading = (request.title.len() <= 44 * 4)
+        .then(|| title(&request.title))
+        .filter(|text| !text.contains('\n') && text.chars().nth(44).is_none());
+    let (heading, extra) = if let Some(heading) = heading {
+        (heading, "")
+    } else {
+        let label = if zh {
             "权限请求"
         } else {
             "Permission request"
-        }
-        .into();
+        };
         let extra = detail;
         detail = &request.title;
-        extra
-    } else {
-        ""
+        (label.into(), extra)
     };
-    let (reason, body) = detail
-        .split_once("\n\n")
-        .filter(|(s, b)| s.len() <= 160 && !s.contains('\n') && !b.is_empty())
-        .unwrap_or(("", detail));
+    let (reason, body) = reason_and_body(detail);
     let short = preview(body);
     let more = short.len() < body.len() || !extra.is_empty();
     let mut response = None;

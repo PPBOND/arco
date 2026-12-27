@@ -7,7 +7,7 @@ mod question_cards;
 
 #[test]
 fn switch_warmup_carries_only_model_settings() {
-    let target = serde_json::from_value(json!({
+    let mut target = serde_json::from_value(json!({
         "agentId":"claude","optionId":"model","model":"fable","label":"Fable","version":"fixture",
         "inference":{"model":"wrong","mode":"bypassPermissions","effort":"high","speed":"fast","ultracode":"true"}
     })).unwrap();
@@ -17,6 +17,99 @@ fn switch_warmup_carries_only_model_settings() {
             "model":"fable","effort":"high","speed":"fast","ultracode":"true"
         })
     );
+    let warm = DraftWarmup {
+        generation: 1,
+        agent: "claude".into(),
+        native: None,
+        switch_version: Some(target.version.clone()),
+        cwd: "C:/fixture".into(),
+        options: switch_warmup_options(&target),
+        at: Instant::now(),
+    };
+    assert!(warm.matches_switch(&target));
+    target.inference.remove("speed");
+    assert!(!warm.matches_switch(&target));
+}
+
+#[test]
+fn a_workspace_offers_its_known_models_while_they_are_read_again() {
+    let mut app = crate::render_tests::conversation_fixture();
+    app.product.connected = true;
+    app.product.thread.as_mut().unwrap().cwd = Some("C:/fixture/one".into());
+    let rows = |models: &[&str]| {
+        let row = |model: &&str| {
+            json!({"agentId":"claude","account":"Work","optionId":"model","model":model,
+                "label":model,"version":"fixture"})
+        };
+        json!(models.iter().map(row).collect::<Vec<_>>())
+    };
+    let models = |app: &Conversation| {
+        let targets = app.product.continuity.switch_menu.targets().iter();
+        targets
+            .map(|row| row.target.model.clone())
+            .collect::<Vec<_>>()
+    };
+    app.open_switch_menu();
+    assert!(models(&app).is_empty());
+    app.receive_reply(app.product.next, rows(&["opus", "sonnet"]));
+    assert_eq!(models(&app), ["opus", "sonnet"]);
+
+    // Another conversation there can choose at once, and still gets what is new.
+    app.generation += 1;
+    app.selected = "codex:other".into();
+    app.open_switch_menu();
+    let late = app.product.next;
+    assert!(app.product.continuity.switch_menu.loading);
+    assert_eq!(models(&app), ["opus", "sonnet"]);
+    app.open_switch_menu();
+    assert_ne!(late, app.product.next);
+    app.receive_reply(app.product.next, rows(&["fable"]));
+    app.receive_reply(late, rows(&["opus"]));
+    assert_eq!(models(&app), ["fable"]);
+
+    // Nothing of it is offered in another workspace, not even by a late reply.
+    app.open_switch_menu();
+    let late = app.product.next;
+    app.generation += 1;
+    app.product.thread.as_mut().unwrap().cwd = Some("C:/fixture/two".into());
+    app.open_switch_menu();
+    assert!(models(&app).is_empty());
+    app.receive_reply(late, rows(&["fable"]));
+    assert!(models(&app).is_empty());
+    app.receive_reply(app.product.next, rows(&["haiku"]));
+    assert_eq!(models(&app), ["haiku"]);
+}
+
+#[test]
+fn the_switch_chip_tracks_the_current_model_and_workspace_after_a_refresh() {
+    let mut app = crate::render_tests::conversation_fixture();
+    app.product.connected = true;
+    let id = app.selected.clone();
+    let row = |model: &str, effort: &str| {
+        json!({"agentId":"claude","optionId":"model","model":model,"label":model,
+            "version":"fixture","settings":[{"id":"effort","name":"Effort",
+            "category":"thought_level","currentValue":effort,"choices":[
+                {"name":"Low","value":"low"},{"name":"High","value":"high"}]}]})
+    };
+    let opus = row("opus", "high");
+    let sonnet = row("sonnet", "low");
+    app.open_switch_menu();
+    app.receive_reply(app.product.next, json!([sonnet, opus]));
+    let target = serde_json::from_value(opus.clone()).unwrap();
+    app.product
+        .continuity
+        .routes
+        .insert(id.clone(), crate::completions::Selection::new(target));
+    let effort = |app: &mut Conversation| app.model_chip_text(&id).unwrap().effort;
+    assert_eq!(effort(&mut app).as_deref(), Some("High"));
+    let target = &mut app.product.continuity.routes.get_mut(&id).unwrap().target;
+    target.inference.insert("effort".into(), "low".into());
+    assert_eq!(effort(&mut app).as_deref(), Some("Low"));
+    app.open_switch_menu();
+    app.receive_reply(app.product.next, json!([opus]));
+    assert_eq!(effort(&mut app).as_deref(), Some("Low"));
+    app.product.thread.as_mut().unwrap().cwd = Some("C:/another".into());
+    assert_eq!(effort(&mut app), None);
 }
 
 #[test]
@@ -57,6 +150,124 @@ fn an_effort_that_only_the_agent_knows_has_no_name_in_the_model_control() {
         assert_eq!(app.model_chip_text(&id).unwrap().effort.as_deref(), shown);
     }
 }
+
+#[cfg(windows)]
+#[test]
+fn loading_reasoning_from_the_menu_requests_the_selected_model() {
+    use cpui::{App, accesskit::Role};
+    struct Page(Conversation);
+    impl App for Page {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            let chip = self.0.model_chip_text("").unwrap();
+            self.0.model_chip(ui, &chip, 180.);
+        }
+    }
+    let mut app = Conversation::default();
+    app.product.agent = "dario".into();
+    app.product.cwd = "C:/fixture".into();
+    app.product.connected = true;
+    app.product.prefs = json!({"language":"en",
+        "agentOptions":{"dario":{"model":"sonnet","options":{"model":"sonnet"}}}});
+    assets::set_current(&app.product.prefs, false);
+    app.load_options(false);
+    app.receive_reply(
+        app.product.next,
+        json!({"options":[
+            {"id":"model","name":"Model","category":"model","currentValue":"opus","choices":[
+                {"name":"Opus","value":"opus"},{"name":"Sonnet","value":"sonnet"}]}],
+            "commands":[],"needsSession":false}),
+    );
+    app.receive_reply(
+        app.product.next,
+        json!({"options":[],"commands":[],"needsSession":true}),
+    );
+    assert!(app.product.new_options.load_model_settings);
+    let (backend, mut commands) = crate::backend::Backend::recording();
+    app.backend = Some(backend);
+    let mut d = crate::test_driver::Driver::with_size(Page(app), 720., 540.);
+    d.click(Role::Button, "Sonnet");
+    d.frame();
+    d.click(Role::MenuItem, "Load reasoning settings");
+    let crate::backend::Command::Rpc(_, "agents.options", params) = commands.try_recv().unwrap()
+    else {
+        panic!("expected model settings request");
+    };
+    assert_eq!(params["prepare"], true);
+    assert_eq!(params["selected"], json!({"model":"sonnet"}));
+}
+
+fn text_agent() -> arco_proto::AgentInfo {
+    serde_json::from_value(json!({
+        "id":"text","name":"Text only","kind":"acp","installed":true,
+        "auth":{"state":"ok","methods":[]},"capabilities":{"imageInput":false,
+        "midTurnInput":false,"resume":true,"listSessions":true}
+    }))
+    .unwrap()
+}
+
+#[cfg(windows)]
+#[test]
+fn call_tags_follow_the_edited_draft_in_the_same_frame() {
+    use cpui::{App, accesskit::Role, accesskit::Toggled};
+    struct Page(Conversation);
+    impl App for Page {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            self.0.composer(ui, 8.);
+        }
+    }
+    let mut app = crate::render_tests::conversation_fixture();
+    app.product.agents = vec![text_agent()];
+    app.product.replace_options(Vec::new());
+    app.product.child_sessions = Some(true);
+    app.product.composer.request_focus = true;
+    let mut d = crate::test_driver::Driver::with_size(Page(app), 840., 540.);
+    d.frame();
+    d.type_text("@Text only");
+    assert_eq!(
+        d.node(Role::Button, "@Text only").toggled(),
+        Some(Toggled::True)
+    );
+    d.key(Key::Backspace);
+    assert_eq!(
+        d.node(Role::Button, "@Text only").toggled(),
+        Some(Toggled::False)
+    );
+}
+
+#[test]
+fn an_unsupported_image_names_the_destination_and_stays_in_the_draft() {
+    let mut app = crate::render_tests::conversation_fixture();
+    app.product.connected = true;
+    let owner = app.selected.clone();
+    app.product.agents = vec![text_agent()];
+    let target = serde_json::from_value(json!({
+        "agentId":"text","optionId":"model","model":"m","label":"M","version":"fixture"
+    }))
+    .unwrap();
+    app.product
+        .continuity
+        .routes
+        .insert(owner.clone(), crate::completions::Selection::new(target));
+    app.product.composer.attachments.insert(
+        owner.clone(),
+        vec![ContentBlock::Image {
+            mime_type: "image/png".into(),
+            data: Some("AA==".into()),
+            uri: None,
+        }],
+    );
+    app.send_draft();
+    assert_eq!(
+        app.status,
+        assets::t("composer.noImages").replace("{agent}", "Text only")
+    );
+    assert_eq!(
+        app.product.composer.attachments.get(&owner).unwrap().len(),
+        1
+    );
+    assert!(app.product.pending.is_empty());
+}
+
 #[test]
 fn a_queued_message_without_text_is_named_by_what_it_carries() {
     let image = || ContentBlock::Image {

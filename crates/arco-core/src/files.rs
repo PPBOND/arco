@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     fs,
     path::{Path, PathBuf},
 };
@@ -50,6 +51,15 @@ pub(crate) fn directory(path: &Path) -> Result<PathBuf> {
 }
 
 pub fn list(path: &Path) -> Result<FsListResult> {
+    list_directory(path, false)
+}
+
+/// The folders in a folder, or the drives, for choosing a project. Hidden folders are left out.
+pub(crate) fn folders(path: &Path) -> Result<FsListResult> {
+    list_directory(path, true)
+}
+
+fn list_directory(path: &Path, folders_only: bool) -> Result<FsListResult> {
     #[cfg(windows)]
     if path.as_os_str().is_empty() {
         return Ok(FsListResult {
@@ -70,10 +80,23 @@ pub fn list(path: &Path) -> Result<FsListResult> {
     let mut entries = Vec::new();
     for entry in fs::read_dir(&path).map_err(internal)? {
         let entry = entry.map_err(internal)?;
+        let path = entry.path();
+        let is_dir = match entry.file_type() {
+            Ok(kind) if !kind.is_symlink() => kind.is_dir(),
+            // Follow directory links and keep the previous fallback on lookup errors.
+            _ => path.is_dir(),
+        };
+        if folders_only && !is_dir {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if folders_only && hidden(&entry, &name) {
+            continue;
+        }
         entries.push(FsEntry {
-            name: entry.file_name().to_string_lossy().into_owned(),
-            path: entry.path().to_string_lossy().into_owned(),
-            is_dir: entry.path().is_dir(),
+            name,
+            path: path.to_string_lossy().into_owned(),
+            is_dir,
         });
     }
     entries
@@ -89,30 +112,19 @@ pub fn list(path: &Path) -> Result<FsListResult> {
     })
 }
 
-/// The folders in a folder, or the drives, for choosing a project. Hidden folders are left out.
-pub(crate) fn folders(path: &Path) -> Result<FsListResult> {
-    let mut result = list(path)?;
-    // Windows marks the root of every drive as hidden.
-    let drives = result.path.is_empty();
-    result
-        .entries
-        .retain(|entry| entry.is_dir && (drives || !hidden(Path::new(&entry.path))));
-    Ok(result)
-}
-
-fn hidden(path: &Path) -> bool {
+fn hidden(_entry: &fs::DirEntry, name: &str) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
         const HIDDEN_OR_SYSTEM: u32 = 0x2 | 0x4;
-        if fs::symlink_metadata(path)
+        if _entry
+            .metadata()
             .is_ok_and(|meta| meta.file_attributes() & HIDDEN_OR_SYSTEM != 0)
         {
             return true;
         }
     }
-    path.file_name()
-        .is_some_and(|name| name.to_string_lossy().starts_with('.'))
+    name.starts_with('.')
 }
 
 /// The path of a new folder in `parent`. The name works on every system.
@@ -154,8 +166,7 @@ pub(crate) fn workspace_entries(root: &Path, raw: &str) -> Result<Vec<FsEntry>> 
                         .path()
                         .strip_prefix(root)
                         .map_err(internal)?
-                        .to_string_lossy()
-                        .into_owned(),
+                        .to_string_lossy(),
                 ),
                 is_dir: kind.is_dir(),
             });
@@ -167,12 +178,12 @@ pub(crate) fn workspace_entries(root: &Path, raw: &str) -> Result<Vec<FsEntry>> 
 }
 
 mod search;
-fn display_separators(path: String) -> String {
+fn display_separators(path: Cow<'_, str>) -> String {
     #[cfg(windows)]
     if path.contains('\\') {
         return path.replace('\\', "/");
     }
-    path
+    path.into_owned()
 }
 pub(crate) use search::Finder;
 pub use search::find;
@@ -216,6 +227,32 @@ fn a_project_is_chosen_among_visible_folders() {
     ] {
         assert!(new_folder(temp.path(), name).is_err(), "{name:?}");
     }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn listings_follow_directory_links_and_keep_broken_links_as_files() {
+    use std::os::unix::fs::symlink;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    fs::create_dir(root.join(".target")).unwrap();
+    symlink(".target", root.join("visible")).unwrap();
+    symlink("missing", root.join("broken")).unwrap();
+
+    let all = list(root).unwrap();
+    let entries: Vec<_> = all
+        .entries
+        .iter()
+        .map(|e| (e.name.as_str(), e.is_dir))
+        .collect();
+    assert_eq!(
+        entries,
+        [(".target", true), ("visible", true), ("broken", false)]
+    );
+    let visible = folders(root).unwrap();
+    assert_eq!(visible.entries.len(), 1);
+    assert_eq!(visible.entries[0].name, "visible");
 }
 
 #[cfg(test)]

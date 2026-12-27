@@ -588,7 +588,7 @@ fn save(
         thread.status,
         ThreadStatus::Running | ThreadStatus::AwaitingInput
     );
-    if thread.live && turn_runs && thread.parent.as_ref().is_some_and(|p| p.delegated) {
+    if thread.live && turn_runs {
         // What has become of this turn if Arco ends before it does.
         summary.last_turn = Some(LastTurn {
             stop_reason: StopReason::Cancelled,

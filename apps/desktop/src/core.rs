@@ -57,7 +57,7 @@ pub struct CoreHandle {
 /// Starts the core inside this process and returns its loopback URL.
 /// `ARCO_DESKTOP_URL` points the window at an already running core instead (development).
 pub async fn start() -> anyhow::Result<CoreHandle> {
-    if let Ok(url) = std::env::var("ARCO_DESKTOP_URL") {
+    if let Some(url) = std::env::var_os("ARCO_DESKTOP_URL") {
         return external_core(url);
     }
     let started = Instant::now();
@@ -105,10 +105,14 @@ pub async fn start() -> anyhow::Result<CoreHandle> {
     })
 }
 
-fn external_core(url: String) -> anyhow::Result<CoreHandle> {
+fn external_core(url: std::ffi::OsString) -> anyhow::Result<CoreHandle> {
+    let url = url
+        .into_string()
+        .ok()
+        .context("ARCO_DESKTOP_URL is not valid Unicode")?;
     let parsed = Url::parse(&url).context("ARCO_DESKTOP_URL is not a valid URL")?;
     if !matches!(parsed.scheme(), "http" | "https") {
-        anyhow::bail!("ARCO_DESKTOP_URL must be an http(s) URL, got {url:?}");
+        anyhow::bail!("ARCO_DESKTOP_URL must be an http(s) URL");
     }
     Ok(CoreHandle {
         url,
@@ -145,6 +149,22 @@ fn serve_embedded(server: Server) -> ShutdownHandle {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invalid_external_url_does_not_echo_launch_details() {
+        for url in [
+            "ws://user:password@localhost/#token=fixture",
+            "http://localhost:invalid/#token=fixture",
+        ] {
+            let Err(error) = external_core(url.into()) else {
+                panic!("accepted invalid desktop URL");
+            };
+            let message = format!("{error:#}");
+            assert!(message.contains("ARCO_DESKTOP_URL"));
+            assert!(!message.contains("password") && !message.contains("fixture"));
+        }
+    }
+
     #[tokio::test]
     async fn cancelling_a_completion_wait_does_not_skip_shutdown() {
         let (trigger, stop) = oneshot::channel();

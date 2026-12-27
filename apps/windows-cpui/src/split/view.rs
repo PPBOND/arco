@@ -23,10 +23,8 @@ impl Split {
     /// What the global widget keys of a pane carry, so that two panes never share one.
     fn scope(pane: u64) -> u64 {
         use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
+        // Even pane zero can show the same request form as the window's child inspector.
         let view = crate::instance::view();
-        if pane == 0 {
-            return view;
-        }
         BuildHasherDefault::<DefaultHasher>::default().hash_one((view, "pane", pane))
     }
 }
@@ -129,10 +127,10 @@ impl Conversation {
         let card = |view: &mut Self, ui: &mut Ui<'_>| {
             let edge = surface::Edge {
                 line: surface::line(ui),
-                flush: surface::Sides::of(ui, true, beside, true),
+                flush: surface::Sides::of(ui, beside, true, true),
                 marked: false,
             };
-            let place = surface::card(ui, edge, |ui| draw(view, ui));
+            let place = surface::card(ui, edge, |ui| view.pane_part(ui, draw));
             view.split.panel = Some(place);
             if view.pressed(ui, place) {
                 view.split.focus(holder);
@@ -149,7 +147,7 @@ impl Conversation {
             return;
         }
         let most = (room - gap - PANEL).max(320.);
-        let least = self.split.grid.least_width().min(most);
+        let least = self.split.grid.least_width(gap).min(most);
         let panel = self.split.beside.unwrap_or(room * share);
         let before = (room - gap - panel).clamp(least, most);
         let mut width = before;
@@ -168,6 +166,23 @@ impl Conversation {
             self.split.beside = None;
         } else if (width - before).abs() > 0.01 {
             self.split.beside = Some(room - gap - width);
+        }
+    }
+
+    /// Whether the message box of an open conversation is about to take the keyboard.
+    fn keys_wanted(&self) -> bool {
+        self.product.composer.request_focus || self.split.asks_for_keys()
+    }
+
+    /// Shows a part of the conversation in the view: itself, its side panel or the page in that. A
+    /// part that asks for something over the window takes the focus, by whatever means the user
+    /// got there, because only the conversation with the focus shows that.
+    pub(crate) fn pane_part(&mut self, ui: &mut Ui<'_>, show: impl FnOnce(&mut Self, &mut Ui<'_>)) {
+        let before = self.overlays_asked(ui);
+        show(self, ui);
+        if self.overlays_asked(ui) > before && !self.has_focus() && !self.keys_wanted() {
+            self.split.focus(self.split.current);
+            ui.request_repaint();
         }
     }
 
@@ -344,9 +359,8 @@ impl Conversation {
         let mut writes = false;
         let place = surface::card(ui, edge, |ui| {
             writes = self.with_pane(pane, |view| {
-                view.conversation_alone(ui, right);
-                let asked = view.product.composer.request_focus || view.split.asks_for_keys();
-                view.product.composer.focused && !asked
+                view.pane_part(ui, |view, ui| view.conversation_alone(ui, right));
+                view.product.composer.focused && !view.keys_wanted()
             });
         });
         self.split.room = room;
@@ -389,7 +403,11 @@ impl Conversation {
 
     /// Closes the split around the conversation in the view.
     pub(crate) fn close_split_button(&mut self, ui: &mut Ui<'_>) {
-        if self.split.many() && crate::header_button(ui, "x", assets::t("split.close")) {
+        if !self.split.many() {
+            return;
+        }
+        let label = assets::t("split.close");
+        if crate::header_button_of(ui, "x", label, self.told_apart()) {
             self.choose(Choice::Close);
         }
     }

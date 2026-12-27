@@ -22,8 +22,7 @@ type Cells = Arc<[Vec<Run>]>;
 pub(crate) struct RowLayout {
     table: Arc<Table>,
     row: usize,
-    observed: Arc<AtomicU32>,
-    _preview: Option<Arc<Cells>>,
+    preview: Option<Arc<Cells>>,
 }
 
 struct Table {
@@ -33,18 +32,16 @@ struct Table {
     offset: AtomicU32,
 }
 
-struct Cell {
-    column: usize,
+struct TableRow {
+    cells: Cells,
     header: bool,
-    row: Cells,
 }
 
 #[derive(Default)]
 struct State {
-    cells: Vec<Cell>,
-    rows: usize,
+    rows: Vec<TableRow>,
     measured: Option<Measured>,
-    provisional: Option<(usize, Weak<Cells>)>,
+    provisional: Weak<Cells>,
 }
 
 pub(crate) struct TableStyle {
@@ -58,7 +55,8 @@ struct Measured {
     key: (FontKind, u32, u64, bool),
     widths: Vec<f32>,
     fitted: Option<(u32, Arc<[f32]>, f32)>,
-    next: usize,
+    next_row: usize,
+    next_column: usize,
     frame: Option<Duration>,
 }
 
@@ -74,26 +72,24 @@ thread_local! {
 impl RowLayout {
     fn copy_text(&self) -> String {
         let state = self.table.state.lock().unwrap();
+        let preview = state.provisional.upgrade();
+        let rows = state
+            .rows
+            .iter()
+            .map(|row| &row.cells)
+            .chain(preview.as_deref());
         let mut text = String::new();
-        let mut first = true;
-        let mut cell = |column, runs: &[Run]| {
-            if !first {
-                text.push(if column == 0 { '\n' } else { '\t' });
+        for (row, cells) in rows.enumerate() {
+            if row > 0 {
+                text.push('\n');
             }
-            first = false;
-            for run in runs {
-                text.push_str(&run.text);
-            }
-        };
-        for entry in &state.cells {
-            cell(entry.column, &entry.row[entry.column]);
-        }
-        if let Some((row, preview)) = &state.provisional
-            && *row == state.rows
-            && let Some(preview) = preview.upgrade()
-        {
-            for (column, runs) in preview.iter().enumerate() {
-                cell(column, runs);
+            for (column, runs) in cells.iter().enumerate() {
+                if column > 0 {
+                    text.push('\t');
+                }
+                for run in runs {
+                    text.push_str(&run.text);
+                }
             }
         }
         text
@@ -107,11 +103,11 @@ impl RowLayout {
     }
 
     fn last_in(&self, state: &State) -> bool {
-        let preview = state
-            .provisional
-            .as_ref()
-            .is_some_and(|(row, token)| *row == state.rows && token.strong_count() != 0);
-        self.row + 1 == state.rows + usize::from(preview)
+        // A replacement preview and its committed row reuse the same row index.
+        if let Some(token) = &self.preview {
+            return state.provisional.as_ptr() == Arc::as_ptr(token);
+        }
+        self.row + 1 == state.rows.len() && state.provisional.strong_count() == 0
     }
 }
 
@@ -144,12 +140,11 @@ pub(crate) fn provisional<I>(previous: &RowLayout, blocks: &mut [Block<I>]) {
             continue;
         };
         let token = Arc::new(cells.clone());
-        state.provisional = Some((state.rows, Arc::downgrade(&token)));
+        state.provisional = Arc::downgrade(&token);
         block.ensure_markup().table = Some(RowLayout {
             table: previous.table.clone(),
-            row: state.rows,
-            observed: Arc::new(AtomicU32::new(f32::NAN.to_bits())),
-            _preview: Some(token),
+            row: state.rows.len(),
+            preview: Some(token),
         });
     }
 }
@@ -163,20 +158,16 @@ fn append_to<I>(table: &Arc<Table>, blocks: &mut [Block<I>], body_only: bool) {
         if body_only && *header {
             continue;
         }
-        let row = state.rows;
-        for column in 0..cells.len() {
-            state.cells.push(Cell {
-                column,
-                header: *header,
-                row: cells.clone(),
-            });
-        }
-        state.rows += 1;
+        let row = state.rows.len();
+        state.provisional = Weak::new();
+        state.rows.push(TableRow {
+            cells: cells.clone(),
+            header: *header,
+        });
         block.ensure_markup().table = Some(RowLayout {
             table: table.clone(),
             row,
-            observed: Arc::new(AtomicU32::new(f32::NAN.to_bits())),
-            _preview: None,
+            preview: None,
         });
     }
 }
@@ -226,11 +217,18 @@ fn artifact_icon_size(size: f32) -> f32 {
     (size * 1.1).round()
 }
 
-fn measure_cell(ui: &Ui<'_>, cell: &Cell, size: f32, font: FontKind, math: &mut Math) -> f32 {
-    let runs = &cell.row[cell.column];
+fn measure_cell(
+    ui: &Ui<'_>,
+    runs: &[Run],
+    header: bool,
+    size: f32,
+    font: FontKind,
+    math: &mut Math,
+) -> f32 {
+    let fonts = ui.font_system();
     if let Some((_, name, _)) = artifact(runs) {
         let face = Font::new(font, ui.theme().text_size(size));
-        return ui.font_system().measure(face, name).ceil()
+        return fonts.measure(face, name).ceil()
             + artifact_icon_size(size)
             + 5.
             + 2. * CELL_PAD
@@ -239,26 +237,34 @@ fn measure_cell(ui: &Ui<'_>, cell: &Cell, size: f32, font: FontKind, math: &mut 
     let mut width = 0.;
     let mut line: f32 = 0.;
     for (index, run) in runs.iter().enumerate() {
+        if run.annotation {
+            let size = ui.theme().text_size((size.min(15.) * 0.82).max(10.));
+            line += fonts.measure(Font::new(FontKind::Mono, size), &run.text);
+            continue;
+        }
+        let mut label = run.text.as_str();
+        let mut lines = None;
         if let Some(link) = run.link.as_deref()
             && (index == 0 || runs[index - 1].link != run.link)
         {
             if crate::rich_text::is_web(link) {
                 line += (size * 0.94).round() + 5.;
-            } else if !run.code && crate::document::file_link(link).is_some() {
+            } else if !run.code
+                && let Some((path, range)) = crate::document::file_link(link)
+            {
                 line += (size * 16. / 15.).round() + 6.;
+                // Rich text keeps each original span when a link spans several runs.
+                if runs.get(index + 1).is_none_or(|next| next.link != run.link) {
+                    (label, lines) = crate::rich_text::file_caption(label, path, range);
+                }
             }
         }
-        if run.math
-            && let Some(image) = math.get(
-                &run.text,
-                size * 1.21,
-                ui.scale_factor() * ui.zoom(),
-                ui.theme().foreground,
-                false,
-            )
-        {
-            line += image.width;
-            continue;
+        if run.math {
+            let (em, scale) = Math::metrics(ui, size);
+            if let Some(image) = math.get(&run.text, em, scale, ui.theme().foreground, false) {
+                line += image.width;
+                continue;
+            }
         }
         let font = if run.code {
             Font::new(
@@ -268,17 +274,21 @@ fn measure_cell(ui: &Ui<'_>, cell: &Cell, size: f32, font: FontKind, math: &mut 
         } else {
             Font::new(font, ui.theme().text_size(size))
         }
-        .weight(crate::typography::weight(run, cell.header));
+        .weight(crate::typography::weight(run, header));
         let font = if run.italic { font.italic() } else { font };
-        for (index, text) in run.text.split('\n').enumerate() {
+        for (index, text) in label.split('\n').enumerate() {
             if index > 0 {
                 width = f32::max(width, line);
                 line = 0.;
             }
-            line += ui.font_system().measure(font, text);
+            line += fonts.measure(font, text);
         }
-        if run.code {
-            line += 4.;
+        if let Some(lines) = lines {
+            line += fonts.measure(font, &lines);
+        }
+        if run.code && run.link.is_none() {
+            // CPUI pads both sides of a code span, but not a monospace link.
+            line += 2. * 4.;
         }
     }
     f32::max(width, line).ceil() + 2. * CELL_PAD + 3.
@@ -311,13 +321,15 @@ fn measured_widths(
         style.fill,
     );
     let minimum = 6. * size + 24.;
+    // With no room above the column minima, preferred widths cannot affect the fit.
+    let fixed = available <= minimum * row.table.align.len() as f32;
     let mut state = row.table.state.lock().unwrap();
     let last = row.last_in(&state);
     // Scrolling a settled table needs neither a second lock for the last row
     // nor a transfer of its measurement buffers for every visible cell row.
     if let Some(measured) = &state.measured
         && measured.key == key
-        && measured.next == state.cells.len()
+        && (fixed || measured.next_row == state.rows.len())
         && let Some((width, fit, total)) = &measured.fitted
         && *width == available.to_bits()
     {
@@ -331,60 +343,71 @@ fn measured_widths(
             key,
             widths: vec![minimum; row.table.align.len()],
             fitted: None,
-            next: 0,
+            next_row: 0,
+            next_column: 0,
             frame: None,
         });
-    measure_visible_cells(ui, &state.cells, &mut measured, size, font, math, minimum);
+    if !fixed {
+        measure_visible_cells(ui, &state.rows, &mut measured, size, font, math, minimum);
+        if measured.next_row < state.rows.len() {
+            ui.request_repaint();
+        }
+    }
     fit_columns(&state, &mut measured, size, minimum, available, style.fill);
     let (_, fit, total) = measured.fitted.as_ref().unwrap();
     let result = (fit.clone(), *total, last);
-    if measured.next < state.cells.len() {
-        ui.request_repaint();
-    }
     state.measured = Some(measured);
     result
 }
 
 fn measure_visible_cells(
     ui: &mut Ui<'_>,
-    cells: &[Cell],
+    rows: &[TableRow],
     measured: &mut Measured,
     size: f32,
     font: FontKind,
     math: &mut Math,
     minimum: f32,
 ) {
-    if measured.next < cells.len() && measured.frame != Some(ui.elapsed()) {
-        measured.frame = Some(ui.elapsed());
-        MEASURE_BUDGET.with_borrow_mut(|budget| {
-            let frame = (ui.elapsed(), ui.font_system().revision());
-            if budget.as_ref().is_none_or(|budget| budget.frame != frame) {
-                *budget = Some(MeasureBudget {
-                    frame,
-                    started: Instant::now(),
-                    cells: 0,
-                });
-            }
-            let budget = budget.as_mut().unwrap();
-            while measured.next < cells.len()
-                && budget.cells < 128
-                && (budget.cells == 0 || budget.started.elapsed() < Duration::from_millis(1))
-            {
-                let cell = &cells[measured.next];
-                if measured.widths.len() <= cell.column {
-                    measured.widths.resize(cell.column + 1, minimum);
+    let now = ui.elapsed();
+    if measured.next_row == rows.len() || measured.frame == Some(now) {
+        return;
+    }
+    measured.frame = Some(now);
+    MEASURE_BUDGET.with_borrow_mut(|budget| {
+        let frame = (now, ui.font_system().revision());
+        if budget.as_ref().is_none_or(|budget| budget.frame != frame) {
+            *budget = Some(MeasureBudget {
+                frame,
+                started: Instant::now(),
+                cells: 0,
+            });
+        }
+        let budget = budget.as_mut().unwrap();
+        for row in &rows[measured.next_row..] {
+            for runs in &row.cells[measured.next_column..] {
+                if budget.cells >= 128
+                    || (budget.cells > 0 && budget.started.elapsed() >= Duration::from_millis(1))
+                {
+                    return;
+                }
+                let column = measured.next_column;
+                if measured.widths.len() <= column {
+                    measured.widths.resize(column + 1, minimum);
                     measured.fitted = None;
                 }
-                let value = measure_cell(ui, cell, size, font, math);
-                if value > measured.widths[cell.column] {
-                    measured.widths[cell.column] = value;
+                let value = measure_cell(ui, runs, row.header, size, font, math);
+                if value > measured.widths[column] {
+                    measured.widths[column] = value;
                     measured.fitted = None;
                 }
-                measured.next += 1;
+                measured.next_column += 1;
                 budget.cells += 1;
             }
-        });
-    }
+            measured.next_row += 1;
+            measured.next_column = 0;
+        }
+    });
 }
 
 fn fit_columns(
@@ -404,9 +427,9 @@ fn fit_columns(
     {
         // Numbered exports have one extra, compact column for the source ID.
         let numbered = state
-            .cells
+            .rows
             .first()
-            .and_then(|c| c.row[c.column].first())
+            .and_then(|row| row.cells.first()?.first())
             .is_some_and(|run| run.annotation);
         let min = if numbered {
             minimum.min((available / measured.widths.len().max(1) as f32).max(size * 4. + 20.))
@@ -432,15 +455,19 @@ pub(crate) fn row(
     let first = layout.is_first();
     // Each row draws its part of one frame, which is as wide as the columns.
     let width = content_width.min(available) + 2.;
+    let overflow = content_width > available + 0.5;
     let palette = assets::current_palette();
     let [border, page] = ["border", "background"].map(|token| assets::color(&palette[token]));
     let muted = crate::code_surface();
     let round = |edge: bool, radius: f32| if edge { radius } else { 0. };
     let mut clicked = None;
     ui.column().w_fill().gap(0).children(|ui| {
+        // The measured width is from the previous layout. A fixed width here would
+        // keep a virtual row wider than its pane after a resize or zoom.
         let response = ui
             .column()
-            .w(width)
+            .w_fill()
+            .max_w(width)
             .gap(0)
             .px(1)
             .pt(if first { 1. } else { 0. })
@@ -449,9 +476,17 @@ pub(crate) fn row(
             .rounded_b(round(last, crate::CARD))
             .bg(border)
             .children(|ui| {
-                ui.scroll()
-                    .flex_row()
-                    .w_fill()
+                // A fitting row needs clipping but no scroll state or wheel handling.
+                let row = if overflow {
+                    ui.scroll().flex_row().scrollbar(if last {
+                        Scrollbar::Hover
+                    } else {
+                        Scrollbar::Never
+                    })
+                } else {
+                    ui.row().overflow_hidden()
+                };
+                row.w_fill()
                     .gap(0)
                     .rounded_t(round(first, crate::CARD - 1.))
                     .rounded_b(round(last, crate::CARD - 1.))
@@ -460,11 +495,6 @@ pub(crate) fn row(
                     // wide columns.
                     .when(!header, |row| {
                         row.hover(|style| style.bg(page.mix(muted, 0.6)))
-                    })
-                    .scrollbar(if last {
-                        Scrollbar::Hover
-                    } else {
-                        Scrollbar::Never
                     })
                     .children_with_response(|ui| {
                         clicked = paint_cells(
@@ -481,7 +511,7 @@ pub(crate) fn row(
             });
         // Keep a stable viewport while individual cells finish measuring.
         // Only a table that actually overflows needs shared scroll state.
-        if content_width > available + 0.5 {
+        if overflow {
             sync_viewport(ui, layout, &response);
         }
         if first {
@@ -492,19 +522,30 @@ pub(crate) fn row(
 }
 
 fn sync_viewport(ui: &mut Ui<'_>, layout: &RowLayout, response: &cpui::Response) {
-    let actual = ui.scroll_offset(response);
-    let previous = f32::from_bits(layout.observed.load(Ordering::Relaxed));
+    let actual = ui.scroll_metrics(response).map(|metrics| metrics.offset);
     let offset = &layout.table.offset;
-    let laid_out = ui.scroll_metrics(response).is_some();
-    if laid_out && previous.is_finite() && (actual - previous).abs() > 0.1 {
-        offset.store(actual.to_bits(), Ordering::Relaxed);
-        ui.request_repaint();
-    }
     let shared = f32::from_bits(offset.load(Ordering::Relaxed));
-    if !laid_out || (actual - shared).abs() > 0.1 {
+    // The widget keeps its input across streaming edits, but may later show another table.
+    let moved = ui.local_mut(
+        "table-pan",
+        || (Weak::<Table>::new(), 0f32),
+        |(owner, previous)| {
+            let moved = if owner.as_ptr() == Arc::as_ptr(&layout.table) {
+                actual.filter(|&x| (x - *previous).abs() > 0.1)
+            } else {
+                *owner = Arc::downgrade(&layout.table);
+                None
+            };
+            *previous = moved.unwrap_or(shared);
+            moved
+        },
+    );
+    if let Some(x) = moved {
+        offset.store(x.to_bits(), Ordering::Relaxed);
+        ui.request_repaint();
+    } else if (actual.unwrap_or_default() - shared).abs() > 0.1 {
         ui.set_scroll_offset(response, shared);
     }
-    layout.observed.store(shared.to_bits(), Ordering::Relaxed);
 }
 
 fn paint_cells(
@@ -517,12 +558,15 @@ fn paint_cells(
     (widths, content_width): (&[f32], f32),
 ) -> Option<String> {
     let mut clicked = None;
-    let size = style.size;
+    let size = style.size * 0.9;
     let font = style.font;
+    // The row owns the insets so a plain text cell needs only its label.
     ui.row()
         .w(content_width)
-        .gap(0)
-        .items_stretch()
+        .px(CELL_PAD)
+        .py(if header { 7. } else { 6.5 })
+        .gap(2. * CELL_PAD)
+        .items_center()
         .children(|ui| {
             for (column, cell) in cells.iter().enumerate() {
                 let align = match layout.table.align.get(column) {
@@ -530,22 +574,22 @@ fn paint_cells(
                     Some(Alignment::Right) => Align::End,
                     _ => Align::Start,
                 };
-                ui.column()
-                    .w(widths.get(column).copied().unwrap_or(6. * size * 0.9 + 24.))
-                    .px(CELL_PAD)
-                    .py(if header { 7. } else { 6.5 })
-                    .justify_center()
-                    .children(|ui| {
-                        let action = match artifact(cell) {
-                            Some(file) => artifact_link(ui, file, size * 0.9, font, align),
-                            None => {
-                                crate::runs_aligned(ui, cell, size * 0.9, header, math, font, align)
-                            }
-                        };
-                        if let Some(link) = action {
-                            clicked = Some(link);
-                        }
-                    });
+                let width = widths.get(column).map_or(6. * size, |w| w - 2. * CELL_PAD);
+                let action = match artifact(cell) {
+                    Some(file) => artifact_link(ui, file, size, font, align, width),
+                    None => crate::runs_aligned(
+                        ui,
+                        cell,
+                        size,
+                        header,
+                        math,
+                        font,
+                        Some((align, width)),
+                    ),
+                };
+                if action.is_some() {
+                    clicked = action;
+                }
             }
         });
     clicked
@@ -557,6 +601,7 @@ fn artifact_link(
     size: f32,
     font: FontKind,
     align: Align,
+    width: f32,
 ) -> Option<String> {
     let side = artifact_icon_size(size);
     let tint = crate::work_header::token(match icon {
@@ -572,7 +617,7 @@ fn artifact_link(
             rich.reference(label, link, Some((&mark, side)));
             hint = rich.last_link_hover();
         })
-        .w_fill()
+        .w(width)
         .font(font)
         .text_size(size)
         .line_height(size * 1.55)

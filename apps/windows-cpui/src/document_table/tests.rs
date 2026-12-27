@@ -29,13 +29,13 @@ fn streamed_rows_share_layout_and_do_not_revisit_previous_cells() {
         header.extend(next);
     }
     let state = original.table.state.lock().unwrap();
-    assert_eq!(state.rows, 257);
-    assert_eq!(state.cells.len(), 514);
+    assert_eq!(state.rows.len(), 257);
+    assert!(state.rows.iter().all(|row| row.cells.len() == 2));
     let Block::Table(cells, _) = header[1].content() else {
         unreachable!()
     };
-    assert!(Arc::ptr_eq(cells, &state.cells[2].row));
-    assert!(Arc::ptr_eq(cells, &state.cells[3].row));
+    assert!(Arc::ptr_eq(cells, &state.rows[1].cells));
+    assert_eq!(Arc::strong_count(cells), 2, "one block and one table row");
     assert_eq!(original.table.align, [Alignment::Left, Alignment::Right]);
     drop(state);
     let text = original.copy_text();
@@ -59,7 +59,7 @@ fn partial_table_rows_share_geometry_without_enqueuing_cells_and_release_their_l
     assert_eq!(preview.copy_text(), "A\tB\npending\tpartial");
     {
         let state = original.table.state.lock().unwrap();
-        assert_eq!((state.rows, state.cells.len()), (1, 2));
+        assert_eq!(state.rows.len(), 1);
     }
     drop(preview);
     drop(pending);
@@ -70,10 +70,16 @@ fn partial_table_rows_share_geometry_without_enqueuing_cells_and_release_their_l
     committed.remove(0);
     let mut pending = committed.clone();
     provisional(&original, &mut pending);
+    let previous = layout(&pending[0]).unwrap();
+    provisional(&original, &mut pending);
+    assert!(!previous.is_last() && layout(&pending[0]).unwrap().is_last());
     append(&original, &mut committed);
+    assert!(!layout(&pending[0]).unwrap().is_last());
     assert!(!original.is_last() && layout(&committed[0]).unwrap().is_last());
+    assert_eq!(original.copy_text(), "A\tB\ncomplete\tbody");
     let state = original.table.state.lock().unwrap();
-    assert_eq!((state.rows, state.cells.len()), (2, 4));
+    assert_eq!(state.rows.len(), 2);
+    assert!(state.provisional.upgrade().is_none());
 }
 #[test]
 fn reasoning_distributes_only_unused_width() {

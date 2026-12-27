@@ -171,10 +171,10 @@ impl VoiceManager {
         model_id: Option<&str>,
     ) -> Result<VoiceStatus> {
         let _guard = self.assets.try_write().map_err(|_| assets_busy())?;
+        let model = model_id.map(|id| model_preset(Some(id))).transpose()?;
         self.unload().await;
         *self.last_error.lock().unwrap() = None;
-        if let Some(id) = model_id {
-            let model = model_preset(Some(id))?;
+        if let Some(model) = model {
             check_subdir(root, Path::new("models"))?;
             remove_dir(&model.dir(root)).map_err(internal)?;
             if !MODELS.iter().any(|model| model.dir(root).is_dir()) {

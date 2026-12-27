@@ -8,6 +8,8 @@ use cpui::Ui;
 use std::ops::Range;
 use unicode_segmentation::UnicodeSegmentation;
 
+const WRAP_BYTES: usize = 4096;
+
 #[derive(Clone)]
 struct Row {
     kind: Change,
@@ -110,23 +112,34 @@ pub(crate) fn relative_path(path: &str, cwd: &str) -> String {
     if cwd.is_empty() {
         return path.into();
     }
+    // These paths also key the turn's edits. A backslash is part of a Unix filename.
+    if cwd.starts_with('/') && !cwd.starts_with("//") {
+        return path
+            .strip_prefix(cwd.trim_end_matches('/'))
+            .and_then(|rest| rest.strip_prefix('/'))
+            .unwrap_or(path)
+            .into();
+    }
     let normalized = path.replace('\\', "/");
     let root = cwd.replace('\\', "/");
-    let root = root.trim_end_matches('/');
-    let prefix = format!("{root}/");
-    let windows = cwd.as_bytes().get(1) == Some(&b':') || cwd.starts_with("\\\\");
-    let inside = if windows {
-        normalized
-            .to_lowercase()
-            .starts_with(&prefix.to_lowercase())
-    } else {
-        normalized.starts_with(&prefix)
-    };
-    if inside {
-        normalized.get(prefix.len()..).unwrap_or(&normalized).into()
-    } else {
-        normalized
+    let windows = root.as_bytes().get(1) == Some(&b':') || root.starts_with("//");
+    // Case conversion can change byte lengths. Slice at the original path's separators.
+    let mut rest = normalized.as_str();
+    for part in root.trim_end_matches('/').split('/') {
+        let Some((dir, tail)) = rest.split_once('/') else {
+            return normalized;
+        };
+        let same = if windows {
+            dir.eq_ignore_ascii_case(part) || dir.to_lowercase() == part.to_lowercase()
+        } else {
+            dir == part
+        };
+        if !same {
+            return normalized;
+        }
+        rest = tail;
     }
+    rest.into()
 }
 
 #[path = "tool_panel/tests.rs"]

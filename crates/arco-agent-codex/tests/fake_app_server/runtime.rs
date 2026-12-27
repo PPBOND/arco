@@ -162,6 +162,10 @@ impl<F: FnMut(Value)> Server<F> {
                 assert_eq!(params["turnId"], "");
                 json!({})
             }
+            "turn/interrupt" if params["threadId"] == "busy" => {
+                assert_eq!(params["turnId"], "more");
+                json!({})
+            }
             "turn/interrupt" => self.interrupt(params),
             "thread/list" => Self::threads(params),
             "thread/turns/list" | "thread/items/list" => Self::history(method, params),
@@ -183,6 +187,17 @@ impl<F: FnMut(Value)> Server<F> {
                 if let Some(work) = child_work(params) {
                     work.into_iter().for_each(&mut self.send);
                     json!({"thread":{"id":params["threadId"]}})
+                } else if params["threadId"] == "changing" {
+                    for (method, id, status) in [
+                        ("turn/completed", "work", "completed"),
+                        ("turn/started", "next", "inProgress"),
+                    ] {
+                        (self.send)(event(
+                            method,
+                            json!({"threadId":"changing","turn":{"id":id,"status":status}}),
+                        ));
+                    }
+                    json!({"thread":{"id":"changing","parentThreadId":"parent","status":{"type":"active"}}})
                 } else if matches!(params["threadId"].as_str(), Some("busy" | "fresh")) {
                     // Codex answered this before the first turn of the child began.
                     json!({"thread":{"id":params["threadId"],"parentThreadId":"parent",
@@ -751,6 +766,14 @@ fn child_work(params: &Value) -> Option<Vec<Value>> {
         )
     };
     Some(match params["threadId"].as_str()? {
+        "change-begins" => vec![
+            item(
+                "parent",
+                "item/started",
+                activity("started", "changing", "/root/changing"),
+            ),
+            turn("changing", "turn/started", started),
+        ],
         // It is at work before its parent's thread names it.
         "work-begins" => vec![
             turn("busy", "turn/started", started),

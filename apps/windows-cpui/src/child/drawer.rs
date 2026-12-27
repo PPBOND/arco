@@ -40,16 +40,14 @@ impl Conversation {
         if let Some(parent) = &self.child.list {
             self.child.directory.refresh(
                 parent,
-                (self.product.catalogue.clock, self.generation),
+                self.product.catalogue.clock,
                 self.child.directory_started,
                 &self.product.catalogue.changes,
                 &self.catalog,
                 &self.timeline,
             );
         } else if self.child.nested.is_none() {
-            self.child
-                .directory
-                .refresh_calls(&self.timeline, self.generation);
+            self.child.directory.refresh_calls(&self.timeline);
         }
         ui.column().fill().gap(0).children(|ui| {
             if !self.workflows_open() {
@@ -493,7 +491,10 @@ impl Conversation {
         for (id, ordinal, revision) in requests {
             self.rpc(
                 "threads.items",
-                json!({"threadId":self.child.id,"before":ordinal+1,"limit":1}),
+                json!({
+                    "threadId": self.child.id, "before": ordinal + 1, "limit": 1,
+                    "snapshotSeq": self.child.snapshot_seq
+                }),
                 Pending::Child {
                     epoch: self.child.epoch,
                     read: Read::Tool {

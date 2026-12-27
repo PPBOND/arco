@@ -5,7 +5,7 @@ impl Conversation {
     /// Whether the window is wide enough for the conversation and what opens with it to stand
     /// side by side. Otherwise the other pane goes below the conversation.
     pub(crate) fn beside(&self, ui: &Ui<'_>) -> bool {
-        let sidebar = if self.product.prefs["sidebarCollapsed"] == true {
+        let sidebar = if self.sidebar_collapsed(ui) {
             48.
         } else {
             self.product.prefs["sidebarWidth"].as_f64().unwrap_or(256.) as f32
@@ -310,7 +310,12 @@ impl Conversation {
             ui.request_repaint_after(expiry.saturating_duration_since(Instant::now()));
         }
         #[cfg(windows)]
-        self.each_pane(|view| view.voice_tick(ui));
+        self.each_pane(|view| {
+            if view.workflows_open() && view.voice.in_use() {
+                view.cancel_voice();
+            }
+            view.voice_tick(ui);
+        });
         self.inline_images.begin(
             self.product.connected,
             self.remote_files(),
@@ -321,6 +326,9 @@ impl Conversation {
         self.release_mcp();
         let collapsed = self.with_panel(|view| view.sidebar_collapsed(ui));
         self.navigation_panels(ui, collapsed);
+        // Whichever conversation just got the focus shows its dialogs in this frame. Some of them
+        // are dropped when another one is in the view.
+        self.settle_focus();
         self.desktop_overlays(ui);
         crate::document::finish_history_frame();
         #[cfg(windows)]
@@ -334,9 +342,22 @@ impl Conversation {
             && !self.child.sheet_opened
             && !self.workspace.sheet_opened
             && self.product.settings_page.is_none()
+            && !self.workflows_open()
             && self.composer_enabled();
         #[cfg(windows)]
-        self.voice_keys(ui, voice_enabled);
+        {
+            self.voice_keys(ui, voice_enabled);
+            // A held recording still needs its release after focus moves. Keep Escape in focus.
+            if !ui.input().keys.contains(&cpui::Key::Escape)
+                && self.split.others().any(|pane| pane.voice.in_use())
+            {
+                self.each_other_pane(|view| {
+                    if view.voice.in_use() {
+                        view.voice_keys(ui, false);
+                    }
+                });
+            }
+        }
         if !terminal_focused && ui.input().preedit.is_empty() {
             self.desktop_shortcuts(ui, collapsed);
             self.split_shortcuts(ui);
@@ -346,7 +367,7 @@ impl Conversation {
         }
         #[cfg(windows)]
         if self.browser.is_some() {
-            self.with_panel(|view| view.sync_browser(ui));
+            self.with_panel(|view| view.pane_part(ui, Self::sync_browser));
         }
         self.end_split_frame(ui);
         // A control can start a request after its row was painted. Show the
@@ -394,6 +415,7 @@ impl Conversation {
         ui.set_appearance(assets::appearance(prefs));
         ui.set_locale(assets::locale(prefs));
         assets::set_current(prefs, ui.theme().is_dark());
+        crate::user_message::set_callees(&self.product.agents);
         let zoom = assets::ui_zoom(&self.product.prefs) as f32;
         if (ui.zoom() - zoom).abs() > 0.001 {
             ui.set_zoom(zoom);
@@ -489,9 +511,13 @@ impl Conversation {
     /// Has the pictures of pages that were just loaded measured, before the reader gets there.
     fn expect_pictures(&mut self) {
         let mut expect = |cwd: Option<&str>, pictures: &mut Vec<String>| {
-            for path in pictures.drain(..) {
-                self.inline_images.expect(cwd.unwrap_or_default(), &path);
+            let mut seen = std::collections::HashSet::new();
+            for path in pictures.iter() {
+                if pictures.len() == 1 || seen.insert(path) {
+                    self.inline_images.expect(cwd.unwrap_or_default(), path);
+                }
             }
+            pictures.clear();
         };
         let thread = self.product.thread.as_ref();
         let cwd = thread.and_then(|thread| thread.cwd.as_deref());
@@ -501,6 +527,26 @@ impl Conversation {
         let child = child.and_then(|at| self.catalog.get(*at));
         let cwd = child.and_then(|thread| thread.cwd.as_deref());
         expect(cwd, self.child.new_pictures());
+    }
+
+    /// How much of what [`Self::desktop_overlays`] shows for the conversation with the focus is
+    /// asked for. Whatever is added there and belongs to one conversation counts here too.
+    pub(crate) fn overlays_asked(&self, ui: &Ui<'_>) -> usize {
+        #[cfg(windows)]
+        let comment = self.web_comment.is_some();
+        #[cfg(not(windows))]
+        let comment = false;
+        let asked = [
+            comment,
+            self.product.tools.raw_open,
+            self.product.composer.reply_open,
+            self.product.history_edit.target.is_some(),
+            self.product.dialogs.changes.is_some(),
+            self.product.dialogs.confirm.is_some(),
+            // An open dialog covers every place.
+            ui.overlay_covers(cpui::Rect::default()),
+        ];
+        asked.into_iter().filter(|asked| *asked).count()
     }
 
     fn desktop_overlays(&mut self, ui: &mut Ui<'_>) {
@@ -548,12 +594,11 @@ impl Conversation {
             }
             return;
         }
-        if self.panel_picker
-            && !overlay
-            && ui.input().preedit.is_empty()
-            && ui.take_key(cpui::Key::Escape)
+        if !overlay
+            && ui.input().keys.contains(&cpui::Key::Escape)
+            && self.with_panel(|view| std::mem::take(&mut view.panel_picker))
         {
-            self.panel_picker = false;
+            ui.take_key(cpui::Key::Escape);
             ui.request_repaint();
             return;
         }
@@ -577,20 +622,21 @@ impl Conversation {
             self.new_thread(None);
             ui.request_repaint_after(std::time::Duration::ZERO);
         }
-        if !overlay && ui.shortcut_pressed(cpui::Shortcut::command('p')) {
+        let conversation = self.product.settings_page.is_none() && !self.workflows_open();
+        if !overlay && conversation && ui.shortcut_pressed(cpui::Shortcut::command('p')) {
             self.show_workspace("files");
             ui.request_repaint_after(std::time::Duration::ZERO);
         }
         if !overlay
             && !self.selected.is_empty()
-            && self.product.settings_page.is_none()
+            && conversation
             && ui.shortcut_pressed(cpui::Shortcut::command('f'))
         {
             self.product.finder.open = true;
             ui.request_repaint_after(std::time::Duration::ZERO);
         }
         if !overlay
-            && self.product.settings_page.is_none()
+            && conversation
             && ui.shortcut_pressed(cpui::Shortcut::command('b').shift())
             && (self.side_open() || self.side_supported())
         {
@@ -614,5 +660,75 @@ impl Conversation {
             self.settings_back();
             ui.request_repaint_after(std::time::Duration::ZERO);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repeated_pictures_are_measured_once_per_history_batch() {
+        let mut app = Conversation::default();
+        app.product.cwd = "C:/work".into();
+        app.inline_images.begin(true, false, 1.);
+        app.timeline.new_pictures = vec!["a.png".into(); 65];
+        app.timeline.new_pictures[1] = "b.png".into();
+        app.expect_pictures();
+        let (params, _) = app.inline_images.measure().unwrap();
+        assert_eq!(params["paths"], serde_json::json!(["a.png", "b.png"]));
+        assert!(app.inline_images.measure().is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn escape_closes_the_other_panes_picker_without_taking_focus() {
+        struct Keys(Conversation);
+        impl App for Keys {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                self.0.settle_panel();
+                self.0.with_panel(|view| {
+                    if view.panel_picker {
+                        assert!(view.sidebar_collapsed(ui) && view.beside(ui));
+                    }
+                });
+                self.0.desktop_shortcuts(ui, true);
+            }
+        }
+        let mut app = crate::render_tests::conversation_fixture();
+        let first = app.selected.clone();
+        app.open_beside("codex:other".into());
+        app.panel_picker = true;
+        assert!(app.go_to_open(&first));
+        let mut d = crate::test_driver::Driver::with_size(Keys(app), 900., 700.);
+        d.key(cpui::Key::Escape);
+        assert!(!d.app.0.with_panel(|view| view.panel_picker));
+        assert_eq!(d.app.0.selected, first);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn workflow_page_does_not_start_voice_or_open_hidden_conversation_tools() {
+        struct Window(Conversation);
+        impl App for Window {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                self.0.render(ui);
+            }
+        }
+        let mut app = crate::render_tests::conversation_fixture();
+        app.product.connected = true;
+        app.product.workflows.page = Some(workflows::Page::List);
+        let mut d = crate::test_driver::Driver::with_size(Window(app), 1152., 720.);
+        d.ctx.input.shortcuts.push(cpui::Shortcut::command('p'));
+        d.ctx.input.shortcuts.push(cpui::Shortcut::command('f'));
+        d.ctx.input.key_events.push(cpui::KeyEvent {
+            shortcut: cpui::Shortcut::command('m').shift(),
+            pressed: true,
+            repeat: false,
+        });
+        d.frame();
+        let app = &d.app.0;
+        assert!(app.workflows_open());
+        assert!(!app.workspace.open && !app.product.finder.open);
     }
 }

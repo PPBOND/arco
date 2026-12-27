@@ -204,7 +204,10 @@ pub(super) fn join(command: &str, args: &[String]) -> String {
         if !part.is_empty() && part.chars().all(plain) {
             part.to_owned()
         } else {
-            format!("\"{}\"", part.replace('"', "\\\""))
+            // Before the closing quotation mark, a backslash would keep the part open.
+            let body = part.trim_end_matches('\\');
+            let end = &part[body.len()..];
+            format!("\"{}\"{end}", body.replace('"', "\\\""))
         }
     };
     if command.is_empty() {
@@ -392,6 +395,19 @@ mod tests {
             }
         }
         assert!(split("x \"open").is_err());
+    }
+
+    #[test]
+    fn a_folder_that_ends_with_a_backslash_reads_back() {
+        let server = McpServer {
+            name: "files".into(),
+            enabled: true,
+            command: "npx".into(),
+            args: vec!["-y".into(), r"C:\My Docs\".into()],
+            ..Default::default()
+        };
+        let mut editor = Editor::of(&server);
+        assert_eq!(editor.entries().unwrap()[0].server, server);
     }
 
     #[test]

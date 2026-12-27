@@ -41,6 +41,26 @@ fn child(id: &str, cwd: &str, at: i64, call: Option<&str>) -> ThreadSummary {
     child
 }
 
+/// A client that connects again hears so of the children that began in the meantime.
+#[test]
+fn a_child_among_what_is_active_makes_its_parent_busy_and_asks_for_nothing() {
+    let mut begun = child("begun", "C:/work", 99, Some("call"));
+    begun.status = ThreadStatus::Running;
+    // The agent runs this one inside of its own session.
+    let mut inside = begun.clone();
+    inside.id = "inside".into();
+    inside.parent.as_mut().unwrap().delegated = false;
+    let mut app = family(Vec::new());
+    app.refresh_active();
+    let active = json!({"threads":[begun,inside],"nextCursor":null});
+    app.receive_reply(app.product.next, active);
+    assert_eq!(rows(&mut app), ["parent", "-begun", "-inside"]);
+    let sidebar = &app.product.sidebar;
+    assert_eq!(sidebar.busy_children["parent"], ["begun", "inside"]);
+    assert!(sidebar.lifted.is_empty());
+    assert_eq!(app.product.notices.count(), 0);
+}
+
 #[test]
 fn what_nobody_has_seen_is_found_above_the_projects_until_it_is_put_away() {
     let mut asks = child("asks", "C:/work", 99, Some("call"));
@@ -75,6 +95,52 @@ fn what_nobody_has_seen_is_found_above_the_projects_until_it_is_put_away() {
     (failed.archived, done.archived) = (false, false);
     app.upsert(vec![failed.clone(), done.clone()]);
     assert_eq!(rows(&mut app), ["asks", "parent", "-failed", "-done"]);
+}
+
+#[test]
+fn a_single_summary_refreshes_failure_placement_and_parent_title() {
+    let mut failed = child("failed", "C:/work", 99, Some("call"));
+    failed.status = ThreadStatus::Error;
+    failed.unseen_failure_id = Some("failure".into());
+    let mut app = family(vec![failed.clone()]);
+    assert_eq!(rows(&mut app), ["parent", "-failed"]);
+
+    failed.last_turn = Some(arco_proto::LastTurn {
+        stop_reason: arco_proto::StopReason::EndTurn,
+        ended_at: 99,
+        error: None,
+        for_user: true,
+    });
+    app.upsert(vec![failed]);
+    assert_eq!(rows(&mut app), ["failed", "parent"]);
+    let mut parent = app.catalog[app.product.catalogue.ids["parent"]].clone();
+    parent.title = "Renamed".into();
+    app.upsert(vec![parent]);
+    app.rebuild_sidebar();
+    assert!(app.product.sidebar.rows.iter().any(|row| matches!(
+        row, Row::Thread(t, 0, part::WAITING, Some(name), _) if t.id == "failed" && name == "Renamed"
+    )));
+}
+
+#[test]
+fn a_child_in_another_folder_marks_and_opens_its_parents_project() {
+    let mut apart = child("apart", WORKTREE, 99, Some("call"));
+    apart.status = ThreadStatus::Running;
+    let mut app = family(vec![apart.clone()]);
+    app.product.prefs = json!({"projectExpanded":{"C:/work":false}});
+    app.product.sidebar.children_open.clear();
+    app.rebuild_sidebar();
+    assert!(app.product.sidebar.rows.iter().any(|row| matches!(
+        row, Row::Project(path, _, false, _, _, running)
+            if path == "C:/work" && running.unlisted == ["apart"]
+    )));
+
+    apart.status = ThreadStatus::Idle;
+    app.upsert(vec![apart]);
+    app.product.prefs = json!({});
+    app.product.sidebar.children_open.insert("parent".into());
+    app.open("apart".into());
+    assert_eq!(rows(&mut app), ["parent", "-apart"]);
 }
 
 #[test]

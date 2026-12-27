@@ -31,7 +31,7 @@ struct Drag {
 }
 
 impl Gesture {
-    pub(super) fn update(&mut self, ui: &mut Ui<'_>, layout: &mut Layout, hits: &mut Vec<Hit>) {
+    pub(super) fn update(&mut self, ui: &mut Ui<'_>, layout: &mut Layout<'_>, hits: &mut Vec<Hit>) {
         self.suppress = false;
         if (self.actions || self.pick.is_some() || self.drag.is_some())
             && ui.take_key(cpui::Key::Escape)
@@ -52,14 +52,12 @@ impl Gesture {
             self.suppress = true;
             if let Some(back) = drag.back {
                 if ui.input().released {
-                    if let Some((target, _)) =
-                        layout.boxes.iter().find(|(_, b)| contains(**b, x, y))
-                    {
-                        hits.push(Hit::Edit(Edit::Link(drag.id, target.clone(), back)));
+                    if let Some(target) = layout.target(x, y) {
+                        hits.push(Hit::Edit(Edit::Link(drag.id, target.to_owned(), back)));
                     }
                     return;
                 }
-            } else if let Some(b) = layout.boxes.get_mut(&drag.id) {
+            } else if let Some(b) = layout.boxes.get_mut(drag.id.as_str()) {
                 b.x = (x - drag.offset.0).clamp(40., 12000.);
                 b.y = (y - drag.offset.1).clamp(super::TOP, 16000.);
                 if ui.input().released {
@@ -172,7 +170,7 @@ impl Gesture {
     pub(super) fn paint(
         &self,
         p: &mut cpui::Painter<'_>,
-        layout: &Layout,
+        layout: &Layout<'_>,
         accent: Color,
         danger: Color,
     ) {
@@ -180,7 +178,7 @@ impl Gesture {
             return;
         };
         let (Some(back), Some((x, y)), Some(b)) =
-            (drag.back, self.point, layout.boxes.get(&drag.id))
+            (drag.back, self.point, layout.boxes.get(drag.id.as_str()))
         else {
             return;
         };
@@ -383,6 +381,33 @@ pub(super) fn badge_icon(ui: &mut Ui<'_>, color: Color) {
     });
 }
 
+impl Layout<'_> {
+    pub(super) fn target(&self, x: f32, y: f32) -> Option<&str> {
+        // Overlapping cards are painted in template order.
+        self.boxes
+            .iter()
+            .filter(|(_, b)| contains(**b, x, y))
+            .max_by_key(|(_, b)| b.index)
+            .map(|(&id, _)| id)
+    }
+}
+
 fn contains(b: Box, x: f32, y: f32) -> bool {
     x >= b.x && x <= b.x + b.w && y >= b.y - 6. && y <= b.y + b.h
+}
+
+#[test]
+fn a_link_lands_on_the_last_painted_overlapping_card() {
+    let mut steps = ["back", "front"].map(|id| {
+        serde_json::from_value::<WorkflowStep>(serde_json::json!({
+            "id":id, "title":id, "kind":"human", "prompt":"", "x":100, "y":100
+        }))
+        .unwrap()
+    });
+    for expected in ["front", "back"] {
+        let layout = super::layout(&steps, None, 800.);
+        assert_eq!(layout.target(120., 120.), Some(expected));
+        assert_eq!(layout.target(10., 10.), None);
+        steps.reverse();
+    }
 }

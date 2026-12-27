@@ -19,6 +19,8 @@ impl Conversation {
         self.pump_backend();
         self.poll_pages(app.waker());
         self.poll_drafts(app.waker());
+        #[cfg(windows)]
+        self.poll_closed_computers(app.waker());
         if self.poll_shutdown() {
             app.quit();
         } else if app.windows().is_empty() {
@@ -26,8 +28,19 @@ impl Conversation {
                 cpui::Window::MAIN,
                 cpui::Options::new("Arco").size(640, 480),
             );
-        } else if !app.is_window_visible(cpui::Window::MAIN) {
-            app.show_window(cpui::Window::MAIN);
+        } else if !app.is_window_visible(cpui::Window::MAIN)
+            || app.is_window_minimized(cpui::Window::MAIN)
+        {
+            // A minimized window gets no shutdown frames, including the draft retry button.
+            app.focus_window(cpui::Window::MAIN);
+        }
+    }
+    /// Takes what the backend sent and the pages that workers have prepared. Every frame that is
+    /// drawn begins with this, of the local view and of another computer's.
+    pub(crate) fn take_arrivals(&mut self, ui: &mut Ui<'_>) {
+        self.pump_backend();
+        if let Some(delay) = self.poll_pages(ui.waker()) {
+            ui.request_repaint_after(delay);
         }
     }
     fn update_presence(&mut self, app: &mut cpui::AppControl<'_>) {
@@ -37,9 +50,7 @@ impl Conversation {
             self.foreground_launch = false;
             if !visible {
                 self.product.focused = false;
-                self.inline_images.hidden();
-                #[cfg(windows)]
-                self.cancel_voice();
+                self.leave_screen();
             }
             self.product.host.visible = visible;
             self.product.host.autostart = None;
@@ -55,6 +66,13 @@ impl Conversation {
         if self.backend.is_none() {
             self.backend = Some(Backend::start(app.waker(), visible));
         }
+    }
+    /// Nobody sees this view now, because the window is hidden or shows another computer. Its
+    /// pictures can go, and no conversation goes on recording.
+    pub(crate) fn leave_screen(&mut self) {
+        self.inline_images.hidden();
+        #[cfg(windows)]
+        self.each_pane(Self::cancel_voice);
     }
     fn update_window_settings(&mut self, app: &mut cpui::AppControl<'_>) {
         if self.product.host.applied_badge != Some(self.product.host.badge) {
@@ -114,16 +132,11 @@ impl Conversation {
         self.startup_updates(app.waker());
         let actions = self.take_shell_actions();
         self.process_update(app, actions.update);
-        if actions.show {
+        let show = actions.show || !actions.notification_clicks.is_empty();
+        if show {
             shell::Shell::show(app);
-            self.fetch(
-                "app.presence",
-                serde_json::json!({"visible":true}),
-                "ignore",
-            );
         }
         for thread in actions.notification_clicks {
-            shell::Shell::show(app);
             if thread != "arco" && !self.open_computer_alert(&thread) {
                 self.return_local();
                 self.product.settings_page = None;
@@ -133,17 +146,17 @@ impl Conversation {
         if actions.hide {
             self.close_browser();
             app.hide_window(cpui::Window::MAIN);
-            self.fetch(
-                "app.presence",
-                serde_json::json!({"visible":false}),
-                "ignore",
-            );
         }
         if actions.end_session {
             self.request_shutdown();
         } else if actions.quit {
             shell::Shell::show(app);
             self.check_quit();
+        }
+        // CPUI applies these requests after update returns. Even offline or without a frame,
+        // update_presence must see the result and a requested shutdown must start polling.
+        if show || actions.hide || self.shutting_down() {
+            app.waker().wake();
         }
     }
 
@@ -174,6 +187,9 @@ impl Conversation {
             }
             actions.hide = std::mem::take(&mut shell.hide);
             actions.quit |= std::mem::take(&mut shell.close);
+        } else {
+            // Keep at most one native notification queue while tray initialization fails.
+            self.product.host.notifications.truncate(64);
         }
         actions
     }
@@ -219,6 +235,24 @@ impl Conversation {
     }
 }
 
+#[test]
+fn an_unavailable_notification_service_has_a_bounded_backlog() {
+    let mut app = Conversation::default();
+    for n in 0..65 {
+        app.update_model(Update::Notify(arco_proto::rpc::NotifyParams {
+            title: n.to_string(),
+            body: String::new(),
+            thread_id: None,
+        }));
+    }
+    #[cfg(windows)]
+    app.take_shell_actions();
+    assert_eq!(
+        app.product.host.notifications.len(),
+        if cfg!(windows) { 64 } else { 0 }
+    );
+}
+
 impl App for Conversation {
     fn update(&mut self, app: &mut cpui::AppControl<'_>) {
         if self.shutting_down() {
@@ -237,6 +271,7 @@ impl App for Conversation {
         self.expire_sessions();
         self.poll_pages(app.waker());
         self.poll_drafts(app.waker());
+        self.keep_sign_ins(app.waker());
         if self.awaiting_last_thread() {
             self.restore_last_thread();
         }
@@ -303,11 +338,10 @@ impl App for Conversation {
         #[cfg(windows)]
         shell::track_main(ui);
         if self.shutting_down() {
-            self.pump_backend();
-            if let Some(delay) = self.poll_pages(ui.waker()) {
-                ui.request_repaint_after(delay);
-            }
+            self.take_arrivals(ui);
             self.poll_drafts(ui.waker());
+            #[cfg(windows)]
+            self.poll_closed_computers(ui.waker());
             if self.poll_shutdown() {
                 ui.quit();
             } else {
@@ -325,10 +359,7 @@ impl App for Conversation {
         if self.backend.is_none() {
             self.backend = Some(Backend::start(ui.waker(), true));
         }
-        self.pump_backend();
-        if let Some(delay) = self.poll_pages(ui.waker()) {
-            ui.request_repaint_after(delay);
-        }
+        self.take_arrivals(ui);
         self.poll_drafts(ui.waker());
         self.sync_notices();
         #[cfg(windows)]

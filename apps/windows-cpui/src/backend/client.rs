@@ -1,9 +1,11 @@
 use super::*;
 
 use std::borrow::Cow;
+use std::collections::hash_map::Entry;
 use std::time::Duration;
 
 pub(super) type PendingRequests = std::collections::HashMap<u64, (Command, Option<Instant>)>;
+pub(super) const UNSENT: u64 = 0;
 
 #[tokio::test]
 async fn side_turns_survive_other_deadlines_and_close_individually() {
@@ -74,7 +76,9 @@ fn an_open_drops_only_the_older_opens_of_its_pane() {
     for (id, command) in (1..).zip(waiting) {
         pending.insert(id, (command, None));
     }
-    Command::Open(pane(1, 8), "d".into()).supersede(&mut pending);
+    let mut waiting = vec![(1, Command::Reopen(pane(1, 6), "a".into()))];
+    Command::Open(pane(1, 8), "d".into()).supersede(&mut pending, &mut waiting);
+    assert!(waiting.is_empty());
     let mut left: Vec<u64> = pending.keys().copied().collect();
     left.sort_unstable();
     assert_eq!(left, [1, 2, 4, 5]);
@@ -111,6 +115,25 @@ async fn malformed_download_reply_rejects_the_original_ui_request() {
 
 #[cfg(test)]
 #[test]
+fn child_bookmarks_keep_the_long_page_on_local_and_remote_opens() {
+    for remote in [false, true] {
+        for limit in [OPEN_PAGE_LIMIT, EARLIER_PAGE_LIMIT] {
+            let params = json!({"threadId":"child","limit":limit,"deferTerminalOutput":true});
+            let open = Command::Rpc(1, "threads.open", params);
+            let request = open.request(2, remote);
+            let expected = if remote && limit == OPEN_PAGE_LIMIT {
+                REMOTE_OPEN_PAGE_LIMIT
+            } else {
+                limit
+            };
+            assert_eq!(request.params["limit"], expected);
+            assert_eq!(request.params["deferImages"] == true, remote);
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
 fn a_remote_picture_is_read_no_larger_than_the_viewer_shows_it() {
     let edge = |params: Value, remote| {
         let read = Command::Rpc(1, "workspace.readFile", params);
@@ -129,14 +152,16 @@ struct Request<'a> {
 }
 
 impl Socket {
-    fn encode_request(&self, request: &Request<'_>) -> Result<Message> {
+    fn encode_request(&self, request: &Request<'_>) -> Result<Outgoing> {
         #[cfg(windows)]
         if matches!(self, Self::Relay(_)) {
-            return Ok(Message::Binary(
-                packet::request(request.id, request.method, &request.params)?.into(),
-            ));
+            return packet::request(request.id, request.method, &request.params)
+                .map(Outgoing::Packet);
         }
-        Ok(Message::Text(serde_json::to_string(request)?.into()))
+        let text = serde_json::to_string(request)?;
+        // Match the core and SSH frame limit before any bytes reach the transport.
+        anyhow::ensure!(text.len() <= 32 * 1024 * 1024, "RPC request exceeds 32 MiB");
+        Ok(Outgoing::Text(text))
     }
 }
 
@@ -158,6 +183,12 @@ impl Command {
                    "threadId":thread,"limit":open_limit,"deferTerminalOutput":true
                 })),
             ),
+            Self::Reopen(_, thread) => (
+                "threads.open",
+                Owned(json!({
+                   "threadId":thread,"limit":EARLIER_PAGE_LIMIT,"deferTerminalOutput":true
+                })),
+            ),
             Self::Earlier(_, thread, before, seq) => (
                 "threads.items",
                 Owned(json!({
@@ -165,15 +196,16 @@ impl Command {
                    "snapshotSeq":seq,"deferTerminalOutput":true
                 })),
             ),
-            Self::Rpc(_, "threads.open", params) => {
-                let mut page = params.clone();
-                page["limit"] = json!(open_limit);
-                ("threads.open", Owned(page))
-            }
             Self::Rpc(_, method, params) => (*method, Borrowed(params)),
             Self::Submission(_, method, params) => (*method, Borrowed(params.as_ref())),
             Self::Subscriptions(_) => unreachable!("subscriptions bypass RPC admission"),
         };
+        // A child reopening at a bookmark asks for the longer page, just like Reopen.
+        if method == "threads.open"
+            && (params["limit"].is_null() || (remote && params["limit"] == OPEN_PAGE_LIMIT))
+        {
+            params.to_mut()["limit"] = json!(open_limit);
+        }
         // A read of one whole item defers nothing.
         if remote
             && matches!(method, "threads.open" | "threads.items")
@@ -197,17 +229,36 @@ impl Command {
         }
     }
 
-    fn supersede(&self, pending: &mut PendingRequests) -> bool {
+    fn pending_open(&self, pending: &PendingRequests) -> Option<u64> {
+        let thread = open_target(self)?;
+        pending
+            .iter()
+            .find_map(|(&id, (command, _))| (open_target(command) == Some(thread)).then_some(id))
+    }
+
+    fn subscribes_to_result(&self) -> bool {
+        let params = match self {
+            Self::Rpc(_, "threads.fork", _) => return true,
+            Self::Rpc(_, "threads.start", params) => params,
+            Self::Submission(_, "threads.start", params) => params.as_ref(),
+            _ => return false,
+        };
+        params["recoverOnly"] != true && params["parentId"].is_null()
+    }
+
+    fn supersede(&self, pending: &mut PendingRequests, waiting: &mut Vec<(u64, Command)>) -> bool {
         match self {
-            Self::Open(generation, _) => {
+            Self::Open(generation, _) | Self::Reopen(generation, _) => {
                 // Each pane of a split window opens conversations of its own.
                 let pane = crate::split::pane_of(*generation);
-                pending.retain(|_, (waiting, _)| match waiting {
-                    Self::Open(old, _) | Self::Earlier(old, ..) => {
+                let keep = |command: &Command| match command {
+                    Self::Open(old, _) | Self::Reopen(old, _) | Self::Earlier(old, ..) => {
                         *old >= *generation || crate::split::pane_of(*old) != pane
                     }
                     _ => true,
-                });
+                };
+                pending.retain(|_, (command, _)| keep(command));
+                waiting.retain(|(_, command)| keep(command));
                 false
             }
             Self::Rpc(_, "threads.closeSideChat", close) => {
@@ -271,14 +322,12 @@ impl Client<'_> {
             return Ok(());
         }
         let desired = ids.into_iter().filter(|id| !id.is_empty()).collect();
-        let previous = std::mem::replace(&mut self.desired, desired);
-        for thread in previous
-            .difference(&self.desired)
-            .cloned()
-            .collect::<Vec<_>>()
-        {
-            self.close_unwanted(&thread).await?;
+        // Keep both sets local so the sends can borrow the retired IDs.
+        let previous = std::mem::take(&mut self.desired);
+        for thread in previous.difference(&desired) {
+            self.close_unwanted(thread).await?;
         }
+        self.desired = desired;
         Ok(())
     }
 
@@ -377,7 +426,7 @@ impl Client<'_> {
                         .flat_map(|relay| relay.ahead.values().map(|(_, at)| *at)),
                 )
                 .min();
-            let result = tokio::select! {
+            let mut result = tokio::select! {
                packet = self.receive() => match packet {
                    Ok(frame) => self.route_packet(frame, &mut pending).await,
                    Err(error) => Err(error),
@@ -394,14 +443,40 @@ impl Client<'_> {
                    Ok(())
                }
             };
+            while result.is_ok()
+                && let Some(index) = self
+                    .waiting_opens
+                    .iter()
+                    .position(|(id, _)| !pending.contains_key(id))
+            {
+                let (_, command) = self.waiting_opens.remove(index);
+                if open_target(&command).is_some_and(|thread| !self.desired.contains(thread)) {
+                    let reason = "The conversation was closed";
+                    reject(self.mailbox, &command, "not_sent", reason).await;
+                } else {
+                    result = self.send_here(command, &mut pending).await;
+                }
+            }
             if let Err(error) = result {
                 let reason = format!("{error:#}");
                 for (_, (command, _)) in pending.drain() {
-                    self.reject(command, "delivery_unknown", &reason).await;
+                    // A restore lookup can wait for reconnect. A timeout on a live link cannot.
+                    let code = match command {
+                        Command::Rpc(
+                            _,
+                            "conversations.bindings" | "conversations.activeMember",
+                            _,
+                        ) => "lookup_disconnected",
+                        _ => "delivery_unknown",
+                    };
+                    reject(self.mailbox, &command, code, &reason).await;
+                }
+                for (_, command) in self.waiting_opens.drain(..) {
+                    reject(self.mailbox, &command, "not_sent", &reason).await;
                 }
                 while let Some(Ok(command)) = returned.as_mut().map(|returned| returned.try_recv())
                 {
-                    self.reject(command, "delivery_unknown", &reason).await;
+                    reject(self.mailbox, &command, "delivery_unknown", &reason).await;
                 }
                 return Err(error);
             }
@@ -414,7 +489,7 @@ impl Client<'_> {
         pending: &mut PendingRequests,
     ) -> Result<()> {
         if let (Some(relay), Received::Event(event)) = (self.relay.as_mut(), &packet)
-            && let Some(thread) = relay.changed(event)
+            && let Some(thread) = relay.changed(event, &self.desired)
         {
             self.read_ahead(thread).await?;
         }
@@ -438,70 +513,65 @@ impl Client<'_> {
             }
             return Ok(());
         }
-        let Some((command, _)) = id.and_then(|id| pending.remove(&id)) else {
+        let Some(Entry::Occupied(entry)) = id.map(|id| pending.entry(id)) else {
             if let Some(thread) = reply.opened_thread() {
                 self.close_unwanted(&thread).await?;
             }
             return Ok(());
         };
-        if let (Some(relay), Some(id)) = (self.relay.as_mut(), id) {
-            if relay.reads.remove(&id) {
-                return self.send_guarded(command, reply, pending).await;
+        // Losing the main circuit cancels a content reply waiting for mailbox space.
+        // Keep its request available to Reads::reject until the post completes.
+        let command = &entry.get().0;
+        if let Some(relay) = self.relay.as_mut() {
+            if relay.reads.remove(entry.key()) {
+                return self.send_guarded(entry.remove().0, reply, pending).await;
             }
-            if relay.optimistic.remove(&id)
+            if relay.optimistic.remove(entry.key())
                 && let Some(error) = reply.error()
                 && relay_guards::refused(&error)
-                && let Command::Rpc(_, _, params) = &command
+                && let Command::Rpc(_, _, params) = command
             {
                 // The known values went stale and the host acted on nothing. Read them once.
                 let thread = params["threadId"].clone();
-                return self.read_guard(thread, command, pending).await;
-            }
-            if let Some(thread) = open_target(&command)
-                && let Some(actions) = reply.relay_actions()
-            {
-                relay.opened(thread, actions);
+                return self.read_guard(thread, entry.remove().0, pending).await;
             }
         }
-        if let Some(thread) = open_target(&command)
-            && let Err(error) = self.close_unwanted(thread).await
-        {
-            self.reject(command, "delivery_unknown", &format!("{error:#}"))
-                .await;
-            return Err(error);
+        let opening = open_target(command);
+        if let Some(thread) = opening {
+            self.close_unwanted(thread).await?;
         }
         if let Some(error) = reply.error() {
-            self.reject(command, &error.code, &error.message).await;
-        } else {
-            let generation = match &command {
-                Command::Open(g, _) | Command::Earlier(g, ..) => Some(*g),
-                _ => None,
-            };
-            let rpc = match &command {
-                Command::Rpc(id, method, _) | Command::Submission(id, method, _) => {
-                    Some((*id, *method))
+            reject(self.mailbox, command, &error.code, &error.message).await;
+            entry.remove();
+            return Ok(());
+        }
+        let guards = opening
+            .filter(|thread| self.relay.is_some() && self.desired.contains(*thread))
+            .and_then(|thread| reply.relay_actions().map(|actions| (thread, actions)));
+        let created = match self.reply(command, reply).await {
+            Ok(created) => {
+                if let (Some(relay), Some((thread, actions))) = (&mut self.relay, guards) {
+                    relay.opened(thread, actions);
                 }
-                _ => None,
-            };
-            if let Err(error) = self.reply(command, reply).await {
-                let message = format!("{error:#}");
-                self.mailbox
-                    .post(match (generation, rpc) {
-                        (Some(g), _) => Update::ThreadFailed(g, "invalid_response".into(), message),
-                        (_, Some((id, method))) => {
-                            // A malformed reply does not establish whether a write was applied.
-                            let code = match method {
-                                "workspace.downloadFile"
-                                | "workspace.readAsset"
-                                | "threads.list" => "invalid_response",
-                                _ => "delivery_unknown",
-                            };
-                            Update::Rejected(id, code.into(), message)
-                        }
-                        _ => Update::Failed(message),
-                    })
-                    .await;
+                created
             }
+            Err(error) => {
+                // A malformed reply does not establish whether a write was applied.
+                let code = match command {
+                    Command::Open(..)
+                    | Command::Reopen(..)
+                    | Command::Rpc(_, "threads.list" | "threads.open", _) => "invalid_response",
+                    _ if command.reads_content() => "invalid_response",
+                    _ => "delivery_unknown",
+                };
+                reject(self.mailbox, command, code, &format!("{error:#}")).await;
+                None
+            }
+        };
+        entry.remove();
+        // A failed unsubscribe cannot undo a start or fork receipt already delivered.
+        if let Some(thread) = created {
+            self.close_unwanted(&thread).await?;
         }
         Ok(())
     }
@@ -526,21 +596,26 @@ impl Client<'_> {
 
     /// Sends on this circuit whatever the second one could serve.
     async fn send_here(&mut self, command: Command, pending: &mut PendingRequests) -> Result<()> {
-        let closing_side = command.supersede(pending);
+        let closing_side = command.supersede(pending, &mut self.waiting_opens);
         // Match the core's single extra slot for Stop and approval replies.
         let control = matches!(
             command,
             Command::Rpc(_, "threads.interrupt" | "threads.respond", _)
         );
-        if !closing_side && pending.len() >= 32 + usize::from(control) {
+        if !closing_side && pending.len() + self.waiting_opens.len() >= 32 + usize::from(control) {
             if let Command::Rpc(id, "threads.sideChat", params) = &command
                 && params["requireExisting"] == false
             {
                 self.mailbox.post(Update::SideChatOpenDeferred(*id)).await;
             } else {
-                self.reject(command, "busy", "Too many pending requests")
+                self.reject_unsent(pending, command, "busy", "Too many pending requests")
                     .await;
             }
+            return Ok(());
+        }
+        // Preserve each reader's page size and generation. Only opens of this thread wait.
+        if let Some(id) = command.pending_open(pending) {
+            self.waiting_opens.push((id, command));
             return Ok(());
         }
         if let (Some(relay), Command::Rpc(request, method, params)) =
@@ -561,11 +636,12 @@ impl Client<'_> {
                 id,
                 method,
                 params: Cow::Borrowed(&guarded),
-            })?;
+            });
             // A retry must keep the occurrence the user acted on.
             let command = Command::Rpc(*request, method, guarded);
-            pending.insert(id, (command, deadline_for(method)));
-            return self.socket.send(message).await;
+            return self
+                .send_pending(pending, command, deadline_for(method), message)
+                .await;
         }
         let mut command = command;
         if let (Some(relay), Command::Rpc(_, "remote.revokeDevice", params)) =
@@ -580,16 +656,54 @@ impl Client<'_> {
         let request = command.request(id, self.remote_history || self.relay.is_some());
         let method = request.method;
         crate::startup_trace::step(format_args!("send {method} id={id}"));
-        let message = self.socket.encode_request(&request)?;
+        let message = self.socket.encode_request(&request);
         if method == "app.presence"
             && let Some(relay) = self.relay.as_mut()
         {
             relay.sent_control(id);
         }
-        if !closing_side {
-            let deadline = deadline_for(method);
-            pending.insert(id, (command, deadline));
+        if closing_side {
+            return self.socket.send(message?).await;
         }
+        let deadline = deadline_for(method);
+        self.send_pending(pending, command, deadline, message).await
+    }
+
+    // Reads::reject must still find a read if the main circuit ends during a local rejection.
+    // No wire request uses zero, and only one send can be awaiting mailbox space here.
+    async fn reject_unsent(
+        &self,
+        pending: &mut PendingRequests,
+        command: Command,
+        code: &str,
+        reason: &str,
+    ) {
+        let entry = pending.entry(UNSENT).insert_entry((command, None));
+        reject(self.mailbox, &entry.get().0, code, reason).await;
+        entry.remove();
+    }
+
+    async fn send_pending(
+        &mut self,
+        pending: &mut PendingRequests,
+        command: Command,
+        deadline: Option<Instant>,
+        message: Result<Outgoing>,
+    ) -> Result<()> {
+        let message = match message {
+            Ok(message) => message,
+            Err(error) => {
+                if let Some(relay) = self.relay.as_mut() {
+                    relay.reads.remove(&self.next);
+                    relay.optimistic.remove(&self.next);
+                }
+                self.reject_unsent(pending, command, "not_sent", &error.to_string())
+                    .await;
+                return Ok(());
+            }
+        };
+        // A transport error after this point leaves delivery uncertain.
+        pending.insert(self.next, (command, deadline));
         self.socket.send(message).await
     }
 
@@ -629,13 +743,18 @@ impl Client<'_> {
             id,
             method: "threads.relayActions",
             params: Cow::Owned(json!({ "threadId": thread })),
-        })?;
+        });
         if let Some(relay) = self.relay.as_mut() {
             relay.sent_control(id);
             relay.reads.insert(id);
         }
-        pending.insert(id, (command, deadline_for("threads.relayActions")));
-        self.socket.send(message).await
+        self.send_pending(
+            pending,
+            command,
+            deadline_for("threads.relayActions"),
+            message,
+        )
+        .await
     }
 
     async fn send_guarded(
@@ -645,7 +764,7 @@ impl Client<'_> {
         pending: &mut PendingRequests,
     ) -> Result<()> {
         if let Some(error) = reply.error() {
-            self.reject(command, &error.code, &error.message).await;
+            reject(self.mailbox, &command, &error.code, &error.message).await;
             return Ok(());
         }
         let Command::Rpc(request, method, params) = command else {
@@ -660,6 +779,7 @@ impl Client<'_> {
                 if params.get("incarnation").is_some()
                     && let (Some(relay), Some(thread)) =
                         (self.relay.as_mut(), params["threadId"].as_str())
+                    && self.desired.contains(thread)
                 {
                     relay.opened(thread, actions);
                 }
@@ -672,7 +792,7 @@ impl Client<'_> {
                 STALE_REQUEST
             };
             let command = Command::Rpc(request, method, params);
-            self.reject(command, "stale_view", message).await;
+            reject(self.mailbox, &command, "stale_view", message).await;
             return Ok(());
         };
         self.next += 1;
@@ -681,10 +801,10 @@ impl Client<'_> {
             id,
             method,
             params: Cow::Owned(guarded),
-        })?;
+        });
         let command = Command::Rpc(request, method, params);
-        pending.insert(id, (command, deadline_for(method)));
-        self.socket.send(message).await
+        self.send_pending(pending, command, deadline_for(method), message)
+            .await
     }
 
     pub(super) async fn expire_requests(&mut self, pending: &mut PendingRequests) {
@@ -702,36 +822,41 @@ impl Client<'_> {
                 relay.reads.remove(&id);
                 relay.optimistic.remove(&id);
             }
-            if let Some((command, _)) = pending.remove(&id) {
-                self.reject(
-                    command,
+            if let Entry::Occupied(entry) = pending.entry(id) {
+                reject(
+                    self.mailbox,
+                    &entry.get().0,
                     "delivery_unknown",
                     "Request timed out; check the original result before retrying",
                 )
                 .await;
+                entry.remove();
             }
         }
     }
 
-    pub(super) async fn reject(&self, command: Command, code: &str, message: &str) {
-        reject(self.mailbox, command, code, message).await;
-    }
-
-    pub(super) async fn reply(&self, command: Command, reply: Reply) -> Result<()> {
+    pub(super) async fn reply(&self, command: &Command, reply: Reply) -> Result<Option<String>> {
         crate::startup_trace::step(format_args!("reply {:?}", reply.id()));
-        let update = match command {
+        let update = match *command {
             Command::Catalog(_) | Command::More(_) => {
                 let reset = matches!(command, Command::Catalog(_));
                 let result: ThreadsListResult = reply.result()?;
                 Update::More(result.threads, result.next_cursor, reset)
             }
-            Command::Open(g, _) => Update::Opened(
-                g,
-                Box::new(crate::history_load::Opening::new(
-                    *reply.snapshot()?,
-                    Some(&self.mailbox.waker),
-                )),
-            ),
+            Command::Open(g, ref thread) | Command::Reopen(g, ref thread) => {
+                let snapshot = reply.snapshot()?;
+                anyhow::ensure!(
+                    snapshot.thread.id == *thread,
+                    "Unexpected conversation in open reply"
+                );
+                Update::Opened(
+                    g,
+                    Box::new(crate::history_load::Opening::new(
+                        *snapshot,
+                        Some(&self.mailbox.waker),
+                    )),
+                )
+            }
             Command::Earlier(g, ..) => Update::Earlier(g, reply.page()?),
             #[cfg(windows)]
             Command::Rpc(id, "threads.list", _) if matches!(reply, Reply::Binary(..)) => {
@@ -754,9 +879,27 @@ impl Client<'_> {
                 }
                 other => Update::Reply(id, other.result()?),
             },
-            Command::Subscriptions(_) => return Ok(()),
+            Command::Subscriptions(_) => return Ok(None),
+        };
+        if let Command::Rpc(_, "threads.open", params) = command {
+            let opened = match &update {
+                Update::History(_, HistoryReply::Opened(open)) => Some(open.thread.id.as_str()),
+                Update::Reply(_, value) => value["thread"]["id"].as_str(),
+                _ => None,
+            };
+            anyhow::ensure!(
+                opened.is_some() && opened == params["threadId"].as_str(),
+                "Unexpected conversation in open reply"
+            );
+        }
+        // The core subscribes a new conversation even if the user has already moved on.
+        let created = match &update {
+            Update::Reply(_, value) if command.subscribes_to_result() => {
+                value["thread"]["id"].as_str().map(str::to_owned)
+            }
+            _ => None,
         };
         self.mailbox.post(update).await;
-        Ok(())
+        Ok(created)
     }
 }

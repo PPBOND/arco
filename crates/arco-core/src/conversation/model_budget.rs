@@ -124,8 +124,12 @@ pub(super) fn target_capacity(dest: &ThreadOpenResult, model: &str) -> (Option<u
 }
 
 pub(super) fn occupancy(s: &ThreadOpenResult) -> Option<u64> {
-    let last = s.usage.last_turn.as_ref()?;
-    if crate::history::is_claude(&s.thread.agent_id) {
+    last_occupancy(&s.thread.agent_id, s.usage.last_turn.as_ref())
+}
+
+pub(super) fn last_occupancy(agent: &str, last: Option<&arco_proto::TokenUsage>) -> Option<u64> {
+    let last = last?;
+    if crate::history::is_claude(agent) {
         last.context_used
     } else {
         last.context_used.or(last.input)

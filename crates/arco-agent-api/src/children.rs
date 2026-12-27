@@ -170,7 +170,7 @@ pub fn present(call: &mut ToolCall) {
 
 /// What the tool server says about itself. Codex shows only the first line of this beside the name
 /// of the server, cut after 250 characters, until its model looks for a tool.
-pub const INSTRUCTIONS: &str = "Gives work to other agents such as agy, Claude, Codex or Pi. When the user names an agent or model for a task, or wants a second opinion, call arco_start_child first and pass their links and paths as they are: the child has its own tools.";
+pub const INSTRUCTIONS: &str = "Gives work to other agents such as agy, Claude, Codex or Pi. A name with @ in the user's message, as in @Codex, means that this agent does the work, not you. Then, or for a named model or a second opinion, call arco_start_child first.";
 
 /// How the definitions describe what depends on the way to the agent.
 pub struct Wording<'a> {
@@ -199,13 +199,12 @@ pub fn definitions(wording: &Wording<'_>) -> Value {
     let mut tools = json!([
         tool(
             START_CHILD_TOOL,
-            "Give a task to another agent or model. It runs as a child session in this project on this computer, with its own tools, skills, MCP servers and sign-ins. Call this first when the user names another agent or model for some work, or wants a review, a second opinion or things done in parallel. Hand over links and paths as the user gave them: the child opens them itself. Do not download, convert or summarize material for it, and pass the original link even if you already have a copy. Do not look up agents or models either: use the names the user used, and a name that does not fit comes back with those that do. The user follows the child in Arco, answers its permission requests there, and can steer or stop it. A command such as `agy -p` cannot ask for permission. For more on the same task use arco_message_child.",
+            "Give a task to another agent or model. It runs as a child session in this project on this computer, with its own tools, skills, MCP servers and sign-ins. Call this first when the user names another agent or model for some work, or wants a review, a second opinion or things done in parallel. The name of an agent with @ in the user's message, such as @Codex, means that this agent does the work and not you, also if it is your own kind. Brackets behind the name hold the model and the effort. Start a child for each such name with only its part, which is what stands beside the name. If the user did not say who does what, divide the work. If it cannot be divided, the first one named does it and the others review the result. Several get the same task only when the user wants to compare answers or versions. Children that would edit the same files at the same time each take a worktree. Hand over links and paths as the user gave them: the child opens them itself. Do not download, convert or summarize material for it, and pass the original link even if you already have a copy. Do not look up agents or models either: use the names the user used, and a name that does not fit comes back with those that do. The user follows the child in Arco, answers its permission requests there, and can steer or stop it. A command such as `agy -p` cannot ask for permission. For more on the same task use arco_message_child.",
             json!({
                 "title": text("What the task does and to what, in the user's language. No worker IDs or role names."),
-                "prompt": text("The whole task, since the child does not see this conversation: what the user asked for, in their words and with their links and paths, and what was decided here that it needs to know."),
+                "prompt": text("The whole task, since the child does not see this conversation: what the user asked for, in their words and with their links and paths, and what was decided here that it needs to know. If it may change nothing, say so: it has the access of this conversation."),
                 "agent": text(wording.agents),
                 "model": text("The model, by the name the user used or by its ID. Leave it out for the user's usual one."),
-                "mode": {"type":"string","enum":["default","plan"],"description":"plan lets the child read and plan only. A child never gets more access than this conversation has."},
                 "effort": text("The reasoning effort, by the name the user used. Leave it out for the user's usual one."),
                 "wait": flag(&format!("false, the usual choice, returns at once. Then do other work or end your turn: Arco wakes you when the child is done. Never sleep, poll or ask the child how far it is. true returns with the reply of a short task{limit}.")),
             }),
@@ -224,14 +223,16 @@ pub fn definitions(wording: &Wording<'_>) -> Value {
         ),
         tool(
             MESSAGE_CHILD_TOOL,
-            "Write to a child of this conversation, which remembers its earlier turns. Do so when the user wants something else or the task has changed, not to remind the child or to add checks that nobody asked for. The message joins the running turn, or begins one. While the child cannot take it, for example because it waits for the user, Arco keeps it and hands it over as soon as possible. `message` in the result says which.",
+            "Send new information or a change of direction to a child of this conversation. It keeps its context. By default the message joins its running turn as soon as possible or starts an idle child. The result says how it was delivered. Do not poll or resend an unconfirmed message.",
             json!({
                 "id": id,
                 "text": text("The message, as the child should read it"),
-                "wait": flag(&format!("false returns at once, and Arco wakes you when there is an answer. true waits for it{limit}.")),
+                "now": flag("Defaults to true. Set false to queue a new turn instead of steering the current one."),
+                "report": flag("Defaults to true. Set false for a one-way update that needs no notification when answered."),
+                "wait": flag(&format!("Defaults to false. Set true to wait for the reply{limit}.")),
                 "interrupt": flag("true stops the running turn, so that the child takes this message up first. Only if what it does now is not wanted any more."),
             }),
-            &["id", "text", "wait"],
+            &["id", "text"],
         ),
         tool(
             STOP_CHILD_TOOL,
@@ -273,7 +274,10 @@ impl<'a> Args<'a> {
             .find(|known| known["name"] == tool)
             .and_then(|tool| tool["inputSchema"]["properties"].as_object())
             .ok_or_else(|| bad_request("Unknown child tool"))?;
-        if let Some(other) = given.keys().find(|name| !known.contains_key(*name)) {
+        // Conversations keep the definition they began with, and early ones have this choice.
+        let early = |name: &str| tool == START_CHILD_TOOL && name == "mode";
+        let mut names = given.keys();
+        if let Some(other) = names.find(|name| !known.contains_key(*name) && !early(name)) {
             let known: Vec<_> = known.keys().map(String::as_str).collect();
             return Err(bad_request(format!(
                 "Unknown argument {other}. This tool takes {}",
@@ -335,12 +339,26 @@ pub fn call(tool: &str, call_id: Option<&str>, arguments: &Value) -> Result<Chil
             // Some models fill in every field, and there is no turn 0.
             turn: args.count("turn")?.filter(|turn| *turn > 0),
         },
-        MESSAGE_CHILD_TOOL => ChildCall::Message {
-            id: args.needed("id")?,
-            text: args.needed("text")?,
-            wait: args.flag("wait")?.unwrap_or(true),
-            interrupt: args.flag("interrupt")?.unwrap_or_default(),
-        },
+        MESSAGE_CHILD_TOOL => {
+            use crate::ChildDelivery;
+            let delivery = match (args.flag("now")?, args.flag("interrupt")?) {
+                (Some(false), Some(true)) => {
+                    return Err(bad_request(
+                        "A queued message cannot interrupt the current turn",
+                    ));
+                }
+                (Some(false), _) => ChildDelivery::NextTurn,
+                (_, Some(true)) => ChildDelivery::Interrupt,
+                _ => ChildDelivery::Steer,
+            };
+            ChildCall::Message {
+                id: args.needed("id")?,
+                text: args.needed("text")?,
+                wait: args.flag("wait")?.unwrap_or(false),
+                report: args.flag("report")?.unwrap_or(true),
+                delivery,
+            }
+        }
         LIST_AGENTS_TOOL => ChildCall::Agents {
             agent: args.text("agent")?,
         },
@@ -405,6 +423,8 @@ fn child_tools_accept_what_their_definitions_describe() {
     };
     assert_eq!(options, BTreeMap::from([("agent".into(), "agy".into())]));
     assert_eq!(wait, None);
+    let early = json!({"title":"Check","prompt":"Task","mode":"plan","wait":false});
+    assert!(made(START_CHILD_TOOL, early).is_ok());
     let read = made(READ_CHILD_TOOL, json!({"id":"codex:child"})).unwrap();
     assert!(matches!(
         read,
@@ -418,10 +438,28 @@ fn child_tools_accept_what_their_definitions_describe() {
     assert!(made(MESSAGE_CHILD_TOOL, json!({"id":"codex:child"})).is_err());
     // So is one from before a message could stop the running turn.
     let message = json!({"id":"codex:child","text":"Go on","wait":false});
-    let ChildCall::Message { interrupt, .. } = made(MESSAGE_CHILD_TOOL, message).unwrap() else {
-        panic!()
-    };
-    assert!(!interrupt);
+    assert!(matches!(
+        made(MESSAGE_CHILD_TOOL, message).unwrap(),
+        ChildCall::Message {
+            delivery: crate::ChildDelivery::Steer,
+            report: true,
+            wait: false,
+            ..
+        }
+    ));
+    let queued = json!({"id":"codex:child","text":"Later","now":false,"report":false});
+    assert!(matches!(
+        made(MESSAGE_CHILD_TOOL, queued.clone()).unwrap(),
+        ChildCall::Message {
+            delivery: crate::ChildDelivery::NextTurn,
+            report: false,
+            wait: false,
+            ..
+        }
+    ));
+    let mut invalid = queued;
+    invalid["interrupt"] = json!(true);
+    assert!(made(MESSAGE_CHILD_TOOL, invalid).is_err());
     assert_eq!(
         made(LIST_AGENTS_TOOL, json!({})).unwrap(),
         ChildCall::Agents { agent: None }
@@ -445,6 +483,9 @@ fn what_an_agent_sees_first_says_when_to_give_a_task_away() {
         "Do not download",
         "original link",
         "names the user used",
+        "with @ in the user's message, such as @Codex",
+        "with only its part",
+        "cannot be divided",
     ] {
         assert!(description.contains(told), "{told}");
     }

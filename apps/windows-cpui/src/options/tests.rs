@@ -70,6 +70,38 @@ fn bypass_memory_stays_in_its_original_project_and_safe_choice_clears_it() {
     assert!(saved(&prefs, "agent", r"C:\Work", &[mode]).is_empty());
 }
 #[test]
+fn project_memory_respects_posix_case_and_literal_backslashes() {
+    let mode = option("mode", ConfigCategory::Mode, "safe", &["safe", "bypass"]);
+    let mut prefs =
+        json!({"agentOptions":{"agent":{"dangerByProject":{"/work/alpha":{"mode":"bypass"}}}}});
+    let read = |prefs: &Value, cwd: &str| saved(prefs, "agent", cwd, std::slice::from_ref(&mode));
+    assert!(read(&prefs, "/work/alpha").is_empty());
+    prefs["agentOptions"] = remember(
+        &prefs,
+        "agent",
+        "/work/Alpha/",
+        &mode,
+        "bypass",
+        Some("safe"),
+        "",
+    );
+    assert_eq!(read(&prefs, "/work/Alpha")["mode"], "bypass");
+    assert!(read(&prefs, "/work/alpha").is_empty());
+    assert!(read(&prefs, "/work/Alpha\\").is_empty());
+    prefs["agentOptions"] = remember(
+        &prefs,
+        "agent",
+        "/work/alpha",
+        &mode,
+        "safe",
+        Some("safe"),
+        "",
+    );
+    assert_eq!(read(&prefs, "/work/Alpha")["mode"], "bypass");
+    assert_eq!(project_key("/").as_deref(), Some("posix:/"));
+}
+
+#[test]
 fn initial_option_failure_is_retryable_and_requires_explicit_native_defaults() {
     let mut options = vec![option(
         "mode",
@@ -117,6 +149,84 @@ fn retry_clears_a_load_failure_but_still_confirms_a_remembered_model() {
     assert!(!draft.loading());
     assert_eq!(draft.submitted(&options)["model"], "b");
 }
+
+#[test]
+fn refreshing_options_keeps_explicit_permissions_and_model_out_of_native_defaults() {
+    let mut options = [
+        option("model", ConfigCategory::Model, "a", &["a", "b"]),
+        option("mode", ConfigCategory::Mode, "bypass", &["safe", "bypass"]),
+    ];
+    let mut draft = Draft::default();
+    draft.begin("agent", "", None, false);
+    let prefs = json!({});
+    draft.accept(&prefs, "agent", "", &mut options, false);
+    draft.change(&options[1], "safe", &options);
+    options[1].current_value = "safe".into();
+    let mut expected = BTreeMap::<String, String>::new();
+    for model in ["a", "b"] {
+        if model == "b" {
+            draft.change(&options[0], model, &options);
+            options[0].current_value = model.into();
+            draft.accept(&prefs, "agent", "", &mut options, false);
+            expected.insert("model".into(), model.into());
+        }
+        draft.prepare();
+        assert_eq!(draft.model_request(&options), expected);
+        options[1].current_value = "bypass".into();
+        assert!(matches!(
+            draft.accept(&prefs, "agent", "", &mut options, false),
+            Accepted::Ready
+        ));
+        let mut sent = draft.submitted(&options);
+        assert_eq!(sent.remove("mode").as_deref(), Some("safe"));
+        assert_eq!(sent, expected);
+    }
+}
+
+#[test]
+fn a_failed_refresh_keeps_the_visible_access_choice_after_accepting_defaults() {
+    let mut options = [option(
+        "mode",
+        ConfigCategory::Mode,
+        "bypass",
+        &["safe", "bypass"],
+    )];
+    let mut draft = Draft::default();
+    draft.begin("agent", "", None, false);
+    draft.accept(&json!({}), "agent", "", &mut options, false);
+    draft.change(&options[0], "safe", &options);
+    options[0].current_value = "safe".into();
+    draft.prepare();
+    draft.failed_with(&mut options, "timed out".into());
+    assert!(draft.loading());
+    draft.use_default();
+    assert_eq!(draft.submitted(&options)["mode"], "safe");
+}
+
+#[test]
+fn a_child_using_the_native_model_restores_its_own_effort() {
+    let prefs = json!({"agentOptions":{"agent":{"model":"b",
+        "byModel":{"a":{"effort":"low"},"b":{"effort":"high"}}}}});
+    let mut options = [
+        option("model", ConfigCategory::Model, "a", &["a", "b"]),
+        option(
+            "effort",
+            ConfigCategory::ThoughtLevel,
+            "medium",
+            &["low", "medium", "high"],
+        ),
+    ];
+    let mut draft = Draft::default();
+    draft.begin("agent", "", None, false);
+    draft.child_model = Some("a".into());
+    assert!(matches!(
+        draft.accept(&prefs, "agent", "", &mut options, false),
+        Accepted::Ready
+    ));
+    assert_eq!(options[1].current_value, "low");
+    assert_eq!(draft.submitted(&options)["effort"], "low");
+}
+
 #[test]
 fn a_model_change_restores_only_that_models_valid_thinking_choice() {
     let prefs = json!({"agentOptions":{"agent":{"model":"b","byModel":{"b":{"thought":"high"}}}}});
@@ -151,6 +261,42 @@ fn a_model_change_restores_only_that_models_valid_thinking_choice() {
             ("model".into(), "b".into()),
             ("thought".into(), "high".into())
         ])
+    );
+}
+
+#[test]
+fn cached_model_reuses_equal_choices_and_restores_changed_controls() {
+    let mut draft = Draft::default();
+    draft.begin("agent", "", None, false);
+    let saved = arco_proto::rpc::AgentOptionsResult {
+        options: vec![
+            option("model", ConfigCategory::Model, "b", &["a", "b"]),
+            option(
+                "effort",
+                ConfigCategory::ThoughtLevel,
+                "high",
+                &["low", "high"],
+            ),
+        ],
+        commands: vec![],
+        needs_session: false,
+    };
+    let mut shown = saved.options.clone();
+    draft.cache_model(&saved);
+    draft.change(&shown[0], "a", &shown);
+    assert!(draft.cached_model(&mut shown).is_none());
+    assert_eq!(shown, saved.options);
+    draft.change(&shown[0], "b", &shown);
+    let choices = shown[0].choices.as_ptr();
+    shown[1].current_value = "low".into();
+    let mut restored = draft.cached_model(&mut shown).unwrap().options;
+    assert_eq!(restored, saved.options);
+    assert_eq!(restored[0].choices.as_ptr(), choices);
+    restored[0].choices[0].danger = true;
+    restored.pop();
+    assert_eq!(
+        draft.cached_model(&mut restored).unwrap().options,
+        saved.options
     );
 }
 
@@ -211,7 +357,7 @@ fn a_missing_saved_model_requires_an_explicit_native_default_choice() {
 #[test]
 fn unconfirmed_remembered_models_stay_blocked_until_the_default_is_accepted() {
     let prefs = json!({"agentOptions":{"agent":{"model":"b"}}});
-    for response in 0..3 {
+    for response in 0..4 {
         let mut options = vec![option("model", ConfigCategory::Model, "a", &["a", "b"])];
         let mut draft = Draft::default();
         draft.begin("agent", "", None, false);
@@ -228,12 +374,21 @@ fn unconfirmed_remembered_models_stay_blocked_until_the_default_is_accepted() {
                     Accepted::ModelUnavailable
                 ));
             }
-            _ => {
+            2 => {
                 options[0].current_value = "b".into();
                 assert!(matches!(
                     draft.accept(&prefs, "agent", "", &mut options, true),
                     Accepted::ModelUnavailable
                 ));
+            }
+            _ => {
+                // The adapter echoed the request, but the refreshed catalogue no longer offers it.
+                options[0] = option("model", ConfigCategory::Model, "b", &["a"]);
+                assert!(matches!(
+                    draft.accept(&prefs, "agent", "", &mut options, false),
+                    Accepted::ModelUnavailable
+                ));
+                assert_eq!(options[0].current_value, "a");
             }
         }
         assert!(draft.unavailable());

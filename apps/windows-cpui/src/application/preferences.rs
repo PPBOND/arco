@@ -79,17 +79,6 @@ impl Conversation {
             &mut self.product.options[index].current_value,
             value.to_owned(),
         );
-        let option = self.product.options[index].clone();
-        if id == "mode" && self.native_dario_selection(self.draft_owner()) {
-            let owner = self.draft_owner().to_owned();
-            if let Some(route) = self.product.continuity.routes.get_mut(&owner)
-                && route.target.permission_mode.is_some()
-            {
-                route.target.permission_mode = Some(value.into());
-                route.send_error = None;
-                self.mark_draft(&owner);
-            }
-        }
         let model = self
             .product
             .options
@@ -98,11 +87,13 @@ impl Conversation {
             .map(|option| option.current_value.clone())
             .unwrap_or_default();
         if self.selected.is_empty() {
-            self.apply_option_change(&option, value, id, &model);
+            self.apply_option_change(index, value, &model);
         } else {
             let Some(thread) = self.product.thread.as_ref() else {
                 return;
             };
+            // Only a live session needs an independent snapshot until its RPC completes.
+            let option = self.product.options[index].clone();
             let (thread, agent, cwd) = (
                 thread.id.clone(),
                 thread.agent_id.clone(),
@@ -111,9 +102,20 @@ impl Conversation {
             let revision = self.product.revisions.entry("options").or_default();
             *revision += 1;
             let revision = *revision;
-            self.product
+            let replaced = self
+                .product
                 .option_edits
                 .insert((thread.clone(), id.into()), self.product.next + 1);
+            // Two quick clicks can both fail. Only a confirmed value is a rollback point.
+            let previous = if let Some(Pending::Option(old)) =
+                replaced.and_then(|id| self.product.pending.get(&id))
+                && old.generation == self.generation
+                && old.snapshot_revision == self.product.options_snapshot_revision
+            {
+                old.previous.clone()
+            } else {
+                previous
+            };
             self.rpc(
                 "threads.setOption",
                 json!({"threadId":thread,"optionId":id,"value":value}),
@@ -134,29 +136,26 @@ impl Conversation {
         }
     }
 
-    fn apply_option_change(
-        &mut self,
-        option: &arco_proto::ConfigOption,
-        value: &str,
-        id: &str,
-        model: &str,
-    ) {
-        if option.category != arco_proto::ConfigCategory::Model {
+    fn apply_option_change(&mut self, index: usize, value: &str, model: &str) {
+        let option = &self.product.options[index];
+        let switching = option.category == arco_proto::ConfigCategory::Model;
+        if !switching {
             let memory = crate::options::remember(
                 &self.product.prefs,
                 &self.product.agent,
                 &self.new_permission_cwd(),
                 option,
                 value,
-                self.product.new_options.default_value(id),
+                self.product.new_options.default_value(&option.id),
                 model,
             );
             self.pref("agentOptions", memory);
         }
-        self.product
+        let product = &mut self.product;
+        product
             .new_options
-            .change(option, value, &self.product.options);
-        if option.category == arco_proto::ConfigCategory::Model {
+            .change(&product.options[index], value, &product.options);
+        if switching {
             self.load_options(false);
         }
     }
@@ -166,11 +165,16 @@ impl Conversation {
         self.replace_session_options(options);
         let product = &mut self.product;
         for ((thread, id), request) in &product.option_edits {
+            if *thread != self.selected {
+                continue;
+            }
             let Some(Pending::Option(change)) = product.pending.get_mut(request) else {
                 continue;
             };
-            let mut options = product.options.iter_mut();
-            let Some(option) = options.find(|o| o.id == *id && *thread == self.selected) else {
+            if change.generation != self.generation {
+                continue;
+            }
+            let Some(option) = product.options.iter_mut().find(|o| o.id == *id) else {
                 continue;
             };
             change.reported |= option.current_value == change.value;

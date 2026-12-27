@@ -101,6 +101,12 @@ impl Core {
         } else {
             Default::default()
         };
+        // Takeovers and children bring the access of the conversation that they come from.
+        if !managed && call_id.is_none() {
+            let folder = cwd.to_string_lossy();
+            self.ask_nothing(&params.agent_id, &folder, &mut params.options)
+                .await;
+        }
         let start = || {
             let request = StartRequest {
                 cwd: cwd.clone(),
@@ -166,6 +172,9 @@ impl Core {
         state.workflow_waiter = waiter;
         for text in from_parent.iter().flatten() {
             state.family.expect(text);
+            if let Some(parent) = state.family.parent.clone() {
+                state.inbox.expect_words(text, parent);
+            }
         }
         let started = self.register_session(state, session, events).await?;
         if from_parent.is_some() {
@@ -252,6 +261,7 @@ impl Core {
     ) -> Result<(ThreadSummary, Arc<Thread>)> {
         state.session = Some(session.clone());
         state.relay.attach(state.active());
+        state.count_turns();
         let summary = state.summary.clone();
         let candidate = Arc::new(Thread::new(self, state));
         let thread = self.sessions.insert(candidate.clone());

@@ -416,6 +416,26 @@ fn resolved_history_does_not_accumulate_in_the_pending_request_index() {
 }
 
 #[test]
+fn find_counts_display_math_and_diagrams_before_later_prose() {
+    let mut timeline = Timeline::default();
+    timeline.set(item(
+        1,
+        false,
+        "Intro\n\n$$\ntarget + 1\n$$\n\n```mermaid\ngraph TD\nA[target]-->B\n```\n\nLast target",
+    ));
+    let parts = [0, 1, 2].map(|occurrence| timeline.find_part(1, "target", occurrence));
+    assert!(matches!(
+        timeline.rows[parts[0]].block.content(),
+        Block::Formula(_)
+    ));
+    assert!(matches!(
+        timeline.rows[parts[1]].block.content(),
+        Block::Diagram(_)
+    ));
+    assert_eq!(parts[2], timeline.rows.len() - 1);
+}
+
+#[test]
 fn find_skips_previous_code_bodies_once_and_opens_only_the_matching_fold() {
     let mut timeline = Timeline::default();
     timeline.set(item(1, false, &"earlier\n\n".repeat(256)));

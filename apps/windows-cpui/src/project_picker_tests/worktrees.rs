@@ -50,6 +50,85 @@ fn a_new_worktree_is_created_before_the_first_send_and_its_folder_starts_the_con
     }
 }
 
+/// Sends the first message of the page in the view, and gives the request for its worktree.
+fn ask_for_worktree(
+    app: &mut Conversation,
+    commands: &mut UnboundedReceiver<Command>,
+    base: &str,
+) -> u64 {
+    app.product.agent = "codex".into();
+    app.product.new_options.begin("codex", CWD, None, false);
+    let prefs = app.product.prefs.clone();
+    app.product
+        .new_options
+        .accept(&prefs, "codex", CWD, &mut app.product.options, false);
+    app.product.worktrees.draft.new = true;
+    app.product.worktrees.draft.base = Some(base.into());
+    app.drafts.insert(String::new(), "Fix the picker".into());
+    rpcs(commands);
+    app.send_draft();
+    let asked = rpcs(commands);
+    let mut asked = asked
+        .iter()
+        .filter(|(_, method, _)| *method == "workspace.createWorktree");
+    let (id, _, params) = asked.next().expect("the send creates the worktree first");
+    assert_eq!(params["base"], json!(base));
+    assert!(asked.next().is_none());
+    *id
+}
+
+#[test]
+fn a_worktree_of_a_closed_pane_leaves_the_first_send_of_another_alone() {
+    use crate::backend::Update;
+    for made in [true, false] {
+        let (mut app, mut commands) = fixture(false, "en");
+        let closed = ask_for_worktree(&mut app, &mut commands, "main");
+        app.open_beside("codex:fixture".into());
+        app.close_pane(crate::split::pane_of(closed));
+        app.start_beside();
+        app.select_new_cwd(CWD.into());
+        assert!(app.selected.is_empty() && app.split.many());
+        let shown = ask_for_worktree(&mut app, &mut commands, "release/0.6");
+        assert_ne!(
+            crate::split::pane_of(closed),
+            crate::split::pane_of(shown),
+            "the two were asked for in different panes"
+        );
+        app.deliver(if made {
+            Update::Reply(closed, json!({"path":"C:/worktrees/closed","head":"abc"}))
+        } else {
+            Update::Rejected(closed, "git".into(), "index.lock exists".into())
+        });
+        let asked = rpcs(&mut commands);
+        assert!(
+            !asked
+                .iter()
+                .any(|(_, method, _)| *method == "threads.start")
+        );
+        assert_eq!(
+            asked
+                .iter()
+                .any(|(_, method, _)| *method == "workspace.worktrees"),
+            made,
+            "a worktree that exists now is listed: {asked:?}"
+        );
+        let draft = &app.product.worktrees.draft;
+        assert_eq!(draft.creating, Some(shown));
+        assert!(draft.first_send.is_some() && draft.error.is_none());
+        app.deliver(Update::Reply(
+            shown,
+            json!({"path":"C:/worktrees/shown","head":"def"}),
+        ));
+        let starts: Vec<_> = rpcs(&mut commands)
+            .into_iter()
+            .filter(|(_, method, _)| *method == "threads.start")
+            .collect();
+        assert_eq!(starts.len(), 1);
+        assert_eq!(starts[0].2["cwd"], json!("C:/worktrees/shown"));
+        assert!(app.product.worktrees.draft.creating.is_none());
+    }
+}
+
 fn open_repository_menu(d: &mut Driver<Page>, theme: &str) {
     let project = d
         .node(Role::Button, t("composer.project"))
@@ -174,7 +253,7 @@ fn created(
         d.app.0.product.cwd, CWD,
         "the project stays the next default"
     );
-    assert!(!d.app.0.product.worktrees.draft.creating);
+    assert!(d.app.0.product.worktrees.draft.creating.is_none());
     (path, start)
 }
 fn retry_start(

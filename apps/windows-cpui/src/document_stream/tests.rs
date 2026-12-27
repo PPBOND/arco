@@ -96,6 +96,83 @@ fn long_fence_semantics_and_context_limits_are_preserved_without_shortening_the_
 }
 
 #[test]
+fn quoted_fence_lookalikes_stay_in_the_code_and_its_copy() {
+    let mut current = context("> ```text\n");
+    for literal in ["    ```", "- ```", "> ```"] {
+        let line = format!("> {literal}\n");
+        assert_eq!(current.code_body(&line), Some(&line[2..]));
+        let (blocks, _, _) = current.project(&line).unwrap();
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(paragraph(&blocks[0]), literal);
+        assert!(current.in_code());
+    }
+    assert_eq!(current.code_body("> ```\n"), None);
+    current.project("> ```\n").unwrap();
+    assert!(!current.in_code());
+    let mut implicit = context("> ```text\n> code\n");
+    let (blocks, _, _) = implicit.project("outside\n").unwrap();
+    assert!(matches!(blocks[0].content(), Block::CodeEnd));
+    assert_eq!(paragraph(&blocks[1]), "outside");
+    assert!(!implicit.in_code());
+    let mut indented = context(">     ```\n");
+    assert!(indented.indented);
+    assert_eq!(indented.code_body(">     body\n"), Some("body\n"));
+    let (blocks, _, _) = indented.project("> prose\n").unwrap();
+    assert_eq!(paragraph(&blocks[1]), "prose");
+}
+
+#[test]
+fn quoted_code_copy_follows_each_lines_marker_and_preserves_body_indent() {
+    for prefix in ["> ", ">", "  > ", "1. > "] {
+        let mut current = context(&format!("{prefix}```text\n"));
+        let indent = if prefix == "1. > " { "   " } else { "" };
+        for (line, body) in [
+            (">中文", "中文"),
+            ("  > body", "body"),
+            (">   indented", "  indented"),
+            (">", ""),
+            (">> literal", "> literal"),
+        ] {
+            let raw = format!("{indent}{line}\n");
+            let copy = format!("{body}\n");
+            assert_eq!(current.code_body(&raw), Some(copy.as_str()));
+            let (blocks, _, _) = current.project(&raw).unwrap();
+            assert_eq!(blocks.len(), 1);
+            assert_eq!(paragraph(&blocks[0]), body);
+        }
+        let close = format!("{indent}>```\n");
+        assert_eq!(current.code_body(&close), None);
+        current.project(&close).unwrap();
+        assert!(!current.in_code());
+    }
+}
+
+#[test]
+fn leaving_a_quoted_fence_can_open_a_new_fence_on_the_same_line() {
+    let mut current = context("> ```text\n> old\n");
+    let (blocks, _, _) = current.project("- ```rust\n").unwrap();
+    assert_eq!(blocks.len(), 2);
+    assert!(matches!(blocks[0].content(), Block::CodeEnd));
+    assert!(matches!(blocks[1].content(), Block::CodeHeader(lang, _) if lang == "rust"));
+    assert_eq!(current.code_body("  let x = 1;\n"), Some("let x = 1;\n"));
+}
+
+#[test]
+fn a_blank_line_ends_table_projection_even_at_a_canonical_snapshot() {
+    let table = "> | A | B |\n> | --- | --- |\n> | first | last |\n";
+    for blank in [">\n", "\n", "\r\n"] {
+        let mut current = context(&format!("{table}{blank}"));
+        assert!(!current.in_table());
+        let (blocks, _, replaced) = current.project("> prose | after\n").unwrap();
+        assert!(!replaced);
+        assert_eq!(paragraph(&blocks[0]), "prose | after");
+        let mut candidate = context(&format!("> | A | B |\n{blank}"));
+        let (_, _, replaced) = candidate.project("> | --- | --- |\n").unwrap();
+        assert!(!replaced);
+    }
+}
+
+#[test]
 fn canonical_snapshot_replaces_the_provisional_table_basis_without_reappending_old_cells() {
     let mut context = context("> paragraph\n");
     let (_, _, replace) = context.project("> | A | B |\n").unwrap();

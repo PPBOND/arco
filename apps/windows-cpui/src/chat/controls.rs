@@ -329,6 +329,16 @@ fn access_groups(
 /// The picker's last line: the model under the pointer or the keyboard, else the chosen one, with
 /// what it is for; then the keys that move through the list and choose.
 pub(super) fn picker_foot(ui: &mut Ui<'_>, look: &PickerLook, caption: &str, width: f32) {
+    picker_keys(ui, look, caption, width, &["↑↓", "↵"]);
+}
+
+pub(super) fn picker_keys(
+    ui: &mut Ui<'_>,
+    look: &PickerLook,
+    caption: &str,
+    width: f32,
+    shown: &[&str],
+) {
     let mut keys = ui.theme();
     keys.font_size_sm = ui.theme().text_size(11.);
     keys.muted = look.fill;
@@ -338,11 +348,10 @@ pub(super) fn picker_foot(ui: &mut Ui<'_>, look: &PickerLook, caption: &str, wid
     let fonts = ui.font_system();
     let key = cpui::Font::ui(keys.font_size_sm).weight(cpui::FontWeight::MEDIUM);
     let cap = keys.font_size_sm + 8.;
-    let keys_width: f32 = ["↑↓", "↵"]
+    let keys_width: f32 = shown
         .iter()
-        .map(|glyphs| (fonts.measure(key, glyphs).ceil() + 10.).max(cap))
-        .sum::<f32>()
-        + 4.;
+        .map(|glyphs| (fonts.measure(key, glyphs).ceil() + 10.).max(cap) + 4.)
+        .sum::<f32>();
     let room = (width - 12. - 8. - 12. - 2. - keys_width).max(0.);
     let font = cpui::Font::ui(ui.theme().text_size(12.));
     let text = (ui.font_system().measure(font, caption).ceil() + 1.).min(room);
@@ -363,8 +372,9 @@ pub(super) fn picker_foot(ui: &mut Ui<'_>, look: &PickerLook, caption: &str, wid
             ui.spacer();
             ui.with_theme(keys, |ui| {
                 ui.row().gap(4).items_center().children(|ui| {
-                    ui.kbd("↑↓");
-                    ui.kbd("↵");
+                    for glyphs in shown {
+                        ui.kbd(glyphs);
+                    }
                 });
             });
         });

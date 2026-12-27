@@ -4,6 +4,18 @@ use super::{Tool, Tools};
 use crate::{assets, inline_images::is_image_tool, work_projection::Totals};
 use arco_proto::{ToolCall, ToolContent, ToolKind};
 
+fn location(tool: &Tool) -> Option<&str> {
+    if let Some(at) = tool.call.locations.first() {
+        return Some(&at.path);
+    }
+    // The timeline has already indexed the diff blocks.
+    let &(index, ..) = tool.changes().parts.first()?;
+    match tool.call.content.get(index)? {
+        ToolContent::Diff { path, .. } => Some(path),
+        _ => None,
+    }
+}
+
 /// What a call works on, short enough for a phrase: a file's own name, or the program that runs.
 fn object(tool: &Tool) -> &str {
     let call = &tool.call;
@@ -11,17 +23,7 @@ fn object(tool: &Tool) -> &str {
     let file = |path: &'_ str| last(path) > 0;
     match call.kind {
         ToolKind::Read | ToolKind::Edit | ToolKind::Delete | ToolKind::Move => {
-            let path = call
-                .locations
-                .first()
-                .map(|at| at.path.as_str())
-                .or_else(|| {
-                    call.content.iter().find_map(|part| match part {
-                        ToolContent::Diff { path, .. } => Some(path.as_str()),
-                        _ => None,
-                    })
-                })
-                .filter(|path| file(path));
+            let path = location(tool).filter(|path| file(path));
             // A title can be a path, or words around one.
             let path = path.or_else(|| {
                 let title = call.title.trim();
@@ -42,16 +44,9 @@ pub(super) fn file(tool: &Tool) -> Option<(&str, String)> {
     ) {
         return None;
     }
-    let diff = || {
-        call.content.iter().find_map(|part| match part {
-            ToolContent::Diff { path, .. } => Some(path.as_str()),
-            _ => None,
-        })
-    };
     let title = call.title.trim();
     let bare = || (!title.contains(char::is_whitespace)).then_some(title);
-    let path = call.locations.first().map(|at| at.path.as_str());
-    let path = path.or_else(diff).or_else(bare)?;
+    let path = location(tool).or_else(bare)?;
     let cut = path.rfind(['/', '\\'])?;
     let (folder, name) = (&path[..cut], &path[cut + 1..]);
     if name.is_empty() {
@@ -119,12 +114,6 @@ pub(super) struct Part {
 
 /// What a group did. A file or command that is the only one of its kind goes by its name.
 pub(super) fn parts(stats: Totals, single: impl Fn(usize) -> Option<String>) -> Vec<Part> {
-    let changes = (stats.additions > 0 || stats.deletions > 0).then(|| {
-        (
-            format!("+{}", stats.additions),
-            format!("−{}", stats.deletions),
-        )
-    });
     [
         (stats.read, "file-text", "group.readOne", "group.read"),
         (stats.edits, "file-pen", "group.editedOne", "group.edited"),
@@ -141,7 +130,12 @@ pub(super) fn parts(stats: Totals, single: impl Fn(usize) -> Option<String>) -> 
             .then(|| single(kind))
             .flatten()
             .unwrap_or_else(|| super::counted(count, one, many)),
-        changes: changes.clone().filter(|_| kind == 1),
+        changes: (kind == 1 && (stats.additions > 0 || stats.deletions > 0)).then(|| {
+            (
+                format!("+{}", stats.additions),
+                format!("−{}", stats.deletions),
+            )
+        }),
     })
     .collect()
 }

@@ -3,7 +3,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use arco_proto::{ContentBlock, Item, ItemKind, ThreadSummary, ToolKind, ToolStatus};
+use arco_proto::{Item, ItemKind, ThreadSummary, ToolKind, ToolStatus};
 
 use crate::links::{Call, IndexedMessage, Projection, background_shell, shell_reference};
 use crate::transcript::{message_text, prompt_prefix};
@@ -248,31 +248,40 @@ impl Cache {
         self.prompt_changed = false;
     }
 
-    fn observe(
-        &mut self,
-        index: usize,
-        items: &[Item],
-        shells: &mut HashSet<String>,
-        timed: &mut BTreeSet<usize>,
-        reads: &mut Vec<(usize, String, arco_proto::ToolCall)>,
-    ) {
-        let item = &items[index];
-        self.observe_user(item, index);
-
+    fn observe_time(&mut self, index: usize, item: &Item, visited: &mut usize) {
         let stamp = item.ts.map(|ts| (item.turn_id.as_deref(), ts));
         if self
             .times
             .get(&index)
             .map(|(turn, ts)| (turn.as_deref(), *ts))
-            != stamp
+            == stamp
         {
-            if let Some(ts) = item.ts {
-                self.times.insert(index, (item.turn_id.clone(), ts));
-            } else {
-                self.times.remove(&index);
-            }
-            timed.insert(index);
+            return;
         }
+        if let Some(ts) = item.ts {
+            self.times.insert(index, (item.turn_id.clone(), ts));
+        } else {
+            self.times.remove(&index);
+        }
+        // Positions arrive in order, so earlier timestamps and tools are already current.
+        if !self.seed && !self.tools.is_empty() {
+            let previous = self.times.range(..index).next_back().map_or(0, |(&i, _)| i);
+            self.changed_calls.extend(
+                self.tools
+                    .range(previous.max(*visited)..index)
+                    .map(|(_, tool)| tool.call.clone()),
+            );
+            *visited = index;
+        }
+    }
+
+    fn observe_tool(
+        &mut self,
+        index: usize,
+        item: &Item,
+        shells: &mut HashSet<String>,
+        reads: &mut Vec<(usize, String, arco_proto::ToolCall)>,
+    ) {
         if let Some(old) = self.tools.remove(&index) {
             self.summary_end.remove(&index);
             remove_position(&mut self.by_call, &old.call, index);
@@ -309,15 +318,25 @@ impl Cache {
         }
     }
 
-    fn observe_user(&mut self, item: &arco_proto::Item, index: usize) {
-        let first = self.users.first().copied();
-        let user = matches!(&item.kind, ItemKind::UserMessage { content, .. } if content.iter().any(|part| matches!(part, ContentBlock::Text { text } if !text.trim().is_empty())));
-        if user {
+    fn observe_message(&mut self, index: usize, item: &Item, delta: &mut Delta) {
+        let text = message_text(&item.kind).unwrap_or_default();
+        if matches!(item.kind, ItemKind::UserMessage { .. }) && !text.trim().is_empty() {
             self.users.insert(index);
+            if self.users.first() == Some(&index) {
+                self.prompt_changed = true;
+                delta.prompt = Some(Some(prompt_prefix(&text)));
+            }
         } else {
+            self.prompt_changed |= self.users.first() == Some(&index);
             self.users.remove(&index);
         }
-        self.prompt_changed |= first != self.users.first().copied() || first == Some(index);
+        // An empty patch also removes a body when the same ID changes kind.
+        if !delta.replace || !text.trim().is_empty() {
+            delta.messages.push(IndexedMessage {
+                item_id: item.id.clone(),
+                text: text.into_owned(),
+            });
+        }
     }
 
     pub fn snapshot(
@@ -336,81 +355,53 @@ impl Cache {
                 ..Self::default()
             };
         }
-        let positions: Vec<_> = if self.seed {
-            (0..items.len()).collect()
-        } else {
-            pending.items.keys().copied().collect()
+        let mut delta = Delta {
+            seed: self.seed,
+            replace: self.seed && !partial,
+            partial,
+            ..Delta::default()
         };
-        let reads = self.update_affected_calls(&positions, items, updated_at);
+        let reads = if self.seed {
+            self.collect_changes(0..items.len(), items, updated_at, &mut delta)
+        } else {
+            self.collect_changes(pending.items.keys().copied(), items, updated_at, &mut delta)
+        };
         let tools = self.changed_tools(items, native_children);
-        let prompt = (self.seed || self.prompt_changed).then(|| {
-            self.users
-                .first()
-                .map(|&i| prompt_prefix(&message_text(&items[i].kind).unwrap_or_default()))
-        });
-        let messages = positions
-            .into_iter()
-            .filter_map(|i| {
-                let item = &items[i];
-                let text = message_text(&item.kind).unwrap_or_default();
-                // An empty patch also removes a body when the same ID changes kind.
-                (!self.seed || partial || !text.trim().is_empty()).then(|| IndexedMessage {
-                    item_id: item.id.clone(),
-                    text: text.into_owned(),
-                })
-            })
-            .collect();
+        delta.call_ids = self.changed_calls.clone();
+        // Removing the first prompt can promote an unchanged message outside the patch.
+        if delta.prompt.is_none() && (self.seed || self.prompt_changed) {
+            delta.prompt = Some(
+                self.users
+                    .first()
+                    .map(|&i| prompt_prefix(&message_text(&items[i].kind).unwrap_or_default())),
+            );
+        }
         Snapshot {
             tools,
             receipts: &mut self.receipts,
             reads,
-            delta: Delta {
-                seed: self.seed,
-                replace: self.seed && !partial,
-                partial,
-                prompt,
-                messages,
-                call_ids: self.changed_calls.clone(),
-                calls: Vec::new(),
-            },
+            delta,
         }
     }
 
-    fn update_affected_calls(
+    fn collect_changes(
         &mut self,
-        positions: &[usize],
+        positions: impl ExactSizeIterator<Item = usize>,
         items: &[Item],
         updated_at: i64,
+        delta: &mut Delta,
     ) -> Vec<(usize, String, arco_proto::ToolCall)> {
         let mut shells = HashSet::new();
-        let mut timed = BTreeSet::new();
-        let mut affected = BTreeSet::new();
-        let mut reads = Vec::new();
-        for &index in positions {
-            self.observe(index, items, &mut shells, &mut timed, &mut reads);
-            if self.tools.contains_key(&index) {
-                affected.insert(index);
-            }
-        }
         let mut visited = 0;
-        for index in timed {
-            let previous = self.times.range(..index).next_back().map_or(0, |(&i, _)| i);
-            affected.extend(
-                self.tools
-                    .range(previous.max(visited)..index)
-                    .map(|(&i, _)| i),
-            );
-            visited = index;
+        let mut reads = Vec::new();
+        if !delta.replace {
+            delta.messages.reserve_exact(positions.len());
         }
-        for i in affected {
-            let tool = &self.tools[&i];
-            let next = self.times.range(i + 1..).next();
-            if tool.implicit_end && next.is_none_or(|(_, (turn, _))| *turn != items[i].turn_id) {
-                self.summary_end.insert(i);
-            } else {
-                self.summary_end.remove(&i);
-            }
-            self.changed_calls.insert(tool.call.clone());
+        for index in positions {
+            let item = &items[index];
+            self.observe_time(index, item, &mut visited);
+            self.observe_tool(index, item, &mut shells, &mut reads);
+            self.observe_message(index, item, delta);
         }
         if self.updated != Some(updated_at) {
             self.updated = Some(updated_at);
@@ -427,38 +418,148 @@ impl Cache {
     }
 
     fn changed_tools(
-        &self,
+        &mut self,
         items: &[Item],
         native_children: &HashMap<String, Vec<String>>,
     ) -> Vec<ToolInput> {
-        let mut selected = BTreeSet::new();
-        for id in &self.changed_calls {
-            if let Some(group) = self.by_call.get(id) {
-                selected.extend(group.iter().copied());
+        let input = |(&i, tool): (&usize, &Tool)| {
+            let mut item = items[i].clone();
+            if let ItemKind::ToolCall(tool) = &mut item.kind {
+                tool.child_thread_ids = native_children
+                    .get(&tool.call_id)
+                    .cloned()
+                    .unwrap_or_default();
             }
+            let next = if tool.implicit_end {
+                let next = self.times.range(i + 1..).next();
+                if next.is_none_or(|(_, (turn, _))| *turn != item.turn_id) {
+                    self.summary_end.insert(i);
+                } else {
+                    self.summary_end.remove(&i);
+                }
+                next.map(|(_, stamp)| stamp.clone())
+            } else {
+                None
+            };
+            let shell = tool
+                .shell
+                .as_ref()
+                .filter(|key| self.by_shell[*key].len() == 1)
+                .cloned();
+            (i, item, next, shell)
+        };
+        if self.seed {
+            return self.tools.iter().map(input).collect();
         }
+        // Each position belongs to one call ID, even when that ID has multiple items.
+        let mut selected: Vec<_> = self
+            .changed_calls
+            .iter()
+            .filter_map(|id| self.by_call.get(id))
+            .flatten()
+            .collect();
+        selected.sort_unstable();
         selected
             .into_iter()
-            .map(|i| {
-                let mut item = items[i].clone();
-                if let ItemKind::ToolCall(tool) = &mut item.kind {
-                    tool.child_thread_ids = native_children
-                        .get(&tool.call_id)
-                        .cloned()
-                        .unwrap_or_default();
-                }
-                let next = self
-                    .times
-                    .range(i + 1..)
-                    .next()
-                    .map(|(_, stamp)| stamp.clone());
-                let shell = self.tools[&i]
-                    .shell
-                    .as_ref()
-                    .filter(|key| self.by_shell[*key].len() == 1)
-                    .cloned();
-                (i, item, next, shell)
-            })
+            .map(|i| (i, &self.tools[i]))
+            .map(input)
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arco_proto::{ContentBlock, ToolCall};
+
+    fn item(ordinal: u64, kind: ItemKind) -> Item {
+        Item {
+            id: ordinal.to_string(),
+            ordinal,
+            ts: Some(ordinal as i64 * 1000),
+            turn_id: None,
+            kind,
+        }
+    }
+
+    fn project(cache: &mut Cache, items: &[Item], changed: &[usize], updated_at: i64) -> Delta {
+        let mut pending = Pending::default();
+        for &index in changed {
+            pending.item(index, true);
+        }
+        let mut summary = crate::sessions::new_summary("codex", "live", "Live".into(), None);
+        summary.updated_at = updated_at;
+        cache
+            .snapshot(0, false, updated_at, items, &HashMap::new(), &pending)
+            .project(&summary)
+            .unwrap()
+    }
+
+    #[test]
+    fn implicit_end_tracks_timestamp_edits_and_retries() {
+        let mut cache = Cache::default();
+        let call = ToolCall {
+            call_id: "run".into(),
+            kind: ToolKind::Execute,
+            name: None,
+            title: "wrapper".into(),
+            status: ToolStatus::Completed,
+            input: None,
+            output: None,
+            content: vec![],
+            locations: vec![],
+            child_thread_ids: vec![],
+        };
+        let mut items = [
+            item(1, ItemKind::ToolCall(call)),
+            item(2, ItemKind::user(vec![])),
+            item(3, ItemKind::user(vec![])),
+        ];
+        assert!(project(&mut cache, &items, &[], 20_000).calls.is_empty());
+        cache.committed();
+
+        // With neither timestamp left, only the summary can end the command.
+        items[1].ts = None;
+        items[2].ts = None;
+        for _ in 0..2 {
+            let delta = project(&mut cache, &items, &[2, 1], 20_000);
+            assert_eq!(delta.calls.len(), 1);
+            assert_eq!(delta.calls[0].id, "run");
+        }
+        cache.committed();
+        let shortened = project(&mut cache, &items, &[], 3000);
+        assert!(shortened.call_ids.contains("run"));
+        assert!(shortened.calls.is_empty());
+        cache.committed();
+
+        items[2].ts = Some(20_000);
+        assert_eq!(project(&mut cache, &items, &[2], 20_000).calls.len(), 1);
+        cache.committed();
+        assert!(project(&mut cache, &items, &[], 21_000).call_ids.is_empty());
+    }
+
+    #[test]
+    fn first_prompt_moves_to_an_unchanged_message_and_survives_retry() {
+        let mut cache = Cache::default();
+        let text = |s: &str| ContentBlock::Text { text: s.into() };
+        let mut items = [
+            item(1, ItemKind::user(vec![text("one"), text("two")])),
+            item(2, ItemKind::user(vec![text("next")])),
+        ];
+        let seed = project(&mut cache, &items, &[], 2000);
+        assert_eq!(seed.prompt, Some(Some("one\ntwo".into())));
+        assert_eq!(seed.messages[0].text, "one\ntwo");
+        cache.committed();
+
+        items[0].kind = ItemKind::user(vec![text(" "), text("")]);
+        for _ in 0..2 {
+            let patch = project(&mut cache, &items, &[0], 2000);
+            assert_eq!(patch.prompt, Some(Some("next".into())));
+            assert_eq!(patch.messages.len(), 1);
+            assert!(patch.messages[0].text.trim().is_empty());
+        }
+        cache.committed();
+        items[1].kind = ItemKind::user(vec![]);
+        assert_eq!(project(&mut cache, &items, &[1], 2000).prompt, Some(None));
     }
 }

@@ -1,4 +1,5 @@
 use super::*;
+use crate::child::Outcome;
 
 pub(super) struct Links<'a> {
     pub parent: &'a str,
@@ -9,40 +10,66 @@ pub(super) struct Links<'a> {
     pub catalog_ids: &'a HashMap<String, usize>,
     pub agents: &'a [arco_proto::AgentInfo],
     pub active_child: Option<&'a str>,
-    pub chosen: &'a mut Option<crate::child::Action>,
 }
-impl Links<'_> {
-    pub(super) fn show(&mut self, ui: &mut Ui<'_>, tool: &Tool, running: bool) {
-        for child in &tool.call.child_thread_ids {
-            let summary = self
-                .catalog_ids
-                .get(child)
-                .and_then(|at| self.catalog.get(*at));
-            let title = crate::child::task_title(summary, Some(&tool.call));
-            let agent_id = summary
-                .map(|s| s.agent_id.as_str())
-                .unwrap_or_else(|| child.split(':').next().unwrap_or("codex"));
-            let agent_name = self
-                .agents
-                .iter()
-                .find(|a| a.id == agent_id)
-                .map(|a| a.name.as_str())
-                .unwrap_or(agent_id);
-            let outcome = crate::child::child_outcome(
+
+/// A child and how it fares.
+pub(super) struct Who<'a> {
+    pub summary: Option<&'a ThreadSummary>,
+    /// The ID and the name.
+    pub agent: (&'a str, &'a str),
+    pub title: &'a str,
+    pub outcome: Option<Outcome>,
+}
+
+impl<'a> Links<'a> {
+    pub(super) fn who<'b>(&self, child: &'b str, tool: &'b Tool, running: bool) -> Who<'b>
+    where
+        'a: 'b,
+    {
+        let at = self.catalog_ids.get(child);
+        let summary = at.and_then(|at| self.catalog.get(*at));
+        let title = crate::child::task_title(summary, Some(&tool.call));
+        let agent = summary.map_or_else(
+            || child.split(':').next().unwrap_or("codex"),
+            |summary| summary.agent_id.as_str(),
+        );
+        let known = self.agents.iter().find(|known| known.id == agent);
+        let latest = self.projection.latest_child_outcome(child, self.parent);
+        Who {
+            summary,
+            agent: (agent, known.map_or(agent, |known| known.name.as_str())),
+            title: if title.is_empty() {
+                assets::t("drawer.child")
+            } else {
+                title
+            },
+            outcome: crate::child::child_outcome(
                 summary,
                 self.settled,
                 Some(&tool.call),
                 running,
-                self.projection.latest_child_outcome(child, self.parent),
-            );
-            let title = if title.is_empty() {
-                assets::t("drawer.child")
-            } else {
-                title
-            };
+                latest,
+            ),
+        }
+    }
+
+    pub(super) fn show(
+        &self,
+        ui: &mut Ui<'_>,
+        tool: &Tool,
+        running: bool,
+        chosen: &mut Option<crate::child::Action>,
+    ) {
+        for child in &tool.call.child_thread_ids {
+            let Who {
+                summary,
+                agent: (agent_id, agent_name),
+                title,
+                outcome,
+            } = self.who(child, tool, running);
             let description =
                 crate::child::task_description(&tool.call).filter(|text| *text != title);
-            let duration = if outcome == Some(crate::child::Outcome::Completed) {
+            let duration = if outcome == Some(Outcome::Completed) {
                 tool.duration
                     .as_deref()
                     .filter(|_| {
@@ -89,15 +116,15 @@ impl Links<'_> {
                             ui.aria_description(&row, label);
                         }
                         if row.clicked() {
-                            *self.chosen = Some(crate::child::Action::Open(child.clone()));
+                            *chosen = Some(crate::child::Action::Open(child.clone()));
                         }
                     });
                     if summary.is_some_and(crate::child::stoppable) && crate::child::stop_button(ui)
                     {
-                        *self.chosen = Some(crate::child::Action::Stop(child.clone()));
+                        *chosen = Some(crate::child::Action::Stop(child.clone()));
                     }
                     if assets::button(ui, "panel-right-open", assets::t("item.inspect")) {
-                        *self.chosen = Some(crate::child::Action::Preview(child.clone()));
+                        *chosen = Some(crate::child::Action::Preview(child.clone()));
                     }
                 })
             });
@@ -111,7 +138,7 @@ struct Line<'a> {
     title: &'a str,
     description: Option<&'a str>,
     duration: Option<&'a str>,
-    outcome: Option<crate::child::Outcome>,
+    outcome: Option<Outcome>,
     /// What went wrong, if it failed.
     why: Option<&'a str>,
     lit: bool,
@@ -149,7 +176,7 @@ impl Line<'_> {
                 });
                 if let Some(outcome) = self.outcome {
                     state = crate::child::draw_outcome(ui, outcome, Some(call), self.why, true);
-                    if outcome != crate::child::Outcome::Completed
+                    if outcome != Outcome::Completed
                         && let Some(label) = state
                     {
                         let label = ui.text(label).text_size(12.).muted();

@@ -1,5 +1,6 @@
 use super::*;
 use arco_agent_api::WireLog;
+use std::fmt::Write as _;
 use std::io::{Seek, SeekFrom};
 
 /// Arco's own log never takes more room than this.
@@ -143,7 +144,17 @@ impl Home {
 
     pub(crate) fn log(&self, message: &str) {
         let _guard = self.log_lock.lock().unwrap();
-        let line = format!("{} {message}\n", now());
+        // Allow up to 20 bytes for the timestamp, a space and a newline.
+        let mut line = String::with_capacity(CORE_LOG.min(message.len() + 22));
+        write!(line, "{} ", now()).unwrap();
+        let room = CORE_LOG - line.len() - 1;
+        if message.len() > room {
+            line.push_str(&message[..message.floor_char_boundary(room - 3)]);
+            line.push_str("...");
+        } else {
+            line.push_str(message);
+        }
+        line.push('\n');
         let _ = add_line(&self.root.join("logs/core.log"), line.as_bytes());
     }
 }

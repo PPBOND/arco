@@ -39,10 +39,14 @@ pub(crate) fn files(
         let Some(tool) = tools.get(id) else {
             continue;
         };
-        if tool.call.status != ToolStatus::Completed || !projection.belongs_to_turn(*n, end) {
+        if tool.call.status != ToolStatus::Completed {
             continue;
         }
-        for &(part, added, deleted) in &tool.changes().parts {
+        let parts = &tool.changes().parts;
+        if parts.is_empty() || !projection.belongs_to_turn(*n, end) {
+            continue;
+        }
+        for &(part, added, deleted) in parts {
             let ToolContent::Diff { path, .. } = &tool.call.content[part] else {
                 continue;
             };
@@ -97,6 +101,9 @@ pub(crate) fn card(
     }
     let zh = assets::current_language().starts_with("zh");
     let n = files.len();
+    let lines = files.values().fold((0, 0), |(added, deleted), file| {
+        (added + file.added, deleted + file.deleted)
+    });
     let title = if zh {
         format!("{n} 个文件有改动")
     } else if n == 1 {
@@ -176,11 +183,7 @@ pub(crate) fn card(
                 if title.small().ghost().expanded(!display.folded).clicked() {
                     display.folded = !display.folded;
                 }
-                counts(
-                    ui,
-                    files.values().map(|v| v.added).sum(),
-                    files.values().map(|v| v.deleted).sum(),
-                );
+                counts(ui, lines.0, lines.1);
                 if !narrow {
                     ui.spacer();
                     controls(ui);
@@ -197,7 +200,7 @@ pub(crate) fn card(
                 return;
             }
             for (path, file) in files.iter().take(if display.all { n } else { 3 }) {
-                let response = ui.key(path, |ui| file_row(ui, path, file));
+                let response = ui.key(path, |ui| file_row(ui, path, file, view.cwd));
                 if response.clicked() {
                     requested = Some(path.clone());
                 }
@@ -230,17 +233,22 @@ pub(crate) fn card(
             view.tools.rows,
         ));
     } else if let Some(action) = action {
-        *dialog = Some(Dialog::new(view, &files, action));
+        *dialog = Some(Dialog::new(view, files, lines, action));
     }
 }
 
+fn file_parts<'a>(path: &'a str, cwd: &str) -> (&'a str, &'a str) {
+    // relative_path normalizes Windows separators when the working directory is known.
+    path.rsplit_once(|c| c == '/' || cwd.is_empty() && c == '\\')
+        .unwrap_or(("", path))
+}
+
 /// A changed file: its name, then the folder it is in, and how many lines changed.
-fn file_row(ui: &mut Ui<'_>, path: &str, file: &File) -> cpui::Response {
+fn file_row(ui: &mut Ui<'_>, path: &str, file: &File, cwd: &str) -> cpui::Response {
     let theme = ui.theme();
     let response = ui.action_row(path, None, |ui, response| {
         let hot = response.hovered() || response.focused();
-        let name = crate::document::image_name(path);
-        let folder = path[..path.len() - name.len()].trim_end_matches(['/', '\\']);
+        let (folder, name) = file_parts(path, cwd);
         ui.row()
             .w_fill()
             .h(30)
@@ -272,11 +280,22 @@ fn file_row(ui: &mut Ui<'_>, path: &str, file: &File) -> cpui::Response {
 impl Conversation {
     /// What a finished turn changed can be undone or committed. The host does it.
     pub(crate) fn changes_allowed(&self) -> bool {
-        self.full_access()
+        self.product.connected
+            && self.full_access()
+            && !self.opening
+            && !self.timeline.has_pending_final()
             && self.product.thread.as_ref().is_some_and(|t| {
                 t.id == self.selected
                     && t.cwd.as_ref().is_some_and(|p| !p.is_empty())
                     && !crate::work_projection::running(Some(t))
             })
     }
+}
+
+#[test]
+fn turn_file_names_preserve_literal_url_delimiters_and_utf8_boundaries() {
+    assert_eq!(file_parts("src/中文#.rs", "C:/repo"), ("src", "中文#.rs"));
+    assert_eq!(file_parts("a#b/ 例?.rs ", "/repo"), ("a#b", " 例?.rs "));
+    assert_eq!(file_parts(r"a\b.rs", "/repo"), ("", r"a\b.rs"));
+    assert_eq!(file_parts(r"src\b.rs", ""), ("src", "b.rs"));
 }

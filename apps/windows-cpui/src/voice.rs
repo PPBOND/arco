@@ -64,8 +64,6 @@ pub(crate) struct Voice {
     retired: Vec<Box<dyn Capture>>,
     hold: Option<(Instant, bool)>,
     pointer_held: bool,
-    pub progress: Value,
-    pub refresh_again: bool,
 }
 
 fn insertion(draft: &str, range: Range<usize>, text: &str) -> (Range<usize>, String) {
@@ -118,14 +116,34 @@ impl Voice {
             recorder.cancel();
         }
     }
+
+    /// Starts to count at `first`, so that no answer for another conversation fits.
+    pub(crate) fn count_from(&mut self, first: u64) {
+        self.epoch = first;
+    }
+
+    /// Takes over the recorders of a conversation that closes. One that is dropped before its
+    /// device has stopped holds up the window until then.
+    pub(crate) fn take_over(&mut self, closed: &mut Self) {
+        self.retired.append(&mut closed.retired);
+    }
+
     fn reap_recorders(&mut self) {
         self.retired.retain(|recorder| !recorder.is_finished());
+    }
+
+    /// Lets go of the recorders that have stopped, and looks for the others again soon.
+    pub(crate) fn reap(&mut self, ui: &mut Ui<'_>) {
+        self.reap_recorders();
+        if !self.retired.is_empty() {
+            ui.request_repaint_after(Duration::from_millis(50));
+        }
     }
 }
 
 #[cfg(test)]
 #[path = "voice_shutdown_tests.rs"]
-mod shutdown_tests;
+pub(crate) mod shutdown_tests;
 
 #[path = "voice/tests.rs"]
 #[cfg(test)]

@@ -1,6 +1,6 @@
 [package]
 name = "arco-windows-cpui"
-version = "1.1.13"
+version = "1.1.14"
 edition = "2024"
 rust-version = "1.100"
 publish = false
@@ -45,7 +45,6 @@ arco-mobile = { path = "../../crates/arco-mobile" }
 stellar-agent-windows-identity = "=0.2.0-alpha.2"
 qrcodegen = "1.8"
 notify = "8.2"
-auto-launch = "0.6"
 cpui-notify = { version = "0.3.0", path = "../../.orchestra/cpui-sdk/crates/cpui-notify" }
 psl = "2"
 rfd = "0.17.2"
@@ -56,6 +55,9 @@ windows-registry = "0.6"
 webview2-com = "0.39.1"
 wry = { version = "=0.57.3", default-features = false, features = ["os-webview"] }
 arco-relay-wire = { git = "https://github.com/PPBOND/arco-relay.git", rev = "78d3231153d4b0e5580248fa1bb64da2d054461b" }
+
+[target."cfg(not(windows))".dependencies]
+jiff = "0.2"
 
 [profile.release]
 opt-level = 2

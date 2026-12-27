@@ -111,7 +111,7 @@ impl Conversation {
         state.dirty.insert(thread.into());
         state.touched.insert(thread.into());
         if state.loaded
-            && !state.protected.contains_key(&filename(thread))
+            && !state.is_protected(thread)
             && state.known.insert(thread.into())
             && let Some(worker) = &state.worker
         {
@@ -149,12 +149,14 @@ impl Conversation {
         self.receive_drafts();
         self.remember_thread(false);
         self.remember_split();
+        self.remember_places(false);
         self.flush_drafts(false);
     }
 
     pub(crate) fn attach_drafts(&mut self, worker: Worker) {
         let state = &mut self.product.composer.drafts;
         debug_assert!(state.worker.is_none());
+        state.memory_only = false;
         state.load_error.clear();
         state.shutdown_barrier = None;
         state.stopped = false;
@@ -165,6 +167,12 @@ impl Conversation {
                 .send(Command::Claim(state.known.iter().cloned().collect()));
         }
         state.worker = Some(worker);
+    }
+
+    /// A window on a separately running core has no directory for drafts: that core's home can be
+    /// anywhere. Its drafts last as long as the window, and quitting has nothing to wait for.
+    pub(crate) fn keep_drafts_in_memory(&mut self) {
+        self.product.composer.drafts.memory_only = true;
     }
 
     pub(crate) fn receive_drafts(&mut self) {
@@ -235,6 +243,44 @@ impl Conversation {
         }
     }
 
+    /// Keeps where the reader of an earlier session is, once they rest there or Arco quits.
+    pub(super) fn remember_places(&mut self, now: bool) {
+        let state = &self.product.composer.drafts;
+        // An offline launch or a split still opening its first pane has no complete view yet.
+        if !state.loaded
+            || state.worker.is_none()
+            || self.generation == 0
+            || self.split.returning_threads().next().is_some()
+            || self.restore.is_some()
+            || self.split.others().any(|pane| pane.restore.is_some())
+        {
+            return;
+        }
+        let places: Places = self
+            .open_sessions()
+            .filter_map(|(id, _)| {
+                let place = self.bookmarks.get(id)?;
+                place.is_past().then(|| (id.to_owned(), *place))
+            })
+            .collect();
+        let state = &mut self.product.composer.drafts;
+        if places == state.places {
+            state.moved = None;
+            return;
+        }
+        let since = match &state.moved {
+            Some((last, since)) if *last == places => *since,
+            _ => Instant::now(),
+        };
+        if now || since.elapsed() >= Duration::from_secs(1) {
+            let worker = state.worker.as_ref().unwrap();
+            let _ = worker.tx.send(Command::RememberPlaces(places.clone()));
+            (state.places, state.moved) = (places, None);
+        } else {
+            state.moved = Some((places, since));
+        }
+    }
+
     // A tray launch waits for visibility. A foreground launch can read history
     // while the first frame is prepared without marking the thread as read.
     fn can_restore_thread(&self) -> bool {
@@ -260,18 +306,29 @@ impl Conversation {
 
     /// A navigation advances generation, so late replies cannot take focus.
     pub(crate) fn restore_last_thread(&mut self) {
-        if !self.can_restore_thread() {
+        if self.restoring_thread || !self.can_restore_thread() {
             return;
         }
         let id = self.first_thread().clone();
-        if id.is_empty() || self.restoring_thread {
+        if id.is_empty() {
             return;
         }
-        if self
-            .core
-            .upgrade()
-            .is_some_and(|core| core.may_be_managed(&id))
-        {
+        let core = self.core.upgrade();
+        // A split needs the other members too. The sidebar's bindings can arrive after
+        // the first open, or omit a conversation outside the current catalogue page.
+        let managed_split = self.split.returning_threads().any(|thread| {
+            core.as_ref()
+                .map_or_else(|| self.remote_files(), |core| core.may_be_managed(thread))
+        });
+        if managed_split {
+            self.restoring_thread = true;
+            let ids: Vec<_> = self.split.returning_threads().collect();
+            self.rpc(
+                "conversations.bindings",
+                serde_json::json!({"threadIds":ids}),
+                Pending::RestoreLast(id),
+            );
+        } else if core.is_some_and(|core| core.may_be_managed(&id)) {
             self.restoring_thread = true;
             self.rpc(
                 "conversations.activeMember",
@@ -301,6 +358,7 @@ impl Conversation {
     }
 
     pub(super) fn draft_reply(&mut self, reply: Reply) {
+        let waiting = self.product.catalogue.again && self.drafts_loading();
         match reply {
             Reply::Loaded(snapshot) => {
                 self.restore_snapshot(snapshot);
@@ -340,6 +398,11 @@ impl Conversation {
             Reply::Written { key, revision } => {
                 self.settle_write(&key, revision);
             }
+        }
+        // A failed load also releases the catalogue. Only a verified draft can be sent.
+        if waiting && !self.drafts_loading() {
+            self.restore_last_thread();
+            self.refresh();
         }
         self.draft_status();
     }
@@ -382,6 +445,10 @@ impl Conversation {
         let first = !state.loaded;
         if first {
             state.last_thread = snapshot.last_thread;
+            state.places.clone_from(&snapshot.places);
+            for (thread, place) in snapshot.places {
+                self.bookmarks.entry(thread).or_insert(place);
+            }
         }
         state.protected = snapshot.blocked;
         state
@@ -398,11 +465,6 @@ impl Conversation {
                 .collect(),
         );
         self.product.composer.drafts.loaded = true;
-        // The catalogue request waits for drafts; send it now instead of on the next event.
-        if self.product.catalogue.again {
-            self.restore_last_thread();
-            self.refresh();
-        }
     }
 
     pub(super) fn import_drafts(&mut self, drafts: Vec<(String, Option<Saved>)>) {
@@ -482,11 +544,11 @@ impl Conversation {
                 .drafts
                 .images
                 .insert(key.to_owned(), draft.images);
-            if let Some(target) = draft.target {
-                self.product.continuity.routes.insert(
-                    key.to_owned(),
-                    crate::completions::Selection::new(target, 0, String::new()),
-                );
+            if let Some(mut target) = draft.target {
+                // An older version let the user choose the mode of Dario here.
+                target.permission_mode = None;
+                let selection = crate::completions::Selection::new(target);
+                (self.product.continuity.routes).insert(key.to_owned(), selection);
             }
             self.drafts.insert(key.to_owned(), draft.text);
             self.product
@@ -527,16 +589,18 @@ impl Conversation {
         draft.queued_edits
     }
 
-    fn valid_attempt(attempt: &crate::drafts::Attempt, key: &str) -> bool {
+    pub(super) fn valid_attempt(attempt: &Attempt, key: &str) -> bool {
         (match attempt.method.as_str() {
             "threads.start" => match key.strip_prefix(":child:") {
                 Some(parent) => {
                     !parent.is_empty() && attempt.params["parentId"].as_str() == Some(parent)
                 }
-                None => key.is_empty(),
+                None => key.is_empty() && attempt.params["parentId"].is_null(),
             },
             "threads.send" | "conversations.submit" => {
-                attempt.params["threadId"].as_str() == Some(key)
+                !key.is_empty()
+                    && !key.starts_with(":child:")
+                    && attempt.params["threadId"].as_str() == Some(key)
             }
             _ => false,
         } && attempt.params["clientMessageId"]

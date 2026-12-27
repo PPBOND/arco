@@ -31,11 +31,16 @@ impl Header<'_> {
         label: impl FnOnce(&mut Ui<'_>, Color),
         detail: impl FnOnce(&mut Ui<'_>),
     ) -> Response {
-        let response = ui.disclosure_row(self.name, self.expanded, |ui, response| {
-            let hot = self.expanded.is_some() && (response.hovered() || response.focused());
+        // Static rows expose their text directly. There is no button for CPUI to describe.
+        let button = self.expanded.is_some();
+        let name = if button { self.name } else { "" };
+        let response = ui.disclosure_row(name, self.expanded, |ui, response| {
+            let hot = button && (response.hovered() || response.focused());
             self.draw(ui, hot, after, label, detail);
         });
-        self.describe(ui, &response);
+        if button {
+            self.describe(ui, &response);
+        }
         response
     }
 
@@ -161,7 +166,9 @@ impl Header<'_> {
     // details open below the row.
     fn describe(&self, ui: &mut Ui<'_>, response: &Response) {
         match (self.hint, self.clock) {
-            (Some(hint), Some(clock)) => ui.aria_description(response, format!("{hint} · {clock}")),
+            (Some(hint), Some(clock)) => {
+                ui.aria_description(response, format_args!("{hint} · {clock}"))
+            }
             (Some(hint), None) => ui.aria_description(response, hint),
             (None, Some(clock)) => ui.aria_description(response, clock),
             (None, None) => {}

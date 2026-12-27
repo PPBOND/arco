@@ -22,6 +22,9 @@ impl Conversation {
             self.show_failure(message);
             return;
         };
+        if matches!(pending, Pending::Data("options", ..)) && !self.finish_option_read(id) {
+            return;
+        }
         let pending = match pending {
             Pending::Asked(reply) => {
                 let _ = reply.send(Err(super::asked::Refusal { code, message }));
@@ -51,12 +54,6 @@ impl Conversation {
                 return;
             }
         }
-        if let Pending::RoutePreview(thread, params, super::PreviewStep::Initial) = &pending
-            && message == "Refresh the model catalogue"
-            && self.refresh_route_model(thread, params)
-        {
-            return;
-        }
         let mut message = message;
         let affected = match &pending {
             Pending::Sent { thread, .. } | Pending::RoutePreview(thread, ..) => {
@@ -70,31 +67,16 @@ impl Conversation {
         {
             self.show_route_resolution();
         }
-        if self.timeline_failure(&pending, id, &mut message)
-            || self.composer_failure(&pending, &mut message)
-            || self.review_failure(&pending, &code, &mut message)
+        if self.timeline_failure(&pending, id, &code, &mut message)
+            || self.composer_failure(id, &pending, &mut message)
+            || self.review_failure(id, &pending, &code, &mut message)
         {
             return;
         }
-        // A transient status can disappear while the draft is being restored.
-        let target = match &pending {
-            Pending::RoutePreview(thread, params, _) => Some((thread, params)),
-            Pending::Sent {
-                thread,
-                params,
-                method: "conversations.submit",
-                ..
-            } => Some((thread, params.as_ref())),
-            _ => None,
-        };
-        let switch = target.and_then(|(thread, params)| {
-            self.product
-                .continuity
-                .routes
-                .get(thread)
-                .is_some_and(|s| json!(s.target) == params["target"])
-                .then(|| thread.clone())
-        });
+        if let Pending::RoutePreview(thread, intent, _) = pending {
+            self.switch_refused(thread, &intent, &code, message);
+            return;
+        }
         let ordinary_send = matches!(&pending,
             Pending::Sent { method: "threads.send" | "threads.start", generation, .. }
                 if affected && *generation == self.generation);
@@ -105,11 +87,6 @@ impl Conversation {
                 self.draft_owner().to_owned(),
                 self.status.clone(),
             ));
-        }
-        if let Some(thread) = switch
-            && let Some(selection) = self.product.continuity.routes.get_mut(&thread)
-        {
-            selection.send_error = Some(self.status.clone());
         }
     }
     fn reject_tracked(&mut self, id: u64, pending: Pending, code: String, message: String) {
@@ -139,9 +116,10 @@ impl Conversation {
                     if self.product.revisions.get(key) == Some(&revision) {
                         self.mcp_failed(key, &code, message);
                     }
-                    return;
+                } else {
+                    self.data_failure(key, generation, revision, message);
                 }
-                self.data_failure(key, generation, revision, message)
+                self.reread_settings();
             }
             Pending::Sent {
                 thread,
@@ -218,28 +196,28 @@ impl Conversation {
         }
     }
 
-    fn timeline_failure(&mut self, pending: &Pending, id: u64, message: &mut String) -> bool {
+    fn timeline_failure(
+        &mut self,
+        pending: &Pending,
+        id: u64,
+        code: &str,
+        message: &mut String,
+    ) -> bool {
         if let Pending::Bindings(ids) = pending {
             for id in ids {
                 self.product.continuity.logical.requested.remove(id);
             }
             return true;
         }
-        if let Pending::Past(id, generation) = pending {
-            if *id == self.selected && *generation == self.generation {
-                self.product.continuity.past.pending = false;
-                if *message == "Timeline changed" && !self.product.continuity.past.rebuilding {
-                    // Keep the current rows visible until a replacement arrives.
-                    self.product.continuity.past.rebuilding = true;
-                    self.request_past();
-                } else {
-                    self.product.continuity.past.failed = true;
-                }
-            }
+        if let Pending::Past(id, ticket) = pending {
+            self.receive_past(id, *ticket, Err((code, message)));
             return true;
         }
         if let Pending::RestoreLast(id) = pending {
-            self.finish_restore(id.clone());
+            // Keep the lookup pending until Disconnected stops the frame from reopening it.
+            if code != "lookup_disconnected" {
+                self.finish_restore(id.clone());
+            }
             return true;
         }
         if matches!(pending, Pending::ActiveMember(..)) {
@@ -259,26 +237,27 @@ impl Conversation {
         matches!(pending, Pending::ReservationStatus(..))
     }
 
-    fn composer_failure(&mut self, pending: &Pending, message: &mut String) -> bool {
-        if matches!(
-            pending,
-            Pending::Suggestions(
-                SuggestionsRequest::Preload(_) | SuggestionsRequest::MenuModels(..)
-            )
-        ) {
+    fn composer_failure(&mut self, id: u64, pending: &Pending, message: &mut String) -> bool {
+        if let Pending::Suggestions(SuggestionsRequest::Preload(_)) = pending {
             return true;
         }
-        if let Pending::Suggestions(SuggestionsRequest::SwitchTargets(request))
-        | Pending::Suggestions(SuggestionsRequest::PrepareSwitch(request)) = pending
+        if let Pending::Suggestions(
+            SuggestionsRequest::MenuModels(_) | SuggestionsRequest::SwitchTargets,
+        ) = pending
         {
-            let state = &mut self.product.continuity.switch_menu;
-            if state.request == *request
-                && state.generation == self.generation
-                && state.owner == self.selected
-            {
-                state.loading = false;
-                state.error = std::mem::take(message);
+            if self.accept_switch_request(id) {
+                self.product.continuity.switch_menu.error = std::mem::take(message);
             }
+            return true;
+        }
+        if let Pending::Suggestions(SuggestionsRequest::Offer {
+            epoch,
+            agent,
+            model,
+        }) = pending
+        {
+            let error = Err(std::mem::take(message));
+            self.offer_reply(*epoch, agent, model.as_deref(), error);
             return true;
         }
         if let Pending::Suggestions(SuggestionsRequest::SlashCatalog(epoch)) = pending {
@@ -287,14 +266,6 @@ impl Conversation {
                 state.fetching_commands = false;
                 state.commands = Some(Vec::new());
                 state.error_commands = std::mem::take(message);
-                state.dirty = true;
-            }
-            return true;
-        }
-        if let Pending::Suggestions(SuggestionsRequest::Models(epoch)) = pending {
-            let state = &mut self.product.completions;
-            if state.epoch == *epoch {
-                state.models = Some(Vec::new());
                 state.dirty = true;
             }
             return true;
@@ -320,7 +291,13 @@ impl Conversation {
         false
     }
 
-    fn review_failure(&mut self, pending: &Pending, code: &str, message: &mut String) -> bool {
+    fn review_failure(
+        &mut self,
+        id: u64,
+        pending: &Pending,
+        code: &str,
+        message: &mut String,
+    ) -> bool {
         if let Pending::Action {
             method: "agents.connectService",
             params,
@@ -330,13 +307,8 @@ impl Conversation {
             let accounts = &mut self.product.accounts;
             return accounts.service_failed(params, code, message);
         }
-        if let Pending::Workspace(WorkspaceRequest::ReviewNote { generation, .. }) = pending {
-            if *generation == self.workspace.detail_revision {
-                self.workspace.after_save = None;
-                self.workspace.note_blocked |=
-                    message.contains("snapshot changed") || message.contains("diff changed");
-                self.workspace.error = std::mem::take(message);
-            }
+        if let Pending::Workspace(WorkspaceRequest::ReviewNote { .. }) = pending {
+            self.reject_workspace_note(id, std::mem::take(message));
             return true;
         }
         if let Pending::Attachment { thread, path, .. } = pending {
@@ -448,9 +420,12 @@ impl Conversation {
                 cwd,
                 base,
                 generation,
-            }) => self.worktree_created(cwd, base, generation, Err(message)),
-            // A missing inline label must not interrupt the main conversation.
-            Pending::Catalogue(CatalogueRequest::LinkedChildren { .. }) => {}
+            }) => self.worktree_created(id, cwd, base, generation, Err(message)),
+            // A missing inline label must not interrupt the main conversation. Neither must an
+            // older host that does not let a paired computer look sessions up.
+            Pending::Catalogue(
+                CatalogueRequest::LinkedChildren { .. } | CatalogueRequest::Working { .. },
+            ) => {}
             Pending::Catalogue(CatalogueRequest::Page {
                 scope, revision, ..
             }) => {
@@ -519,6 +494,9 @@ impl Conversation {
         }
         if key.starts_with("workspace:") {
             if generation == self.workspace.request_revision(key) {
+                if key == "workspace:file" {
+                    self.workspace.file_failed();
+                }
                 match key {
                     "workspace:status" => self.workspace_files_status_failed(message),
                     "workspace:log" => self.workspace.log.fail(message),
@@ -543,14 +521,16 @@ impl Conversation {
         if key == "voice" {
             self.product.host.voice = json!({"error":message});
             #[cfg(windows)]
-            if self.voice.refresh_again {
+            if self.product.host.voice_again {
                 self.refresh_voice();
             }
             return;
         }
         if key == "autostart" {
-            // Shown again once the page asks the next time.
-            self.product.host.autostart = Some(None);
+            // A refused change leaves things as they were. Without an answer to the question itself
+            // there is nothing to show until the page asks the next time.
+            let asked = self.product.host.autostart.flatten();
+            self.product.host.autostart = Some(asked.map(|asked| !asked));
         }
         if key == "raw" {
             self.product.tools.raw.loading = false;
@@ -576,20 +556,7 @@ impl Conversation {
         message: String,
     ) {
         self.product.pending_sends.remove(&thread);
-        if method == "conversations.submit"
-            && let Some(s) = self.product.continuity.routes.get_mut(&thread)
-        {
-            s.dismiss_review();
-        }
         self.mark_draft(&thread);
-        if method == "conversations.submit"
-            && matches!(
-                message.as_str(),
-                "Review refreshed context before sending" | arco_agent_api::TARGET_ACCESS_CHANGED
-            )
-        {
-            self.refresh_preview(&thread, &params);
-        }
         // A receipt query that never ran, unsent or refused as busy by the client or the core,
         // leaves the original send as uncertain as before. Any other error is the core's answer
         // about the original, such as a failed start.
@@ -600,38 +567,19 @@ impl Conversation {
         {
             self.product
                 .recovery
-                .insert(thread, (method, std::sync::Arc::unwrap_or_clone(params)));
+                .insert(thread.clone(), (method, (*params).clone()));
             self.product.dialogs.recovery_shown = false;
         } else if let Some(receipt) = params["clientMessageId"].as_str() {
             self.product.composer.review_receipts.remove(receipt);
         }
-        self.show_failure(message);
-    }
-
-    fn refresh_preview(&mut self, thread: &str, params: &serde_json::Value) {
-        let mut updated = params.clone();
-        for key in [
-            "allowAccessChange",
-            "allowTransfer",
-            "approvedSources",
-            "approval",
-            "handoff",
-            "clientMessageId",
-        ] {
-            if let Some(map) = updated.as_object_mut() {
-                map.remove(key);
-            }
+        if method == "conversations.submit" {
+            self.switch_refused(thread, &params, code, message);
+        } else {
+            self.show_failure(message);
         }
-        let review = Pending::RoutePreview(
-            thread.to_owned(),
-            updated.clone(),
-            super::PreviewStep::Initial,
-        );
-        updated["clientMessageId"] = json!(uuid::Uuid::new_v4().to_string());
-        self.rpc("conversations.preview", updated, review);
     }
 
-    fn show_failure(&mut self, message: String) {
+    pub(super) fn show_failure(&mut self, message: String) {
         // A computer with an older Arco keeps some actions to its own desktop. Say what to do
         // about that instead of naming the check.
         #[cfg(windows)]
@@ -646,15 +594,11 @@ impl Conversation {
                 message
             };
         self.status = if assets::language(&self.product.prefs).starts_with("zh") {
+            if let Some(reason) = super::switching::reason_zh(&message) {
+                self.status = reason;
+                return;
+            }
             match message.as_str() {
-                "Review refreshed context before sending" => {
-                    "对话内容已更新，请核对后再发送。".into()
-                }
-                arco_agent_api::TARGET_ACCESS_CHANGED => {
-                    "目标设置已变化，消息未发送。请重新选择模型。".into()
-                }
-                "Refresh the model catalogue" => "所选模型或设置不可用，请重新选择。".into(),
-                "Target unavailable" => "目标助手不可用，请检查登录状态并重新选择模型。".into(),
                 s if s.starts_with("Inactive conversation member") => {
                     "此会话已切换到其他模型，请前往当前会话。".into()
                 }

@@ -57,11 +57,13 @@ fn version(path: &Path, wal: Option<&Connection>) -> Option<Version> {
     ))
 }
 
-struct Reader {
+pub(super) struct Reader {
     path: PathBuf,
     used: Instant,
     wal: Option<Connection>,
     version: Option<Version>,
+    /// Stands for the version, and is another one as soon as that changes.
+    moment: Arc<()>,
     pages: VecDeque<Page>,
     search: Option<SearchCache>,
 }
@@ -83,7 +85,7 @@ impl ProjectionCache {
         drop(expired);
     }
 
-    fn lease(&self, root: &Path) -> Result<Option<Reader>> {
+    pub(super) fn lease(&self, root: &Path) -> Result<Option<Reader>> {
         arco_agent_api::blocking::check()?;
         let Some(path) = databases(root)?.history else {
             return Ok(None);
@@ -96,11 +98,14 @@ impl ProjectionCache {
                 used: Instant::now(),
                 wal: None,
                 version: None,
+                moment: Arc::default(),
                 pages: VecDeque::new(),
                 search: None,
             });
         if reader.wal.is_some() && !sidecar(&reader.path, "-wal") {
             reader.wal = None;
+            // The next connection counts anew, and could come to the same number.
+            reader.version = None;
         }
         if reader.wal.is_none() && sidecar(&reader.path, "-wal") {
             let conn = open_readonly(&reader.path).map_err(internal)?;
@@ -116,12 +121,13 @@ impl ProjectionCache {
         if current.is_none() || reader.version != current {
             reader.pages.clear();
             reader.search = None;
+            reader.moment = Arc::default();
         }
         reader.version = current;
         Ok(Some(reader))
     }
 
-    fn give_back(&self, mut reader: Reader) {
+    pub(super) fn give_back(&self, mut reader: Reader) {
         // The next lease validates the pre-read version, including commits
         // made during this read. Never update the version on return.
         if reader.version.is_some() {
@@ -234,7 +240,13 @@ impl ProjectionCache {
 }
 
 impl Reader {
-    fn read<T>(&self, run: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+    /// The same `Arc` as long as nobody wrote to the store between two leases. Nothing if that is
+    /// not known.
+    pub(super) fn moment(&self) -> Option<Arc<()>> {
+        self.version.as_ref().map(|_| self.moment.clone())
+    }
+
+    pub(super) fn read<T>(&self, run: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
         match &self.wal {
             Some(conn) => run(conn),
             None => run(&open_readonly(&self.path).map_err(internal)?),
@@ -384,9 +396,13 @@ impl ProjectionCache {
                     let _moment = conn.unchecked_transaction().map_err(internal)?;
                     for span in &spans {
                         scan(conn, span, &mut search, &mut matches, &mut building)?;
-                        for (line, item) in &store.lineage.rest(conn, span)?.items {
+                        let rest = store.lineage.rest(conn, span)?;
+                        if !rest.items.is_empty() {
                             building = None;
-                            let line = u64::try_from(*line).map_err(internal)? + 1;
+                        }
+                        let messages = rest.items.iter().filter(|item| item.message);
+                        for (line, item) in rest.items(messages)? {
+                            let line = u64::try_from(line).map_err(internal)? + 1;
                             let text = message_text(&item.kind);
                             let text = text.filter(|text| !text.is_empty());
                             matches

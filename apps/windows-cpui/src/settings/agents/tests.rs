@@ -94,11 +94,37 @@ fn malformed_launch_input_reports_the_line_instead_of_dropping_it() {
     assert_eq!(args("acp\nbad\0arg").err().unwrap().line, 2);
 }
 #[test]
+fn the_first_override_keeps_an_agent_enabled_unless_explicitly_disabled() {
+    use crate::backend::{Backend, Command};
+    use arco_proto::rpc::AgentSettings;
+
+    for (patch, enabled) in [
+        (json!({"name":"Work"}), true),
+        (json!({"binaryPath":"C:/agent.exe"}), true),
+        (json!({"enabled":false}), false),
+    ] {
+        let mut app = Conversation::default();
+        let (backend, mut commands) = Backend::recording();
+        app.backend = Some(backend);
+        app.product.settings = json!({"agents":{}});
+        app.save_agent_config("codex", patch);
+        let Ok(Command::Rpc(_, "settings.update", params)) = commands.try_recv() else {
+            panic!("No settings patch was sent");
+        };
+        let wire = &params["patch"]["agents"]["codex"];
+        let config: AgentSettings = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(config.enabled, enabled);
+        assert_eq!(&app.product.settings["agents"]["codex"], wire);
+    }
+}
+
+#[test]
 fn changing_an_agent_retains_other_overrides_and_its_unedited_fields() {
     let mut app = Conversation::default();
     app.product.settings = json!({"agents":{"one":{"enabled":true,"extraArgs":["acp"],"env":{"KEEP":"value"}},"two":{"enabled":false}}});
     app.save_agent_config("one", json!({"enabled":false}));
     app.save_agent_config("one", json!({"binaryPath":"C:/agent.exe"}));
+    app.save_agent_config("two", json!({"name":"Paused"}));
     assert_eq!(app.product.settings["agents"]["one"]["enabled"], false);
     assert_eq!(
         app.product.settings["agents"]["one"]["extraArgs"],

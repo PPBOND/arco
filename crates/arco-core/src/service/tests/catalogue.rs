@@ -1,4 +1,6 @@
 use super::*;
+use crate::service::option_cache::OptionKey;
+use arco_proto::conversation::{ModelTarget, Target};
 
 #[tokio::test]
 async fn dario_finished_probe_exposes_its_own_workspace_before_other_probes_finish() {
@@ -45,6 +47,214 @@ async fn dario_finished_probe_exposes_its_own_workspace_before_other_probes_fini
         core.option_cache_cwd("codex", Some(&first)),
         core.option_cache_cwd("codex", Some(&second))
     );
+}
+
+/// How the rows were made before: all of them with copies of everything, then sorted, then thinned
+/// out. Also returns how many that were.
+fn all_rows(core: &Core, cwd: &str) -> (Vec<ModelTarget>, usize) {
+    let mut rows = Vec::new();
+    let settings = core.home.settings_snapshot();
+    let state = core.home.read_state(|state| state.options.clone());
+    for (key, entry) in &state {
+        let Ok((agent, Some(version), path, selected)) = serde_json::from_str::<OptionKey>(key)
+        else {
+            continue;
+        };
+        let off = settings.agents.get(&agent).is_some_and(|a| !a.enabled);
+        if off
+            || path.as_deref() != Some(cwd)
+            || core.detected_options_version(&agent).as_ref() != Some(&version)
+        {
+            continue;
+        }
+        let Some(account) = core.target_account(&agent) else {
+            continue;
+        };
+        let options = &entry.options;
+        let mode = options.iter().find(|o| agent == "dario" && o.id == "mode");
+        for option in options
+            .iter()
+            .filter(|o| o.category == ConfigCategory::Model)
+        {
+            for choice in &option.choices {
+                if choice.danger || choice.value.is_empty() {
+                    continue;
+                }
+                let current = option.current_value == choice.value;
+                let inference = options.iter().filter(|o| o.id == "effort");
+                rows.push(ModelTarget {
+                    access_mode: mode.cloned(),
+                    description: choice.description.clone().or_else(|| choice.group.clone()),
+                    active: current && selected.is_empty(),
+                    settings: current.then(|| inference.cloned().collect()),
+                    target: Target {
+                        inference: BTreeMap::new(),
+                        permission_mode: None,
+                        agent_id: agent.clone(),
+                        account: account.clone(),
+                        option_id: option.id.clone(),
+                        model: choice.value.clone(),
+                        label: choice.name.clone(),
+                        version: version.clone(),
+                    },
+                });
+            }
+        }
+    }
+    let made = rows.len();
+    let model = |row: &ModelTarget| {
+        let target = &row.target;
+        (
+            target.agent_id.clone(),
+            target.option_id.clone(),
+            target.model.clone(),
+        )
+    };
+    rows.sort_by_key(|row| (model(row), !row.active, row.settings.is_none()));
+    rows.dedup_by(|a, b| model(a) == model(b));
+    (rows, made)
+}
+
+fn in_rows(rows: &[ModelTarget], target: &Target) -> bool {
+    let offers = |option: &ConfigOption, value: &String| {
+        let mut choices = option.choices.iter();
+        choices.any(|choice| choice.value == *value)
+    };
+    rows.iter().any(|row| {
+        let mode = target.permission_mode.as_ref();
+        let settings = || row.settings.iter().flatten();
+        row.target.same_model(target)
+            && mode.is_none_or(|value| row.access_mode.as_ref().is_some_and(|o| offers(o, value)))
+            && target.inference.iter().all(|(id, value)| {
+                *id != target.option_id && settings().any(|o| o.id == *id && offers(o, value))
+            })
+    })
+}
+
+/// A core whose cache has one catalogue for each model that was looked at, as after some use.
+fn cached_core(root: &Path) -> Arc<Core> {
+    let home = Home::open(root.join("arco"), root.into()).unwrap();
+    let core = Core::new(home, Registry::default());
+    let agents = [
+        ("codex", Some("Work")),
+        ("dario", None),
+        ("claude", Some("Max")),
+        ("devin", None),
+    ];
+    for (id, account) in agents {
+        let mut agent = crate::registry::disabled_info(id);
+        agent.installed = true;
+        agent.version = Some("2".into());
+        agent.auth.account = account.map(str::to_owned);
+        if id == "devin" {
+            agent.auth.state = AuthState::Required;
+        }
+        let mut detection = core.detection.write().unwrap();
+        detection.ready.insert(id.into(), agent);
+    }
+    let catalogue = |current: &str, label: &str, effort: &str| -> AgentOptionsResult {
+        let mut choices: Vec<_> = (0..12)
+            .map(|n| json!({"value": format!("m{n}"), "name": format!("{label} {n}")}))
+            .collect();
+        choices.push(json!({"value": "", "name": "Nothing"}));
+        choices.push(json!({"value": "risky", "name": "Risky", "danger": true}));
+        choices.push(json!({"value": "m3", "name": "Twice"}));
+        serde_json::from_value(json!({"commands": [], "needsSession": false, "options": [
+            {"id": "model", "name": "Model", "category": "model", "currentValue": current,
+                "choices": choices},
+            {"id": "effort", "name": "Effort", "category": "thought_level", "currentValue": effort,
+                "choices": [{"value": effort, "name": effort}]},
+            {"id": "mode", "name": "Mode", "category": "mode", "currentValue": "plan",
+                "choices": [{"value": "plan", "name": "Plan"}]}
+        ]}))
+        .unwrap()
+    };
+    let changed = core.home.change_state(|state| {
+        for (id, _) in agents {
+            for (version, cwd) in [("2", "here"), ("2", "there"), ("1", "here")] {
+                let version = options_version(Some(version));
+                let mut add = |selected: &BTreeMap<_, _>, options| {
+                    let cwd = Some(Path::new(cwd));
+                    let key = option_key(id, version.as_deref(), cwd, selected).unwrap();
+                    state.options.insert(key, options);
+                };
+                add(&BTreeMap::new(), catalogue("m1", "Model", "low"));
+                for n in 0..8 {
+                    // Another catalogue can name a model differently. Only one of them counts.
+                    let label = if n % 3 == 0 { "Other" } else { "Model" };
+                    let model = format!("m{n}");
+                    let selected = BTreeMap::from([("model".to_owned(), model.clone())]);
+                    add(&selected, catalogue(&model, label, "high"));
+                }
+            }
+        }
+    });
+    changed.unwrap();
+    core
+}
+
+/// The preview, the submission and the admission each check the target of a switch.
+#[tokio::test]
+async fn a_target_is_checked_like_the_menu_lists_it_without_making_rows() {
+    let root = tempfile::tempdir().unwrap();
+    let core = cached_core(root.path());
+    let (rows, all) = all_rows(&core, "here");
+    let before = crate::conversation::rows_made();
+    let listed = core.targets("here");
+    assert_eq!(json!(listed), json!(rows));
+    // 3 agents have 12 models each, in 9 catalogues with 13 safe choices.
+    assert_eq!((listed.len(), all), (3 * 12, 3 * 9 * 13));
+    assert_eq!(crate::conversation::rows_made() - before, listed.len());
+
+    let changes: [fn(&mut Target); 14] = [
+        |_| {},
+        |target| target.label = "Other 5".into(),
+        |target| target.label = "Twice".into(),
+        |target| target.account = Some("Else".into()),
+        |target| target.account = None,
+        |target| target.version = "1".into(),
+        |target| target.agent_id = "devin".into(),
+        |target| target.option_id = "effort".into(),
+        |target| target.model = "risky".into(),
+        |target| target.model = String::new(),
+        |target| target.permission_mode = Some("plan".into()),
+        |target| target.permission_mode = Some("bypass".into()),
+        |target| drop(target.inference.insert("effort".into(), "high".into())),
+        |target| drop(target.inference.insert("effort".into(), "low".into())),
+    ];
+    let before = crate::conversation::rows_made();
+    let (mut accepted, mut refused) = (0, 0);
+    for row in &rows {
+        for change in changes {
+            let mut target = row.target.clone();
+            change(&mut target);
+            for cwd in ["here", "nowhere"] {
+                let expected = cwd == "here" && in_rows(&rows, &target);
+                assert_eq!(core.valid_target(cwd, &target), expected, "{target:?}");
+                accepted += usize::from(expected);
+                refused += usize::from(!expected);
+            }
+        }
+    }
+    assert!(accepted > rows.len() && refused > rows.len());
+    assert_eq!(crate::conversation::rows_made(), before);
+
+    // Neither an agent that was turned off nor one that was updated keeps its models.
+    let mut codex = rows.iter().filter(|row| row.target.agent_id == "codex");
+    let target = &codex.next().unwrap().target;
+    assert!(core.valid_target("here", target));
+    let off = json!({"agents": {"codex": {"enabled": false}}});
+    core.home.update_settings(off, |_, _| Ok(())).unwrap();
+    assert!(!core.valid_target("here", target));
+    let mut target = rows[0].target.clone();
+    assert_eq!(target.agent_id, "claude");
+    assert!(core.valid_target("here", &target));
+    let mut detection = core.detection.write().unwrap();
+    detection.ready.get_mut(&target.agent_id).unwrap().version = Some("3".into());
+    drop(detection);
+    assert!(!core.valid_target("here", &target));
+    target.version = options_version(Some("3")).unwrap();
+    assert!(!core.valid_target("here", &target));
 }
 
 /// Reports the next scripted model once the test releases the read.
@@ -131,6 +341,42 @@ impl arco_agent_api::Agent for CatalogueAgent {
 }
 
 #[tokio::test]
+async fn refreshing_mentions_at_capacity_keeps_other_workspaces() {
+    let root = tempfile::tempdir().unwrap();
+    let agent = Arc::new(CatalogueAgent {
+        replies: Default::default(),
+        entered: tokio::sync::Semaphore::new(0),
+        release: tokio::sync::Semaphore::new(0),
+    });
+    let core = Core::new(
+        Home::open(root.path().join("arco"), root.path().into()).unwrap(),
+        Registry::new([agent as Arc<dyn arco_agent_api::Agent>]).unwrap(),
+    );
+    let mut info = crate::registry::disabled_info("dario");
+    info.installed = true;
+    info.capabilities.mention_targets = true;
+    core.detection
+        .write()
+        .unwrap()
+        .ready
+        .insert("dario".into(), info);
+
+    for n in (0..16).chain([15, 16]) {
+        let cwd = root.path().join(format!("project-{n:02}"));
+        std::fs::create_dir_all(&cwd).unwrap();
+        core.agent_mentions(AgentMentionsParams {
+            agent_id: "dario".into(),
+            cwd: cwd.to_string_lossy().into_owned(),
+        })
+        .await
+        .unwrap();
+        if n >= 15 {
+            assert_eq!(core.mention_cache.lock().unwrap().len(), 16);
+        }
+    }
+}
+
+#[tokio::test]
 async fn dario_refreshes_share_a_success_but_never_hide_a_failure() {
     let root = tempfile::tempdir().unwrap();
     let agent = Arc::new(CatalogueAgent {
@@ -208,6 +454,8 @@ async fn settings_add_and_remove_custom_agents_without_restart() {
         .unwrap();
     assert!(core.registry().get("custom").is_ok());
     let event = events.recv().await.unwrap();
+    assert!(matches!(&*event, ServerEvent::SettingsChanged {}));
+    let event = events.recv().await.unwrap();
     assert!(matches!(&*event, ServerEvent::AgentsUpdated { agents }
             if agents.iter().any(|agent| agent.id == "custom")));
     let key = |id| option_key(id, Some("fixture"), None, &BTreeMap::new()).unwrap();
@@ -235,6 +483,8 @@ async fn settings_add_and_remove_custom_agents_without_restart() {
         assert!(!state.options.contains_key(&key("custom")));
         assert!(state.options.contains_key(&key("codex")));
     });
+    let event = events.recv().await.unwrap();
+    assert!(matches!(&*event, ServerEvent::SettingsChanged {}));
     let event = events.recv().await.unwrap();
     assert!(matches!(&*event, ServerEvent::AgentsUpdated { agents }
             if agents.iter().all(|agent| agent.id != "custom")));

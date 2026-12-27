@@ -6,11 +6,18 @@ pub(super) fn status_kind(status: &str) -> (&'static str, &'static str, u64) {
     if status == assets::t("history.rewound") {
         return ("circle-check", "success", 3);
     }
-    let update = assets::t("update.availableToast");
-    let update = update.split('{').next().unwrap_or(update);
+    // The update's prefix alone ("Arco " in English) also starts real errors.
+    let field = |key, placeholder: &str| {
+        let (before, after) = assets::t(key).split_once(placeholder)?;
+        status.strip_prefix(before)?.strip_suffix(after)
+    };
+    if field("history.rewoundSkipped", "{n}").is_some_and(|n| n.parse::<u64>().is_ok()) {
+        return ("triangle-alert", "warning", 6);
+    }
     let note = [
         "history.imagesNotRestored",
         "voice.empty",
+        "voice.transcribing",
         "composer.editQueuedUnknown",
         "composer.editQueuedImageUnavailable",
         "split.full",
@@ -18,10 +25,33 @@ pub(super) fn status_kind(status: &str) -> (&'static str, &'static str, u64) {
     ]
     .into_iter()
     .any(|key| status == assets::t(key));
-    if note || (!update.is_empty() && status.starts_with(update)) {
+    if note
+        || field("update.availableToast", "{version}").is_some_and(|v| v.starts_with('v'))
+        || field("open.there", "{computer}").is_some()
+    {
         ("info", "info", 3)
     } else {
         ("circle-alert", "error", 6)
+    }
+}
+
+#[test]
+fn status_kind_distinguishes_localized_notices_from_failures() {
+    for language in assets::product()["locales"].as_object().unwrap().keys() {
+        assets::set_current(&serde_json::json!({"language": language}), false);
+        let update = assets::t("update.availableToast").replace("{version}", "v1.2.3");
+        let opened = assets::t("open.there").replace("{computer}", "Office");
+        let skipped = assets::t("history.rewoundSkipped").replace("{n}", "2");
+        let progress = assets::t("voice.transcribing");
+        for text in [update.as_str(), opened.as_str(), progress] {
+            assert_eq!(status_kind(text), ("info", "info", 3), "{text}");
+        }
+        assert_eq!(status_kind(&skipped), ("triangle-alert", "warning", 6));
+        let success = status_kind(assets::t("history.rewound"));
+        let failure = status_kind(assets::t("composer.deliveryUnknown"));
+        assert_eq!(success, ("circle-check", "success", 3));
+        assert_eq!(failure, ("circle-alert", "error", 6));
+        assert_eq!(status_kind(&format!("{update} Failed.")), failure);
     }
 }
 
@@ -59,6 +89,11 @@ pub(super) fn notice_row(ui: &mut Ui<'_>, level: arco_proto::NoticeLevel, text: 
 
 /// An icon button in the capsule of the conversation header.
 pub(super) fn header_button(ui: &mut Ui<'_>, name: &str, label: &str) -> bool {
+    header_button_of(ui, name, label, "")
+}
+
+/// `about` tells a screen reader what the button is for, when its label says too little.
+pub(super) fn header_button_of(ui: &mut Ui<'_>, name: &str, label: &str, about: &str) -> bool {
     let icon = assets::icon(ui, name, false);
     let mut theme = ui.theme();
     // CPUI hovers ghost buttons with `muted`; the original UI uses the `accent` token.
@@ -72,6 +107,7 @@ pub(super) fn header_button(ui: &mut Ui<'_>, name: &str, label: &str) -> bool {
             .icon_only()
             .ghost()
             .tooltip(label)
+            .aria_description(about)
             .clicked()
     })
 }

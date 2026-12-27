@@ -1,6 +1,102 @@
 use super::*;
 use crate::application::WorkspaceRequest;
 
+/// Alternating real preview frames, with file I/O and fixture creation outside the timer.
+#[cfg(windows)]
+#[test]
+#[ignore = "offscreen preview and scroll cost"]
+fn perf_file_return() {
+    use std::time::{Duration, Instant};
+    struct Preview(Conversation);
+    impl cpui::App for Preview {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            self.0.source_ui(ui);
+        }
+    }
+    let mut app = Conversation::default();
+    app.workspace.open = true;
+    app.workspace.cwd = "C:/work".into();
+    app.workspace.tab = "files".into();
+    app.workspace.status = json!({"root":"C:/work","isRepo":true});
+    let mut d = crate::test_driver::Driver::with_size(Preview(app), 960., 640.);
+    let doc = "# Sample report\n\nBody **text** and `code`.\n\n- First\n- Second\n\n".repeat(800);
+    let code: String = (0..3000)
+        .map(|i| format!("let item_{i} = compute({i});\n"))
+        .collect();
+    let step = std::env::var("ARCO_PREVIEW_STEP")
+        .ok()
+        .and_then(|s| s.parse::<f32>().ok())
+        .unwrap_or(360.);
+    for n in 0..6 {
+        for (path, language, body) in [("a.md", "markdown", &doc), ("b.rs", "rust", &code)] {
+            let mut reply = file(
+                path,
+                FilePreviewContent::Text {
+                    text: body.clone(),
+                    language: Some(language.into()),
+                    truncated: false,
+                },
+            );
+            reply["sizeBytes"] = json!(body.len());
+            let leaving_settled = d.app.0.workspace.code.source.settled();
+            let started = Instant::now();
+            d.app.0.read_file(path.into());
+            d.app.0.receive_reply(d.app.0.product.next, reply);
+            let handler = started.elapsed();
+            let pending = d.app.0.workspace.code_pending;
+            let before = &d.app.0.workspace.code.source;
+            let (count, time) = (before.on_demand, before.on_demand_time);
+            let mut frames = 0;
+            loop {
+                d.frame();
+                frames += 1;
+                let w = &d.app.0.workspace;
+                if !w.lines.is_empty() && (path != "a.md" || !w.markdown.is_empty()) {
+                    break;
+                }
+                assert!(started.elapsed() < Duration::from_secs(10));
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let first = started.elapsed();
+            let t = d.ctx.frame_times();
+            let first_us = [t.build, t.layout, t.prepare, t.draw].map(|v| v.as_micros() as u64);
+            let source = &d.app.0.workspace.code.source;
+            let highlighted = source.on_demand - count;
+            let highlight_us = (source.on_demand_time - time).as_micros() as u64;
+            assert_eq!(d.app.0.workspace.lines.len(), body.lines().count());
+            d.ctx.input.pointer = Some((480., 320.));
+            let mut scroll = Vec::with_capacity(40);
+            let mut phases = Vec::with_capacity(40);
+            for delta in [-step, step] {
+                for _ in 0..20 {
+                    d.ctx.input.scroll = delta;
+                    let start = Instant::now();
+                    let output = d.frame();
+                    scroll.push(start.elapsed().as_secs_f64() * 1000.);
+                    let times = d.ctx.frame_times();
+                    phases.push([
+                        times.build.as_micros() as u64,
+                        times.layout.as_micros() as u64,
+                        times.prepare.as_micros() as u64,
+                        times.draw.as_micros() as u64,
+                        output.damaged as u64,
+                    ]);
+                }
+            }
+            if n > 0 {
+                println!(
+                    "PERF {}",
+                    json!({"test":path,"handler_ms":handler.as_secs_f64()*1000.,
+                    "first_ms":first.as_secs_f64()*1000.,"frames":frames,"scroll_ms":scroll,
+                    "leaving_settled":leaving_settled,"pending":pending,"first_us":first_us,
+                    "highlighted":highlighted,"highlight_us":highlight_us,
+                    "step":step,"phases_us_and_damage":phases})
+                );
+            }
+        }
+    }
+}
+
 #[cfg(windows)]
 #[test]
 fn readme_html_renders_and_refreshes_in_place() {
@@ -70,6 +166,7 @@ fn readme_html_renders_and_refreshes_in_place() {
             },
         ),
     );
+    d.app.0.finish_preview();
     for _ in 0..6 {
         d.frame();
     }
@@ -116,6 +213,7 @@ fn markdown_drag_opens_one_comment_and_stages_it_in_the_original_draft() {
     );
     preview["review"] = json!({"snapshot":"version-1","lastLine":last,"notes":[]});
     app.receive_reply(app.product.next, preview);
+    app.finish_preview();
     let mut d = crate::test_driver::Driver::with_size(Page(app), 700., 560.);
     for _ in 0..3 {
         d.frame();

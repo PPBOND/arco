@@ -6,11 +6,10 @@ impl Context {
     }
 
     pub(crate) fn literal_fragment(&self, raw: &str, continued: bool) -> Block {
-        let (_, continuation) = self.opening().unwrap_or_default();
         let text = if continued {
             raw
         } else {
-            raw.strip_prefix(&continuation).unwrap_or(raw)
+            self.container_body(raw).unwrap_or(raw)
         };
         Block::Markup {
             layout: Markup {
@@ -137,16 +136,14 @@ impl Context {
     }
 
     pub(super) fn project_indented(&mut self, raw: &str) -> Option<(Vec<Block>, usize, bool)> {
-        let body = self.code_body(raw).map(str::to_owned);
-        if let Some(body) = body {
+        if let Some(body) = self.code_body(raw) {
             let mut context = self.clone();
             context.indented = false;
             context.code = Some(Code {
                 language: String::new(),
-                start: 0,
                 fence: (b'`', 3),
             });
-            let (mut blocks, work, _) = context.fragment(&body)?;
+            let (mut blocks, work, _) = context.fragment(body)?;
             context.code = None;
             context.indented = true;
             for block in &mut blocks {
@@ -201,7 +198,11 @@ impl Context {
         blocks.retain(|block| {
             keep.next().unwrap_or(false) && !matches!(block.content(), Block::CodeEnd)
         });
-        let closes_code = self.code.is_some() && capture.context.code.is_none();
+        let closes_code = self.code.is_some()
+            && (capture.context.code.is_none()
+                || blocks
+                    .iter()
+                    .any(|block| matches!(block.content(), Block::CodeHeader(..))));
         for block in &mut blocks {
             self.map_block(block, &mut mapping);
         }
@@ -212,13 +213,17 @@ impl Context {
             }
         }
         if closes_code {
-            blocks.push(Block::Markup {
-                layout: Markup {
-                    path: self.path.clone(),
-                    ..Default::default()
+            // Leaving a quote can end its fence on the same line that starts outside prose.
+            blocks.insert(
+                0,
+                Block::Markup {
+                    layout: Markup {
+                        path: self.path.clone(),
+                        ..Default::default()
+                    },
+                    block: Box::new(Block::CodeEnd),
                 },
-                block: Box::new(Block::CodeEnd),
-            });
+            );
         }
         self.advance_context(raw, &mut blocks, capture.context);
         Some((blocks, source.len()))
@@ -467,13 +472,41 @@ impl Context {
         (block, work)
     }
 
+    fn container_body<'a>(&self, mut raw: &'a str) -> Option<&'a str> {
+        if self.path.is_empty() || self.frames.len() != self.path.len() {
+            return None;
+        }
+        let mut column = 0;
+        for (frame, entry) in self.frames.iter().zip(&self.path) {
+            let end = advance(frame.column, &frame.token);
+            match entry {
+                // A quote permits up to three leading spaces and one optional space
+                // after '>' on each line, independently of the opening line.
+                Indent::Quote { .. } => {
+                    let marker = raw.trim_start_matches(' ');
+                    if raw.len() - marker.len() > 3 {
+                        return None;
+                    }
+                    raw = marker.strip_prefix('>')?;
+                    raw = raw.strip_prefix(' ').unwrap_or(raw);
+                }
+                Indent::List { .. } => {
+                    for _ in column..end {
+                        if raw.is_empty() || raw.starts_with(['\r', '\n']) {
+                            break;
+                        }
+                        raw = raw.strip_prefix(' ')?;
+                    }
+                }
+            }
+            column = end;
+        }
+        Some(raw)
+    }
+
     pub(crate) fn code_body<'a>(&self, raw: &'a str) -> Option<&'a str> {
         if self.indented {
-            let (_, continuation) = self.opening()?;
-            if continuation.starts_with(raw) {
-                return Some("");
-            }
-            let raw = raw.strip_prefix(&continuation)?;
+            let raw = self.container_body(raw)?;
             return raw
                 .strip_prefix("    ")
                 .or_else(|| raw.strip_prefix('\t'))
@@ -484,15 +517,15 @@ impl Context {
                 });
         }
         let code = self.code.as_ref()?;
-        if super::super::container_fence(raw).is_some_and(|(kind, count, empty)| {
-            empty && kind == code.fence.0 && count >= code.fence.1
-        }) {
+        let body = self.container_body(raw)?;
+        let line = body.trim_start_matches(' ');
+        let fence = line.trim_end_matches([' ', '\r', '\n']);
+        if body.len() - line.len() < 4
+            && fence.len() >= code.fence.1
+            && fence.bytes().all(|byte| byte == code.fence.0)
+        {
             return None;
         }
-        let (_, continuation) = self.opening()?;
-        if continuation.starts_with(raw) {
-            return Some("");
-        }
-        raw.strip_prefix(&continuation)
+        Some(body)
     }
 }

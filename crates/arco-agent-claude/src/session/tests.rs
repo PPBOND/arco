@@ -622,3 +622,44 @@ fn an_approved_plan_ends_the_plan_mode_at_once() {
     let mode = options.iter().find(|option| option.id == "mode").unwrap();
     assert_eq!(mode.current_value, "acceptEdits");
 }
+
+#[test]
+fn child_text_shows_after_a_short_wait_even_if_claude_goes_on() {
+    let mut state = State::default();
+    let mut events = Vec::new();
+    let child = |state: &mut State, event: Value| {
+        let row = json!({"type":"stream_event","parent_tool_use_id":"call","event":event});
+        state.timeline.stream(&row, &mut Vec::new());
+    };
+    let words = |text: &str| json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":text}});
+    child(
+        &mut state,
+        json!({"type":"message_start","message":{"id":"api"}}),
+    );
+    child(
+        &mut state,
+        json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+    );
+    child(&mut state, words("First"));
+    let now = Instant::now();
+    assert_eq!(state.late_text(None, now, &mut events), None);
+    child(&mut state, words(" and more"));
+    let due = state.late_text(None, now, &mut events).unwrap();
+    assert_eq!(due, now + transport::TEXT_DELAY);
+    // More text does not put it off.
+    child(&mut state, words(" words"));
+    let later = now + transport::TEXT_DELAY / 2;
+    assert_eq!(state.late_text(Some(due), later, &mut events), Some(due));
+    assert!(events.is_empty());
+    assert_eq!(state.late_text(Some(due), due, &mut events), None);
+    let [SessionEvent::Item(item)] = events.as_slice() else {
+        panic!("one snapshot of the call, not {events:?}")
+    };
+    let ItemKind::ToolCall(call) = &item.kind else {
+        panic!("the call that started the child")
+    };
+    assert_eq!(
+        call.output.as_ref().unwrap()["subagentItems"][0]["kind"]["text"],
+        "First and more words"
+    );
+}

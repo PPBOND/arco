@@ -1,9 +1,8 @@
 use super::{
     AgentError, Arc, DORMANT_BYTES, Duration, ErrorCode, ExitWork, HashMap, HashSet,
-    INDEX_ENTRY_BYTES, Instant, Item, ItemDraft, ItemKind, RETAINED_SENDS, Result, ServerEvent,
-    StopReason, ThreadEvent, ThreadItemsResult, ThreadParent, ThreadStatus, ThreadSummary,
-    ThreadUsage, Timeline, ToolContent, ToolStatus, VecDeque, item_heap, json_len, page_item,
-    page_limit,
+    INDEX_ENTRY_BYTES, Instant, Item, ItemDraft, ItemKind, RETAINED_SENDS, Result, StopReason,
+    ThreadEvent, ThreadItemsResult, ThreadParent, ThreadStatus, ThreadSummary, ThreadUsage,
+    Timeline, ToolContent, ToolStatus, VecDeque, item_heap, page_item, page_limit,
 };
 
 use crate::transcript::page::{ToolOutput, tool_summary};
@@ -102,6 +101,7 @@ impl Timeline {
             queue_held: false,
             queue_stopped: false,
             queue_rests: false,
+            guidance: Default::default(),
             queue_seq: 0,
             accepted_sends: VecDeque::new(),
             options: Vec::new(),
@@ -114,7 +114,7 @@ impl Timeline {
             by_id: HashMap::new(),
             seq: 0,
             history_since: 0,
-            events: VecDeque::new(),
+            events: Default::default(),
             children: HashMap::new(),
             native_children: HashMap::new(),
             child_activity: HashMap::new(),
@@ -158,6 +158,7 @@ impl Timeline {
         let start = end.saturating_sub(page_limit(limit, 200, 2000));
         let items = &self.items[start..end];
         ThreadItemsResult {
+            seq: Some(self.seq),
             items: match output.into() {
                 ToolOutput::Summary => items
                     .iter()
@@ -273,6 +274,7 @@ impl Timeline {
             || self.steering_queue.is_some()
             || self.side_questions > 0
             || self.inbox.goes_on()
+            || self.family.dirty()
             || self.index_pending.any()
     }
 
@@ -298,28 +300,7 @@ impl Timeline {
                 break;
             }
         }
-        for event in &self.events {
-            if bytes > DORMANT_BYTES {
-                break;
-            }
-            bytes += size_of::<ServerEvent>()
-                + match event.as_ref() {
-                    ServerEvent::Thread {
-                        thread_id, event, ..
-                    } => {
-                        thread_id.capacity()
-                            + match event {
-                                ThreadEvent::ItemAdded { item }
-                                | ThreadEvent::ItemUpdated { item } => item_heap(item),
-                                ThreadEvent::TextDelta { item_id, delta } => {
-                                    item_id.capacity() + delta.capacity()
-                                }
-                                other => json_len(other),
-                            }
-                    }
-                    other => json_len(other),
-                };
-        }
+        bytes += self.events.bytes();
         self.size_cache = Some((stamp, bytes));
         bytes
     }

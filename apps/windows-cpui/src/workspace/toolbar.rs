@@ -41,18 +41,11 @@ impl Conversation {
         }
     }
     fn diff_file_header(&mut self, ui: &mut Ui<'_>) {
-        let path = self.workspace.path.clone();
-        let root = self.workspace.status["root"]
-            .as_str()
-            .unwrap_or(&self.workspace.cwd)
-            .to_owned();
-        let deleted = self.workspace.status["files"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .any(|file| file["path"] == path.as_str() && file["status"] == "deleted");
+        let path = &self.workspace.path;
+        let deleted = self.workspace.files.deleted(path);
         let wide = ui.available_width() >= 416.;
         let palette = assets::current_palette();
+        let mut open = false;
         ui.row()
             .w_fill()
             .h(32)
@@ -61,12 +54,12 @@ impl Conversation {
             .gap(8)
             .items_center()
             .children(|ui| {
-                ui.text(&path)
+                ui.text(path)
                     .mono()
                     .text_sm()
                     .truncate()
                     .w_fill()
-                    .tooltip(&path);
+                    .tooltip(path);
                 if wide {
                     diff_legend(ui);
                 }
@@ -78,7 +71,7 @@ impl Conversation {
                     let mut theme = ui.theme();
                     theme.control_height_sm = 20.;
                     theme.muted = assets::color(&palette["accent"]);
-                    let clicked = ui.with_theme(theme, |ui| {
+                    open = ui.with_theme(theme, |ui| {
                         ui.button(label)
                             .icon(&icon)
                             .icon_only()
@@ -89,15 +82,18 @@ impl Conversation {
                             .tooltip(label)
                             .clicked()
                     });
-                    if clicked {
-                        let full = crate::review::path(&root, &path);
-                        self.action(
-                            "workspace.openExternal",
-                            json!({"cwd":root,"path":full,"target":"editor"}),
-                        );
-                    }
                 }
             });
+        if open {
+            let root = self.workspace.status["root"]
+                .as_str()
+                .unwrap_or(&self.workspace.cwd);
+            let full = crate::review::path(root, path);
+            self.action(
+                "workspace.openExternal",
+                json!({"cwd":root,"path":full,"target":"editor"}),
+            );
+        }
         ui.separator();
     }
     pub(super) fn file_toolbar(&mut self, ui: &mut Ui<'_>) {

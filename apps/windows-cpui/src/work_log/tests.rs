@@ -52,6 +52,62 @@ fn call() -> ToolCall {
     }
 }
 #[test]
+fn folded_summary_tracks_replaced_tools_with_unchanged_counts() {
+    let read = |path: &str| {
+        serde_json::from_value(json!({
+            "callId":"read", "kind":"read", "title":"Read file", "status":"completed",
+            "content":[], "locations":[{"path":path}], "childThreadIds":[]
+        }))
+        .unwrap()
+    };
+    let item = |ordinal, tool| Item {
+        id: if ordinal == 1 { "tool" } else { "next" }.into(),
+        ordinal,
+        ts: None,
+        turn_id: Some("turn".into()),
+        kind: ItemKind::ToolCall(tool),
+    };
+    let mut f = fixture(read("src/old.rs"));
+    f.0.timeline.set(item(2, call()));
+    let mut d = crate::test_driver::Driver::with_size(f, 1000., 720.);
+    let label = |d: &crate::test_driver::Driver<Fixture>| {
+        d.nodes()
+            .into_iter()
+            .find_map(|(_, node)| {
+                let label = node.label()?;
+                (node.is_expanded() == Some(false) && label.contains(".rs"))
+                    .then(|| label.to_owned())
+            })
+            .unwrap()
+    };
+    let old = label(&d);
+    assert!(old.contains("old.rs"));
+    // A refreshed page can replace the whole timeline with the same number of tools.
+    let mut fresh = crate::timeline::Timeline::default();
+    fresh.set(item(1, read("src/new.rs")));
+    fresh.set(item(2, call()));
+    assert_eq!(fresh.tool_revision, d.app.0.timeline.tool_revision);
+    d.app.0.timeline = fresh;
+    d.frame();
+    assert_eq!(label(&d), old.replace("old.rs", "new.rs"));
+
+    // A full reply can also supply a command without changing the tool title.
+    let mut full = call();
+    let ToolContent::Terminal {
+        command,
+        output_deferred,
+        ..
+    } = &mut full.content[0]
+    else {
+        unreachable!()
+    };
+    *command = Some("cargo test --locked".into());
+    *output_deferred = None;
+    d.app.0.set_item(item(2, full));
+    d.frame();
+    assert!(label(&d).contains("cargo test"));
+}
+#[test]
 fn running_header_description_uses_the_history_cutoff() {
     for ended in [false, true] {
         let mut c = call();
@@ -172,6 +228,23 @@ fn unnamed_raw_toggle_uses_the_protocol_kind_instead_of_an_icon_identifier() {
             .iter()
             .any(|(_, n)| n.value().is_some_and(|s| s.contains("proof")))
     );
+}
+#[test]
+fn child_card_refreshes_the_excerpt_when_the_answer_changes() {
+    let mut start = call();
+    start.kind = ToolKind::Agent;
+    start.name = Some(arco_proto::START_CHILD_TOOL.into());
+    start.child_thread_ids.push("child".into());
+    let mut d = crate::test_driver::Driver::with_size(fixture(start), 1000., 720.);
+    let label = format!("Child fixture · codex · {}", assets::t("drawer.openFull"));
+    for answer in ["first", "other"] {
+        let mut child = summary("child", "Child fixture");
+        child.preview = Some(format!("**{answer}**"));
+        d.app.0.upsert(vec![child]);
+        d.frame();
+        let card = d.node(Role::Button, &label);
+        assert!(card.description().unwrap().ends_with(answer));
+    }
 }
 #[test]
 fn child_sessions_remain_visible_without_tool_expansion() {

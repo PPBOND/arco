@@ -17,6 +17,7 @@ impl Conversation {
     }
 
     pub(super) fn event(&mut self, seq: u64, event: ThreadEvent) {
+        use history_load::Lane;
         if self.history_event_buffering() {
             self.buffer_history_event(seq, event);
             return;
@@ -25,24 +26,16 @@ impl Conversation {
             return;
         }
         if seq != self.seq + 1 {
-            self.reopen();
+            self.reopen_changed_history();
             return;
         }
         self.seq = seq;
         self.product.tools.raw.dirty = true;
-        if self.pinned.is_none()
-            && matches!(
-                &event,
-                ThreadEvent::TextDelta { .. }
-                    | ThreadEvent::ItemAdded { .. }
-                    | ThreadEvent::ItemUpdated { .. }
-            )
-            && let Some(&bookmark) = self.bookmarks.get(&self.selected)
-        {
-            self.pinned = Some((bookmark, 2));
-        }
         match event {
             ThreadEvent::ItemAdded { item } => {
+                if self.history.earlier(Lane::Main).covers(&item.id, seq) {
+                    return;
+                }
                 // The end of a turn takes over the line that a complete answer already has.
                 let shown = matches!(item.kind, arco_proto::ItemKind::TurnEnd { .. })
                     && (self.product.thread.as_ref()).is_some_and(|t| t.after_answer.is_some());
@@ -51,8 +44,22 @@ impl Conversation {
                 }
                 self.set_item(item)
             }
-            ThreadEvent::ItemUpdated { item } => self.set_item(item),
-            ThreadEvent::TextDelta { item_id, delta } => self.timeline.receive(&item_id, &delta),
+            ThreadEvent::ItemUpdated { item } => {
+                if !self.history.earlier(Lane::Main).covers(&item.id, seq) {
+                    self.set_item(item)
+                }
+            }
+            ThreadEvent::TextDelta { item_id, delta } => {
+                if !self.history.earlier(Lane::Main).delta(
+                    &mut self.timeline,
+                    self.loading,
+                    seq,
+                    &item_id,
+                    &delta,
+                ) {
+                    self.reopen_changed_history();
+                }
+            }
             ThreadEvent::Summary { thread } => {
                 self.notice_transition(&thread);
                 self.upsert(vec![thread]);
@@ -91,16 +98,27 @@ impl Conversation {
             }
             ServerEvent::AgentsUpdated { agents } => {
                 self.supersede_fetch("agents");
-                self.product.agents = agents;
+                self.replace_agent_list(agents);
                 self.product.sidebar.dirty = true;
-                self.each_pane(Self::restore_new_target);
+                self.each_pane(|view| {
+                    view.restore_new_target();
+                    view.invalidate_completions();
+                });
             }
             ServerEvent::SignInChanged { agent_id, sign_in } => {
                 self.product.accounts.sign_in_changed(agent_id, sign_in);
+                // A list reply also replaces sign-ins. Keep the agent read, but after this change.
+                if self.product.connected && self.awaits(&["agents"]) {
+                    self.fetch("agents.list", serde_json::json!({}), "agents");
+                }
             }
             ServerEvent::HarnessesUpdated { harnesses } => {
                 self.supersede_fetch("harnesses");
                 self.product.harnesses.replace(harnesses);
+            }
+            ServerEvent::SettingsChanged {} => {
+                self.product.settings_changed = true;
+                self.reread_settings();
             }
             ServerEvent::ProjectsUpdated { projects } => {
                 self.supersede_fetch("projects");
@@ -126,7 +144,7 @@ impl Conversation {
                 done,
                 error,
             } => {
-                self.voice.progress = serde_json::json!({"stage":stage,"downloadedBytes":downloaded_bytes,"totalBytes":total_bytes,"done":done,"error":error});
+                self.product.host.voice_progress = serde_json::json!({"stage":stage,"downloadedBytes":downloaded_bytes,"totalBytes":total_bytes,"done":done,"error":error});
                 if done {
                     self.refresh_voice();
                 }
@@ -160,6 +178,37 @@ impl Conversation {
         }
     }
 
+    pub(crate) fn replace_agent_list(&mut self, agents: Vec<arco_proto::AgentInfo>) {
+        let before = std::mem::replace(&mut self.product.agents, agents);
+        if before.is_empty()
+            || before.len() == self.product.agents.len()
+                && before
+                    .iter()
+                    .zip(&self.product.agents)
+                    .all(|(old, next)| old.id == next.id && !model_source_changed(old, next))
+        {
+            return;
+        }
+        let current: std::collections::HashMap<_, _> = self
+            .product
+            .agents
+            .iter()
+            .map(|a| (a.id.as_str(), a))
+            .collect();
+        let changed: Vec<_> = before
+            .iter()
+            .filter(|old| {
+                current
+                    .get(old.id.as_str())
+                    .is_none_or(|next| model_source_changed(old, next))
+            })
+            .map(|old| old.id.as_str())
+            .collect();
+        if !changed.is_empty() {
+            self.invalidate_agent_options(&changed);
+        }
+    }
+
     fn update_agent(&mut self, agent: arco_proto::AgentInfo) {
         if let Some(old) = self
             .product
@@ -167,7 +216,11 @@ impl Conversation {
             .iter_mut()
             .find(|old| old.id == agent.id)
         {
-            *old = agent;
+            let changed = model_source_changed(old, &agent);
+            let old = std::mem::replace(old, agent);
+            if changed {
+                self.invalidate_agent_options(&[&old.id]);
+            }
         } else {
             self.product.agents.push(agent);
         }
@@ -180,7 +233,18 @@ impl Conversation {
             .mark_all_dirty(hot_sessions::DirtyReason::Resync);
         self.resync_global_state();
         self.refresh();
-        self.each_pane(Self::reread);
+        self.each_pane(|view| {
+            view.invalidate_history_prefix();
+            view.reread();
+        });
+    }
+
+    // A missed completion can be just outside the next page, even with contiguous ordinals.
+    fn invalidate_history_prefix(&mut self) {
+        self.timeline.provisional = self.timeline.has_history();
+        // A child worker finishing while offline would validate the old prefix again.
+        self.history.cancel(history_load::Lane::Child);
+        self.child.invalidate_prefix();
     }
 
     /// Reads the open conversation again, and the child beside it.
@@ -206,8 +270,9 @@ impl Conversation {
             Update::Core(core, runtime, drafts) => {
                 self.core = core;
                 self.core_runtime = Some(runtime);
-                if let Some(worker) = drafts {
-                    self.attach_drafts(*worker);
+                match drafts {
+                    Some(worker) => self.attach_drafts(*worker),
+                    None => self.keep_drafts_in_memory(),
                 }
                 self.draft_warmup = None;
             }
@@ -217,7 +282,9 @@ impl Conversation {
                     &serde_json::json!({"language":language.unwrap_or_else(||"system".into())}),
                 ))
             }
-            Update::Notify(notification) => self.product.host.notifications.push(notification),
+            Update::Notify(notification) if cfg!(windows) => {
+                self.product.host.notifications.push(notification);
+            }
             Update::More(threads, cursor, reset) => {
                 self.catalogue_page(cursor, reset, threads);
             }
@@ -231,7 +298,20 @@ impl Conversation {
             Update::Deltas(run) => {
                 self.apply_deltas(run);
             }
-            Update::Event(event) => self.server_event(std::sync::Arc::unwrap_or_clone(event)),
+            Update::Event(event) => {
+                // A hidden replica only needs the sequence. The replay log may own the body too.
+                if let ServerEvent::Thread {
+                    thread_id,
+                    seq,
+                    event: ThreadEvent::ItemAdded { .. } | ThreadEvent::ItemUpdated { .. },
+                } = event.as_ref()
+                    && !self.pane_takes_thread(thread_id)
+                {
+                    self.recent.item_changed(thread_id, *seq);
+                } else {
+                    self.server_event(std::sync::Arc::unwrap_or_clone(event));
+                }
+            }
             Update::Stopped(message) => {
                 self.backend_error(message);
             }
@@ -288,51 +368,60 @@ impl Conversation {
         message
     }
 
-    fn apply_deltas(&mut self, mut run: crate::backend::Deltas) {
+    fn apply_deltas(&mut self, run: crate::backend::Deltas) {
+        if !self.pane_takes_thread(&run.thread) {
+            // Nothing shows this conversation, so its replica takes the run whole.
+            if !self.recent.deltas(run).is_empty() {
+                self.sync_subscriptions();
+            }
+            return;
+        }
         let last = run.last();
-        if run.thread == self.selected
-            && run.thread != self.child.id
-            && !self.history_event_buffering()
-        {
-            if last <= self.seq {
-                return;
-            }
-            if self.seq.saturating_add(1) < run.first {
-                self.reopen();
-                return;
-            }
-            let text = if self.seq >= run.first {
-                run.text
-                    .split_off(run.ends[(self.seq - run.first) as usize])
-            } else {
-                run.text
-            };
-            self.seq = last - 1;
-            self.event(
-                last,
-                ThreadEvent::TextDelta {
-                    item_id: run.item,
-                    delta: text,
-                },
-            );
+        let child = run.thread == self.child.id;
+        let covered = if child {
+            self.child_history_seq()
         } else {
-            // Pending snapshots and child subscriptions replay against their own sequence.
-            let mut begin = 0;
-            for (index, end) in run.ends.into_iter().enumerate() {
-                let seq = run.first + index as u64;
-                let event = ThreadEvent::TextDelta {
-                    item_id: run.item.clone(),
-                    delta: run.text[begin..end].to_owned(),
-                };
-                if run.thread == self.child.id {
-                    self.child_event(seq, event);
-                } else if run.thread == self.selected {
-                    self.event(seq, event);
-                } else if !self.recent.event(&run.thread, seq, event).is_empty() {
-                    self.sync_subscriptions();
-                }
-                begin = end;
+            self.seq
+        };
+        if last <= covered {
+            return;
+        }
+        if child {
+            if self.child_deltas(&run) {
+                return;
             }
+        } else if !self.history_event_buffering() {
+            if self.history.earlier(history_load::Lane::Main).deltas(
+                &mut self.timeline,
+                self.loading,
+                self.seq,
+                &run,
+            ) {
+                self.seq = last;
+                self.product.tools.raw.dirty = true;
+            } else {
+                self.reopen_changed_history();
+            }
+            return;
+        }
+        // An open snapshot can still supersede any prefix of this run.
+        let mut begin = 0;
+        for (index, end) in run.ends.into_iter().enumerate() {
+            let seq = run.first + index as u64;
+            if seq <= covered {
+                begin = end;
+                continue;
+            }
+            let event = ThreadEvent::TextDelta {
+                item_id: run.item.clone(),
+                delta: run.text[begin..end].to_owned(),
+            };
+            if child {
+                self.child_event(seq, event);
+            } else {
+                self.event(seq, event);
+            }
+            begin = end;
         }
     }
 
@@ -420,19 +509,32 @@ impl Conversation {
         self.workflows_connected();
     }
 
-    fn backend_error(&mut self, message: String) {
+    fn connection_lost(&mut self, message: &str) {
         self.download = None;
-        self.recent.clear();
         self.product.connected = false;
+        self.invalidate_model_lists();
+        if self.generation == 0 {
+            self.restoring_thread = false;
+        }
         // Sends still held for their draft write never reached the backend.
         self.settle_deferred_sends();
         self.reset_mcp_transport();
         self.each_pane(|view| {
             view.snapshot_ready = false;
+            view.invalidate_history_prefix();
+            if view.product.option_read.take().is_some() {
+                view.supersede_fetch("options");
+            }
             view.side_link_lost();
-            view.fail_open(&message);
-            view.loading = false;
+            view.fail_open(message);
+            #[cfg(windows)]
+            view.cancel_voice();
         });
+    }
+
+    fn backend_error(&mut self, message: String) {
+        self.recent.clear();
+        self.connection_lost(&message);
         let pending: Vec<_> = self.product.pending.keys().copied().collect();
         for id in pending {
             self.settle_request(id, "delivery_unknown", &message);
@@ -458,30 +560,30 @@ impl Conversation {
     }
 
     fn disconnected(&mut self, message: String) {
-        self.download = None;
         self.recent
             .mark_all_dirty(hot_sessions::DirtyReason::Disconnected);
         self.product.pref_store.reset_transport();
-        self.product.connected = false;
-        self.settle_deferred_sends();
-        self.reset_mcp_transport();
-        self.each_pane(|view| {
-            view.snapshot_ready = false;
-            view.side_link_lost();
-            view.fail_open(&message);
-            #[cfg(windows)]
-            view.cancel_voice();
-        });
+        self.connection_lost(&message);
         self.status = message;
     }
 
+    fn reopen_changed_history(&mut self) {
+        // A rebuild can change earlier rows even when every ID on the newest page matches.
+        self.timeline.provisional = self.timeline.has_history();
+        self.reopen();
+    }
+
     fn open_error(&mut self, code: String, message: String) {
-        self.loading = false;
+        let earlier = std::mem::take(&mut self.loading) && !self.opening;
         if self.restoring_thread && code == "not_found" {
             // The saved conversation was removed while Arco was closed.
             self.remove_threads(vec![self.selected.clone()]);
         } else if code == "history_changed" {
-            self.reopen();
+            self.reopen_changed_history();
+        } else if earlier {
+            self.history.earlier(history_load::Lane::Main).finish_read();
+            self.history.failed = Some(message.clone());
+            self.status = message;
         } else {
             self.fail_open(&message);
             self.status = message;
@@ -553,6 +655,15 @@ impl Conversation {
     }
 }
 
+fn model_source_changed(old: &arco_proto::AgentInfo, new: &arco_proto::AgentInfo) -> bool {
+    old.version != new.version
+        || old.folder != new.folder
+        || old.path != new.path
+        || old.auth != new.auth
+        || old.installed != new.installed
+        || old.error != new.error
+}
+
 /// Whether two hellos come from the same core, so thread IDs and item formats carry over.
 fn same_core(previous: &arco_proto::rpc::AppInfo, next: &arco_proto::rpc::AppInfo) -> bool {
     previous.version == next.version
@@ -560,4 +671,123 @@ fn same_core(previous: &arco_proto::rpc::AppInfo, next: &arco_proto::rpc::AppInf
         && previous.platform == next.platform
         && previous.hostname == next.hostname
         && previous.data_dir == next.data_dir
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arco_proto::{Item, ItemKind, rpc::ThreadOpenResult};
+
+    fn message(ordinal: u64) -> Item {
+        Item {
+            id: format!("message-{ordinal}"),
+            ordinal,
+            ts: None,
+            turn_id: None,
+            kind: ItemKind::AgentMessage {
+                text: "Reply".into(),
+                streaming: true,
+            },
+        }
+    }
+
+    fn tail(thread: ThreadSummary) -> ThreadOpenResult {
+        ThreadOpenResult {
+            thread,
+            items: vec![message(11)],
+            has_more: true,
+            seq: 3,
+            options: vec![],
+            commands: vec![],
+            queue: vec![],
+            pending_requests: vec![],
+            usage: Default::default(),
+        }
+    }
+
+    #[test]
+    fn a_gap_or_rejected_cursor_cannot_validate_an_older_prefix_by_tail_ids() {
+        for rejected in [false, true] {
+            let mut app = crate::render_tests::conversation_fixture();
+            app.timeline = Timeline::default();
+            app.timeline.set(message(10));
+            app.timeline.set(message(11));
+            app.product.connected = true;
+            app.snapshot_ready = true;
+            app.has_more = true;
+            app.history_before = Some(10);
+            if rejected {
+                app.earlier();
+                app.update_model(Update::ThreadFailed(
+                    app.generation,
+                    "history_changed".into(),
+                    "Reopen".into(),
+                ));
+            } else {
+                app.event(3, ThreadEvent::Queue { messages: vec![] });
+            }
+            assert!(app.opening && app.timeline.item_count() == 2);
+            let page = tail(app.product.thread.clone().unwrap());
+            app.update_model(Update::opened(app.generation, page));
+            app.finish_history_for_test();
+            assert_eq!(app.timeline.ordinal("message-10"), None);
+            assert_eq!(app.history_before, Some(11));
+        }
+    }
+
+    #[test]
+    fn a_preparing_child_buffers_only_text_newer_than_its_snapshot() {
+        let mut app = crate::render_tests::conversation_fixture();
+        let mut child = app.product.thread.clone().unwrap();
+        child.id = "codex:child".into();
+        app.open_child(child.id.clone(), None);
+        app.child_reply(
+            app.child.epoch,
+            crate::child::Read::Open,
+            crate::backend::HistoryReply::Opened(Box::new(tail(child))),
+        );
+        app.update_model(Update::Deltas(crate::backend::Deltas {
+            thread: app.child.id.clone(),
+            item: "message-11".into(),
+            first: 2,
+            text: "旧的尾".into(),
+            ends: vec![3, 6, 9],
+        }));
+        let pending = app.take_child_history_events();
+        assert!(
+            matches!(pending.as_slice(), [(4, ThreadEvent::TextDelta { delta, .. }, _)] if delta == "尾")
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_stopped_backend_cancels_recording_before_the_next_frame() {
+        let mut app = Conversation::default();
+        app.product.connected = true;
+        let microphone = crate::voice::shutdown_tests::SlowMicrophone::of(&mut app);
+        assert!(app.voice.in_use());
+        app.update_model(Update::Stopped("Core stopped".into()));
+        assert!(!app.voice.in_use() && !microphone.held_up());
+    }
+
+    #[test]
+    fn an_older_agent_list_cannot_restore_a_cancelled_sign_in() {
+        let mut app = Conversation::default();
+        app.product.connected = true;
+        let running = arco_proto::SignIn {
+            agent_id: "codex".into(),
+            ..Default::default()
+        };
+        app.fetch("agents.list", serde_json::json!({}), "agents");
+        let old = app.product.next;
+        app.server_event(ServerEvent::SignInChanged {
+            agent_id: running.agent_id.clone(),
+            sign_in: None,
+        });
+        app.receive_reply(old, serde_json::json!({"agents":[], "signIns":[running]}));
+        assert!(!app.product.accounts.signing_in());
+        assert!(app.awaits(&["agents"]));
+        app.receive_reply(app.product.next, serde_json::json!({"agents":[]}));
+        assert!(!app.awaits(&["agents"]));
+    }
 }

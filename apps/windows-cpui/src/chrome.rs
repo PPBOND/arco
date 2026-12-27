@@ -1,5 +1,5 @@
 use crate::assets;
-use cpui::{Color, Key, Rect, Ui, WindowControl};
+use cpui::{Color, Rect, Ui, WindowControl};
 
 pub const CAPTION_WIDTH: f32 = 152.;
 
@@ -35,7 +35,7 @@ pub fn controls(ui: &mut Ui<'_>) {
             .into_iter()
             .enumerate()
             {
-                caption_button(ui, index, label, (width, inset), maximized, foreground);
+                caption_button(ui, index, label, inset, maximized, foreground);
             }
         });
 }
@@ -44,18 +44,11 @@ fn caption_button(
     ui: &mut Ui<'_>,
     index: usize,
     label: &'static str,
-    (width, top): (f32, f32),
+    top: f32,
     maximized: bool,
     foreground: Color,
 ) {
-    let hovered = ui.pointer().is_some_and(|(x, y)| {
-        x >= width - 138. + index as f32 * 46.
-            && x < width - 138. + (index + 1) as f32 * 46.
-            && (top..top + 48.).contains(&y)
-    });
     ui.canvas(46, 48)
-        .focusable()
-        .keys(&[Key::Enter, Key::Space])
         .aria_role(cpui::accesskit::Role::Button)
         .aria_label(assets::t(label))
         .window_control(
@@ -66,6 +59,7 @@ fn caption_button(
             ][index],
         )
         .paint(|p| {
+            let hovered = p.response().hovered();
             let background = if index == 2 && hovered {
                 Color::hex(0xe81123)
             } else {
@@ -124,17 +118,51 @@ fn paint_caption_icon(p: &mut cpui::Painter<'_>, index: usize, maximized: bool, 
 mod tests {
     use super::*;
     use crate::test_driver::{Driver, center};
-    use cpui::{App, Context, Offscreen, Theme, accesskit::Role};
+    use cpui::{App, Context, Key, Offscreen, Theme, accesskit::Role};
 
-    struct Page;
+    struct Page {
+        modal: bool,
+    }
 
     impl App for Page {
         fn ui(&mut self, ui: &mut Ui<'_>) {
             ui.column().fill().children(|ui| {
                 ui.text("Content remains available after resizing");
             });
+            if self.modal {
+                ui.open_dialog("modal");
+                ui.dialog("modal").children(|ui| {
+                    ui.text("Modal");
+                });
+            }
             controls(ui);
         }
+    }
+
+    #[test]
+    fn close_button_hover_respects_touch_and_modal_occlusion() {
+        let mut d = Driver::with_size(Page { modal: false }, 900., 300.);
+        let (x, y) = center(&d.node(Role::Button, assets::t("window.close")));
+        let background = |d: &Driver<Page>| {
+            let frame = d.r.snapshot();
+            frame.pixels[y as usize * frame.width as usize + x as usize - 12]
+        };
+        let idle = background(&d);
+        d.ctx.input.pointer = Some((x, y));
+        d.ctx.input.touch = true;
+        d.frame();
+        assert_eq!(background(&d), idle);
+        d.ctx.input.touch = false;
+        d.frame();
+        assert_ne!(background(&d), idle);
+
+        d.app.modal = true;
+        d.ctx.input.pointer = None;
+        d.frame();
+        let covered = background(&d);
+        d.ctx.input.pointer = Some((x, y));
+        d.frame();
+        assert_eq!(background(&d), covered);
     }
 
     #[test]
@@ -148,7 +176,7 @@ mod tests {
                     motion: 0.,
                     ..Theme::light()
                 }),
-                app: Page,
+                app: Page { modal: false },
             };
             d.ctx.set_zoom(zoom);
             for (width, maximized) in [(900., false), (1600., true), (360., false), (900., false)] {

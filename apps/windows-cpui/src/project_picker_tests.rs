@@ -202,6 +202,8 @@ use composer::*;
 mod approvals;
 #[path = "project_picker_tests/children.rs"]
 mod children;
+#[path = "project_picker_tests/mentions.rs"]
+mod mentions;
 #[path = "project_picker_tests/questions.rs"]
 mod questions;
 #[path = "project_picker_tests/takeover.rs"]

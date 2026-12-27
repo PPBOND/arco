@@ -128,7 +128,7 @@ impl Core {
             return Ok(None);
         }
         let store = self.store.clone();
-        let title = self.overlay(batch.summary.clone()).title;
+        let title = self.index_title(&batch.summary).into_owned();
         let changes = blocking(job("index-tail", &agent, Some(&key)), move || {
             store.commit_rollout(&expected, batch, &title, seed)
         })

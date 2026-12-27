@@ -79,7 +79,6 @@ impl Thread {
         };
         Self::store_options(options, &core, &summary)?;
         let wrote_body = body.is_some();
-        let title = core.overlay(summary.clone()).title;
         let changes = if let Some(body) = body {
             let mut delta = body.project(&summary)?;
             if delta.calls.iter().any(crate::links::Call::awaiting_process)
@@ -99,10 +98,11 @@ impl Thread {
                     call.observe_processes(&processes);
                 }
             }
-            core.store.index_live(&summary, &delta, &title)?
+            core.store
+                .index_live(&summary, &delta, &core.index_title(&summary))?
         } else {
             if summary_changed {
-                core.store.attached(&summary, &title)?;
+                core.store.attached(&summary, &core.index_title(&summary))?;
             }
             Default::default()
         };

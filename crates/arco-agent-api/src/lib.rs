@@ -47,13 +47,12 @@ tokio::task_local! {
     /// capture this decision before handing a response to a background task.
     pub static SINGLE_SUBMISSION: ();
     pub static SUBMISSION_TRACE: std::sync::Arc<SubmissionTrace>;
-    pub static REVIEWED_ACCESS: Vec<String>;
     /// Set while something is sent to a child for its parent. Refuses when the turn that asked
     /// for it is over, or may do less than the child.
     pub static HOSTED_PARENT: Arc<dyn Fn(&dyn Session) -> Result<()> + Send + Sync>;
     /// Set while Arco hands over a message that the user did not write. It joins a running turn
     /// between two steps. It must not cut short what the agent is doing, as the user's words may.
-    pub static ARCO_MESSAGE: ();
+    pub static ARCO_MESSAGE: Arc<tokio::sync::Notify>;
     pub static SUBMISSION_REPLY: tokio::sync::mpsc::UnboundedSender<SubmissionReply>;
     pub static SUGGESTED_INPUT: Arc<SuggestedInput>;
 }
@@ -73,7 +72,7 @@ pub struct SubmissionTrace {
     writing: std::sync::atomic::AtomicBool,
     pub turn: std::sync::OnceLock<String>,
     pub target: std::sync::OnceLock<WriteTarget>,
-    pub changed_access: std::sync::OnceLock<Vec<String>>,
+    pub access: std::sync::OnceLock<AccessRule>,
     pub restore_failed: std::sync::atomic::AtomicBool,
     pub reservation: std::sync::OnceLock<Arc<std::sync::atomic::AtomicU8>>,
     pub adapter_started: std::sync::OnceLock<std::time::Instant>,
@@ -94,7 +93,6 @@ pub struct WriteTarget {
     pub agent: String,
     pub account: Option<String>,
     pub model: String,
-    pub access: Option<Vec<String>>,
 }
 
 impl WriteTarget {
@@ -105,15 +103,10 @@ impl WriteTarget {
             .find(|o| o.category == ConfigCategory::Model)
             .map(|o| o.current_value.as_str())
             .unwrap_or("unknown");
-        if model != self.model
-            || self
-                .access
-                .as_ref()
-                .is_some_and(|expected| owned_access(options) != *expected)
-        {
+        if model != self.model {
             return Err(AgentError::new(
                 ErrorCode::BadRequest,
-                "Live model or access differs from the approved destination. Select the model again.",
+                "The agent runs another model than the one that was selected. Select it again.",
             ));
         }
         Ok(())
@@ -131,6 +124,7 @@ pub fn claim_prompt(session: &dyn Session) -> Result<()> {
             if let Some(target) = trace.target.get() {
                 target.verify(session)?;
             }
+            check_access(session)?;
             if let Some(gate) = trace.reservation.get() {
                 gate.compare_exchange(
                     3,
@@ -152,6 +146,7 @@ pub fn preparing_prompt() {
         SUBMISSION_TRACE.try_with(|t| t.prepared.store(true, std::sync::atomic::Ordering::Release));
 }
 pub fn writing_prompt(turn: Option<&str>) {
+    let _ = ARCO_MESSAGE.try_with(|written| written.notify_one());
     let _ = SUBMISSION_TRACE.try_with(|t| {
         if let Some(start) = t.adapter_started.get() {
             t.first_write.get_or_init(|| start.elapsed());
@@ -192,6 +187,14 @@ impl From<AgentError> for RpcError {
     }
 }
 
+/// When the child should take a message from its parent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChildDelivery {
+    Steer,
+    NextTurn,
+    Interrupt,
+}
+
 /// What a conversation asks of the child sessions that it starts.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ChildCall {
@@ -212,13 +215,14 @@ pub enum ChildCall {
         /// the latest.
         turn: Option<u32>,
     },
-    /// Joins the running turn of the child, or begins one.
+    /// Sends the parent's exact words to an existing child.
     Message {
         id: String,
         text: String,
         wait: bool,
-        /// Stop the running turn first.
-        interrupt: bool,
+        delivery: ChildDelivery,
+        /// Notify the parent if this call returns before the reply.
+        report: bool,
     },
     Stop {
         id: String,
@@ -269,7 +273,8 @@ pub enum SessionEvent {
         item_id: String,
         native_id: String,
     },
-    /// The agent never reads this message. It waited for the next step of a turn that was stopped.
+    /// The agent had accepted this message for the running turn and never reads it, because that
+    /// was over before. It can be sent again. An adapter that cannot tell says nothing.
     Unread {
         item_id: String,
     },
@@ -777,6 +782,14 @@ pub trait Session: Send + Sync + 'static {
             "This agent cannot stop its child",
         ))
     }
+    /// The provider's current child turn, if it can be stopped by ID.
+    fn child_turn_id(&self, _native_id: &str) -> Option<String> {
+        None
+    }
+    /// A delayed Stop must never fall back to stopping whichever turn runs now.
+    async fn interrupt_child_turn(&self, _native_id: &str, _turn: &str) -> Result<()> {
+        Err(AgentError::new(ErrorCode::BadRequest, "Stale turn"))
+    }
     fn event_consumer(&self) -> Option<EventConsumer> {
         None
     }
@@ -804,6 +817,11 @@ pub trait Session: Send + Sync + 'static {
     /// Whether a message that joins the running turn now waits for the next step. Otherwise it
     /// cuts short what the agent is writing, which only somebody who wants that may do.
     fn joins_between_steps(&self) -> bool {
+        true
+    }
+    /// Whether the agent confirms a message for the running turn as soon as it has it. Otherwise it
+    /// does so when it takes the message up, which can be much later.
+    fn confirms_at_once(&self) -> bool {
         true
     }
     async fn send(&self, content: Vec<ContentBlock>) -> Result<()>;
@@ -876,14 +894,12 @@ pub fn file_revision(path: &Path) -> Option<String> {
 }
 
 mod access;
-pub use access::TARGET_ACCESS_CHANGED;
 pub use access::gateway_origin;
 pub use access::is_access_option;
 pub use access::normalize_goose_modes;
 pub use access::normalize_option_danger;
 pub use access::reviewed_access;
-pub use access::verify_reviewed_access;
-use access::*;
+pub use access::{AccessRule, Excess, TARGET_ACCESS_WIDER, check_access, settle_access};
 mod discovery;
 pub use discovery::codex_internal_source;
 pub use discovery::codex_task_name;

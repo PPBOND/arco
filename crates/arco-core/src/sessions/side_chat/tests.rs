@@ -347,7 +347,6 @@ async fn cancelled_native_side_charge_releases_budget_but_keeps_possible_usage()
             agent: "codex".into(),
             account: None,
             model: "fixture".into(),
-            access: None,
         },
         trace: None,
         settled: false,

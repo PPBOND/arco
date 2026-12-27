@@ -80,7 +80,7 @@ struct Panel {
     inference: SideChatOptions,
     following: bool,
     focus: bool,
-    input_focused: bool,
+    input: Option<cpui::Response>,
     math: crate::Math,
     images: crate::inline_images::Images,
 }
@@ -99,7 +99,7 @@ impl Panel {
             inference: SideChatOptions::default(),
             following: true,
             focus: true,
-            input_focused: false,
+            input: None,
             math: Default::default(),
             images: Default::default(),
         }
@@ -175,14 +175,6 @@ impl State {
 
     pub(crate) fn background_threads(&self) -> impl Iterator<Item = &String> {
         self.background.iter().map(|panel| &panel.thread)
-    }
-
-    fn by_chat(&mut self, chat: u64) -> Option<&mut Panel> {
-        self.panel
-            .iter_mut()
-            .chain(&mut self.background)
-            .find(|panel| panel.chat == chat)
-            .map(Box::as_mut)
     }
 
     fn resume(&mut self, thread: &str) {
@@ -291,6 +283,8 @@ impl Conversation {
         if self.selected.is_empty() {
             return;
         }
+        // /btw checks capacity before the next frame would park the other pane's chat.
+        self.close_beside_others();
         let side = &mut self.product.side_questions;
         side.resume(&self.selected);
         if let Some(panel) = &mut side.panel {
@@ -313,7 +307,7 @@ impl Conversation {
         let side = &mut self.product.side_questions;
         if side.panel.as_ref().is_some_and(|p| p.requested && !p.ended) {
             let mut panel = side.panel.take().unwrap();
-            panel.input_focused = false;
+            panel.input = None;
             panel.focus = false;
             panel.previewing = false;
             panel.images = Default::default();
@@ -357,6 +351,20 @@ impl Conversation {
         }
     }
 
+    /// The side chat with this number. It waits in the background or stands beside any of the open
+    /// conversations, because it goes along when its own opens in another pane.
+    fn side_panel(&mut self, chat: u64) -> Option<&mut Panel> {
+        let side = &mut self.product.side_questions;
+        let others = self.split.others_mut();
+        let beside = others.filter_map(|pane| pane.product.side_chat.0.as_mut());
+        side.panel
+            .iter_mut()
+            .chain(&mut side.background)
+            .chain(beside)
+            .find(|panel| panel.chat == chat)
+            .map(Box::as_mut)
+    }
+
     fn forget_side_request(&mut self, chat: u64) {
         self.product.pending.retain(|_, pending| {
             !matches!(pending, Pending::SideQuestion { chat: owner, .. } if *owner == chat)
@@ -367,7 +375,7 @@ impl Conversation {
         let Some(Pending::SideQuestion { chat, entry }) = self.product.pending.remove(&id) else {
             return;
         };
-        let Some(panel) = self.product.side_questions.by_chat(chat) else {
+        let Some(panel) = self.side_panel(chat) else {
             return;
         };
         // Only local admission can prove that no handle was opened. A remote
@@ -557,11 +565,12 @@ impl Conversation {
             panel.chat = side.next;
         }
         panel.requested = true;
+        // Selection order must keep increasing even when the chat moves to a lower-numbered pane.
+        let entry = panel.entries.last().map_or(1, |last| last.id + 1);
         if let Some(id) = retry {
             // A retry is a new operation. Move its entry to the end and reuse the original text.
             panel.entries.retain(|entry| entry.id != id);
         }
-        let entry = self.product.next + 1;
         if panel.entries.len() == ENTRIES_TO_KEEP {
             panel.entries.remove(0);
         }
@@ -596,8 +605,7 @@ impl Conversation {
         id: u64,
         result: Result<Value, (String, String)>,
     ) {
-        let side = &mut self.product.side_questions;
-        let Some(panel) = side.by_chat(chat) else {
+        let Some(panel) = self.side_panel(chat) else {
             return;
         };
         let Some(entry) = panel
@@ -636,6 +644,7 @@ impl Conversation {
         }
         panel.layout();
         // A background answer has just become idle, after the other idle chats.
+        let side = &mut self.product.side_questions;
         if let Some(at) = side.background.iter().position(|p| p.chat == chat) {
             let panel = side.background.remove(at).unwrap();
             side.background.push_back(panel);

@@ -25,9 +25,11 @@ fn fixture() -> Conversation {
     });
     app.drafts
         .insert(app.selected.clone(), "Unsent 中文 draft".into());
-    app.bookmarks.insert(app.selected.clone(), (9, 0, 12.5));
-    app.restore = Some((9, 0, 12.5));
-    app.pinned = Some(((9, 0, 12.5), 2));
+    app.bookmarks.insert(
+        app.selected.clone(),
+        crate::reading::Place::item(9, 0, 12.5),
+    );
+    app.restore = Some(crate::reading::Place::item(9, 0, 12.5));
     app.product.options = vec![ConfigOption {
         id: "serviceTier".into(),
         name: "Speed".into(),
@@ -89,8 +91,7 @@ fn accepting_or_rejecting_an_option_keeps_prepared_messages_sequence_cursor_and_
             matches!(&app.timeline.rows[0].block, crate::document::Block::User(text) if text == "Retain this exact history and draft")
         );
         assert_eq!(app.drafts[&app.selected], "Unsent 中文 draft");
-        assert_eq!(app.restore, Some((9, 0, 12.5)));
-        assert_eq!(app.pinned, Some(((9, 0, 12.5), 2)));
+        assert_eq!(app.restore, Some(crate::reading::Place::item(9, 0, 12.5)));
         assert!(
             !app.product
                 .option_edits
@@ -182,6 +183,40 @@ fn shown(app: &Conversation, id: &str) -> String {
     let mut options = app.product.options.iter();
     let option = options.find(|option| option.id == id).unwrap();
     option.current_value.clone()
+}
+
+#[test]
+fn rejected_clicks_restore_the_last_confirmed_effort_in_either_reply_order() {
+    for newest_first in [true, false] {
+        let mut app = fixture();
+        app.product
+            .replace_options(with_effort("medium", "default"));
+        app.change_option("effort", "high");
+        let high = app.product.next;
+        app.change_option("effort", "ultra");
+        let ultra = app.product.next;
+        let order = if newest_first {
+            [ultra, high]
+        } else {
+            [high, ultra]
+        };
+        for id in order {
+            app.reject_reply(id, "busy".into(), "Refused".into());
+        }
+        assert_eq!(shown(&app, "effort"), "medium");
+    }
+}
+
+#[test]
+fn reopening_a_thread_does_not_reapply_an_unconfirmed_option() {
+    let mut app = fixture();
+    let confirmed = app.product.options.clone();
+    app.change_option("serviceTier", "ultrafast");
+    let request = app.product.next;
+    app.reopen();
+    app.report_options(confirmed);
+    app.reject_reply(request, "busy".into(), "Refused".into());
+    assert_eq!(shown(&app, "serviceTier"), "default");
 }
 
 #[test]

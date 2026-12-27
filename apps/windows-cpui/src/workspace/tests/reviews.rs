@@ -305,6 +305,35 @@ fn a_turn_ending_in_the_open_folder_reads_its_status_and_shown_file_again_in_pla
     assert!(!app.workspace.lines.is_empty());
 }
 
+#[cfg(not(windows))]
+#[test]
+fn a_workspace_without_a_watcher_resumes_once_after_side_chat() {
+    struct Page(Conversation);
+    impl cpui::App for Page {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            self.0.workspace_ui(ui);
+        }
+    }
+    let mut app = trace_fixture();
+    app.workspace.tab = "files".into();
+    app.workspace.open = true;
+    app.selected = "codex:fixture".into();
+    app.open_side_chat();
+    assert!(app.workspace.side_paused);
+    app.close_side_chat();
+    let mut d = crate::test_driver::Driver::with_size(Page(app), 900., 600.);
+    assert!(!d.app.0.workspace.side_paused);
+    d.frame();
+    let reads = d
+        .app
+        .0
+        .product
+        .pending
+        .values()
+        .filter(|request| matches!(request, Pending::Data("workspace:file", ..)));
+    assert_eq!(reads.count(), 1);
+}
+
 #[cfg(windows)]
 #[test]
 fn btw_pauses_workspace_reads_and_refreshes_once_after_the_watch_is_rearmed() {
@@ -319,10 +348,11 @@ fn btw_pauses_workspace_reads_and_refreshes_once_after_the_watch_is_rearmed() {
     app.workspace.note = "Unsent review note".into();
     app.workspace.selection = Some(("new".into(), 1, 1));
     app.workspace.review = json!({"snapshot":"shown"});
+    let everything = || Some(crate::workspace_watch::Changed::everything());
     let revision = app.workspace.detail_revision;
     app.open_side_chat();
     assert!(app.workspace.open && app.workspace.side_paused);
-    app.workspace_watch_update(true, true);
+    app.workspace_watch_update(everything(), true);
     app.refresh_workspace_after_turn(Some("C:/repo"));
     app.refresh_workspace_after_history("C:/repo");
     app.workspace_reply("workspace:status", app.workspace.revision,
@@ -330,9 +360,9 @@ fn btw_pauses_workspace_reads_and_refreshes_once_after_the_watch_is_rearmed() {
     assert!(app.product.pending.is_empty());
     assert_eq!(app.workspace.path, "a.rs");
     app.close_side_chat();
-    app.workspace_watch_update(false, true);
+    app.workspace_watch_update(None, true);
     assert!(app.product.pending.is_empty());
-    app.workspace_watch_update(true, false);
+    app.workspace_watch_update(everything(), false);
     assert!(!app.workspace.side_paused);
     let count = app
         .product
@@ -347,7 +377,7 @@ fn btw_pauses_workspace_reads_and_refreshes_once_after_the_watch_is_rearmed() {
         .count();
     assert_eq!(count, 2);
     let after = app.product.next;
-    app.workspace_watch_update(false, false);
+    app.workspace_watch_update(None, false);
     assert_eq!(app.product.next, after);
     assert_eq!(app.workspace.detail_revision, revision);
     assert_eq!(app.workspace.path, "a.rs");

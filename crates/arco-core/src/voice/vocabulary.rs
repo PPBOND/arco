@@ -1,16 +1,19 @@
 use super::*;
 
+fn term_pairs(lines: &[String]) -> impl Iterator<Item = (&str, &str)> {
+    lines.iter().map(|line| {
+        let (spoken, written) = line.split_once('=').unwrap_or(("", line));
+        (spoken.trim(), written.trim())
+    })
+}
+
 impl<'a> Terms<'a> {
     pub(super) fn parse(lines: &'a [String]) -> Self {
         let mut terms = Terms {
             words: Vec::new(),
             replacements: BTreeMap::new(),
         };
-        for line in lines {
-            let (spoken, written) = match line.split_once('=') {
-                Some((spoken, written)) => (spoken.trim(), written.trim()),
-                None => ("", line.trim()),
-            };
+        for (spoken, written) in term_pairs(lines) {
             if !spoken.is_empty() {
                 terms.replacements.insert(spoken.into(), written.into());
             }
@@ -27,11 +30,11 @@ pub(super) fn model_hotwords(files: &ModelFiles, settings: &VoiceSettings) -> St
         ModelFiles::Qwen3Asr { .. } if settings.developer_terms => DEVELOPER_HOTWORDS,
         _ => &[],
     };
-    let terms = Terms::parse(&settings.terms);
-    let user = terms
-        .words
-        .into_iter()
-        .filter(|word| word.len() <= 96 && !word.contains([',', '\r', '\n', '\0']))
+    let user = term_pairs(&settings.terms)
+        .map(|(_, written)| written)
+        .filter(|word| {
+            !word.is_empty() && word.len() <= 96 && !word.contains([',', '\r', '\n', '\0'])
+        })
         .take(48);
     unique_words(user.chain(defaults.iter().copied())).join(",")
 }

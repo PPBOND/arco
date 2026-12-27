@@ -466,9 +466,24 @@ async fn interrupt_steering(
         .unwrap_err();
     assert_eq!(blocked.code, arco_proto::rpc::ErrorCode::Busy);
     println!("Managed steering rejected before write");
-    first.send(vec![text("steer exactly")]).await.unwrap();
-    // Codex does not have what it refused, so it can be sent again.
     let turn = first.steerable_turn().unwrap();
+    // Identical wire inputs, including more than the old sixteen-file cache held.
+    let mut expected = vec![vec![text("steer exactly")]];
+    for i in 0..17 {
+        let file = ContentBlock::File {
+            path: format!("file-{i}.rs"),
+            name: None,
+        };
+        expected.push(vec![text("steer exactly"), file]);
+    }
+    for (i, content) in expected.iter().enumerate() {
+        if i % 2 == 0 {
+            first.send(content.clone()).await.unwrap();
+        } else {
+            first.steer(&turn, content.clone()).await.unwrap();
+        }
+    }
+    // Codex does not have what it refused, so it can be sent again.
     let refused = first.steer(&turn, vec![text("too late")]).await;
     assert_eq!(refused.unwrap_err().code, arco_proto::rpc::ErrorCode::Busy);
     first.interrupt().await.unwrap();
@@ -492,7 +507,8 @@ async fn interrupt_steering(
                 ) {
                     break;
                 }
-                if matches!(item.kind, ItemKind::UserMessage { .. }) {
+                if let ItemKind::UserMessage { content, .. } = item.kind {
+                    assert_eq!(content, expected[steered.len()]);
                     steered.push(item.id);
                 }
             }
@@ -501,12 +517,15 @@ async fn interrupt_steering(
     }
     assert!(merged_usage);
     // It stopped before it took up what it had accepted.
-    let unread = loop {
-        if let SessionEvent::Unread { item_id } = recv(events).await {
-            break item_id;
+    assert_eq!(steered.len(), expected.len());
+    for id in steered {
+        loop {
+            if let SessionEvent::Unread { item_id } = recv(events).await {
+                assert_eq!(item_id, id);
+                break;
+            }
         }
-    };
-    assert_eq!(steered, [unread]);
+    }
 }
 
 async fn verify_saved_thread(agent: &CodexAgent) {
@@ -978,6 +997,14 @@ async fn follow_children(
         assert!(tasks.contains(&[child.into(), child.into()]), "{tasks:?}");
     }
     assert!(tasks.iter().all(|[child, task]| child == task), "{tasks:?}");
+    assert_eq!(parent.child_turn_id("busy").as_deref(), Some("more"));
+    parent.interrupt_child_turn("busy", "more").await.unwrap();
+    reach("change-begins").await;
+    let turn = parent.child_turn_id("changing").unwrap();
+    assert_eq!(turn, "work");
+    let stale = parent.interrupt_child_turn("changing", &turn).await;
+    assert_eq!(stale.unwrap_err().message, "Stale turn");
+    assert_eq!(parent.child_turn_id("changing").as_deref(), Some("next"));
 }
 
 pub(super) async fn test_host_child() {

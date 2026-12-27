@@ -21,6 +21,8 @@ pub(crate) struct Timeline {
     notice_sequence: usize,
     calls: HashMap<String, Call>,
     streams: HashMap<Option<String>, Stream>,
+    /// Some child wrote text that the snapshot of its call does not show yet.
+    text_waits: bool,
     message_indices: HashMap<String, usize>,
     users: HashSet<String>,
     interrupted: bool,
@@ -60,6 +62,8 @@ struct Stream {
 struct StreamBlock {
     draft: ItemDraft,
     emitted: bool,
+    /// How many bytes of the text of a child the last snapshot of its call holds.
+    shown: usize,
 }
 
 #[cfg(test)]

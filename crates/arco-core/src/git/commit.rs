@@ -180,7 +180,9 @@ fn line_counts(
             return Ok(None);
         }
         *budget -= size;
-        buf.extend_from_slice(&repo.find_blob(id).map_err(internal)?.data);
+        let mut blob = repo.find_blob(id).map_err(internal)?;
+        // Return the previous buffer to gitoxide without copying the new blob.
+        std::mem::swap(buf, &mut blob.data);
         if is_binary(buf) {
             return Ok(None);
         }

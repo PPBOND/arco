@@ -18,6 +18,27 @@ pub(super) struct PickerLook {
     pub(super) compact: bool,
 }
 
+impl PickerLook {
+    /// The colors of the theme, with this room inside a row.
+    pub(super) fn new(ui: &Ui<'_>, row: f32, meters: bool) -> Self {
+        let palette = assets::current_palette();
+        let theme = ui.theme();
+        let (line, muted, dark) = (theme.foreground, theme.muted_foreground, theme.is_dark());
+        Self {
+            fill: assets::color(&palette["accent"]),
+            strong: line,
+            secondary: muted,
+            muted: muted.alpha(0.8),
+            accent: assets::color(&palette["primary"]),
+            bar: line.alpha(if dark { 0.32 } else { 0.28 }),
+            bar_off: line.alpha(if dark { 0.1 } else { 0.08 }),
+            row,
+            meters,
+            compact: false,
+        }
+    }
+}
+
 /// Three 40-pixel columns 8 apart, for the meters and their headings.
 pub(super) const METERS_WIDTH: f32 = 3. * 40. + 2. * 8.;
 
@@ -111,49 +132,77 @@ pub(super) fn picker_row(
     entry: PickerEntry<'_>,
     checked: bool,
 ) -> RowState {
-    let name = &choice.name;
+    let mut lit = false;
+    let row = ui.menu_option_row(&choice.name, checked, |ui, now| {
+        lit = now;
+        picker_line(ui, look, mark, choice, entry, (lit, checked));
+    });
+    RowState {
+        chosen: row.clicked(),
+        lit,
+    }
+}
+
+/// The same row where a text field keeps the keyboard and says that its keys are `here`.
+pub(super) fn field_row(
+    ui: &mut Ui<'_>,
+    look: &PickerLook,
+    mark: &cpui::Bitmap,
+    choice: &arco_proto::ConfigChoice,
+    entry: PickerEntry<'_>,
+    (here, checked): (bool, bool),
+) -> RowState {
+    let mut lit = false;
+    let row = ui.action_row(&choice.name, Some(checked), |ui, row| {
+        lit = here || row.hovered();
+        picker_line(ui, look, mark, choice, entry, (lit, checked));
+    });
+    RowState {
+        chosen: row.clicked(),
+        lit,
+    }
+}
+
+fn picker_line(
+    ui: &mut Ui<'_>,
+    look: &PickerLook,
+    mark: &cpui::Bitmap,
+    choice: &arco_proto::ConfigChoice,
+    entry: PickerEntry<'_>,
+    (lit, checked): (bool, bool),
+) {
     let rating = look
         .meters
-        .then(|| model_rating(&choice.value, name))
+        .then(|| model_rating(&choice.value, &choice.name))
         .flatten();
-    let mut lit_now = false;
-    let chosen = ui
-        .menu_option_row(name, checked, |ui, lit| {
-            lit_now = lit;
-            let background = match (lit, checked) {
-                (true, _) => look.fill,
-                (false, true) => look.fill.alpha(0.6),
-                (false, false) => look.fill.alpha(0.),
-            };
+    let background = match (lit, checked) {
+        (true, _) => look.fill,
+        (false, true) => look.fill.alpha(0.6),
+        (false, false) => look.fill.alpha(0.),
+    };
+    ui.row()
+        .w_fill()
+        .min_h(if look.compact { 34 } else { 44 })
+        .px(8)
+        .py(if look.compact { 4 } else { 6 })
+        .gap(10)
+        .items_center()
+        .rounded(6)
+        .bg(background)
+        .children(|ui| {
             ui.row()
-                .w_fill()
-                .min_h(if look.compact { 34 } else { 44 })
-                .px(8)
-                .py(if look.compact { 4 } else { 6 })
-                .gap(10)
+                .w(20)
+                .h(20)
                 .items_center()
-                .rounded(6)
-                .bg(background)
+                .justify_center()
                 .children(|ui| {
-                    ui.row()
-                        .w(20)
-                        .h(20)
-                        .items_center()
-                        .justify_center()
-                        .children(|ui| {
-                            ui.image(mark).size(16, 16);
-                        });
-                    picker_description(ui, look, choice, entry, checked);
-                    if look.meters {
-                        rating_meters(ui, look, rating, lit || checked);
-                    }
+                    ui.image(mark).size(16, 16);
                 });
-        })
-        .clicked();
-    RowState {
-        chosen,
-        lit: lit_now,
-    }
+            picker_description(ui, look, choice, entry, checked);
+            if look.meters {
+                rating_meters(ui, look, rating, lit || checked);
+            }
+        });
 }
 
 fn picker_description(
@@ -308,4 +357,105 @@ pub(super) fn flyout_row(
         ui.tooltip(&row, description);
     }
     row.clicked()
+}
+
+/// The first line on the page of an agent: back to the others, its name and account, and close.
+/// Returns whether to go back.
+pub(super) fn picker_title(
+    ui: &mut Ui<'_>,
+    look: &PickerLook,
+    width: f32,
+    (name, profile): (&str, Option<&str>),
+) -> bool {
+    let zh = assets::current_language().starts_with("zh");
+    let tr = |cn: &'static str, en: &'static str| if zh { cn } else { en };
+    let mut clicked = false;
+    let back = assets::icon_color_at(ui, "arrow-left", false, look.secondary, 14.);
+    let close = assets::icon_color_at(ui, "x", false, look.secondary, 14.);
+    ui.row()
+        .w_fill()
+        .items_center()
+        .px(3)
+        .py(3)
+        .gap(7)
+        .children(|ui| {
+            let previous = tr("返回智能体", "Back to agents");
+            if ui
+                .button(previous)
+                .ghost()
+                .small()
+                .icon(&back)
+                .icon_size(14.)
+                .icon_only()
+                .tooltip(previous)
+                .clicked()
+            {
+                clicked = true;
+            }
+            ui.text(name).font_medium().text_size(14.).truncate();
+            profile_badge(ui, look, width, profile);
+            ui.spacer();
+            let done = tr("关闭模型菜单", "Close model menu");
+            if ui
+                .button(done)
+                .small()
+                .ghost()
+                .icon(&close)
+                .icon_size(14.)
+                .icon_only()
+                .tooltip(done)
+                .clicked()
+            {
+                ui.close_popover();
+            }
+        });
+    clicked
+}
+fn profile_badge(ui: &mut Ui<'_>, look: &PickerLook, width: f32, profile: Option<&str>) {
+    if let Some(profile) = profile.filter(|a| !a.is_empty() && width > 300.) {
+        ui.row()
+            .max_w((width * 0.36).floor())
+            .rounded(10)
+            .bg(look.strong.alpha(0.055))
+            .px(8)
+            .py(3)
+            .children(|ui| {
+                ui.text(profile).text_size(11.).muted().truncate();
+            });
+    }
+}
+
+/// Stands where the models of an agent will be.
+pub(super) fn picker_loading(ui: &mut Ui<'_>, look: &PickerLook, width: f32, mark: &cpui::Bitmap) {
+    let zh = assets::current_language().starts_with("zh");
+    let tr = |cn: &'static str, en: &'static str| if zh { cn } else { en };
+    ui.column().w_fill().p(10).gap(10).children(|ui| {
+        ui.row().w_fill().items_center().gap(8).children(|ui| {
+            ui.image(mark).size(16, 16);
+            ui.text(tr("正在获取可用模型…", "Looking up available models…"))
+                .text_sm()
+                .muted();
+        });
+        for percent in [0.42, 0.6, 0.5] {
+            ui.row()
+                .w_fill()
+                .h(22)
+                .items_center()
+                .gap(10)
+                .children(|ui| {
+                    ui.column()
+                        .w(16)
+                        .h(16)
+                        .rounded(8)
+                        .bg(look.bar_off)
+                        .children(|_| {});
+                    ui.column()
+                        .w(width * percent)
+                        .h(9)
+                        .rounded(4)
+                        .bg(look.bar_off)
+                        .children(|_| {});
+                });
+        }
+    });
 }

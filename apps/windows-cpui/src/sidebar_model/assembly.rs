@@ -5,6 +5,11 @@ type Parents = HashMap<String, (String, String)>;
 type Threads<'a> = Vec<&'a ThreadSummary>;
 type Children<'a> = HashMap<&'a str, Threads<'a>>;
 
+fn project_key(parents: &Parents, path: &str) -> String {
+    let key = path_key(path);
+    parents.get(&key).map_or(key, |(main, _)| main.clone())
+}
+
 struct Catalog<'a> {
     app: &'a Conversation,
     parents: Parents,
@@ -175,11 +180,15 @@ impl<'a> Catalog<'a> {
         for (session, thread) in app.open_sessions() {
             let listed = app.product.catalogue.ids.get(session);
             let thread = thread.or_else(|| app.catalog.get(*listed?));
-            let path = path_key(thread.and_then(|t| t.cwd.as_deref()).unwrap_or(""));
-            let main = parents.get(&path).map(|(main, _)| main.clone());
-            selected.push((session, main.unwrap_or(path)));
-            let parent = thread.and_then(|thread| thread.parent.as_ref());
-            selected_parents.extend(parent.map(|parent| parent.thread_id.as_str()));
+            let mut root = thread;
+            if let Some(thread) = thread {
+                for (id, parent) in ancestors(app, thread) {
+                    selected_parents.push(id);
+                    root = parent.or(root);
+                }
+            }
+            let path = root.and_then(|t| t.cwd.as_deref()).unwrap_or("");
+            selected.push((session, project_key(&parents, path)));
             open.push(app.product.continuity.logical.root(session));
         }
         Self {
@@ -266,6 +275,7 @@ impl<'a> Catalog<'a> {
     fn partition(&mut self) -> Groups<'a> {
         let app = self.app;
         let parents = &self.parents;
+        let children_open = &app.product.sidebar.children_open;
         let mut groups = Groups::default();
         let mut notable = Vec::new();
         let mut seen = HashSet::new();
@@ -275,10 +285,7 @@ impl<'a> Catalog<'a> {
             let raw = thread.cwd.as_deref().unwrap_or("");
             let key = directories
                 .entry(raw)
-                .or_insert_with(|| {
-                    let path = path_key(raw);
-                    parents.get(&path).map_or(path, |(main, _)| main.clone())
-                })
+                .or_insert_with(|| project_key(parents, raw))
                 .as_str();
             // Project totals count native sessions, even when several share one logical row.
             // The default count excludes archived, internal and child sessions.
@@ -302,16 +309,17 @@ impl<'a> Catalog<'a> {
             // folding. Keep running independent of a higher-priority alert.
             if thread.status == ThreadStatus::Running && thread.after_answer.is_none() {
                 let mut root = thread;
-                for above in ancestors(app, thread) {
-                    if let Some(&at) = app.product.catalogue.ids.get(above) {
-                        root = &app.catalog[at];
-                    }
+                for (above, parent) in ancestors(app, thread) {
+                    root = parent.unwrap_or(root);
                     let busy = groups.busy_children.entry(above.to_owned());
                     busy.or_default().push(thread.id.clone());
                 }
+                // A child can have its own worktree, but its row belongs to its parent.
+                let owner = (root.cwd != thread.cwd)
+                    .then(|| project_key(parents, root.cwd.as_deref().unwrap_or("")));
                 // Codex counts its own sub-agents as internal, but not the conversation that has them.
                 if self.filters.accepts(root)
-                    && let Some(stats) = self.stats.get_mut(key)
+                    && let Some(stats) = self.stats.get_mut(owner.as_deref().unwrap_or(key))
                 {
                     stats.running.push(&thread.id);
                 }
@@ -321,11 +329,13 @@ impl<'a> Catalog<'a> {
                 notable.push(thread);
             }
             if let Some(parent) = &thread.parent {
-                groups
-                    .children
-                    .entry(&parent.thread_id)
-                    .or_default()
-                    .push(thread);
+                if children_open.contains(&parent.thread_id) {
+                    groups
+                        .children
+                        .entry(&parent.thread_id)
+                        .or_default()
+                        .push(thread);
+                }
                 continue;
             }
             collect_thread(&mut groups, &self.filters, app, thread, key);
@@ -530,15 +540,18 @@ impl<'a> Catalog<'a> {
     }
 }
 
-/// The sessions above a child session, its parent first.
+/// The sessions above a child, including the last link even if its summary has not arrived.
 fn ancestors<'a>(
     app: &'a Conversation,
     thread: &'a ThreadSummary,
-) -> impl Iterator<Item = &'a str> {
-    let parent = |thread: &'a ThreadSummary| thread.parent.as_ref().map(|p| p.thread_id.as_str());
-    std::iter::successors(parent(thread), move |id| {
-        let at = *app.product.catalogue.ids.get(*id)?;
-        parent(app.catalog.get(at)?)
+) -> impl Iterator<Item = (&'a str, Option<&'a ThreadSummary>)> {
+    let ids = &app.product.catalogue.ids;
+    let mut next = thread.parent.as_ref();
+    std::iter::from_fn(move || {
+        let id = next?.thread_id.as_str();
+        let parent = ids.get(id).and_then(|&at| app.catalog.get(at));
+        next = parent.and_then(|t| t.parent.as_ref());
+        Some((id, parent))
     })
     // A damaged link can make a loop.
     .take(8)
@@ -551,11 +564,7 @@ fn project_stats<'a>(
 ) -> HashMap<String, ProjectStats<'a>> {
     let mut stats = HashMap::<String, ProjectStats>::new();
     for project in &app.product.catalogue.projects {
-        let key = path_key(&project.path);
-        let key = parents
-            .get(&key)
-            .map(|(main, _)| main.clone())
-            .unwrap_or(key);
+        let key = project_key(parents, &project.path);
         let entry = stats.entry(key).or_default();
         entry.total += if internal {
             project.thread_count

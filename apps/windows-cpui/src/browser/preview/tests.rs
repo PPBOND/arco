@@ -42,11 +42,11 @@ impl Answers {
     }
 }
 
-fn request(method: &str, token: &str, path: &str) -> Request<Vec<u8>> {
+fn request(method: &str, token: &str, path: &str) -> Request<()> {
     Request::builder()
         .method(method)
         .uri(format!("arco-preview://{token}.localhost{path}"))
-        .body(Vec::new())
+        .body(())
         .unwrap()
 }
 
@@ -65,7 +65,7 @@ fn view() -> (Conversation, UnboundedReceiver<Command>, String) {
 }
 
 /// A request from tab `tab`'s page, as its WebView hands it over.
-fn ask(app: &Conversation, tab: u64, request: Request<Vec<u8>>, reply: Reply) {
+fn ask(app: &Conversation, tab: u64, request: Request<()>, reply: Reply) {
     let inbox = &app.browser.as_ref().unwrap().previews.inbox;
     inbox.push(Incoming {
         tab,
@@ -225,6 +225,13 @@ fn each_page_gets_a_random_origin_and_its_address_shows_the_file() {
     assert!(super::super::address(&url).is_none());
     assert!(super::super::address(&format!("arco-preview.{first}.localhost/")).is_none());
     assert!(super::super::allowed(&url));
+    let mut tab = Tab::default();
+    tab.show_url(&url, &previews);
+    assert!(tab.page.is_some());
+    let web = "https://example.org/arco-preview.html";
+    tab.show_url(web, &previews);
+    assert_eq!(tab.address, web);
+    assert!(tab.page.is_none());
     // Only the most recently used pages are kept.
     for n in 0..PAGES {
         previews.open(
@@ -561,6 +568,52 @@ fn the_ninth_read_waits_for_a_free_slot() {
 }
 
 #[test]
+fn a_reopened_browser_ignores_the_previous_pages_reply() {
+    let (mut app, mut commands, token) = view();
+    let answers = Answers::default();
+    ask(&app, 1, request("GET", &token, "/"), answers.reply(0));
+    app.serve_previews();
+    let old = reads(&mut commands)[0].0;
+    app.close_browser();
+
+    let mut browser = Browser::new(false);
+    let token = browser
+        .previews
+        .open(&HostFile::resolve("C:/other", "index.html").unwrap(), true);
+    app.browser = Some(Box::new(browser));
+    ask(&app, 1, request("GET", &token, "/"), answers.reply(1));
+    app.serve_previews();
+    let new = reads(&mut commands)[0].0;
+    app.receive_reply(old, chunk("text/html", b"old", 3));
+    assert_eq!(answers.statuses(), [(0, 503)]);
+    app.receive_reply(new, chunk("text/html", b"new", 3));
+    assert_eq!(answers.get(1).1, b"new");
+    assert!(app.product.pending.is_empty());
+}
+
+#[test]
+fn preview_inbox_limits_requests_before_the_next_update() {
+    let (mut app, mut commands, token) = view();
+    let answers = Answers::default();
+    for n in 0..=WAITING {
+        ask(&app, 1, request("GET", &token, "/"), answers.reply(n));
+    }
+    assert_eq!(answers.statuses(), [(WAITING, 503)]);
+    app.browser.as_mut().unwrap().previews.close_tab(1);
+    ask(
+        &app,
+        2,
+        request("GET", &token, "/kept.js"),
+        answers.reply(WAITING + 1),
+    );
+    app.serve_previews();
+    let calls = reads(&mut commands);
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].1["path"], "kept.js");
+    assert_eq!(answers.statuses().len(), WAITING + 1);
+}
+
+#[test]
 fn every_request_is_answered_once_when_its_tab_or_browser_goes_away() {
     let (mut app, mut commands, token) = view();
     let answers = Answers::default();
@@ -593,6 +646,8 @@ fn every_request_is_answered_once_when_its_tab_or_browser_goes_away() {
     assert_eq!(answers.statuses(), [(8, 503), (9, 503)]);
     app.receive_reply(calls[0].0, chunk("text/css", b"a{}", 100));
     assert_eq!(answers.statuses(), [(0, 503), (8, 503), (9, 503)]);
+    app.receive_reply(calls[1].0, chunk("text/css", b"b{}", 3));
+    assert_eq!(answers.get(1).0, 503);
     let next = reads(&mut commands);
     assert_eq!(next.len(), 1);
     assert_eq!(next[0].1["path"], "kept.js");

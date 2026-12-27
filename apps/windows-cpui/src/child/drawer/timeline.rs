@@ -1,16 +1,27 @@
 use super::*;
-use crate::instance::ScopedKey;
+use crate::{
+    continuity::Above,
+    instance::ScopedKey,
+    reading::{Leads, Place, Spot, row_of},
+};
 
 impl Conversation {
     pub(super) fn child_history_view(&mut self, ui: &mut Ui<'_>, action: &mut DrawerAction) {
-        if self.child.opening {
+        if self.child.opening && self.child.timeline.oldest.is_none() {
             crate::activity::loading(ui, 16.);
         }
         let group = self.child.id.clone();
+        let document = timeline_view::child_document(&group);
+        if std::mem::take(&mut self.child.clear_selection) {
+            ui.clear_document_selection(document);
+        }
         let epoch = self.child.epoch;
         ui.scoped_key(("child-timeline", epoch, group.as_str()), |ui| {
-            let list = self.render_child_rows(ui, &group, action);
-            let rows = self.child.timeline.projection.len() + usize::from(self.child.has_more);
+            let projection = &self.child.timeline.projection;
+            let now = |spot| row_of(projection, 0, spot).map(|(_, spot)| spot);
+            let mut leads = Leads::begin(ui, now);
+            let list = self.render_child_rows(ui, &group, &mut leads, action);
+            let rows = self.child.timeline.projection.len();
             crate::inline_images::hold_view(ui, &list, rows, &action.grown);
             if let Some(opening) = action.picture.take() {
                 let summary = summary_for(&self.product, &self.catalog, &group);
@@ -18,17 +29,18 @@ impl Conversation {
                 let slides = crate::image_viewer::slides(&self.child.timeline, &group, cwd);
                 self.viewer.open_among(ui, opening, slides);
             }
-            action.older |= self.child.scroll_history(ui, &list, self.product.connected);
+            action.older |= self
+                .child
+                .scroll_history(ui, &list, leads, self.product.connected);
         });
-        self.child
-            .timeline
-            .sync_document_selection(ui, ("conversation", group.as_str()));
+        self.child.timeline.sync_document_selection(ui, document);
     }
 
     fn render_child_rows(
         &mut self,
         ui: &mut Ui<'_>,
         group: &str,
+        leads: &mut Leads,
         action: &mut DrawerAction,
     ) -> cpui::Response {
         let summary = summary_for(&self.product, &self.catalog, group);
@@ -39,6 +51,8 @@ impl Conversation {
             ui.request_repaint_after(crate::timeline::reveal::STEP);
         }
         child.timeline.projection.set_running(running);
+        let summary_revision = child.timeline.tool_summary_key();
+        let connected = self.product.connected && child.ready_to_send();
         let mut view = timeline_view::View {
             previous: None,
             projection: &child.timeline.projection,
@@ -51,13 +65,14 @@ impl Conversation {
             thought_rows: &child.timeline.thought_rows,
             folds: &mut child.timeline.user_folds,
             tools: work_log::Tools {
+                summary_revision,
                 tools: &mut child.timeline.tools,
                 rows: &child.timeline.tool_rows,
                 disclosures: &mut child.disclosures,
                 loads: &mut child.loads,
                 requests: &mut action.requests,
                 selected: group,
-                connected: self.product.connected,
+                connected,
                 cwd,
                 wrap: self.product.prefs["codeWrap"] != false,
                 open_file: &mut action.editor,
@@ -72,6 +87,7 @@ impl Conversation {
             images: &mut self.inline_images,
             cwd,
             group,
+            document: timeline_view::child_document(group),
         };
         let mut rows = ChildRows {
             picture: &mut action.picture,
@@ -84,6 +100,7 @@ impl Conversation {
         rows.show(
             ui,
             &mut view,
+            leads,
             child.has_more,
             child.loading || child.opening || child.preparing,
             running,
@@ -103,35 +120,39 @@ impl ChildRows<'_> {
         &mut self,
         ui: &mut Ui<'_>,
         view: &mut timeline_view::View<'_>,
+        leads: &mut Leads,
         has_more: bool,
         busy: bool,
         running: bool,
     ) -> cpui::Response {
         let projection = view.projection;
-        let more = usize::from(has_more);
+        let first = older_lead(ui, has_more);
         let caps = crate::history_actions::Caps {
             has_more,
             running,
             after_answer: self.after_answer.take(),
             ..Default::default()
         };
-        ui.list(projection.len() + more)
+        ui.list(projection.len())
             .estimated_row_height(40)
             .fill()
             .stick_to_end()
-            .row_key(|at| {
-                if at < more {
-                    (0, 0, 0)
-                } else {
-                    projection.at(at - more).unwrap().key()
-                }
-            })
+            .row_key(|at| projection.at(at).unwrap().key())
             .show(|ui, at| {
-                if at < more {
-                    crate::history_load::older_row(ui, busy);
-                    return;
-                }
-                self.render_row(ui, view, at, more, &caps);
+                let (ordinal, part) = projection.at(at).unwrap().anchor();
+                let lead = if at == 0 { first } else { 0. };
+                let above = |ui: &mut Ui<'_>| {
+                    Above::Older { busy }.show(ui, false);
+                };
+                let spot = Spot::Item(ordinal, part);
+                let own = if lead > 0. || leads.holds(spot) {
+                    view.space_above(at)
+                } else {
+                    0.
+                };
+                leads.row(ui, at, (spot, lead, own), above, |ui| {
+                    self.render_row(ui, view, at, &caps);
+                });
                 let by = view.images.grown();
                 if by != 0. {
                     self.grown.push((at, by));
@@ -143,15 +164,13 @@ impl ChildRows<'_> {
         ui: &mut Ui<'_>,
         view: &mut timeline_view::View<'_>,
         at: usize,
-        more: usize,
         caps: &crate::history_actions::Caps,
     ) {
         let projection = view.projection;
         let actions = self.actions;
         ui.column().w(cpui::Sizing::Percent(1.)).children(|ui| {
-            let visible = projection.at(at - more).unwrap();
-            let (paint, body, position) =
-                view.row_with_response(ui, at - more, visible, 0., self.toggle);
+            let visible = projection.at(at).unwrap();
+            let (paint, body, position) = view.row_with_response(ui, at, visible, 0., self.toggle);
             if let Some(action) = paint {
                 match action {
                     PaintAction::Picture(picture) => {
@@ -167,77 +186,100 @@ impl ChildRows<'_> {
                     ui, actions, projection, ordinal, caps, 0., &body,
                 );
             }
-            if at + 1 == projection.len() + more {
+            if at + 1 == projection.len() {
                 ui.column().h(32).children(|_| {});
             }
         });
     }
 }
+/// How much room the line above a partly loaded history takes.
+fn older_lead(ui: &Ui<'_>, has_more: bool) -> f32 {
+    if has_more {
+        Above::HEIGHT * ui.theme().text_scale
+    } else {
+        0.
+    }
+}
+
 impl State {
-    fn scroll_history(&mut self, ui: &mut Ui<'_>, list: &cpui::Response, connected: bool) -> bool {
+    fn scroll_history(
+        &mut self,
+        ui: &mut Ui<'_>,
+        list: &cpui::Response,
+        mut leads: Leads,
+        connected: bool,
+    ) -> bool {
         let child = self;
-        let more = usize::from(child.has_more);
         let busy = child.loading || child.opening || child.preparing;
-        let projection = &child.timeline.projection;
-        let (top, _) = ui.top_row(list);
-        let input = crate::history_load::ScrollInput::for_list(ui, list, top <= more + 1);
-        if input.wheel != 0. || ui.input().pressed {
-            child.pinned = None;
+        let at = ui.top_row(list);
+        let place = child.timeline.projection.at(at.0).map(|row| {
+            let (ordinal, part) = row.anchor();
+            leads.place(Spot::Item(ordinal, part), at.1)
+        });
+        let input = crate::history_load::ScrollInput::for_list(ui, list, at.0 <= 1);
+        if input.wheel != 0. || ui.input().pressed && list.hovered() {
+            child.restore = None;
         }
         let upward = child
             .upward
-            .observe(ui, list, child.epoch, top, &input, "child");
+            .observe(ui, list, child.epoch, at.0, &input, "child");
         if child.restore.is_some() || input.wheel != 0. {
             child.upward.stop_filling();
         }
-        let mut older = child.has_more
+        let can_load = child.has_more
             && !busy
             && connected
+            && !matches!(child.error_kind, Some(ErrorKind::History | ErrorKind::Open));
+        let older = can_load
             && (upward
                 || input.at_top
                 || (child.restore.is_none()
                     && child
                         .upward
                         .fill_short_page(child.history_before, || ui.request_repaint())));
-        if let Some((ordinal, part, y)) = child.restore {
-            if projection.contains(ordinal) || !child.has_more && !child.opening {
-                ui.set_top_row(list, projection.position(ordinal, part) + more, y);
-                child.restore = None;
-            } else if !child.opening && !child.loading {
-                older = true;
-            }
-        } else if let Some(((ordinal, part, y), frames)) = child.pinned {
-            if projection.contains(ordinal) {
-                ui.set_top_row(list, projection.position(ordinal, part) + more, y);
-            }
-            child.pinned = (frames > 1).then_some(((ordinal, part, y), frames.saturating_sub(1)));
-        }
-        child.remember_position(ui, list, more);
-        older
+        child.keep_place(ui, list, &mut leads, (at, place));
+        leads.end(ui, list);
+        child.follow(ui, list);
+        older || can_load && child.restore.is_some()
     }
-    fn remember_position(&mut self, ui: &mut Ui<'_>, list: &cpui::Response, more: usize) {
-        let child = self;
-        let projection = &child.timeline.projection;
-        if child.restore.is_none() {
-            if ui.is_scrolled_to_end(list) {
-                child.bookmark = None;
-            } else {
-                let (at, y) = ui.top_row(list);
-                if let Some(visible) = at.checked_sub(more).and_then(|at| projection.at(at)) {
-                    let (ordinal, part) = visible.anchor();
-                    child.bookmark = Some((ordinal, part, y));
-                }
+
+    /// Takes the reader where they were, or keeps them where they are.
+    fn keep_place(
+        &mut self,
+        ui: &mut Ui<'_>,
+        list: &cpui::Response,
+        leads: &mut Leads,
+        (at, place): ((usize, f32), Option<Place>),
+    ) {
+        let projection = &self.timeline.projection;
+        let first = older_lead(ui, self.has_more);
+        let whole = !self.has_more && !self.opening;
+        let find = |spot: Spot| {
+            let known = spot.ordinal().is_some_and(|at| projection.contains(at));
+            let (row, spot) = (known || whole).then(|| row_of(projection, 0, spot))??;
+            Some((row, spot, if row == 0 { first } else { 0. }))
+        };
+        if let Some(sought) = self.restore {
+            if let Some((row, spot, lead)) = find(sought.spot) {
+                let place = sought.remap(spot);
+                leads.show(ui, list, row, place, lead);
+                (self.restore, self.bookmark) = (None, Some(place));
             }
+        } else if ui.is_scrolled_to_end(list) {
+            self.bookmark = None;
+        } else if let Some(place) = place {
+            self.bookmark = Some(leads.hold(ui, list, (at, place), self.bookmark, find));
         }
+    }
+
+    fn follow(&mut self, ui: &mut Ui<'_>, list: &cpui::Response) {
         let at_end = ui.is_scrolled_to_end(list);
-        let revision = child.timeline.live_revision;
-        if at_end || child.seen.0 != child.epoch {
-            child.seen = (child.epoch, revision);
+        let revision = self.timeline.live_revision;
+        if at_end || self.seen.0 != self.epoch {
+            self.seen = (self.epoch, revision);
         }
-        if !at_end && crate::jump_latest_button(ui, 24., revision > child.seen.1) {
-            child.restore = None;
-            child.pinned = None;
-            child.bookmark = None;
+        if !at_end && crate::jump_latest_button(ui, 24., revision > self.seen.1) {
+            (self.restore, self.bookmark) = (None, None);
             ui.scroll_to_end(list);
         }
     }

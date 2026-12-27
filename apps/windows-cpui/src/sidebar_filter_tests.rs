@@ -113,6 +113,30 @@ fn a_running_row_that_saves_a_change_still_shows_one_mark() {
 }
 
 #[test]
+fn a_moved_rows_disclosure_ignores_the_incoming_click() {
+    let mut app = sidebar_fixture("en", false);
+    let mut parent = app.catalog[1].clone();
+    parent.child_count = 1;
+    app.upsert(vec![parent.clone()]);
+    let mut d = Driver::with_size(Paging(app, false), 280., 720.);
+    for _ in 0..4 {
+        d.frame();
+    }
+    let toggle = t("sidebar.children").replace("{n}", "1");
+    let before = d.node(Role::Button, &toggle).bounds().unwrap().y0;
+    d.app.0.product.prefs["unreadCompleted"] = json!({"codex:row2":true});
+    d.app.0.product.sidebar.dirty = true;
+    d.frame();
+    d.frame();
+    assert!(d.node(Role::Button, &toggle).bounds().unwrap().y0 > before);
+    d.click(Role::Button, &toggle);
+    assert!(!d.app.0.product.sidebar.children_open.contains(&parent.id));
+    d.app.0.product.sidebar.places.settle();
+    d.click(Role::Button, &toggle);
+    assert!(d.app.0.product.sidebar.children_open.contains(&parent.id));
+}
+
+#[test]
 fn sidebar_paging_groups_the_project_and_keeps_global_history_separate() {
     for (width, lang, dark) in [(256., "zh", false), (220., "zh", true), (256., "en", false)] {
         let app = sidebar_fixture(lang, dark);

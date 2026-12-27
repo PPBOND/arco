@@ -36,20 +36,22 @@ enum Problem {
 #[derive(Default)]
 pub(super) struct Folders {
     purpose: Purpose,
+    view: u64,
     shown: Option<FsListResult>,
     finder: Finder,
     /// The name of a new folder, while the user enters one.
     name: Option<String>,
     waiting: bool,
     problem: Option<Problem>,
-    /// The path that was asked for last.
+    /// Only a path entered as a possible program, never a directory row or breadcrumb.
     typed: Option<String>,
     /// A program whose path the user entered.
     program: Option<String>,
 }
 
 enum Action {
-    List(String),
+    List(Option<String>),
+    CheckProgram(String),
     /// Adds the folder, or a new one of this name in it.
     Add(String, Option<String>),
     /// The folder or the program for an agent.
@@ -110,7 +112,7 @@ impl Folders {
             }
             let path = self.shown.as_ref().map_or("", |shown| shown.path.as_str());
             let opened = browser::trail(ui, ("monitor", host.name), path, !ready, width);
-            action = opened.map(Action::List);
+            action = opened.map(|path| Action::List(self.shown.as_ref().map(|_| path)));
             divider(ui);
             let mut named = false;
             ui.column().w_fill().h(height).gap(0).children(|ui| {
@@ -191,7 +193,14 @@ impl Folders {
             if self.waiting {
                 browser::loading(ui);
             } else {
-                ui.spacer();
+                let retry = ui
+                    .column()
+                    .fill()
+                    .center()
+                    .children(|ui| ui.button(if zh { "重试" } else { "Retry" }).clicked());
+                if retry {
+                    return Some(Action::List(None));
+                }
             }
             return None;
         };
@@ -224,8 +233,11 @@ impl Folders {
             Opened::Row(at) if !shown.entries[at].is_dir => {
                 Action::Choose(shown.entries[at].path.clone())
             }
-            Opened::Row(at) => Action::List(shown.entries[at].path.clone()),
-            Opened::Path(path) => Action::List(path),
+            Opened::Row(at) => Action::List(Some(shown.entries[at].path.clone())),
+            Opened::Path(path) if matches!(self.purpose, Purpose::Program(_)) => {
+                Action::CheckProgram(path)
+            }
+            Opened::Path(path) => Action::List(Some(path)),
         })
     }
 
@@ -244,7 +256,7 @@ impl Folders {
         let folder = self
             .shown
             .as_ref()
-            .map(|shown| shown.path.clone())
+            .map(|shown| shown.path.as_str())
             .filter(|path| !path.is_empty());
         if matches!(self.purpose, Purpose::Program(_)) {
             // A click on a program chooses it.
@@ -258,7 +270,7 @@ impl Folders {
             (false, true) => "选择",
             (false, false) => "Choose",
         };
-        let (label, usable) = match (&self.name, &folder) {
+        let (label, usable) = match (&self.name, folder) {
             (Some(name), _) => (
                 if zh {
                     "创建并添加"
@@ -286,7 +298,9 @@ impl Folders {
         if pressed.cancel {
             return Some(Action::Close);
         }
-        let folder = folder.filter(|_| usable && (pressed.confirm || entered))?;
+        let folder = folder
+            .filter(|_| usable && (pressed.confirm || entered))?
+            .to_owned();
         if !project {
             return Some(Action::Choose(folder));
         }
@@ -388,13 +402,17 @@ fn explain(message: String, zh: bool) -> Problem {
 impl Conversation {
     /// Shows the folders of the host. The file dialog of this PC knows nothing about them.
     pub(crate) fn choose_on_host(&mut self, ui: &mut Ui<'_>, purpose: Purpose) {
+        // A previous add can finish after cancellation. Its project list update still arrives.
+        self.supersede_fetch("computerProject");
         let state = self.remote_projects.get_or_insert_with(Default::default);
         state.picker = None;
+        state.added = None;
         state.folders = Some(Folders {
             purpose,
+            view: self.view,
             ..Folders::default()
         });
-        self.request_folders(None);
+        self.request_folders(None, false);
         ui.open_dialog(ID);
     }
 
@@ -415,7 +433,7 @@ impl Conversation {
     }
 
     /// Without a path the computer lists its user's home folder.
-    fn request_folders(&mut self, path: Option<String>) {
+    fn request_folders(&mut self, path: Option<String>, check_program: bool) {
         self.folders_requested();
         let Some(folders) = self.folders() else {
             return;
@@ -425,9 +443,9 @@ impl Conversation {
             // Accounts and programs are often in folders that are hidden.
             params["folders"] = json!(true);
         }
+        folders.typed = if check_program { path.clone() } else { None };
         if let Some(path) = path {
-            folders.typed = Some(path.clone());
-            params["path"] = json!(path);
+            params["path"] = Value::String(path);
         }
         self.fetch("fs.list", params, "computerFolders");
     }
@@ -456,8 +474,11 @@ impl Conversation {
         let Some(folders) = &mut state.folders else {
             return;
         };
-        if !ui.is_dialog_open(ID) {
+        if !ui.is_dialog_open(ID)
+            || folders.purpose == Purpose::Project && folders.view != self.view
+        {
             state.folders = None;
+            ui.close_dialog(ID);
             return;
         }
         // A lost connection takes the reply with it, so the dialog is usable once it returns.
@@ -469,7 +490,8 @@ impl Conversation {
         };
         let entered = folders.program.take().map(Action::Choose);
         match entered.or_else(|| folders.view(ui, &host, zh, online)) {
-            Some(Action::List(path)) => self.request_folders(Some(path)),
+            Some(Action::List(path)) => self.request_folders(path, false),
+            Some(Action::CheckProgram(path)) => self.request_folders(Some(path), true),
             Some(Action::Choose(path)) => self.chosen_on_host(ui, path),
             Some(Action::Add(path, create)) => {
                 self.folders_requested();
@@ -512,11 +534,20 @@ impl Conversation {
     }
 
     pub(crate) fn computer_project_added(&mut self, value: Value) {
-        let Ok(project) = serde_json::from_value::<arco_proto::Project>(value) else {
+        let project = match serde_json::from_value::<arco_proto::Project>(value) {
+            Ok(project) => project,
+            Err(error) => return self.computer_folders_failed(error.to_string()),
+        };
+        let Some(state) = &mut self.remote_projects else {
             return;
         };
-        if let Some(state) = &mut self.remote_projects {
-            state.added = Some(project.name);
+        state.added = Some(project.name);
+        if state
+            .folders
+            .as_ref()
+            .is_none_or(|folders| folders.view != self.view)
+        {
+            return;
         }
         if self.selected.is_empty() {
             self.select_new_cwd(project.path);

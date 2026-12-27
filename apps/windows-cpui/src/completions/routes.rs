@@ -1,15 +1,8 @@
 use super::*;
-use arco_proto::conversation::Preview;
-#[derive(Default)]
-struct ReviewAction {
-    more: bool,
-    dismiss: bool,
-    confirm: bool,
-}
 impl Conversation {
-    pub(crate) fn route_panel(&mut self, ui: &mut Ui<'_>, draft: &mut String, changed: &mut bool) {
+    /// What the message box says about a switch: how far it is, or why it was refused.
+    pub(crate) fn route_panel(&mut self, ui: &mut Ui<'_>) {
         let zh = assets::language(&self.product.prefs).starts_with("zh");
-
         if self.show_route_status(ui, zh) {
             return;
         }
@@ -35,71 +28,8 @@ impl Conversation {
                 .truncate()
                 .tooltip(error);
         }
-
-        if selection.undo {
-            let (at, text) = &selection.query;
-            let at = draft.floor_char_boundary(*at);
-            draft.insert_str(at, text);
-            *changed = true;
-            let key = owner.to_owned();
-            self.product.continuity.routes.remove(&key);
-            return;
-        }
         if self.selected.is_empty() {
             self.select_initial_model(ui, zh);
-            return;
-        }
-        self.review_route(ui, zh);
-    }
-    fn review_route(&mut self, ui: &mut Ui<'_>, zh: bool) {
-        let selection = self
-            .product
-            .continuity
-            .routes
-            .get_mut(&self.selected)
-            .unwrap();
-        if selection.preview.is_none() {
-            selection.notice_shown = true;
-            return;
-        }
-        if selection
-            .preview
-            .as_ref()
-            .is_some_and(|(_, p)| selection.can_send_without_review(p))
-            && !selection.details
-        {
-            return;
-        }
-        let (params, mut preview) = selection.preview.take().unwrap();
-        let ReviewAction {
-            more,
-            dismiss,
-            confirm,
-        } = review_inline(ui, selection, &mut preview, zh);
-        selection.preview = Some((params, preview));
-        if more {
-            selection.history_pages += 1;
-            let (mut params, _) = selection.preview.take().unwrap();
-            params["historyPages"] = json!(selection.history_pages);
-            selection.dismiss_review();
-            self.rpc(
-                "conversations.preview",
-                params.clone(),
-                crate::application::Pending::RoutePreview(
-                    self.selected.clone(),
-                    params,
-                    crate::application::PreviewStep::Initial,
-                ),
-            );
-            return;
-        }
-        if confirm {
-            selection.confirmed = true;
-            return;
-        }
-        if dismiss {
-            selection.dismiss_review();
-            self.product.composer.request_focus = true;
         }
     }
 
@@ -111,9 +41,9 @@ impl Conversation {
             .get(&self.selected)
         {
             ui.text(if zh {
-                "已恢复交接记录，仅供参考。选择目标后重新确认。"
+                "这是上次切换时附带的历史，仅供参考。消息没有自动发送。"
             } else {
-                "Recovered handoff · reference only. Select a target for a new review."
+                "The history that went along with the last switch, for reference. Nothing was sent."
             })
             .text_sm()
             .w_fill();
@@ -167,6 +97,13 @@ impl Conversation {
             selection.poll = Some(Instant::now());
         }
         if let Some(method) = reservation_controls(ui, &selection.phase, zh) {
+            // An interrupted message is not a cancelled switch: it can have arrived.
+            if method == "conversations.cancel"
+                && selection.phase != "possible"
+                && let Some(sending) = &mut selection.sending
+            {
+                sending.cancelled = true;
+            }
             self.action(method, json!({"threadId":self.selected}));
         } else if poll {
             let id = self.selected.clone();
@@ -248,210 +185,6 @@ fn reservation_controls(ui: &mut Ui<'_>, phase: &str, zh: bool) -> Option<&'stat
         }
     });
     action
-}
-
-fn review_inline(
-    ui: &mut Ui<'_>,
-    selection: &mut Selection,
-    preview: &mut Preview,
-    zh: bool,
-) -> ReviewAction {
-    let tr = |cn: &'static str, en: &'static str| if zh { cn } else { en };
-    let mut action = ReviewAction::default();
-    let ready = preview.tokens <= preview.available;
-    let surface = ui.theme().foreground.alpha(0.045);
-    ui.column()
-        .w_fill()
-        .gap(4)
-        .p(10)
-        .mb(8)
-        .rounded(10)
-        .bg(surface)
-        .children(|ui| {
-            if preview.warning {
-                ui.text(tr(
-                    "即将达到用量提醒值",
-                    "Approaching usage warning threshold",
-                ))
-                .text_sm()
-                .w_fill();
-            }
-            if !selection.can_send_without_review(preview) {
-                ui.text(&preview.destination).text_sm().w_fill();
-                for label in &preview.access {
-                    ui.text(label).text_sm().w_fill();
-                }
-            }
-            if selection.details {
-                ui.scroll().w_fill().max_h(208).gap(8).children(|ui| {
-                    review_target(ui, selection, preview, zh);
-                    excerpts(ui, selection, preview, zh);
-                    action.more = transfer_controls(ui, selection, preview, zh);
-                });
-            }
-            if !ready {
-                ui.text(tr(
-                    "上下文超出模型余量，请缩短历史摘录。",
-                    "Reduce the excerpts to fit the target.",
-                ))
-                .text_sm()
-                .w_fill();
-            }
-            ui.row().w_fill().items_center().gap(4).children(|ui| {
-                let label = if selection.details {
-                    tr("收起", "Less")
-                } else {
-                    tr("详情", "Details")
-                };
-                if ui.button(label).ghost().small().clicked() {
-                    selection.details = !selection.details;
-                }
-                ui.spacer();
-                if ready
-                    && !selection.can_send_without_review(preview)
-                    && selection.can_confirm_review(preview)
-                {
-                    action.confirm = ui
-                        .button(tr("确认并发送", "Confirm and send"))
-                        .small()
-                        .clicked();
-                }
-                action.dismiss = ui.button(tr("取消", "Cancel")).ghost().small().clicked();
-            });
-        });
-    action
-}
-
-fn review_target(ui: &mut Ui<'_>, selection: &Selection, preview: &Preview, zh: bool) {
-    let target = &selection.target;
-    let tr = |cn: &'static str, en: &'static str| if zh { cn } else { en };
-    let ink = ui.theme().foreground;
-    let mark = assets::icon_color_at(ui, &target.agent_id, true, ink, 18.);
-    ui.row().w_fill().gap(8).items_center().children(|ui| {
-        ui.image(&mark).size(18, 18);
-        ui.text(&target.label)
-            .font_medium()
-            .text_size(15.)
-            .truncate()
-            .w_fill();
-        ui.text(format!("{} · {}", target.model, target.option_id))
-            .text_size(11.)
-            .muted()
-            .truncate();
-    });
-    if preview.requires_access {
-        let size = count(preview.tokens);
-        let left = count(preview.available.saturating_sub(preview.tokens));
-        let info = if zh {
-            format!("上下文约 {size} tokens · 还可添加 {left}")
-        } else {
-            format!("≈ {size} context tokens · {left} spare")
-        };
-        ui.text(info).text_size(12.).muted().w_fill();
-        if let Some(remaining) = preview.window_remaining {
-            let (room, reserve) = (count(remaining), count(preview.work_reserve));
-            ui.text(if zh {
-                format!("目标剩余 {room} · 已预留 {reserve} 给回复和工具")
-            } else {
-                format!("{room} free in target · {reserve} reserved for work")
-            })
-            .text_size(12.)
-            .muted()
-            .w_fill();
-        }
-    }
-    if preview.warning {
-        let color = assets::color(&assets::current_palette()["warningForeground"]);
-        ui.text(tr(
-            "预计达到会话或模型的用量提醒值",
-            "This send may reach a conversation or model warning threshold",
-        ))
-        .text_size(12.)
-        .text_color(color)
-        .w_fill();
-    }
-}
-
-fn excerpts(ui: &mut Ui<'_>, selection: &mut Selection, preview: &mut Preview, zh: bool) {
-    let tr = |cn: &'static str, en: &'static str| if zh { cn } else { en };
-    if !preview.sections.is_empty() {
-        ui.separator();
-        ui.text(tr("历史摘录", "History excerpts"))
-            .font_medium()
-            .text_sm();
-        let mut edited = false;
-        let offset = page_controls(
-            ui,
-            tr("历史摘录", "Excerpts"),
-            &mut selection.excerpt_page,
-            preview.sections.len(),
-            4,
-            zh,
-        );
-        for (i, part) in preview.sections.iter_mut().enumerate().skip(offset).take(4) {
-            edited |= review_section(ui, i, part, zh);
-        }
-        if edited {
-            let rows = preview
-                .sections
-                .iter()
-                .filter(|s| !s.text.is_empty())
-                .map(|s| json!([s.source, s.kind, s.text]).to_string())
-                .collect::<Vec<_>>();
-            preview.text = if rows.is_empty() {
-                String::new()
-            } else {
-                format!(
-                    "{}{}\n\n",
-                    arco_proto::conversation::HANDOFF_HEADER,
-                    rows.join("\n")
-                )
-            };
-            preview.tokens = arco_proto::conversation::estimate(&preview.text);
-            if let Some(at) = preview.warning_at {
-                preview.warning = preview.tokens >= at;
-            }
-        }
-    }
-}
-
-fn transfer_controls(
-    ui: &mut Ui<'_>,
-    selection: &mut Selection,
-    preview: &Preview,
-    zh: bool,
-) -> bool {
-    let tr = |cn: &'static str, en: &'static str| if zh { cn } else { en };
-    let mut more = false;
-    if selection.history_pages < 3
-        && preview
-            .omissions
-            .iter()
-            .any(|reason| reason == "Older history outside loaded window")
-    {
-        more = ui
-            .button(tr(
-                "补读更早记录并重新预览",
-                "Load earlier history and review again",
-            ))
-            .small()
-            .ghost()
-            .clicked();
-    }
-    if !preview.omissions.is_empty() {
-        ui.text(
-            preview
-                .omissions
-                .iter()
-                .map(|reason| handoff_note(reason, zh))
-                .collect::<Vec<_>>()
-                .join(" · "),
-        )
-        .text_size(12.)
-        .muted()
-        .w_fill();
-    }
-    more
 }
 
 pub(super) fn enrollment_note(zh: bool) -> &'static str {

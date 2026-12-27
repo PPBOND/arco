@@ -1,5 +1,5 @@
 use super::*;
-use crate::{Backend, Update, document::Block};
+use crate::{Backend, Update, document::Block, reading::Place};
 use arco_proto::{Item, ItemKind, ThreadEvent, rpc::ThreadOpenResult};
 
 fn item(ordinal: u64, text: &str) -> Item {
@@ -72,6 +72,48 @@ fn contents(app: &Conversation) -> Vec<&str> {
 }
 
 #[test]
+#[ignore = "time UI delivery of shared item replacements while another thread is open"]
+fn perf_inactive_items() {
+    use std::{sync::Arc, time::Instant};
+    let (mut app, mut commands) = fixture();
+    load(&mut app, "a", "A");
+    load(&mut app, "b", "B");
+    drain(&mut commands);
+    let mut times = Vec::new();
+    for round in 0..6 {
+        // The core's replay log keeps its own reference to each event.
+        let events: Vec<_> = (0..64)
+            .map(|i| {
+                let seq = 42 + round * 64 + i;
+                let mut answer = item(201, "");
+                answer.kind = ItemKind::AgentMessage {
+                    text: "x".repeat(128 * 1024),
+                    streaming: true,
+                };
+                Arc::new(arco_proto::rpc::ServerEvent::Thread {
+                    thread_id: "a".into(),
+                    seq,
+                    event: ThreadEvent::ItemUpdated { item: answer },
+                })
+            })
+            .collect();
+        let start = Instant::now();
+        for event in &events {
+            app.deliver(Update::Event(event.clone()));
+        }
+        let elapsed = start.elapsed().as_secs_f64() * 1000.;
+        if round != 0 {
+            times.push(elapsed);
+        }
+        assert_eq!(contents(&app), ["B"]);
+    }
+    app.open("a".into());
+    assert!(app.opening);
+    assert_eq!(opens(&drain(&mut commands)), 1);
+    println!("INACTIVE {times:?}");
+}
+
+#[test]
 fn rotating_short_threads_uses_snapshots_without_another_open() {
     let (mut app, mut commands) = fixture();
     for id in ["d", "e", "f"] {
@@ -107,7 +149,7 @@ fn oversized_session_restores_a_page_and_only_an_anchor_inside_that_page() {
         app.update_model(Update::opened(app.generation, result));
         app.finish_history_for_test();
         if let Some(at) = anchor {
-            app.bookmarks.insert("a".into(), (at, 0, -3.));
+            app.bookmarks.insert("a".into(), Place::item(at, 0, -3.));
         }
         load(&mut app, "b", "B");
         drain(&mut commands);
@@ -115,7 +157,10 @@ fn oversized_session_restores_a_page_and_only_an_anchor_inside_that_page() {
         assert!(app.snapshot_ready && !app.opening);
         assert_eq!(app.timeline.item_count(), (items - expected + 1) as usize);
         assert_eq!(app.timeline.rows.front().unwrap().ordinal, expected);
-        assert_eq!(app.restore.map(|v| v.0), anchor.filter(|&n| n >= expected));
+        assert_eq!(
+            app.restore.and_then(Place::ordinal),
+            anchor.filter(|&n| n >= expected)
+        );
         assert!(
             !drain(&mut commands)
                 .iter()
@@ -126,6 +171,221 @@ fn oversized_session_restores_a_page_and_only_an_anchor_inside_that_page() {
             drain(&mut commands)
                 .iter()
                 .any(|cmd| matches!(cmd, Command::Earlier(_, _, n, 41) if *n == expected))
+        );
+    }
+}
+
+fn opens(commands: &[Command]) -> usize {
+    let open = |command: &&Command| matches!(command, Command::Open(..) | Command::Reopen(..));
+    commands.iter().filter(open).count()
+}
+
+#[test]
+fn an_interrupted_return_to_an_earlier_session_keeps_its_place() {
+    let place = Place {
+        spot: crate::reading::Spot::Past(18, 7, 2),
+        above: 12.,
+    };
+    for (cached, dirty) in [(false, false), (true, false), (true, true)] {
+        let (mut app, mut commands) = fixture();
+        if cached {
+            load(&mut app, "a", "A");
+            load(&mut app, "b", "B");
+            if dirty {
+                app.recent.item_changed("a", 42);
+            }
+        }
+        drain(&mut commands);
+        app.bookmarks.insert("a".into(), place);
+        app.open("a".into());
+        assert_eq!(app.restore, Some(place));
+        if dirty {
+            let sent = drain(&mut commands);
+            assert!(sent.iter().any(|c| matches!(c, Command::Open(..))));
+        }
+        app.reopen();
+        assert_eq!(app.restore, Some(place));
+        app.open("b".into());
+        assert_eq!(app.restore, None);
+        app.open("a".into());
+        assert_eq!(app.restore, Some(place));
+        app.new_thread(None);
+        assert!(app.restore.is_none(), "a blank pane cannot restore a place");
+        assert_eq!(app.bookmarks["a"], place);
+    }
+}
+
+#[test]
+fn a_pending_search_follows_a_refresh_but_not_a_switch() {
+    for switch in [false, true] {
+        let (mut app, _) = fixture();
+        load(&mut app, "a", "A");
+        app.search_jump = Some(("message-200".into(), "needle".into()));
+        app.resolve_search_jump();
+        let lookup = app.product.next;
+
+        if switch {
+            app.open("b".into());
+        } else {
+            app.reopen();
+        }
+        app.reject_reply(lookup, "busy".into(), "Old lookup".into());
+        assert!(app.status.is_empty());
+        let result = snapshot(&app, vec![item(200, "needle")], 42);
+        app.update_model(Update::opened(app.generation, result));
+        app.finish_history_for_test();
+        assert_eq!(app.find_reveal, (!switch).then_some(200));
+        assert!(app.search_jump.is_none());
+    }
+}
+
+#[test]
+fn a_rejected_option_cannot_survive_a_switch_in_the_cached_snapshot() {
+    for away in [false, true] {
+        let (mut app, mut commands) = fixture();
+        load(&mut app, "a", "A");
+        let options = serde_json::json!([{
+            "id":"effort", "name":"Effort", "category":"thought_level", "currentValue":"low",
+            "choices":[{"value":"low","name":"Low"},{"value":"high","name":"High"}]
+        }]);
+        app.report_options(serde_json::from_value(options.clone()).unwrap());
+        app.change_option("effort", "high");
+        let request = app.product.next;
+        assert_eq!(app.product.options[0].current_value, "high");
+        load(&mut app, "b", "B");
+        let reject = |app: &mut Conversation| {
+            app.reject_reply(request, "busy".into(), "Refused".into());
+        };
+        if away {
+            reject(&mut app);
+        }
+        drain(&mut commands);
+        app.open("a".into());
+        assert!(app.snapshot_ready && app.product.options.is_empty());
+        let sent = drain(&mut commands);
+        assert_eq!(opens(&sent), 0);
+        let read = sent.into_iter().find_map(|cmd| match cmd {
+            Command::Rpc(id, "agents.options", params) if params["threadId"] == "a" => Some(id),
+            _ => None,
+        });
+        if !away {
+            reject(&mut app);
+        }
+        app.receive_reply(
+            read.unwrap(),
+            serde_json::json!({"options":options,"commands":[],"needsSession":false}),
+        );
+        assert_eq!(app.product.options[0].current_value, "low");
+    }
+}
+
+#[test]
+fn an_answer_that_grew_out_of_sight_is_there_without_another_open() {
+    // The control brings the same text for an item that is not the open answer.
+    for (target, expected) in [("message-50", 0), ("message-49", 1)] {
+        let (mut app, mut commands) = fixture();
+        app.open("a".into());
+        let mut items: Vec<_> = (1..=50).map(|n| item(n, "page")).collect();
+        items[49].kind = ItemKind::AgentMessage {
+            text: "Begin".into(),
+            streaming: true,
+        };
+        let result = snapshot(&app, items, 41);
+        app.update_model(Update::opened(app.generation, result));
+        app.finish_history_for_test();
+        load(&mut app, "b", "B");
+        drain(&mut commands);
+
+        let part = " 词";
+        app.update_model(Update::Deltas(crate::backend::Deltas {
+            thread: "a".into(),
+            item: target.into(),
+            first: 42,
+            text: part.repeat(64),
+            ends: (1..=64).map(|n| n * part.len()).collect(),
+        }));
+        assert_eq!(contents(&app), ["B"]);
+        app.open("a".into());
+        assert_eq!(opens(&drain(&mut commands)), expected, "{target}");
+        assert_eq!(app.snapshot_ready, expected == 0, "{target}");
+        if expected != 0 {
+            continue;
+        }
+        let text = |app: &Conversation| {
+            let actions = &app.timeline.actions;
+            actions.streaming_text(50, target).unwrap().to_owned()
+        };
+        let grown = ["Begin", &part.repeat(64)].concat();
+        assert_eq!(text(&app), grown);
+        // Older pages still belong to the snapshot, and live text goes on from the run.
+        assert_eq!((app.seq, app.snapshot_seq), (105, 41));
+        app.event(
+            106,
+            ThreadEvent::TextDelta {
+                item_id: target.into(),
+                delta: " end".into(),
+            },
+        );
+        assert_eq!(text(&app), [grown.as_str(), " end"].concat());
+        app.earlier();
+        let sent = drain(&mut commands);
+        assert_eq!(opens(&sent), 0);
+        assert!(
+            sent.iter()
+                .any(|sent| matches!(sent, Command::Earlier(_, _, 1, 41)))
+        );
+    }
+}
+
+#[test]
+fn the_kept_end_of_a_long_changed_session_shows_at_once_and_never_joins_the_new_page() {
+    // It changed before the reader left, or after that.
+    for away in [false, true] {
+        let (mut app, mut commands) = fixture();
+        app.open("a".into());
+        let items = (1..=650).map(|n| item(n, "old")).collect();
+        let result = snapshot(&app, items, 41);
+        app.update_model(Update::opened(app.generation, result));
+        app.finish_history_for_test();
+        let change = Update::event(arco_proto::rpc::ServerEvent::Thread {
+            thread_id: "a".into(),
+            seq: 42,
+            event: ThreadEvent::ItemUpdated {
+                item: item(650, "changed"),
+            },
+        });
+        if away {
+            load(&mut app, "b", "B");
+            app.update_model(change);
+        } else {
+            app.update_model(change);
+            load(&mut app, "b", "B");
+        }
+        drain(&mut commands);
+
+        app.open("a".into());
+        assert!(app.opening && !app.snapshot_ready);
+        assert_eq!(contents(&app).len(), 50, "the end shows at once");
+        app.earlier();
+        let sent = drain(&mut commands);
+        assert_eq!(opens(&sent), 1);
+        assert!(!sent.iter().any(|sent| matches!(sent, Command::Earlier(..))));
+
+        // The pages overlap and their items have the same IDs. Joined, 601 to 611 would stay old.
+        let items = (612..=661).map(|n| item(n, "new")).collect();
+        let result = snapshot(&app, items, 60);
+        app.update_model(Update::opened(app.generation, result));
+        app.finish_history_for_test();
+        assert_eq!(contents(&app), ["new"; 50]);
+        assert_eq!(
+            (app.history_before, app.has_more, app.seq, app.snapshot_seq),
+            (Some(612), true, 60, 60)
+        );
+        app.earlier();
+        assert!(
+            drain(&mut commands)
+                .iter()
+                .any(|sent| matches!(sent, Command::Earlier(_, _, 612, 60)))
         );
     }
 }
@@ -156,7 +416,7 @@ fn switching_back_moves_prepared_messages_keeps_drafts_and_loads_older_only_on_d
     load(&mut app, "a", "Latest A");
     let original_text = contents(&app)[0].as_ptr();
     app.drafts.insert("a".into(), "Unsent 中文".into());
-    app.bookmarks.insert("a".into(), (1, 0, -6.));
+    app.bookmarks.insert("a".into(), Place::item(1, 0, -6.));
     load(&mut app, "b", "Latest B");
     app.open("a".into());
     assert!(!app.opening && !app.loading);
@@ -191,6 +451,32 @@ fn switching_back_moves_prepared_messages_keeps_drafts_and_loads_older_only_on_d
     let sent = drain(&mut commands);
     assert_eq!(sent.len(), 1);
     assert!(matches!(&sent[0], Command::Earlier(g, id, 201, 41) if *g == generation && id == "a"));
+}
+
+#[test]
+fn an_earlier_page_ahead_of_the_subscription_is_visible_but_revalidated_on_return() {
+    let (mut app, _) = fixture();
+    load(&mut app, "a", "Tail");
+    app.earlier();
+    app.update_model(Update::Earlier(
+        app.generation,
+        arco_proto::rpc::ThreadItemsResult {
+            items: vec![item(200, "Earlier")],
+            has_more: true,
+            seq: Some(42),
+        },
+    ));
+    app.finish_history_for_test();
+    assert_eq!(app.seq, 41);
+    load(&mut app, "b", "Other");
+    app.open("a".into());
+    assert_eq!(contents(&app), ["Earlier", "Tail"]);
+    assert!(app.opening && !app.snapshot_ready);
+    let page = snapshot(&app, vec![item(201, "Tail")], 42);
+    app.update_model(Update::opened(app.generation, page));
+    app.finish_history_for_test();
+    assert_eq!(contents(&app), ["Tail"]);
+    assert_eq!(app.history_before, Some(201));
 }
 
 #[test]
@@ -282,6 +568,94 @@ fn resync_and_disconnect_never_reuse_an_unvalidated_snapshot_as_current() {
 }
 
 #[test]
+fn resync_keeps_settings_unread_work_and_the_open_summary() {
+    let (mut app, mut commands) = fixture();
+    app.open("a".into());
+    let mut open = snapshot(&app, vec![item(201, "A")], 41);
+    open.thread.title = "Newer than the catalogue".into();
+    app.update_model(Update::opened(app.generation, open));
+    app.finish_history_for_test();
+    app.product.host.visible = true;
+    app.product.settings_page = Some("general".into());
+    app.product.prefs["unreadCompleted"] = serde_json::json!({"a":true});
+    drain(&mut commands);
+    app.update_model(Update::event(arco_proto::rpc::ServerEvent::AppResync {}));
+    assert_eq!(opens(&drain(&mut commands)), 1);
+    assert_eq!(app.product.settings_page.as_deref(), Some("general"));
+    assert_eq!(app.product.prefs["unreadCompleted"]["a"], true);
+    assert_eq!(
+        app.product.thread.as_ref().unwrap().title,
+        "Newer than the catalogue"
+    );
+    app.open("b".into());
+    app.open("a".into());
+    assert!(app.product.settings_page.is_none());
+    assert_ne!(app.product.prefs["unreadCompleted"]["a"], true);
+}
+
+#[test]
+fn a_failed_refresh_keeps_rows_and_allows_the_error_toast() {
+    let (mut app, _) = fixture();
+    load(&mut app, "a", "A");
+    app.earlier();
+    assert!(app.loading);
+    app.update_model(Update::Disconnected("Offline".into()));
+    assert!(!app.loading);
+    app.product.connected = true;
+    app.reopen();
+    let pending = item(202, "Pending");
+    app.event(42, ThreadEvent::ItemAdded { item: pending });
+    assert!(!app.pending.is_empty());
+    app.update_model(Update::ThreadFailed(
+        app.generation,
+        "busy".into(),
+        "Retry later".into(),
+    ));
+    assert!(!app.opening && app.pending.is_empty());
+    assert_eq!(contents(&app), ["A"]);
+    assert_eq!(app.status, "Retry later");
+    assert!(app.open_error.is_none());
+}
+
+#[test]
+fn a_failed_refresh_leaves_deferred_tool_output_loadable() {
+    let (mut app, _) = fixture();
+    load(&mut app, "a", "A");
+    let read = |app: &mut Conversation, id: &str| {
+        app.product.tools.loads.insert(id.into(), ToolLoad::Loading);
+        app.rpc(
+            "threads.items",
+            serde_json::json!({"threadId":"a","before":202,"limit":1}),
+            Pending::Tool {
+                generation: app.generation,
+                id: id.into(),
+                ordinal: 201,
+                revision: 1,
+            },
+        );
+        app.product.next
+    };
+    let request = read(&mut app, "old");
+    app.reopen();
+    read(&mut app, "new");
+    app.product
+        .tools
+        .loads
+        .insert("other".into(), ToolLoad::Failed("Retry".into()));
+    app.update_model(Update::ThreadFailed(
+        app.generation,
+        "busy".into(),
+        "Try again".into(),
+    ));
+    app.reject_reply(request, "busy".into(), "Old read".into());
+    let loads = &app.product.tools.loads;
+    assert!(!loads.contains_key("old"));
+    assert!(matches!(loads.get("new"), Some(ToolLoad::Loading)));
+    assert!(matches!(loads.get("other"), Some(ToolLoad::Failed(_))));
+    assert_eq!(app.status, "Try again");
+}
+
+#[test]
 fn reconnecting_to_the_same_core_keeps_replicas_and_the_view_usable() {
     let info = |version: &str| arco_proto::rpc::AppInfo {
         version: version.into(),
@@ -337,7 +711,13 @@ fn a_resync_rereads_global_state_and_a_broadcast_outdates_older_reads() {
             _ => None,
         })
         .collect();
-    for method in ["agents.list", "projects.list", "remote.status"] {
+    for method in [
+        "settings.get",
+        "agents.list",
+        "projects.list",
+        "threads.active",
+        "remote.status",
+    ] {
         assert!(methods.contains(&method), "{method} was not read again");
     }
 
@@ -401,7 +781,10 @@ fn switching_or_starting_a_conversation_closes_the_files_and_git_panel() {
     load(&mut app, "b", "B");
     assert!(!app.workspace.open, "another conversation closes the panel");
     app.workspace.open = true;
+    app.earlier();
+    assert!(app.loading);
     app.new_thread(None);
+    assert!(!app.loading);
     assert!(!app.workspace.open, "a new conversation closes the panel");
 }
 
@@ -439,4 +822,111 @@ fn opening_a_conversation_again_asks_for_a_child_that_seems_to_work() {
     app.receive_reply(*request, page);
     assert!(app.child_in_hand().is_none());
     assert_eq!(open_again(&mut app), [], "there is nothing left to ask");
+}
+
+/// The dialog of a workflow's step shows the conversation below it and takes its events. Whichever
+/// way the reader comes back to that conversation, it has what the dialog heard of.
+#[test]
+fn a_conversation_that_a_workflow_showed_is_read_again() {
+    struct Page(Conversation);
+    impl cpui::App for Page {
+        fn ui(&mut self, ui: &mut cpui::Ui<'_>) {
+            self.0.render(ui);
+        }
+    }
+    let ways: [fn(&mut Conversation); 4] = [
+        // From another conversation.
+        |app| {
+            app.open("b".into());
+            app.open("a".into());
+        },
+        // The same, after the dialog went on to a child.
+        |app| {
+            app.open_child("c".into(), None);
+            app.open("b".into());
+            app.open("a".into());
+        },
+        // The dialog closes there.
+        |app| {
+            app.open_child("c".into(), None);
+            app.close_child();
+        },
+        // The dialog gives way to the whole conversation.
+        |app| {
+            app.close_child();
+            app.open("a".into());
+        },
+    ];
+    let read = ways.map(|leave| {
+        let (mut app, mut commands) = fixture();
+        load(&mut app, "a", "first");
+        app.child.id = "a".into();
+        app.update_model(Update::event(arco_proto::rpc::ServerEvent::Thread {
+            thread_id: "a".into(),
+            seq: 42,
+            event: ThreadEvent::ItemAdded {
+                item: item(202, "later"),
+            },
+        }));
+        drain(&mut commands);
+        leave(&mut app);
+        let mut d = crate::test_driver::Driver::with_size(Page(app), 1200., 800.);
+        d.frame();
+        let mut sent = drain(&mut commands).into_iter();
+        sent.any(|command| matches!(command, Command::Open(_, id) if id == "a"))
+    });
+    assert_eq!(read, [true; 4]);
+}
+
+#[test]
+fn a_page_that_is_read_again_keeps_what_reaches_further_back() {
+    let (mut app, mut commands) = fixture();
+    app.open("a".into());
+    let items = |from: u64, to: u64, text: &str| {
+        let items = (from..to).map(|at| Item {
+            id: format!("{text}-{at}"),
+            ..item(at, text)
+        });
+        items.collect::<Vec<_>>()
+    };
+    let result = snapshot(&app, items(100, 150, "First"), 41);
+    app.update_model(Update::opened(app.generation, result));
+    app.finish_history_for_test();
+    let place = Place::item(110, 0, 3.);
+    app.bookmarks.insert("a".into(), place);
+    let (view, generation) = (app.view, app.generation);
+    drain(&mut commands);
+
+    app.reopen();
+    assert_eq!((app.view, app.generation), (view, generation + 1));
+    let sent = drain(&mut commands);
+    assert!(
+        sent.iter()
+            .any(|sent| matches!(sent, Command::Reopen(_, id) if id == "a"))
+    );
+    assert_eq!(
+        app.timeline.item_count(),
+        50,
+        "nothing goes until the answer is there"
+    );
+    let result = snapshot(&app, items(140, 153, "First"), 60);
+    app.update_model(Update::opened(app.generation, result));
+    app.finish_history_for_test();
+    assert_eq!(app.timeline.item_count(), 53);
+    assert_eq!(
+        (app.history_before, app.has_more, app.seq),
+        (Some(100), true, 60)
+    );
+    assert_eq!((app.restore, app.bookmarks["a"]), (None, place));
+
+    // The end was rewritten meanwhile: another history takes its place.
+    app.reopen();
+    let result = snapshot(&app, items(145, 150, "Second"), 70);
+    app.update_model(Update::opened(app.generation, result));
+    app.finish_history_for_test();
+    assert_eq!(
+        (app.timeline.item_count(), app.history_before),
+        (5, Some(145))
+    );
+    assert_eq!(app.restore, Some(place), "the reader goes back there");
 }

@@ -109,6 +109,28 @@ pub(super) fn private_dir(path: &Path) -> io::Result<()> {
     builder.create(path)
 }
 
+/// Closes Arco's own folder to others. Some folders in it hold programs that have to stay
+/// executable: the accounts of added agents with their hooks and plugins, quick chats, the speech
+/// engine and worktrees. Only these folders themselves are closed, and what is in them stays as it
+/// is.
+#[cfg(unix)]
+pub(super) fn tighten_home(root: &Path) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    fs::set_permissions(root, fs::Permissions::from_mode(0o700))?;
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let programs = ["agents", "scratch", "voice", "worktrees"].map(std::ffi::OsStr::new);
+        if programs.contains(&name.as_os_str()) && entry.file_type()?.is_dir() {
+            fs::set_permissions(entry.path(), fs::Permissions::from_mode(0o700))?;
+        } else {
+            tighten(&entry.path())?;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(unix)]
 pub(super) fn tighten(path: &Path) -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
@@ -131,7 +153,7 @@ pub(super) fn tighten(path: &Path) -> io::Result<()> {
 pub(crate) fn secret(size: usize) -> Result<String> {
     let mut bytes = vec![0; size];
     getrandom::fill(&mut bytes).map_err(internal)?;
-    Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+    Ok(faster_hex::hex_string(&bytes))
 }
 
 pub(crate) fn equal(left: &str, right: &str) -> bool {

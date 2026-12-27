@@ -11,8 +11,9 @@ use super::{HashSet, cancellable_transaction};
 /// A workflow step session has its run as parent, recorded in its Arco overlay
 /// (`crate::workflows::parent_id` writes the same `workflow:` prefix).
 const EFFECTIVE_PARENT: &str = "coalesce(l.parent, 'workflow:' || (o.value->>'$.workflow.run'))";
-// The overlay is serde_json's compact ThreadOverlay map. Keep the original
-// query plan (no extra JSON extraction per row) on ordinary catalogues.
+// The overlay is the compact JSON of `State::listed_threads`, which has only the fields that the
+// queries of the index read. Keep the original query plan (no extra JSON extraction per row) on
+// ordinary catalogues.
 fn workflow_filter(overlays: &str) -> &'static str {
     if memchr::memmem::find(overlays.as_bytes(), br#""workflow":{"#).is_some() {
         " AND o.value->>'$.workflow.run' IS NULL"

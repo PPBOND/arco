@@ -27,6 +27,38 @@ fn answer(n: u64, turn: &str) -> Item {
         },
     )
 }
+fn unread(n: u64, turn: &str) -> Item {
+    item(
+        n,
+        turn,
+        ItemKind::Notice {
+            level: arco_proto::NoticeLevel::Warning,
+            text: "Returned to the queue".into(),
+            detail: None,
+        },
+    )
+}
+
+#[test]
+fn a_steer_returned_to_the_queue_leaves_no_user_actions_or_echo() {
+    let mut timeline = crate::timeline::Timeline::default();
+    for item in [user(1, "a"), answer(2, "a"), user(3, "a")] {
+        timeline.set(item);
+    }
+    assert_eq!(timeline.echo_of(Some(1), |_| true), Some(3));
+    timeline.set_live(unread(3, "a"));
+    assert_eq!(timeline.echo_of(Some(1), |_| true), None);
+    let index = &timeline.actions;
+    assert_eq!(index.users.last_key_value().unwrap().1.id, "item-1");
+    assert_eq!(index.turns["a"].len(), 1);
+    assert!(index.closing(2));
+    assert_eq!(index.answer(2, &timeline.projection), "answer 2");
+
+    timeline.set_live(unread(1, "a"));
+    assert!(timeline.actions.turns.is_empty());
+    assert!(timeline.actions.openers.is_empty());
+}
+
 #[test]
 fn native_child_work_without_an_end_does_not_offer_to_continue() {
     let mut app = crate::render_tests::conversation_fixture();
@@ -128,6 +160,55 @@ fn only_the_latest_turn_without_a_final_answer_can_be_continued() {
 }
 
 #[test]
+fn a_final_being_revealed_or_prepared_does_not_offer_to_continue() {
+    let mut app = crate::render_tests::conversation_fixture();
+    app.snapshot_ready = true;
+    app.product.thread.as_mut().unwrap().live = true;
+    app.timeline = Default::default();
+    app.timeline.paced = true;
+    app.timeline.set(user(1, "a"));
+    app.timeline.set_live(item(
+        2,
+        "a",
+        ItemKind::AgentMessage {
+            text: String::new(),
+            streaming: true,
+        },
+    ));
+    let text = "answer ".repeat(600);
+    app.timeline.receive("item-2", &text);
+    let reply = item(
+        2,
+        "a",
+        ItemKind::AgentMessage {
+            text,
+            streaming: false,
+        },
+    );
+    app.timeline.set_live(reply.clone());
+    app.timeline.set_live(item(
+        3,
+        "a",
+        ItemKind::TurnEnd {
+            stop_reason: arco_proto::StopReason::EndTurn,
+            duration_ms: None,
+            usage: None,
+        },
+    ));
+    assert!(!app.timeline.has_pending_final());
+    assert_eq!(app.incomplete_reason(), None);
+    app.timeline.settle();
+    assert!(app.timeline.has_pending_final());
+    app.product.thread.as_mut().unwrap().live = false;
+    assert_eq!(app.incomplete_reason(), None);
+    let prepared = crate::timeline::prepare_history(&reply);
+    app.timeline.set_history(reply, prepared);
+    assert_eq!(app.incomplete_reason(), None);
+    app.timeline.set(unread(2, "a"));
+    assert_eq!(app.incomplete_reason(), Some(Incomplete::NoAnswer));
+}
+
+#[test]
 fn only_turn_openers_are_editable_and_partial_oldest_turn_is_excluded() {
     let mut index = Index::default();
     let first = user(2, "a");
@@ -143,6 +224,13 @@ fn only_turn_openers_are_editable_and_partial_oldest_turn_is_excluded() {
     index.set(&user(0, "earlier"));
     assert!(index.editable(&first, true));
     assert_eq!(index.openers.iter().copied().collect::<Vec<_>>(), [0, 2, 7]);
+
+    index.retain_from(4, Some("a".into()));
+    assert!(!index.turns.contains_key("earlier"));
+    assert_eq!(index.openers.iter().copied().collect::<Vec<_>>(), [4, 7]);
+    assert!(!index.editable(&steer, true));
+    index.set(&first);
+    assert_eq!(index.openers.iter().copied().collect::<Vec<_>>(), [2, 7]);
 }
 #[test]
 fn answer_copy_spans_steering_and_stops_at_the_next_opener() {
@@ -184,6 +272,9 @@ fn restored_history_precedes_newer_draft_and_missing_images_are_reported() {
             ContentBlock::Text {
                 text: "old prompt".into(),
             },
+            ContentBlock::Text {
+                text: "second line".into(),
+            },
             ContentBlock::Image {
                 mime_type: "image/png".into(),
                 data: None,
@@ -194,10 +285,16 @@ fn restored_history_precedes_newer_draft_and_missing_images_are_reported() {
                 data: None,
                 uri: None,
             },
+            ContentBlock::Image {
+                mime_type: "image/png".into(),
+                data: None,
+                uri: Some("data:image/png;base64,".into()),
+            },
         ],
     );
     assert!(!complete);
-    assert_eq!(app.drafts["chat"], "old prompt\n\nnewer");
+    assert_eq!(app.drafts["chat"], "old prompt\nsecond line\n\nnewer");
+    assert_eq!(app.product.composer.attachments["chat"].len(), 1);
     assert!(
         matches!(&app.product.composer.attachments["chat"][0],ContentBlock::Image{data:Some(data),..} if data=="AA==")
     );
@@ -205,6 +302,8 @@ fn restored_history_precedes_newer_draft_and_missing_images_are_reported() {
 #[test]
 fn quoting_preserves_unicode_and_collapses_blank_runs_like_the_web_client() {
     assert_eq!(quote("  中文\r\n\r\n\r\nreply  "), "> 中文\n>\n> reply");
+    assert_eq!(quote("a\rb\r\r\nc\n \n\rd"), "> a\n> b\n>\n> c\n>\n> d");
+    assert!(quote(" \r\n\t").is_empty());
 }
 fn rewind_target(cwd: &str) -> Target {
     Target {
@@ -226,12 +325,158 @@ fn rewind_target(cwd: &str) -> Target {
 fn rewound() -> Value {
     json!({"canRewind":true,"dryRun":false,"error":null,"filesChanged":[],"insertions":0,"deletions":0,"skippedLinks":0})
 }
+
+#[test]
+fn a_failed_file_rewind_requires_a_fresh_preview() {
+    use crate::backend::{Backend, Command};
+    let mut app = crate::render_tests::conversation_fixture();
+    let (backend, mut commands) = Backend::recording();
+    app.backend = Some(backend);
+    app.product.connected = true;
+    app.snapshot_ready = true;
+    app.timeline.set(user(1, "turn"));
+    let mut target = rewind_target("C:/owner");
+    target.thread = app.selected.clone();
+    app.product.history_edit.target = Some(target);
+    let mut preview = rewound();
+    preview["dryRun"] = json!(true);
+    app.history_receipt(1, true, Ok(preview));
+    app.history_submit(false);
+    let Command::Rpc(id, "threads.rewindFiles", params) = commands.try_recv().unwrap() else {
+        panic!("expected file rewind")
+    };
+    assert_eq!(params["dryRun"], false);
+    app.reject_reply(id, "delivery_unknown".into(), "timed out".into());
+    app.history_submit(false);
+    assert!(commands.try_recv().is_err());
+    app.history_submit(true);
+    assert!(matches!(
+        commands.try_recv(),
+        Ok(Command::Rpc(_, "threads.rewindFiles", params)) if params["dryRun"] == true
+    ));
+}
+
+#[test]
+fn a_stale_preview_or_force_warning_cannot_change_a_newer_turn() {
+    for rewind in [true, false] {
+        let mut app = crate::render_tests::conversation_fixture();
+        let (backend, mut commands) = crate::backend::Backend::recording();
+        app.backend = Some(backend);
+        app.product.connected = true;
+        app.timeline.set(user(1, "turn"));
+        let mut target = rewind_target("C:/owner");
+        target.thread = app.selected.clone();
+        target.rewind = rewind;
+        app.product.history_edit.target = Some(target);
+        if rewind {
+            let mut preview = rewound();
+            preview["dryRun"] = json!(true);
+            app.history_receipt(1, true, Ok(preview));
+        } else {
+            app.history_receipt(1, false, Err(("background_work".into(), "busy".into())));
+        }
+        app.snapshot_ready = false;
+        app.history_submit(false);
+        assert!(commands.try_recv().is_err());
+        assert!(app.product.history_edit.target.is_some());
+        app.snapshot_ready = true;
+        app.timeline.set_live(user(4, "new"));
+        app.history_submit(false);
+        assert!(commands.try_recv().is_err());
+        assert!(app.product.history_edit.target.is_none());
+    }
+}
+
+#[test]
+fn a_replaced_message_cannot_overwrite_the_draft_source_during_image_loading() {
+    let mut app = Conversation::default();
+    let mut target = rewind_target("C:/owner");
+    target.rewind = false;
+    target.pending = false;
+    target.loading = true;
+    app.product.history_edit.target = Some(target);
+    let page = json!({"items":[unread(1, "turn")],"hasMore":false});
+    app.edited_message(1, Some(page.into()));
+    let target = app.product.history_edit.target.as_ref().unwrap();
+    assert!(!target.loading && !target.error.is_empty());
+    assert_eq!(target.item, user(1, "turn"));
+}
+
+#[test]
+fn an_unconfirmed_rollback_recovers_the_draft_and_rereads_only_its_owner() {
+    for (selected, receipt) in [
+        (false, Ok(Value::Null)),
+        (true, Err(("delivery_unknown".into(), "timeout".into()))),
+        (
+            true,
+            Err(("response_too_large".into(), "large snapshot".into())),
+        ),
+    ] {
+        let mut app = crate::render_tests::conversation_fixture();
+        app.snapshot_ready = true;
+        app.product.connected = true;
+        let mut target = rewind_target("C:/owner");
+        target.rewind = false;
+        if selected {
+            target.thread = app.selected.clone();
+        }
+        let owner = target.thread.clone();
+        app.product.history_edit.target = Some(target);
+        app.history_receipt(1, false, receipt);
+        assert!(app.product.history_edit.target.is_none());
+        assert_eq!(app.drafts[&owner], "prompt 1");
+        assert_eq!(app.opening, selected);
+        assert!(!app.status.is_empty());
+    }
+}
+
+#[test]
+fn a_late_rollback_receipt_preserves_the_newer_snapshot() {
+    let mut app = crate::render_tests::conversation_fixture();
+    let mut target = rewind_target("C:/owner");
+    target.rewind = false;
+    target.thread = app.selected.clone();
+    app.product.history_edit.target = Some(target);
+    let reply = json!({
+        "thread":app.product.thread, "items":[], "seq":10, "hasMore":false,
+        "options":[], "commands":[], "usage":arco_proto::ThreadUsage::default()
+    });
+    app.product.thread.as_mut().unwrap().status = arco_proto::ThreadStatus::Running;
+    app.product.connected = true;
+    app.snapshot_ready = true;
+    app.seq = 11;
+    app.snapshot_seq = 11;
+    app.history_receipt(1, false, Ok(reply));
+    assert_eq!(app.drafts[&app.selected], "prompt 1");
+    assert!(crate::work_projection::running(app.product.thread.as_ref()));
+    assert!(app.snapshot_ready && !app.opening && !app.product.composer.request_focus);
+}
+
+#[test]
+fn a_rewind_reports_skipped_links_even_after_switching_threads() {
+    let mut app = crate::render_tests::conversation_fixture();
+    app.product.history_edit.target = Some(rewind_target("C:/owner"));
+    let mut result = rewound();
+    result["skippedLinks"] = json!(3);
+    app.history_receipt(1, false, Ok(result));
+    assert!(app.product.history_edit.target.is_none());
+    assert_eq!(
+        app.status,
+        assets::t("history.rewoundSkipped").replace("{n}", "3")
+    );
+}
+
 #[test]
 fn a_history_receipt_refreshes_only_its_captured_workspace_and_reloads_live_previews() {
-    for same in [false, true] {
+    for (same, result) in [
+        (false, Ok(rewound())),
+        (true, Ok(rewound())),
+        (true, Err(("delivery_unknown".into(), "timeout".into()))),
+    ] {
         let mut app = Conversation::default();
         let (backend, mut commands) = crate::backend::Backend::recording();
         app.backend = Some(backend);
+        app.product.connected = true;
         app.workspace.cwd = if same { "C:/owner" } else { "C:/other" }.into();
         app.workspace.status = json!({"sentinel":"current"});
         app.workspace.revision = 8;
@@ -239,7 +484,7 @@ fn a_history_receipt_refreshes_only_its_captured_workspace_and_reloads_live_prev
         app.workspace.detail = crate::workspace::Detail::WorktreeReview;
         app.workspace.path = "file.rs".into();
         app.product.history_edit.target = Some(rewind_target("C:/owner"));
-        app.history_receipt(1, false, Ok(rewound()));
+        app.history_receipt(1, false, result);
         let mut requests = Vec::new();
         while let Ok(command) = commands.try_recv() {
             if let crate::backend::Command::Rpc(_, method, params) = command {
@@ -302,6 +547,29 @@ fn empty_and_streaming_turns_do_not_offer_an_empty_answer_copy() {
     ));
     assert!(!index.has_answer(3, &Default::default()));
 }
+
+#[test]
+fn an_empty_final_without_a_turn_end_keeps_the_last_readable_copy() {
+    let mut index = Index::default();
+    index.set(&answer(1, "a"));
+    for streaming in [true, false] {
+        index.set(&item(
+            2,
+            "a",
+            ItemKind::AgentMessage {
+                text: "  ".into(),
+                streaming,
+            },
+        ));
+        assert_eq!(index.fallback(1, false), !streaming);
+        assert!(!index.fallback(1, true));
+        assert!(!index.fallback(2, false));
+    }
+    index.set(&answer(2, "a"));
+    assert!(!index.fallback(1, false));
+    assert!(index.fallback(2, false));
+}
+
 #[test]
 fn interrupted_empty_stream_cannot_hide_the_last_readable_answer() {
     let mut timeline = crate::timeline::Timeline::default();
@@ -438,6 +706,7 @@ fn a_direct_index_snapshot_keeps_its_initial_text_and_only_live_appends() {
         },
     ));
     assert_eq!(index.answer_revision(2), revision);
+    assert!(index.answer_ids.is_empty());
     index.delta("item-2", " ignored");
     assert_eq!(index.answer(2, &Default::default()), "initial 中文 plus");
     index.set(&item(
@@ -453,7 +722,8 @@ fn a_direct_index_snapshot_keeps_its_initial_text_and_only_live_appends() {
 }
 #[test]
 fn timeline_index_matches_rendered_initial_stream_appends_and_ignored_late_deltas() {
-    let mut timeline = crate::timeline::Timeline::default();
+    let mut app = Conversation::default();
+    let timeline = &mut app.timeline;
     timeline.set(user(1, "turn"));
     timeline.set(item(
         2,
@@ -499,6 +769,27 @@ fn timeline_index_matches_rendered_initial_stream_appends_and_ignored_late_delta
         },
     };
     assert_eq!(timeline.selection_text(range), "initial 中文 plus");
+
+    // The core sends a late correction as a complete ItemUpdated, even after the final.
+    let updated = item(
+        2,
+        "turn",
+        ItemKind::AgentMessage {
+            text: "initial 中文 plus correction".into(),
+            streaming: false,
+        },
+    );
+    app.event(1, arco_proto::ThreadEvent::ItemUpdated { item: updated });
+    let timeline = &app.timeline;
+    assert_ne!(timeline.actions.answer_revision(2), revision);
+    assert_eq!(
+        timeline.selection_text(range),
+        "initial 中文 plus correction"
+    );
+    assert_eq!(
+        timeline.actions.answer(2, &timeline.projection),
+        "initial 中文 plus correction"
+    );
 }
 #[test]
 fn a_turn_end_marker_renders_copy_and_limits_forking_in_read_only_lists() {
@@ -640,6 +931,8 @@ fn an_edit_reads_its_images_first_and_asks_before_ending_what_the_agent_left_run
     app.backend = Some(backend);
     app.product.connected = true;
     app.opening = false;
+    app.snapshot_ready = true;
+    app.snapshot_seq = 42;
     let thread = app.product.thread.as_mut().unwrap();
     thread.resumable = true;
     thread.status = arco_proto::ThreadStatus::Idle;
@@ -676,6 +969,7 @@ fn an_edit_reads_its_images_first_and_asks_before_ending_what_the_agent_left_run
         }
     };
     let (read, params) = sent("threads.items").expect("the whole message is read");
+    assert_eq!(params["snapshotSeq"], 42);
     assert_eq!(
         (&params["before"], &params["limit"]),
         (&json!(901), &json!(1))
@@ -684,6 +978,7 @@ fn an_edit_reads_its_images_first_and_asks_before_ending_what_the_agent_left_run
     app.history_submit(false);
     assert!(sent("threads.rollback").is_none());
     let page = arco_proto::rpc::ThreadItemsResult {
+        seq: None,
         items: vec![message("AA==")],
         has_more: true,
     };

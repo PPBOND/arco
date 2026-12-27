@@ -3,9 +3,10 @@ use super::*;
 impl Tool {
     pub(crate) fn compact_for_cache(&mut self, limit: usize) -> Option<usize> {
         let mut budget = crate::hot_sessions::Budget::new(limit);
-        // Text and terminal views can be rebuilt. Image preparation moves
-        // the payload out of the tool call, so its view owns the only copy.
-        if let Some(mut view) = self.view.take() {
+        // Keep images owned only by the view. A single generated picture lives on the tool.
+        if let Some(mut view) = self.view.take()
+            && self.picture.is_none()
+        {
             view.content
                 .retain(|_, part| matches!(part, View::Image(_)));
             if !view.content.is_empty() {
@@ -45,6 +46,9 @@ impl Tool {
         if let Some(caption) = self.caption.get() {
             budget.string(caption)?;
         }
+        if let Some(line) = self.line.get() {
+            budget.string(line)?;
+        }
         if let Some(picture) = &self.picture {
             let picture = picture.try_borrow().ok()?;
             // An encoded image is plain data and is counted as such: one above the first screen
@@ -52,6 +56,7 @@ impl Tool {
             if picture.pending_decode() {
                 return None;
             }
+            budget.add(std::mem::size_of::<Picture>())?;
             budget.add(picture.memory_usage())?;
         }
         Some(budget.finish())
@@ -117,7 +122,12 @@ impl Tool {
             id: NEXT_VIEW.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             raw: None,
             raw_pending: None,
-            content: HashMap::new(),
+            // Timeline::insert_tool moved this payload out of the first part.
+            content: self
+                .picture
+                .iter()
+                .map(|pic| (0, View::Image(pic.clone())))
+                .collect(),
             budget: PreparationBudget::default(),
         });
     }

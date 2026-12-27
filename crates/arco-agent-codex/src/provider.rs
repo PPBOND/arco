@@ -394,8 +394,9 @@ impl App {
         let (mut params, turn_options) = catalog.start_params(&req.cwd, &req.options)?;
         if let Some((_, _, policy)) = &parent {
             params["approvalsReviewer"] = policy["approvalsReviewer"].clone();
-            if !policy["environments"].is_null() {
-                params["environments"] = policy["environments"].clone();
+            let environments = crate::session::child_environments(policy, &req.cwd);
+            if !environments.is_null() {
+                params["environments"] = environments;
             }
             params["runtimeWorkspaceRoots"] = crate::session::child_roots(policy, &req.cwd);
             params["modelProvider"] = policy["modelProvider"].clone();
@@ -435,7 +436,7 @@ impl App {
             ));
         }
         live.hydrate(&response, 0, &req.options)?;
-        if let Err(error) = arco_agent_api::verify_reviewed_access(live.as_ref()) {
+        if let Err(error) = arco_agent_api::settle_access(live.as_ref()).await {
             live.detach().await;
             return Err(error);
         }

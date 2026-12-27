@@ -25,6 +25,7 @@ impl App for Page {
             let mut responses = Vec::new();
             let mut toggle = None;
             let projection = &c.timeline.projection;
+            let summary_revision = c.timeline.tool_summary_key();
             let mut view = timeline_view::View {
                 previous: None,
                 projection,
@@ -33,6 +34,7 @@ impl App for Page {
                 thought_rows: &c.timeline.thought_rows,
                 folds: &mut c.timeline.user_folds,
                 tools: work_log::Tools {
+                    summary_revision,
                     tools: &mut c.timeline.tools,
                     rows: &c.timeline.tool_rows,
                     disclosures: &mut c.product.tools.disclosures,
@@ -54,6 +56,7 @@ impl App for Page {
                 images: &mut c.inline_images,
                 cwd: "",
                 group: "markup-frame",
+                document: timeline_view::main_document("markup-frame"),
                 requests: &c.timeline.requests,
                 forms: &mut c.product.composer.question_drafts,
                 responses: &mut responses,
@@ -69,7 +72,7 @@ impl App for Page {
             ui.button("Footer neighbor").small();
         });
         c.timeline
-            .sync_document_selection(ui, ("conversation", "markup-frame"));
+            .sync_document_selection(ui, timeline_view::main_document("markup-frame"));
     }
 }
 fn agent(ordinal: u64, text: &str) -> Item {

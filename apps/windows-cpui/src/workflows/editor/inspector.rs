@@ -428,7 +428,7 @@ fn model_fields(
     ui: &mut Ui<'_>,
     step: &mut WorkflowStep,
     agents: &[(String, String)],
-    options: &std::collections::HashMap<String, Vec<ConfigOption>>,
+    options: &std::collections::HashMap<String, Option<Vec<ConfigOption>>>,
     pending: &std::collections::HashSet<String>,
     policy_agent: bool,
     acts: &mut Vec<Act>,
@@ -436,12 +436,19 @@ fn model_fields(
     if step.kind == WorkflowStepKind::Agent {
         let options = step.agent_id.as_ref().and_then(|a| options.get(a));
         if let Some(agent) = &step.agent_id
-            && options.is_none()
             && !pending.contains(agent)
+            && (options.is_none()
+                || (matches!(options, Some(None))
+                    && ui.button(assets::t("common.retry")).small().clicked()))
         {
             acts.push(Act::Options(agent.clone()));
         }
-        execution(ui, step, agents, options.map_or(&[], Vec::as_slice));
+        execution(
+            ui,
+            step,
+            agents,
+            options.and_then(|v| v.as_deref()).unwrap_or_default(),
+        );
         if policy_agent {
             ui.text(assets::t("workflow.antigravityNote"))
                 .text_size(11.)

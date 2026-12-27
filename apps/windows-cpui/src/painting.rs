@@ -115,7 +115,7 @@ pub(super) fn paint_block_sized(
     let size = match style {
         BlockStyle::Message => default_size,
         BlockStyle::Preamble => 12.,
-        BlockStyle::Reasoning => 13.,
+        BlockStyle::Reasoning => reasoning::TEXT_SIZE,
     };
     BlockPainter {
         math,
@@ -138,6 +138,14 @@ struct BlockPainter<'a> {
     font: cpui::FontKind,
 }
 impl BlockPainter<'_> {
+    fn paragraph_size(&self, relative: f32) -> f32 {
+        // A thought's headings stay at body size, including their list markers.
+        match self.style {
+            BlockStyle::Reasoning => self.size,
+            _ => relative * self.size / typography::BODY,
+        }
+    }
+
     fn paint(&mut self, ui: &mut Ui<'_>, block: &Block) -> Option<PaintAction> {
         let size = self.size;
         let font = self.font;
@@ -155,16 +163,8 @@ impl BlockPainter<'_> {
                 );
             }
             Block::Paragraph(text, relative) => {
-                // A thought is a note. Its headings are as small as its words.
-                let relative = match self.style {
-                    BlockStyle::Reasoning => typography::BODY,
-                    _ => *relative,
-                };
-                let em = relative * size / typography::BODY;
-                if matches!(self.style, BlockStyle::Message) {
-                    return message_paragraph(ui, text, em, self.math, font).map(PaintAction::Link);
-                }
-                return runs(ui, text, em, false, self.math, font).map(PaintAction::Link);
+                let em = self.paragraph_size(*relative);
+                return message_paragraph(ui, text, em, self.math, font).map(PaintAction::Link);
             }
             Block::Answered(rows) => user_message::answered_card(ui, rows, None),
             Block::User(text) => {
@@ -189,9 +189,6 @@ impl BlockPainter<'_> {
                 }));
             }
             Block::Request(_) | Block::TurnEnd | Block::From(_) => {}
-            Block::Note(text) if text.starts_with("Handoff · quoted history\n") => {
-                handoff(ui, text);
-            }
             Block::Note(text) | Block::Tool(text) => {
                 ui.text(text).text_sm().muted().w_fill().selectable();
             }
@@ -227,9 +224,9 @@ impl BlockPainter<'_> {
         let font = self.font;
         let mut action = None;
         let marker_line = match block.content() {
-            Block::Paragraph(runs, relative) if !layout.markers.is_empty() => runs
-                .metrics()
-                .line(*relative * size / typography::BODY, font),
+            Block::Paragraph(runs, relative) if !layout.markers.is_empty() => {
+                runs.metrics().line(self.paragraph_size(*relative), font)
+            }
             _ => size * typography::LATIN_LEADING,
         };
         document_view::markup_with_line(ui, layout, size, marker_line, |ui| {
@@ -268,7 +265,7 @@ fn paint_inline(
     let (max_w, max_h) = inline_images::REPLY;
     let most = (inline_images::across(ui).min(max_w), max_h);
     let (preview, key) = images.reply(cwd, path);
-    match preview {
+    let size = match preview {
         // The text left the picture out, so its link stands in where there is none.
         inline_images::Preview::Link | inline_images::Preview::Failed(_) => {
             let link = Run {
@@ -276,47 +273,33 @@ fn paint_inline(
                 link: Some(path.to_owned()),
                 ..Default::default()
             };
-            runs(ui, &[link], size, false, math, font).map(PaintAction::Link)
+            return runs(ui, &[link], size, false, math, font).map(PaintAction::Link);
         }
-        inline_images::Preview::Picture(picture) if !undecoded(&picture) => {
-            if let Some(size) = picture.borrow().size() {
-                images.takes(ui, inline_images::room(ui, size, most).1);
+        inline_images::Preview::Loading(size) => size,
+        inline_images::Preview::Picture(picture) => {
+            // The worker wakes the window once. Paint the frame that consumes its result.
+            let frame = picture.borrow_mut().frame(Instant::now(), ui.waker());
+            if frame.is_some() || !picture.borrow().loading() {
+                if let Some((bitmap, _)) = &frame {
+                    images.takes(ui, inline_images::room(ui, bitmap.size(), most).1);
+                }
+                let act = draw_picture_frame(ui, &picture, frame, false, max_h, Some(max_w))?;
+                return Some(PaintAction::Picture(images.opening(&key?, picture, act)));
             }
-            let act = draw_picture(ui, &picture, false, max_h, Some(max_w))?;
-            Some(PaintAction::Picture(images.opening(&key?, picture, act)))
-        }
-        preview => {
-            // Until it can be drawn, its room is kept, so that what is around it stays put.
-            let size = match &preview {
-                inline_images::Preview::Loading(size) => *size,
-                _ => images.known_size(key.as_ref()?),
-            };
-            if let inline_images::Preview::Picture(picture) = &preview {
-                await_decoding(ui, picture);
+            if let Some(retry) = picture.borrow().retry() {
+                ui.request_repaint_after(retry);
             }
-            let (w, h) = size.map_or((160., 90.), |size| inline_images::room(ui, size, most));
-            images.takes(ui, h);
-            let surface = ui.theme().muted;
-            ui.column().w(w).h(h).rounded(8).bg(surface).children(|ui| {
-                ui.text("").aria_label(alt);
-            });
-            None
+            images.known_size(key.as_ref()?)
         }
-    }
-}
-
-/// Whether the bytes of a picture are here, but nothing that can be drawn.
-fn undecoded(picture: &RefCell<Picture>) -> bool {
-    let picture = picture.borrow();
-    picture.loading() && picture.size().is_none()
-}
-
-/// Has a picture decoded, and the window drawn again once it is.
-fn await_decoding(ui: &mut Ui<'_>, picture: &RefCell<Picture>) {
-    picture.borrow_mut().frame(Instant::now(), ui.waker());
-    if let Some(retry) = picture.borrow().retry() {
-        ui.request_repaint_after(retry);
-    }
+    };
+    // Keep the picture's room until it can be drawn.
+    let (w, h) = size.map_or((160., 90.), |size| inline_images::room(ui, size, most));
+    images.takes(ui, h);
+    let surface = ui.theme().muted;
+    ui.column().w(w).h(h).rounded(8).bg(surface).children(|ui| {
+        ui.text("").aria_label(alt);
+    });
+    None
 }
 fn highlighted(
     ui: &mut Ui<'_>,
@@ -385,9 +368,9 @@ fn plain_table(
     link.map(PaintAction::Link)
 }
 fn formula(ui: &mut Ui<'_>, src: &str, size: f32, math: &mut Math) {
-    let scale = ui.scale_factor() * ui.zoom();
-    let color = ui.theme().foreground;
-    let image = math.get(src, size * 1.21, scale, color, true);
+    let theme = ui.theme();
+    let (em, scale) = Math::metrics(ui, size);
+    let image = math.get(src, em, scale, theme.foreground, true);
     match image {
         // A formula wider than the answer scrolls sideways rather than leaving the view.
         Some(image) if image.width > ui.available_width() => {
@@ -558,39 +541,146 @@ fn attachment(
             .children(|ui| draw_picture_frame(ui, pic, frame, false, ATTACHMENT.1, Some(limit)))
     })
 }
-fn handoff(ui: &mut Ui<'_>, text: &str) {
-    let label = if assets::t("common.close") == "关闭" {
-        "交接记录"
-    } else {
-        "Quoted handoff"
-    };
+/// The history that a message brought along from the model before.
+pub(crate) fn quoted_history(text: &str) -> Option<&str> {
+    text.strip_prefix("Handoff · quoted history\n")
+}
+
+/// Says that a message carries it. Opened, it shows who said what, or the lines as they were sent.
+pub(crate) fn handoff(ui: &mut Ui<'_>, lines: &str, agents: &[arco_proto::AgentInfo]) {
+    const PAGE: usize = 4;
+    let zh = assets::t("common.close") == "关闭";
+    let tr = |cn: &'static str, en: &'static str| if zh { cn } else { en };
+    let label = tr("已带上之前的对话", "Earlier conversation included");
     ui.collapsible(label).children(|ui| {
-        let page = ui.local("handoff-page", || 0usize);
-        let mut next = page;
-        let mut lines = text.lines().skip(1 + page * 4);
-        for row in lines.by_ref().take(4) {
-            if let Ok([source, kind, body]) = serde_json::from_str::<[String; 3]>(row) {
-                ui.text(format!("{source} · {kind}"))
-                    .text_sm()
-                    .muted()
-                    .w_fill();
-                ui.text(body).text_sm().selectable().w_fill();
-            }
+        let (page, raw) = ui.local("handoff-page", || (0usize, false));
+        let mut next = (page, raw);
+        let mut rows = lines.lines().skip(page * PAGE);
+        for row in rows.by_ref().take(PAGE) {
+            let quote = (!raw).then(|| serde_json::from_str::<[String; 3]>(row));
+            let Some(Ok([source, kind, body])) = quote else {
+                ui.text(row).text_sm().muted().selectable().w_fill();
+                continue;
+            };
+            let who = if kind == "User" {
+                tr("你", "You").to_owned()
+            } else {
+                let (agent, model) = source.split_once(" / ").unwrap_or((&source, ""));
+                let model = (model != "unknown model").then(|| model.to_owned());
+                let agent = agent.to_owned();
+                let name = crate::continuity::Speaker { agent, model }.name(agents, &[]);
+                if kind.starts_with("Assistant") {
+                    name
+                } else {
+                    [&name, tr("执行记录", "Step")].join(" · ")
+                }
+            };
+            ui.text([&who, tr("：", ": "), &body].concat())
+                .text_sm()
+                .selectable()
+                .w_fill();
         }
-        let more = lines.next().is_some();
-        if page > 0 || more {
-            ui.row().gap(6).items_center().children(|ui| {
+        let more = rows.next().is_some();
+        ui.row().gap(6).items_center().children(|ui| {
+            if page > 0 || more {
                 if ui.button("←").ghost().small().disabled(page == 0).clicked() {
-                    next = page.saturating_sub(1);
+                    next.0 = page.saturating_sub(1);
                 }
                 ui.text((page + 1).to_string()).text_sm().muted();
                 if ui.button("→").ghost().small().disabled(!more).clicked() {
-                    next = page + 1;
+                    next.0 = page + 1;
                 }
-            });
-        }
-        if next != page {
-            ui.local_mut("handoff-page", || 0usize, |value| *value = next);
+            }
+            let other = if raw {
+                tr("按对话查看", "Show as conversation")
+            } else {
+                tr("查看原文", "Show original")
+            };
+            if ui.button(other).ghost().small().clicked() {
+                next.1 = !raw;
+            }
+        });
+        if next != (page, raw) {
+            ui.local_mut("handoff-page", || (0usize, false), |value| *value = next);
         }
     });
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    use crate::test_driver::Driver;
+    use cpui::accesskit::Role;
+
+    struct Page(Block, inline_images::Images);
+
+    impl App for Page {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            assets::set_current(&serde_json::Value::Null, false);
+            self.1.begin(true, false, 1.);
+            paint_block_sized(
+                ui,
+                &self.0,
+                &mut Math::default(),
+                &mut self.1,
+                "C:/work",
+                BlockStyle::Reasoning,
+                CodeLine::Inside,
+            );
+        }
+    }
+
+    #[test]
+    fn reasoning_list_heading_and_number_share_the_scaled_line() {
+        let block = document::markdown("> 1. # Heading").remove(0);
+        let mut d = Driver::new(Page(block, Default::default()));
+        for scale in [1., 1.5] {
+            d.ctx.set_system_text_scale(scale);
+            d.frame();
+            let bounds = |text: &str| {
+                d.nodes()
+                    .into_iter()
+                    .find(|(_, node)| node.role() == Role::Label && node.value() == Some(text))
+                    .unwrap()
+                    .1
+                    .bounds()
+                    .unwrap()
+            };
+            let (number, heading) = (bounds("1."), bounds("Heading"));
+            assert!((number.y0 - heading.y0).abs() < 0.65);
+            assert!((number.height() - heading.height()).abs() < 0.65);
+            let expected = f64::from(reasoning::TEXT_SIZE * scale * 1.38);
+            assert!((heading.height() - expected).abs() < 0.65);
+        }
+    }
+
+    #[test]
+    fn inline_picture_is_drawn_on_the_decoder_wakeup() {
+        use arco_proto::rpc::FilePreviewContent;
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        let block = Block::InlineImage {
+            path: "picture.png".into(),
+            alt: String::new(),
+        };
+        let mut d = Driver::new(Page(block, Default::default()));
+        let images = &mut d.app.1;
+        let key = images.requests().pop().unwrap();
+        images.finish(
+            key,
+            Some(FilePreviewContent::Image {
+                mime_type: "image/png".into(),
+                base64: STANDARD.encode(assets::APP_MARK),
+                full_size: None,
+            }),
+        );
+        let picture = images.get("C:/work", "picture.png").unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let wake = cpui::Waker::new(move || {
+            let _ = tx.send(());
+        });
+        picture.borrow_mut().frame(Instant::now(), wake);
+        rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        d.frame();
+        d.node(Role::Button, assets::t("native.previewImage"));
+    }
 }

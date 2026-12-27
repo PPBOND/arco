@@ -14,6 +14,12 @@ pub(super) fn record(root: &Path, name: &str) -> Result<File, String> {
             "A saved draft has an unsupported version or a mismatched conversation key.".into(),
         );
     }
+    // Check the receipt before indexing its JSON mutably or preserving it for a later write.
+    if let Some(attempt) = &file.draft.attempt
+        && !Conversation::valid_attempt(attempt, &file.key)
+    {
+        return Err("A saved send receipt has an invalid owner or message ID.".into());
+    }
     read_images(root, &mut file.draft)?;
     Ok(file)
 }
@@ -147,8 +153,8 @@ pub(super) fn save_last_thread(root: &Path, id: &str) -> Result<(), String> {
     write_atomic(root, &path, 0, |output| output.write_all(id.as_bytes()))
 }
 
-fn read_split(root: &Path) -> Option<crate::split::Layout> {
-    let path = root.join(SPLIT);
+fn read_marker<T: serde::de::DeserializeOwned>(root: &Path, name: &str) -> Option<T> {
+    let path = root.join(name);
     let meta = path.symlink_metadata().ok()?;
     if !meta.is_file() || meta.len() > 16 * 1024 {
         return None;
@@ -157,9 +163,17 @@ fn read_split(root: &Path) -> Option<crate::split::Layout> {
 }
 
 pub(super) fn save_split(root: &Path, layout: Option<&crate::split::Layout>) -> Result<(), String> {
+    save_marker(root, SPLIT, layout)
+}
+
+pub(super) fn save_marker<T: serde::Serialize>(
+    root: &Path,
+    name: &str,
+    value: Option<&T>,
+) -> Result<(), String> {
     directory(root)?;
-    let path = root.join(SPLIT);
-    let Some(layout) = layout else {
+    let path = root.join(name);
+    let Some(value) = value else {
         return match fs::remove_file(path) {
             Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.to_string()),
             _ => Ok(()),
@@ -167,7 +181,7 @@ pub(super) fn save_split(root: &Path, layout: Option<&crate::split::Layout>) -> 
     };
     fs::create_dir_all(root).map_err(|error| error.to_string())?;
     directory(root)?;
-    let text = serde_json::to_vec(layout).map_err(|error| error.to_string())?;
+    let text = serde_json::to_vec(value).map_err(|error| error.to_string())?;
     write_atomic(root, &path, 0, |output| output.write_all(&text))
 }
 
@@ -187,7 +201,11 @@ pub(super) fn load(root: &Path) -> Result<Load, String> {
             continue;
         }
         if name == SPLIT {
-            loaded.split = read_split(root);
+            loaded.split = read_marker(root, SPLIT);
+            continue;
+        }
+        if name == PLACES {
+            loaded.places = read_marker(root, PLACES).unwrap_or_default();
             continue;
         }
         if name.len() != 69

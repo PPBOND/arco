@@ -19,7 +19,11 @@ impl Viewer {
     }
 
     async fn open_id(family: &Family, id: &str) -> Self {
-        let (opened, thread) = family.core.open(id, Some(60)).await.unwrap();
+        let (opened, thread, _watch) = family
+            .core
+            .open_for_subscription(id, Some(60), false)
+            .await
+            .unwrap();
         Self::watch(family, opened, thread)
     }
 
@@ -124,6 +128,29 @@ impl Family {
             .filter(|(_, sink)| !sink.is_closed())
             .count()
     }
+}
+
+#[tokio::test]
+async fn abandoning_a_child_open_releases_only_its_own_watch() {
+    let family = Family::new(ThreadStatus::Running).await;
+    let core = family.core.clone();
+    let pending = tokio::spawn(async move {
+        let _watch = core.follow_child(CHILD).await.unwrap();
+        std::future::pending::<()>().await;
+    });
+    until(|| family.child.state.lock().unwrap().following.is_some()).await;
+    pending.abort();
+    assert!(pending.await.unwrap_err().is_cancelled());
+    until(|| family.listeners() == 0).await;
+    assert_eq!(family.child.subscriber_count(), 0);
+
+    let viewer = Viewer::open(&family).await;
+    let another = family.core.follow_child(CHILD).await.unwrap();
+    drop(another);
+    assert_eq!(viewer.thread.subscriber_count(), 1);
+    assert_eq!(family.listeners(), 1);
+    drop(viewer);
+    until(|| family.listeners() == 0).await;
 }
 
 #[tokio::test]

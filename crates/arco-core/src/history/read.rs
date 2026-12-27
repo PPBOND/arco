@@ -1,16 +1,19 @@
 #[cfg(feature = "acp")]
 use super::ErrorCode;
+#[cfg(any(feature = "codex", feature = "acp"))]
+use super::blocking;
+#[cfg(any(feature = "codex", feature = "acp", feature = "claude", feature = "pi"))]
+use super::native;
 use super::{
     Agent, Arc, Core, Duration, Path, Result, ThreadItemsResult, ThreadSummary, Transcript,
     internal, is_codex, job, time,
 };
 #[cfg(feature = "codex")]
 use super::{CodexLocation, blocking_history, thread_home};
-#[cfg(any(feature = "codex", feature = "acp"))]
-use super::{blocking, native};
 
 impl Core {
-    pub(super) async fn read_for_index(
+    /// Without `allow_protocol` only what is on disk is read, and no agent starts.
+    pub(crate) async fn read_for_index(
         &self,
         agent: &Arc<dyn Agent>,
         summary: &ThreadSummary,
@@ -44,6 +47,13 @@ impl Core {
         if agent.id() == "devin" && agent.process_auth() != Some(arco_proto::AuthState::Ok) {
             return agent.read_without_runtime(&summary.native_id).await;
         }
+        #[cfg(any(feature = "claude", feature = "pi"))]
+        if native::scanned::reads(agent.id())
+            && (super::is_claude(agent.id()) || !self.history_rolled_back(summary))
+            && let Some(transcript) = self.read_scanned(summary).await?
+        {
+            return Ok(Some(transcript));
+        }
         if super::is_claude(agent.id()) {
             return agent.read_without_runtime(&summary.native_id).await;
         }
@@ -55,11 +65,7 @@ impl Core {
         }
         #[cfg(feature = "codex")]
         if is_codex(agent.id()) {
-            if summary
-                .origin
-                .as_deref()
-                .is_some_and(|origin| origin.starts_with("Codex desktop catalog ("))
-            {
+            if from_desktop_catalog(summary) {
                 return Ok(Some(Transcript::default()));
             }
             // An open conversation shows what is read here.
@@ -67,6 +73,21 @@ impl Core {
             return self.read_codex_store(summary, !open).await;
         }
         agent.read_without_runtime(&summary.native_id).await
+    }
+
+    /// Reads a session from where the last scan of its account found it.
+    #[cfg(any(feature = "claude", feature = "pi"))]
+    async fn read_scanned(&self, summary: &ThreadSummary) -> Result<Option<Transcript>> {
+        let agent = summary.agent_id.clone();
+        let Some(roots) = self.registry().history_paths.get(&agent).cloned() else {
+            return Ok(None);
+        };
+        let id = summary.native_id.clone();
+        let reads = self.native_reads.clone();
+        super::blocking(job("read", &agent, Some(&summary.id)), move || {
+            reads.scanned.read(&agent, &roots, &id)
+        })
+        .await
     }
 
     #[cfg(feature = "acp")]
@@ -200,6 +221,7 @@ impl Core {
         self.codex_location(summary).await.ok()?
     }
 
+    /// A page of an open conversation. Its items have the numbers of a whole read.
     pub(crate) async fn read_history_page(
         &self,
         summary: &ThreadSummary,
@@ -207,31 +229,49 @@ impl Core {
         limit: usize,
         defer: bool,
     ) -> Option<ThreadItemsResult> {
+        self.read_codex_page(summary, before, limit, defer, true)
+            .await
+    }
+
+    /// The same for one that is not open, of which some can only be opened as a whole.
+    pub(crate) async fn read_closed_page(
+        &self,
+        summary: &ThreadSummary,
+        before: u64,
+        limit: usize,
+        defer: bool,
+    ) -> Option<ThreadItemsResult> {
+        if from_desktop_catalog(summary) {
+            return None;
+        }
+        self.read_codex_page(summary, before, limit, defer, false)
+            .await
+    }
+
+    async fn read_codex_page(
+        &self,
+        summary: &ThreadSummary,
+        before: u64,
+        limit: usize,
+        defer: bool,
+        open: bool,
+    ) -> Option<ThreadItemsResult> {
         #[cfg(feature = "codex")]
         {
-            let (root, parts) = self.history_projection(summary).await?;
-            let id = summary.native_id.clone();
-            let cache = self.projections.clone();
-            let native = self.native_reads.clone();
-            let profile = arco_proto::is_added_agent(&summary.agent_id);
-            // Codex does not let users go on with the children that it starts itself.
-            let plain = summary.parent.is_none() && summary.resumable;
-            blocking_history(
-                self.history_reads.clone(),
-                job("page", &summary.agent_id, Some(&summary.id)),
-                move || {
-                    let files = native::codex_files(&root, &id, parts, profile)?;
-                    let place = (before, limit);
-                    cache.page(&root, (&id, plain), &files, &native.codex, place, defer)
-                },
-            )
+            let at = native::PageAt {
+                before,
+                limit,
+                defer,
+                open,
+            };
+            self.with_projection("page", summary, move |cache, root, id, files, store| {
+                cache.numbered_page(root, id, files, store, at)
+            })
             .await
-            .ok()
-            .flatten()
         }
         #[cfg(not(feature = "codex"))]
         {
-            let _ = (summary, before, limit, defer);
+            let _ = (summary, before, limit, defer, open);
             None
         }
     }
@@ -243,29 +283,75 @@ impl Core {
     ) -> Option<arco_proto::rpc::ThreadFindResult> {
         #[cfg(feature = "codex")]
         {
-            let (root, parts) = self.history_projection(summary).await?;
-            let id = summary.native_id.clone();
             let query = query.to_owned();
-            let cache = self.projections.clone();
-            let native = self.native_reads.clone();
-            let profile = arco_proto::is_added_agent(&summary.agent_id);
-            blocking_history(
-                self.history_reads.clone(),
-                job("find", &summary.agent_id, Some(&summary.id)),
-                move || {
-                    let files = native::codex_files(&root, &id, parts, profile)?;
-                    cache.find(&root, &id, &files, &native.codex, &query)
-                },
-            )
+            self.with_projection("find", summary, move |cache, root, id, files, store| {
+                cache.find_numbered(root, id, files, store, &query)
+            })
             .await
-            .ok()
-            .flatten()
         }
         #[cfg(not(feature = "codex"))]
         {
             let _ = (summary, query);
             None
         }
+    }
+
+    /// The number for a place that the ledger noted at the time `noted`, if that is one of a line
+    /// in a file of Codex.
+    pub(crate) async fn number_of_line(
+        &self,
+        summary: &ThreadSummary,
+        place: u64,
+        noted: i64,
+    ) -> Option<u64> {
+        #[cfg(feature = "codex")]
+        {
+            self.with_projection("place", summary, move |cache, root, id, files, store| {
+                cache.number_of_line(root, id, files, store, (place, noted))
+            })
+            .await
+        }
+        #[cfg(not(feature = "codex"))]
+        {
+            let _ = (summary, place, noted);
+            None
+        }
+    }
+
+    /// Reads from the items that Codex has prepared of a conversation.
+    #[cfg(feature = "codex")]
+    async fn with_projection<T: Send + 'static>(
+        &self,
+        what: &'static str,
+        summary: &ThreadSummary,
+        read: impl FnOnce(
+            &native::ProjectionCache,
+            &Path,
+            (&str, bool),
+            &[std::path::PathBuf],
+            &native::StoreCache,
+        ) -> Result<Option<T>>
+        + Send
+        + 'static,
+    ) -> Option<T> {
+        let (root, parts) = self.history_projection(summary).await?;
+        let id = summary.native_id.clone();
+        let cache = self.projections.clone();
+        let native = self.native_reads.clone();
+        let profile = arco_proto::is_added_agent(&summary.agent_id);
+        // Codex does not let users go on with the children that it starts itself.
+        let plain = summary.parent.is_none() && summary.resumable;
+        blocking_history(
+            self.history_reads.clone(),
+            job(what, &summary.agent_id, Some(&summary.id)),
+            move || {
+                let files = native::codex_files(&root, &id, parts, profile)?;
+                read(&cache, &root, (&id, plain), &files, &native.codex)
+            },
+        )
+        .await
+        .ok()
+        .flatten()
     }
 
     pub(crate) async fn fetch_projection_usage(
@@ -339,12 +425,7 @@ impl Core {
                 result => result,
             };
         }
-        if is_codex(agent.id())
-            && summary
-                .origin
-                .as_deref()
-                .is_some_and(|origin| origin.starts_with("Codex desktop catalog ("))
-        {
+        if is_codex(agent.id()) && from_desktop_catalog(summary) {
             return Ok(Transcript::default());
         }
         #[cfg(feature = "codex")]
@@ -425,4 +506,10 @@ impl Core {
         }
         Ok(transcript)
     }
+}
+
+/// Such a conversation is only listed, and its messages are elsewhere.
+fn from_desktop_catalog(summary: &ThreadSummary) -> bool {
+    let origin = summary.origin.as_deref();
+    origin.is_some_and(|origin| origin.starts_with("Codex desktop catalog ("))
 }

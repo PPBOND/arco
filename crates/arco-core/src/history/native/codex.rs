@@ -132,7 +132,7 @@ struct RolloutMeter {
 
 #[path = "codex/tests.rs"]
 #[cfg(test)]
-mod tests;
+pub(in crate::history) mod tests;
 
 #[path = "codex/inventory_read.rs"]
 mod inventory_read;
@@ -158,8 +158,12 @@ use items::*;
 mod kept;
 #[path = "codex/lineage.rs"]
 mod lineage;
+#[path = "codex/outline.rs"]
+mod outline;
 #[path = "codex/start.rs"]
 mod start;
 pub(in crate::history) use lineage::went_back;
 use lineage::*;
+use outline::Outlines;
+pub(crate) use outline::PageAt;
 use start::*;

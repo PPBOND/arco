@@ -10,7 +10,7 @@ use super::{
 use arco_agent_api::children::{self, ToolServer, Wording};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, net::SocketAddr, sync::OnceLock};
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, watch};
 
 /// The path of the tool server on Arco's own address.
 pub(crate) const PATH: &str = "/api/child-tools";
@@ -50,13 +50,14 @@ impl Grant {
     }
 
     /// The tool call of the conversation that made a request. The child is shown on its row.
-    async fn row(&self, thread: &Thread, tool: &str) -> String {
+    async fn row(&self, thread: &Thread, tool: &str, arguments: &Value) -> String {
         let until = tokio::time::Instant::now() + ROW_WAIT;
         loop {
-            if let Some(row) = thread.open_call(tool, &self.rows) {
+            let last = tokio::time::Instant::now() >= until;
+            if let Some(row) = thread.open_call(tool, arguments, last, &self.rows) {
                 return row;
             }
-            if tokio::time::Instant::now() >= until {
+            if last {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -123,20 +124,53 @@ impl ChildTools {
     }
 }
 
+/// Whether a call in the timeline shows the arguments of a request. `None` if it does not say.
+fn shows(input: Option<&Value>, arguments: &Value) -> Option<bool> {
+    let given = arguments.as_object()?;
+    let input = input?;
+    // Some agents wrap them.
+    let nested = ["arguments", "args", "input"].map(|key| &input[key]);
+    let shown = std::iter::once(input).chain(nested).find_map(|shown| {
+        let shown = shown.as_object()?;
+        given
+            .keys()
+            .any(|key| shown.contains_key(key))
+            .then_some(shown)
+    })?;
+    let same = |(key, value): (&String, &Value)| shown.get(key).is_none_or(|own| own == value);
+    Some(given.iter().all(same))
+}
+
 impl Thread {
-    /// The first running call of a tool that no request was matched with yet.
-    fn open_call(&self, tool: &str, taken: &Mutex<HashSet<String>>) -> Option<String> {
+    /// The running call of a tool that a request belongs to, among those that no request was
+    /// matched with yet. The requests of one step can arrive in another order than the calls show,
+    /// and before their calls do. So one that shows other arguments is taken only at the `last` try.
+    fn open_call(
+        &self,
+        tool: &str,
+        arguments: &Value,
+        last: bool,
+        taken: &Mutex<HashSet<String>>,
+    ) -> Option<String> {
         let state = self.state.lock().unwrap();
         let names = |name: &str| children::tool_named(name) == Some(tool);
         let mut taken = taken.lock().unwrap();
-        let call = state.items[state.turn_start()..].iter().find_map(|item| {
+        let calls = state.items[state.turn_start()..].iter().filter_map(|item| {
             let ItemKind::ToolCall(call) = &item.kind else {
                 return None;
             };
             let open = matches!(call.status, ToolStatus::Pending | ToolStatus::InProgress);
             let named = call.name.as_deref().is_some_and(names) || names(&call.title);
-            (open && named && !taken.contains(&call.call_id)).then(|| call.call_id.clone())
-        })?;
+            (open && named && !taken.contains(&call.call_id))
+                .then(|| (&call.call_id, shows(call.input.as_ref(), arguments)))
+        });
+        let calls: Vec<_> = calls.collect();
+        let call = calls
+            .iter()
+            .find(|(_, own)| *own == Some(true))
+            .or_else(|| calls.iter().find(|(_, own)| own.is_none()))
+            .or_else(|| calls.first().filter(|_| last))?;
+        let call = call.0.clone();
         taken.insert(call.clone());
         Some(call)
     }
@@ -262,6 +296,7 @@ impl Core {
         self: &Arc<Self>,
         grant: &Grant,
         message: Value,
+        client: watch::Receiver<()>,
     ) -> Option<Value> {
         let id = message.get("id").filter(|id| !id.is_null())?.clone();
         let params = &message["params"];
@@ -296,7 +331,7 @@ impl Core {
             "tools/call" => {
                 let name = params["name"].as_str().unwrap_or_default();
                 let called = self
-                    .call_child_tool(grant, name, &params["arguments"])
+                    .call_child_tool(grant, name, &params["arguments"], client)
                     .await;
                 let (text, failed) = match called {
                     Ok(text) => (text, false),
@@ -317,14 +352,15 @@ impl Core {
         grant: &Grant,
         name: &str,
         arguments: &Value,
+        client: watch::Receiver<()>,
     ) -> Result<String> {
         let tool = children::tool_named(name).ok_or_else(|| bad_request("Unknown child tool"))?;
         let gone = || bad_request("This conversation is no longer open in Arco");
         let id = grant.thread.get().ok_or_else(gone)?;
         let thread = self.sessions.get(id).ok_or_else(gone)?;
         let asked = tokio::time::Instant::now();
-        let caller = Caller::running(&thread, grant.key(), LONGEST_WAIT)?;
-        let row = grant.row(&thread, tool).await;
+        let caller = Caller::running(&thread, grant.key(), LONGEST_WAIT)?.over(client);
+        let row = grant.row(&thread, tool, arguments).await;
         let call = children::call(tool, Some(&row), arguments)?;
         let parent = thread.state.lock().unwrap().summary.clone();
         let starting = grant.starting.clone();

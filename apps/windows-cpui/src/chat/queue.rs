@@ -225,15 +225,28 @@ impl Conversation {
     }
 
     fn queued_text(content: &[ContentBlock]) -> std::borrow::Cow<'_, str> {
+        // CPUI copies the text before clamping to two lines. Keep the full blocks for Edit.
+        const LIMIT: usize = 4096;
         let mut parts = content.iter().filter_map(|c| match c {
             ContentBlock::Text { text } => Some(text.as_str()),
             _ => None,
         });
-        let mut text = std::borrow::Cow::Borrowed(parts.next().unwrap_or_default());
+        let first = parts.next().unwrap_or_default();
+        if first.len() > LIMIT {
+            return std::borrow::Cow::Borrowed(&first[..first.floor_char_boundary(LIMIT)]);
+        }
+        let mut text = std::borrow::Cow::Borrowed(first);
         for part in parts {
+            if text.len() == LIMIT {
+                break;
+            }
             let text = text.to_mut();
             text.push('\n');
-            text.push_str(part);
+            let end = part.floor_char_boundary(LIMIT - text.len());
+            text.push_str(&part[..end]);
+            if end < part.len() {
+                break;
+            }
         }
         text
     }
@@ -259,7 +272,7 @@ impl Conversation {
                     Pending::EditQueue {
                         thread: owner.clone(),
                         queue_id: message.id.clone(),
-                        content: message.content.clone(),
+                        content: message.content.to_vec(),
                     },
                 );
                 self.mark_draft(&owner);
@@ -381,7 +394,7 @@ impl Conversation {
     }
     pub(crate) fn no_images(&self) -> String {
         let name = self
-            .composer_agent()
+            .attachment_agent()
             .map_or(assets::t("composer.agent"), |agent| agent.name.as_str());
         assets::t("composer.noImages").replace("{agent}", name)
     }
@@ -405,4 +418,19 @@ pub(super) fn image_extension(extension: &str) -> bool {
     ["png", "jpg", "jpeg", "gif", "webp"]
         .iter()
         .any(|known| extension.eq_ignore_ascii_case(known))
+}
+
+#[test]
+fn queued_previews_bound_single_and_joined_text_at_utf8_boundaries() {
+    let block = |text: &str| ContentBlock::Text { text: text.into() };
+    let long = block(&"文".repeat(4096));
+    let first = Conversation::queued_text(std::slice::from_ref(&long));
+    assert!(matches!(first, std::borrow::Cow::Borrowed(_)));
+    assert_eq!(first, "文".repeat(1365));
+    let parts = [block("a"), long, block("z")];
+    assert_eq!(
+        Conversation::queued_text(&parts),
+        format!("a\n{}", "文".repeat(1364))
+    );
+    assert_eq!(Conversation::queued_text(&[block("a"), block("b")]), "a\nb");
 }

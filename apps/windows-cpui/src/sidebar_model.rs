@@ -130,12 +130,16 @@ pub(crate) fn same_placement(a: &ThreadSummary, b: &ThreadSummary) -> bool {
         && a.after_answer.is_some() == b.after_answer.is_some()
         && a.live == b.live
         && a.child_count == b.child_count
+        // A lifted child's context includes its parent's title.
+        && (a.child_count == 0 || a.title == b.title)
         && a.source == b.source
         && a.agent_id == b.agent_id
         && a.parent == b.parent
         && a.cwd == b.cwd
         && stub(a) == stub(b)
         && a.unseen_failure_id.is_some() == b.unseen_failure_id.is_some()
+        && (a.unseen_failure_id.is_none()
+            || crate::child::tells_user(a) == crate::child::tells_user(b))
 }
 /// The parts of the sidebar. A conversation has its row in one of them. Those that need the user
 /// stand above the projects, and all others in their project, also while they work.

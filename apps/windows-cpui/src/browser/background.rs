@@ -17,6 +17,9 @@ pub(super) enum Hidden {
 impl Tab {
     pub(super) fn hide(&mut self, background: bool) {
         self.picking = None;
+        if background {
+            self.comment.take();
+        }
         let Some(view) = &self.view else { return };
         if self.hidden.is_none() {
             let _ = view.focus_parent();

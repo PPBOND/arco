@@ -81,10 +81,10 @@ fn child_drafts_keep_their_parent_across_navigation_and_restart() {
             "agentId":"codex", "optionId":"model", "model":parent, "label":parent, "version":"v"
         }))
         .unwrap();
-        app.product.continuity.routes.insert(
-            owner.clone(),
-            crate::completions::Selection::new(target, 0, String::new()),
-        );
+        app.product
+            .continuity
+            .routes
+            .insert(owner.clone(), crate::completions::Selection::new(target));
         let mut draft = snapshot(&mut app, &commands, &owner);
         let mut receipt = attempt("", parent);
         receipt.params["parentId"] = serde_json::json!(parent);
@@ -177,6 +177,8 @@ fn fatal_reader_failure_releases_loading_and_exposes_an_explicit_retry() {
     assert!(app.drafts_send_blocked("any"));
     assert!(app.draft_error().is_some());
     assert!(app.product.composer.drafts.stopped);
+    assert!(app.shutdown_drafts_saved());
+    assert!(app.finish_draft_shutdown(), "a stopped writer cannot reply");
     app.retry_drafts();
     assert!(app.product.composer.drafts.worker.is_none());
     assert!(app.drafts_send_blocked("any"));

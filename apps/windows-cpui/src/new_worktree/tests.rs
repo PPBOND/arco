@@ -94,11 +94,39 @@ fn a_new_conversation_from_another_projects_menu_drops_the_base_branch() {
         Some("release-a"),
         "the same project keeps its choice"
     );
+    assert_eq!(app.new_worktree_path(), None);
+    let creating = app.product.next;
+    assert_eq!(app.product.worktrees.draft.creating, Some(creating));
     app.product.worktrees.draft.error = Some("old".into());
     app.new_thread(Some("C:/other".into()));
     assert_eq!(app.product.cwd, "C:/other");
+    assert_eq!(app.product.worktrees.draft.creating, None);
     assert_eq!(app.product.worktrees.draft.base, None);
     assert_eq!(app.product.worktrees.draft.error, None);
+    app.receive_reply(creating, json!({"path":"C:/created","head":"abc"}));
+    assert!(app.product.worktrees.draft.created.is_none());
+    assert!(app.product.worktrees.pending["c:/repo"] > creating);
+}
+
+#[test]
+fn a_pending_worktree_does_not_block_sending_in_an_existing_conversation() {
+    let mut app = crate::render_tests::conversation_fixture();
+    repository(&mut app);
+    let id = app.selected.clone();
+    app.new_thread(Some("C:/repo".into()));
+    app.product.worktrees.draft.new = true;
+    assert_eq!(app.new_worktree_path(), None);
+    let creating = app.product.next;
+    assert!(app.creating_worktree());
+    app.open(id.clone());
+    assert!(!app.creating_worktree());
+    app.opening = false;
+    app.drafts.insert(id.clone(), "Continue".into());
+    app.send_draft();
+    assert!(app.product.pending_sends.contains(&id));
+    app.receive_reply(creating, json!({"path":"C:/created","head":"abc"}));
+    assert_eq!(app.selected, id);
+    assert!(app.product.worktrees.draft.created.is_none());
 }
 
 #[test]
@@ -140,6 +168,18 @@ fn a_failed_worktree_question_keeps_the_last_answer_and_a_new_conversation_asks_
 }
 
 #[test]
+fn closing_does_not_leave_worktree_or_branch_reads_pending() {
+    let mut app = Conversation::default();
+    repository(&mut app);
+    app.shutdown = crate::Shutdown::Failed("closing".into());
+    app.request_worktrees("C:/repo");
+    app.request_branches(false);
+    assert!(app.product.pending.is_empty());
+    assert!(app.product.worktrees.pending.is_empty());
+    assert!(app.product.worktrees.draft.branches_pending.is_none());
+}
+
+#[test]
 fn returning_to_a_project_ignores_its_older_branch_list() {
     let mut app = Conversation::default();
     repository(&mut app);
@@ -177,7 +217,7 @@ fn creation_keeps_its_requested_base_when_the_picker_changes() {
     let id = app.product.next;
     app.product.worktrees.draft.base = Some("release".into());
     app.receive_reply(id, json!({"path":"C:/created","head":"abc"}));
-    assert!(!app.product.worktrees.draft.creating);
+    assert!(app.product.worktrees.draft.creating.is_none());
     assert_eq!(
         app.product
             .worktrees
@@ -204,15 +244,16 @@ fn a_retried_start_reuses_the_worktree_made_for_the_same_folder_and_base() {
         &app.product.pending[&id],
         Pending::Workspace(WorkspaceRequest::CreateWorktree { cwd, .. }) if cwd == "C:/repo"
     ));
-    assert!(app.product.worktrees.draft.creating);
+    assert_eq!(app.product.worktrees.draft.creating, Some(id));
     app.product.pending.remove(&id);
     app.worktree_created(
+        id,
         "C:/repo".into(),
         Some("dev".into()),
         app.generation,
         Ok(json!({"path":"C:/home/.arco/worktrees/1a2b/repo","head":"abc"})),
     );
-    assert!(!app.product.worktrees.draft.creating);
+    assert!(app.product.worktrees.draft.creating.is_none());
     assert_eq!(
         app.new_worktree_path().as_deref(),
         Some("C:/home/.arco/worktrees/1a2b/repo"),
@@ -220,7 +261,7 @@ fn a_retried_start_reuses_the_worktree_made_for_the_same_folder_and_base() {
     );
     app.product.worktrees.draft.base = None;
     assert_eq!(app.new_worktree_path(), None, "another base makes another");
-    app.product.worktrees.draft.creating = false;
+    app.product.worktrees.draft.creating = None;
     app.product.worktrees.draft.base = Some("dev".into());
     app.product
         .worktrees
@@ -230,7 +271,10 @@ fn a_retried_start_reuses_the_worktree_made_for_the_same_folder_and_base() {
     assert_eq!(app.product.worktrees.draft.base, None);
     assert!(app.product.worktrees.draft.created.is_none());
     app.product.worktrees.draft.new = true;
+    assert_eq!(app.new_worktree_path(), None);
+    let id = app.product.next;
     app.worktree_created(
+        id,
         "C:/repo".into(),
         None,
         app.generation,

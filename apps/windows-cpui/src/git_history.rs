@@ -32,6 +32,48 @@ mod tests {
         assert_eq!(log.wanted(lanes).unwrap().0, 0);
     }
     #[test]
+    fn a_restarted_walk_keeps_known_rows_until_the_snapshot_changes() {
+        let mut log = History::default();
+        let lanes = Lanes::default();
+        page(&mut log, 0);
+        assert_eq!(log.count(), PAGE + 1);
+        log.begin(PAGE, lanes);
+        log.receive(json!({"snapshot":"fixed","start":PAGE,"loaded":PAGE+1,
+            "complete":true,"commits":[{"id":"last"}]}));
+        log.first = PAGE;
+        log.end = PAGE + 1;
+        log.revalidate();
+        log.begin(PAGE, lanes);
+        log.receive(json!({"snapshot":"fixed","start":PAGE,"loaded":3,
+            "complete":false,"commits":[]}));
+        assert!(log.complete);
+        assert_eq!(log.count(), PAGE + 1);
+        assert_eq!(log.row(PAGE).unwrap().0["id"], "last");
+        assert_eq!(log.wanted(lanes).unwrap().0, PAGE);
+
+        log.begin(PAGE, lanes);
+        log.receive(json!({"snapshot":"new","start":PAGE,"loaded":3,
+            "complete":false,"commits":[]}));
+        assert_eq!(log.count(), 4);
+        assert!(log.row(PAGE).is_none());
+    }
+    #[test]
+    fn replacing_or_evicting_the_widest_page_shrinks_the_graph() {
+        let mut log = History::default();
+        for (snapshot, width) in [("old", 80), ("fixed", 12)] {
+            log.begin(0, Lanes::default());
+            log.receive(json!({"snapshot":snapshot,"start":0,"loaded":1,
+                "commits":[{"id":0}],"graph":[{"width":width}]}));
+            assert_eq!(log.widest, width);
+        }
+        for start in (PAGE..=KEEP * PAGE).step_by(PAGE) {
+            log.first = start;
+            log.end = start + 20;
+            page(&mut log, start);
+        }
+        assert_eq!(log.widest, 1);
+    }
+    #[test]
     fn cache_retains_at_most_thirty_pages_and_refetches_evicted_positions() {
         let mut history = History::default();
         for start in (0..PAGE * 50).step_by(PAGE) {
@@ -139,6 +181,7 @@ impl Lanes {
 struct Page {
     commits: Vec<Value>,
     graph: Vec<Value>,
+    widest: u16,
     full: bool,
     stamp: u64,
     lanes: Lanes,
@@ -203,7 +246,8 @@ impl History {
         if self.complete {
             self.loaded
         } else {
-            self.loaded.saturating_add(PAGE)
+            // Only the first unloaded row shows loading or retry controls.
+            self.loaded.saturating_add(1)
         }
     }
     pub fn row(&self, index: usize) -> Option<(&Value, Option<&Value>)> {
@@ -278,7 +322,6 @@ impl History {
         let Some(snapshot) = result["snapshot"]
             .as_str()
             .filter(|value| !value.is_empty())
-            .map(str::to_owned)
         else {
             self.error = "The history response has no snapshot.".into();
             return;
@@ -287,27 +330,48 @@ impl History {
             self.error = "The history response does not match its requested page.".into();
             return;
         }
-        if self.snapshot.as_deref() != Some(snapshot.as_str()) {
+        let changed = self.snapshot.as_deref() != Some(snapshot);
+        if changed {
             self.pages.clear();
+            self.snapshot = Some(snapshot.to_owned());
         }
-        self.snapshot = Some(snapshot);
-        self.loaded = result["loaded"].as_u64().unwrap_or(0) as usize;
-        self.complete = result["complete"] == true;
-        self.truncated = result["truncated"] == true;
+        // An idle core walk can restart from zero under the same snapshot.
+        let loaded = result["loaded"].as_u64().unwrap_or(0) as usize;
+        let complete = result["complete"] == true;
+        if changed || complete || loaded > self.loaded {
+            self.loaded = loaded;
+            self.complete = complete;
+            self.truncated = result["truncated"] == true;
+        }
         let commits = match result["commits"].take() {
             Value::Array(items) => items,
             _ => Vec::new(),
         };
+        if !complete
+            && self
+                .pages
+                .get(&(start / PAGE))
+                .is_some_and(|page| page.commits.len() > commits.len())
+        {
+            return;
+        }
         let graph = match result["graph"].take() {
             Value::Array(items) => items,
             _ => Vec::new(),
         };
-        let full = commits.len() >= PAGE || self.complete;
+        let widest = graph
+            .iter()
+            .filter_map(|row| row["width"].as_u64())
+            .max()
+            .unwrap_or(1)
+            .clamp(1, u16::MAX as u64) as u16;
+        let full = commits.len() >= PAGE || (self.complete && start + commits.len() >= self.loaded);
         self.pages.insert(
             start / PAGE,
             Page {
                 commits,
                 graph,
+                widest,
                 full,
                 stamp: request.stamp,
                 lanes: request.lanes,
@@ -330,10 +394,8 @@ impl History {
         self.widest = self
             .pages
             .values()
-            .flat_map(|page| &page.graph)
-            .filter_map(|row| row["width"].as_u64())
+            .map(|page| page.widest)
             .max()
-            .unwrap_or(1)
-            .clamp(1, u16::MAX as u64) as u16;
+            .unwrap_or(1);
     }
 }

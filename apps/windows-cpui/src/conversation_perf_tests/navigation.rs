@@ -247,7 +247,8 @@ fn a_message_sent_during_a_turn_shows_only_in_the_queue() {
         id: "q:1".into(),
         content: vec![ContentBlock::Text {
             text: "queued-marker".into(),
-        }],
+        }]
+        .into(),
     }];
     app.event(app.seq + 1, ThreadEvent::Queue { messages });
     bench.frame();
@@ -261,7 +262,7 @@ fn a_message_after_a_stop_shows_beside_the_queue() {
     let mut bench = Bench::new(loaded(&conversation_items(40, "original-tail")), false);
     let queued = |text: &str| arco_proto::QueuedMessage {
         id: "q:1".into(),
-        content: vec![ContentBlock::Text { text: text.into() }],
+        content: vec![ContentBlock::Text { text: text.into() }].into(),
     };
     bench.conversation().product.queue = vec![queued("queued-before")];
     bench.settle(20, None);
@@ -286,7 +287,8 @@ fn a_message_the_core_queues_after_enter_moves_to_the_queue() {
         id: "q:1".into(),
         content: vec![ContentBlock::Text {
             text: "queued-later".into(),
-        }],
+        }]
+        .into(),
     }];
     app.event(app.seq + 1, ThreadEvent::Queue { messages });
     bench.frame();
@@ -618,6 +620,7 @@ fn perf_five_threads() {
         app.begin_history_earlier(
             app.generation,
             arco_proto::rpc::ThreadItemsResult {
+                seq: None,
                 items: items[..200].to_vec(),
                 has_more: false,
             },
@@ -637,6 +640,75 @@ fn perf_five_threads() {
     emit(
         "five_threads",
         json!({"hits": hits, "switch_ms": stats(&times), "samples":times}),
+    );
+}
+
+/// The reader comes back to A after a batch of text arrived while B was open.
+#[test]
+#[ignore = "offscreen switch with a synthetic reply and no transport delay"]
+fn perf_active_switch() {
+    let (a, b) = ("codex:perf-a", "codex:perf-b");
+    let mut app = base();
+    app.selected.clear();
+    app.product.thread = None;
+    app.upsert(vec![summary(a, "Perf A"), summary(b, "Perf B")]);
+    let mut bench = Bench::new(app, true);
+    bench.clock = None;
+    let mut samples = Samples::default();
+    let mut active = conversation_items(50, "ready");
+    let other = conversation_items(50, "other");
+    let last = active.last_mut().unwrap();
+    let id = last.id.clone();
+    last.kind = ItemKind::AgentMessage {
+        text: "ready".into(),
+        streaming: true,
+    };
+    measure_navigation(&mut bench, &mut samples, a, &active, "ready");
+    let mut times = Vec::new();
+    let mut batches = Vec::new();
+    let mut returns = Samples::default();
+    let mut outside_frames = Vec::new();
+    let mut hits = 0;
+    for n in 0..=RUNS {
+        bench.settle(10, None);
+        let first = bench.conversation().seq + 1;
+        measure_navigation(&mut bench, &mut samples, b, &other, "other");
+        bench.settle(10, None);
+        let marker = format!("arrived-{n}");
+        let mut text = " block".repeat(63);
+        let mut ends: Vec<_> = (1..=63).map(|i| i * 6).collect();
+        text.push_str(&format!(" {marker}"));
+        ends.push(text.len());
+        let ItemKind::AgentMessage { text: answer, .. } = &mut active.last_mut().unwrap().kind
+        else {
+            unreachable!()
+        };
+        answer.push_str(&text);
+        let batch = Update::Deltas(crate::backend::Deltas {
+            thread: a.into(),
+            item: id.clone(),
+            first,
+            text,
+            ends,
+        });
+        let app = bench.conversation();
+        let start = Instant::now();
+        app.deliver(batch);
+        let elapsed = start.elapsed().as_secs_f64() * 1e6;
+        let recorded = if n == 0 { &mut samples } else { &mut returns };
+        let start = recorded.frames.len();
+        let (cached, ms, _) = measure_navigation(&mut bench, recorded, a, &active, &marker);
+        if n > 0 {
+            outside_frames.push(ms - recorded.frames[start..].iter().sum::<f64>());
+            batches.push(elapsed);
+            hits += usize::from(cached);
+            times.push(ms);
+        }
+    }
+    emit(
+        "active_switch",
+        json!({"hits":hits, "switch_ms":times, "batch_us":batches,
+               "outside_frame_ms":outside_frames, "frames":report(&returns)}),
     );
 }
 
@@ -893,7 +965,7 @@ fn perf_page_and_jump() {
                 page_frames.push(frames as f64);
             }
             let ordinal = items[items.len() / 2].ordinal;
-            bench.conversation().restore = Some((ordinal, 0, 0.));
+            bench.conversation().restore = Some(crate::reading::Place::item(ordinal, 0, 0.));
             let started = Instant::now();
             let frames = bench.settle(120, None);
             far_ms.push(started.elapsed().as_secs_f64() * 1000.);

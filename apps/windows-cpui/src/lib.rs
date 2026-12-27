@@ -74,6 +74,7 @@ mod preferences;
 #[cfg(all(test, windows))]
 mod project_picker_tests;
 mod rail;
+mod reading;
 mod reasoning;
 #[cfg(windows)]
 mod remote_project;
@@ -175,6 +176,7 @@ struct Conversation {
     panel_picker: bool,
     file_menu: Option<file_links::FileMenu>,
     download: Option<file_download::Download>,
+    saved_download: Option<String>,
     #[cfg(windows)]
     browser: Option<Box<browser::Browser>>,
     #[cfg(windows)]
@@ -212,6 +214,9 @@ struct Conversation {
     foreground_launch: bool,
     launch_began: Option<std::time::Instant>,
     generation: u64,
+    /// The generation that opened this conversation. It stays when that is only read again, and
+    /// so does all that the window keeps by it: the list, the focus and the message box.
+    view: u64,
     opening: bool,
     open_error: Option<String>,
     loading: bool,
@@ -225,12 +230,13 @@ struct Conversation {
     timeline: Timeline,
     recent: hot_sessions::Cache,
     snapshot_ready: bool,
+    /// The panel had events of the open conversation to itself, so that is read again once it shows.
+    behind: bool,
     drafts: HashMap<String, String>,
-    bookmarks: HashMap<String, (u64, usize, f32)>,
-    restore: Option<(u64, usize, f32)>,
+    bookmarks: HashMap<String, reading::Place>,
+    restore: Option<reading::Place>,
     find_reveal: Option<u64>,
     search_jump: Option<(String, String)>,
-    pinned: Option<((u64, usize, f32), u8)>,
     /// One scroll request, scoped to the view that accepted a local submission.
     follow_sent: Option<u64>,
     status: String,
@@ -245,7 +251,7 @@ struct Conversation {
     viewer: image_viewer::Viewer,
     /// Items that arrived live, fading in.
     arrivals: fade::Arrivals,
-    /// The generation and timeline live revision last seen at the end, for the unseen dot.
+    /// The view and timeline live revision last seen at the end, for the unseen dot.
     seen_latest: (u64, u64),
     /// Thread, previous turn end, source timestamp and monotonic start.
     working_since: Option<(String, Option<u64>, Option<i64>, Instant)>,
@@ -397,7 +403,7 @@ mod turn_changes;
 pub(crate) use chrome_controls::single_line;
 use chrome_controls::*;
 mod code_blocks;
-pub(crate) use code_blocks::code_fold;
+pub(crate) use code_blocks::code_fold_row;
 use code_blocks::*;
 mod rich_text;
 use rich_text::*;

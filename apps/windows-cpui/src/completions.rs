@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Trigger {
     command: bool,
+    call: Option<Call>,
     query: String,
     start: usize,
     end: usize,
@@ -17,6 +18,7 @@ fn trigger(text: &str, caret: usize) -> Option<Trigger> {
     {
         return Some(Trigger {
             command: true,
+            call: None,
             query: query.to_lowercase(),
             start: 0,
             end: caret,
@@ -30,15 +32,25 @@ fn trigger(text: &str, caret: usize) -> Option<Trigger> {
     else {
         return None;
     };
-    if start > 0 && !before[..start].chars().next_back()?.is_whitespace() {
+    if !starts_name(&before[..start]) {
         return None;
     }
     let query = &before[start + 1..];
     Some(Trigger {
         command: false,
+        call: None,
         query: query.to_lowercase(),
         start,
         end: caret,
+    })
+}
+/// Whether an @ after this text names something. Inside a word it belongs to an address. Chinese,
+/// Japanese and Korean go on without a space.
+fn starts_name(before: &str) -> bool {
+    before.chars().next_back().is_none_or(|c| {
+        c.is_whitespace()
+            || matches!(c, '\u{2e80}'..='\u{9fff}' | '\u{ac00}'..='\u{d7af}'
+                | '\u{f900}'..='\u{faff}' | '\u{ff00}'..='\u{ffef}')
     })
 }
 fn matches(path: &str, query: &str) -> bool {
@@ -92,18 +104,18 @@ struct Choice {
     insert: String,
     kind: Entry,
 }
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 enum Entry {
+    /// An agent that gets a task of its own, by its id.
+    Agent(String),
     Skill,
     Command,
     File(String),
-    Model(arco_proto::conversation::Target),
-    Load(String),
 }
 impl Entry {
     fn tab(&self) -> usize {
         match self {
-            Self::Model(_) | Self::Load(_) => 1,
+            Self::Agent(_) => 1,
             Self::File(_) => 2,
             Self::Skill => 3,
             Self::Command => 4,
@@ -129,13 +141,15 @@ pub(crate) struct State {
     request: u64,
     trigger: Option<Trigger>,
     dismissed: Option<Trigger>,
-    pasted: Option<Trigger>,
+    pasted: bool,
     choices: Vec<Choice>,
     active: usize,
     accept: bool,
     pub(crate) targets: Vec<arco_proto::MentionTarget>,
-    pub(crate) models: Option<Vec<arco_proto::conversation::ModelTarget>>,
-    pub(crate) epoch_models: Option<u64>,
+    calls: Calls,
+    /// Says why there are no agents to choose, and offers to change that.
+    calls_off: bool,
+    panel: Panel,
     tab: usize,
     pub(crate) commands: Option<Vec<arco_proto::SlashCommand>>,
     pub(crate) fetching_commands: bool,
@@ -143,6 +157,7 @@ pub(crate) struct State {
     pub(crate) targets_loaded: bool,
     targets_pending: bool,
     error: String,
+    file_error: String,
     files: Vec<String>,
     file_due: Option<Instant>,
     files_pending: bool,
@@ -181,6 +196,7 @@ impl Conversation {
         }
         if files {
             state.files_pending = false;
+            state.file_error.clear();
             match result {
                 Ok(value) => {
                     state.files = value["paths"]
@@ -194,20 +210,21 @@ impl Conversation {
                 }
                 Err(error) => {
                     state.files.clear();
-                    state.error = error;
+                    state.file_error = error;
                 }
             }
         } else {
             state.targets_pending = false;
             state.targets_loaded = true;
             state.targets_at = Some(Instant::now());
-            match result {
-                Ok(value) => match serde_json::from_value::<Vec<arco_proto::MentionTarget>>(
-                    value["targets"].clone(),
-                ) {
-                    Ok(targets) => state.targets = targets,
-                    Err(error) => state.error = error.to_string(),
-                },
+            match result.and_then(|value| {
+                serde_json::from_value::<arco_proto::rpc::AgentMentionsResult>(value)
+                    .map_err(|error| error.to_string())
+            }) {
+                Ok(result) => {
+                    state.targets = result.targets;
+                    state.error.clear();
+                }
                 Err(error) => state.error = error,
             }
         }
@@ -222,232 +239,27 @@ impl Conversation {
 #[cfg(test)]
 mod tests;
 
+/// The model that the next message goes to, where that is not the one of the conversation.
 pub(crate) struct Selection {
     pub target: arco_proto::conversation::Target,
-    pub(crate) access_mode: Option<arco_proto::ConfigOption>,
-    pub preview: Option<(Value, arco_proto::conversation::Preview)>,
-    pub notice_shown: bool,
     initial_refreshed: bool,
-    pub send_generation: Option<u64>,
+    /// The message that is on its way there.
+    pub(crate) sending: Option<crate::application::Switching>,
     pub send_error: Option<String>,
-    pub(crate) confirmed: bool,
-    details: bool,
-    pub history_pages: u8,
-    pub undo: bool,
-    excerpt_page: usize,
-    pub query: (usize, String),
     pub phase: String,
     poll: Option<Instant>,
 }
 
 impl Selection {
-    pub(crate) fn new(
-        target: arco_proto::conversation::Target,
-        start: usize,
-        query: String,
-    ) -> Self {
+    pub(crate) fn new(target: arco_proto::conversation::Target) -> Self {
         Self {
             target,
-            access_mode: None,
-            preview: None,
-            notice_shown: false,
             initial_refreshed: false,
-            confirmed: false,
-            send_generation: None,
+            sending: None,
             send_error: None,
-            details: false,
-            history_pages: 0,
-            undo: false,
-            excerpt_page: 0,
-            query: (start, query),
             phase: String::new(),
             poll: None,
         }
-    }
-}
-
-impl Selection {
-    pub(crate) fn update_access_mode(
-        &mut self,
-        rows: &[arco_proto::conversation::ModelTarget],
-        source: Option<&arco_proto::ThreadSummary>,
-        options: &[arco_proto::ConfigOption],
-    ) {
-        if self.target.agent_id != "dario" {
-            return;
-        }
-        self.access_mode = rows
-            .iter()
-            .find(|row| row.target.same_model(&self.target))
-            .and_then(|row| row.access_mode.clone());
-        if let Some(mode) = &mut self.access_mode {
-            let selected = self.target.permission_mode.as_deref().or_else(|| {
-                arco_core::Core::suggested_handoff_mode(
-                    &source?.agent_id,
-                    options,
-                    &self.target.agent_id,
-                )
-            });
-            if let Some(value) = selected.filter(|v| mode.choices.iter().any(|c| c.value == *v)) {
-                mode.current_value.clear();
-                mode.current_value.push_str(value);
-            }
-        }
-    }
-
-    fn selected_dario_mode(&self, preview: &arco_proto::conversation::Preview) -> Option<&str> {
-        let mode = self.target.permission_mode.as_deref()?;
-        if self.target.agent_id != "dario"
-            || !preview.requires_access
-            || preview.destination
-                != format!("dario · {}", self.target.account.as_deref().unwrap_or("?"))
-        {
-            return None;
-        }
-        let mut access = Self::target_access(preview);
-        let value = access.next()?.strip_prefix("Target selected · mode=")?;
-        (access.next().is_none() && value.strip_suffix(" (elevated)").unwrap_or(value) == mode)
-            .then_some(mode)
-    }
-
-    pub(crate) fn can_send_without_review(
-        &self,
-        preview: &arco_proto::conversation::Preview,
-    ) -> bool {
-        !preview.warning && Self::can_transfer_preview(preview) && self.compatible_access(preview)
-    }
-
-    pub(crate) fn can_confirm_review(&self, preview: &arco_proto::conversation::Preview) -> bool {
-        Self::can_transfer_preview(preview)
-            && (self.compatible_access(preview)
-                || self.selected_dario_mode(preview).is_some()
-                || (self.target.agent_id == "dario"
-                    && self.target.account.is_none()
-                    && self.target.permission_mode.is_none()
-                    && preview.destination == "dario · ?"
-                    && preview.requires_access
-                    && {
-                        let mut access = Self::target_access(preview);
-                        matches!(
-                            access.next(),
-                            Some(
-                                "Target updated · mode=default"
-                                    | "Target default · mode=default"
-                                    | "Target · mode=default"
-                                    | "Target updated · mode=plan"
-                                    | "Target default · mode=plan"
-                                    | "Target · mode=plan"
-                            )
-                        ) && access.next().is_none()
-                    })
-                || (self.target.agent_id == "goose"
-                    && self.target.account.is_none()
-                    && preview.destination == "goose · ?"
-                    && Self::target_access(preview).eq(["Target updated · mode=approve"]))
-                || self.target.account.as_ref().is_some_and(|account| {
-                    preview.destination == format!("{} · {account}", self.target.agent_id)
-                        && preview.access.iter().any(|label| {
-                            label.starts_with("Target · ")
-                                || label.starts_with("Target default · ")
-                                || label.starts_with("Target updated · ")
-                        })
-                        && !preview
-                            .access
-                            .iter()
-                            .any(|label| label == "Target permissions unknown")
-                }))
-    }
-
-    fn can_transfer_preview(preview: &arco_proto::conversation::Preview) -> bool {
-        preview.tokens <= preview.available
-            && (preview.text.is_empty()
-                || !preview
-                    .access
-                    .iter()
-                    .any(|label| label.starts_with("Earlier source · ")))
-    }
-
-    fn target_access(
-        preview: &arco_proto::conversation::Preview,
-    ) -> impl Iterator<Item = &str> + Clone {
-        preview.access.iter().map(String::as_str).filter(|label| {
-            !label.starts_with("Source · ") && !label.starts_with("Earlier source · ")
-        })
-    }
-
-    fn compatible_access(&self, preview: &arco_proto::conversation::Preview) -> bool {
-        let target = &self.target;
-        if preview.requires_access {
-            let account = target.account.as_deref();
-            if preview.destination != format!("{} · {}", target.agent_id, account.unwrap_or("?")) {
-                return false;
-            }
-            let mut access = Self::target_access(preview).peekable();
-            if access.peek().is_none() {
-                return false;
-            }
-            if target.agent_id == "dario" {
-                // Only a single reviewed Manual or Plan mode can proceed silently.
-                // Auto, edits and bypass require an explicit selection and confirmation.
-                let mode = access.next();
-                return access.next().is_none()
-                    && matches!(
-                        (target.permission_mode.as_deref(), mode),
-                        (
-                            None,
-                            Some(
-                                "Target inherited · mode=default" | "Target inherited · mode=plan"
-                            )
-                        ) | (Some("default"), Some("Target selected · mode=default"))
-                            | (Some("plan"), Some("Target selected · mode=plan"))
-                    );
-            }
-            if target.agent_id == "goose" {
-                // Goose ACP may omit account identity. Match the exact reviewed mode, including
-                // for a previously used destination, and never infer safety from an unknown mode.
-                return matches!(
-                    access.next(),
-                    Some(
-                        "Target inherited · mode=auto (elevated)"
-                            | "Target inherited · mode=approve"
-                            | "Target default · mode=approve"
-                            | "Target · mode=approve"
-                    )
-                ) && access.next().is_none();
-            }
-            let inherited = access
-                .clone()
-                .all(|label| label.starts_with("Target inherited · "));
-            if account.is_none() {
-                // AGY does not identify the current sign-in.
-                let default_mode = matches!(
-                    access.next(),
-                    Some("Target default · mode=default" | "Target · mode=default")
-                ) && access.next().is_none();
-                if arco_proto::harness_of(&target.agent_id) != "antigravity"
-                    || !(inherited || default_mode)
-                {
-                    return false;
-                }
-            } else if !inherited
-                && access.any(|label| {
-                    !(label.starts_with("Target · ") || label.starts_with("Target default · "))
-                        || label.contains("(elevated)")
-                })
-            {
-                return false;
-            }
-        }
-        true
-    }
-
-    pub(crate) fn dismiss_review(&mut self) {
-        self.confirmed = false;
-        self.preview = None;
-        self.details = false;
-        self.send_generation = None;
-        self.notice_shown = false;
-        self.excerpt_page = 0;
     }
 }
 
@@ -456,6 +268,7 @@ pub(crate) struct UsageView {
     owner: Option<(String, u64)>,
     opened_after: u64,
     edit: bool,
+    invalid_budget: bool,
     details: bool,
     confirm_reset: bool,
     confirm_repeat: bool,
@@ -542,16 +355,23 @@ fn count(n: u64) -> String {
     out
 }
 
+#[path = "completions/agents.rs"]
+mod agents;
+pub(crate) use agents::calls_in;
+use agents::*;
+#[path = "completions/offers.rs"]
+mod offers;
+use offers::Panel;
 #[path = "completions/keyboard.rs"]
 mod keyboard;
+#[path = "completions/tags.rs"]
+mod tags;
+pub(crate) use tags::{ink, wash};
 #[path = "completions/routes.rs"]
 mod routes;
 #[path = "completions/suggestions.rs"]
 mod suggestions;
 use routes::*;
-#[path = "completions/handoff.rs"]
-mod handoff;
-use handoff::*;
 #[path = "completions/accounting.rs"]
 mod accounting;
 #[path = "completions/usage.rs"]

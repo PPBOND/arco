@@ -62,6 +62,18 @@ impl Conversation {
         if self.side_open() {
             return;
         }
+        // Only Windows gets a watch registration event when the side chat closes.
+        #[cfg(not(windows))]
+        if self.workspace.side_paused && self.product.connected {
+            self.resume_workspace_after_side();
+            self.workspace.recent_files.clear();
+            self.refresh_open_workspace();
+        }
+        // Before the header, so that it and the content show the same file in one frame.
+        if matches!(self.workspace.detail, Detail::File { .. }) {
+            self.ensure_preview_owner();
+        }
+        self.poll_preview(ui);
         ui.scoped_key("workspace-panel", |ui| self.workspace_inner(ui));
     }
     fn workspace_inner(&mut self, ui: &mut Ui<'_>) {
@@ -234,6 +246,7 @@ impl Conversation {
     }
     pub(super) fn refresh_git(&mut self) {
         self.workspace.error.clear();
+        self.workspace.recent_files.clear();
         self.refresh_open_workspace();
         if self.workspace.detail.commit_id().is_some() {
             self.reload_detail();

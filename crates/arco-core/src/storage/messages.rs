@@ -5,8 +5,8 @@ use std::{
 };
 
 use super::{
-    Connection, HashMap, HashSet, IndexedMessage, OptionalExtension, Result, TITLE_PREVIEW_CHARS,
-    internal, params, tokenize, tokenize_into,
+    Connection, HashMap, IndexedMessage, OptionalExtension, Result, TITLE_PREVIEW_CHARS, internal,
+    params, tokenize, tokenize_into,
 };
 
 pub(super) fn message_range(conn: &Connection, id: &str) -> Result<Option<(i64, i64)>> {
@@ -111,8 +111,7 @@ pub(super) fn replace_messages(
 ///
 /// An entry describes the rows only while the thread's `indexed` mark and row IDs are the ones it
 /// recorded. Every other writer of a thread's rows changes that mark (a live patch clears it, a
-/// rollout tail or another projection sets its own), and every rewritten row gets a new ID. A
-/// transaction that rolls back restores the previous mark, so its entry no longer matches.
+/// rollout tail or another projection sets its own). Failed batches discard their digests.
 #[derive(Default)]
 pub(crate) struct MessageDigests {
     hasher: RandomState,
@@ -131,6 +130,10 @@ const DIGEST_THREADS: usize = 8;
 const DIGEST_ITEMS: usize = 64 * 1024;
 
 impl MessageDigests {
+    pub(super) fn clear(&self) {
+        self.recent.lock().unwrap().clear();
+    }
+
     fn digest(&self, message: &IndexedMessage) -> u64 {
         self.hasher.hash_one((&message.item_id, &message.text))
     }
@@ -143,9 +146,6 @@ impl MessageDigests {
     }
 
     fn keep(&self, id: &str, mark: &str, rows: Vec<(String, i64)>, digests: HashMap<&str, u64>) {
-        if rows.len() > DIGEST_ITEMS {
-            return;
-        }
         let mut items = HashMap::with_capacity(rows.len());
         for (item, row) in rows {
             let Some(&digest) = digests.get(item.as_str()) else {
@@ -178,7 +178,7 @@ impl MessageDigests {
 /// What a projection changes in the stored rows of a thread.
 struct MessageDiff<'a> {
     changed: Vec<&'a IndexedMessage>,
-    removed: Vec<String>,
+    removed: Vec<i64>,
     stored: usize,
 }
 
@@ -221,7 +221,9 @@ pub(super) fn update_messages(
         Some(diff) => apply_diff(conn, id, messages, diff)?,
         None => replace_messages(conn, id, messages)?,
     }
-    if let Some(mark) = mark {
+    if let Some(mark) = mark
+        && messages.len() <= DIGEST_ITEMS
+    {
         digests.keep(id, mark, stored_items(conn, id)?, fresh);
     }
     Ok(())
@@ -253,8 +255,8 @@ fn compare_digests<'a>(
         .collect();
     let removed = cached
         .items
-        .into_keys()
-        .filter(|item| !fresh.contains_key(item.as_str()))
+        .into_iter()
+        .filter_map(|(item, (row, _))| (!fresh.contains_key(item.as_str())).then_some(row))
         .collect();
     Ok(Some(MessageDiff {
         changed,
@@ -263,16 +265,19 @@ fn compare_digests<'a>(
     }))
 }
 
-/// Compares each stored body with the tokenized text, or `None` when an item has two rows.
+/// Compare existing bodies, or replace the range if it is empty or has duplicate items.
 fn compare_bodies<'a>(
     conn: &Connection,
     id: &str,
     messages: &'a [IndexedMessage],
 ) -> Result<Option<MessageDiff<'a>>> {
     let stored = stored_messages(conn, id)?;
-    let mut old: HashMap<&str, &str> = HashMap::with_capacity(stored.len());
-    for (item, body) in &stored {
-        if old.insert(item, body).is_some() {
+    if stored.is_empty() {
+        return Ok(None);
+    }
+    let mut old = HashMap::with_capacity(stored.len());
+    for (item, body, row) in &stored {
+        if old.insert(item.as_str(), (body.as_str(), *row)).is_some() {
             return Ok(None);
         }
     }
@@ -280,24 +285,17 @@ fn compare_bodies<'a>(
     let mut changed = Vec::new();
     for message in messages {
         arco_agent_api::blocking::check()?;
-        tokenize_into(&message.text, &mut text);
-        if old.get(message.item_id.as_str()) != Some(&text.as_str()) {
-            changed.push(message);
+        if let Some((body, _)) = old.remove(message.item_id.as_str()) {
+            tokenize_into(&message.text, &mut text);
+            if body == text {
+                continue;
+            }
         }
+        changed.push(message);
     }
-    let fresh: HashSet<&str> = messages
-        .iter()
-        .map(|message| message.item_id.as_str())
-        .collect();
-    let removed = stored
-        .iter()
-        .map(|(item, _)| item)
-        .filter(|item| !fresh.contains(item.as_str()))
-        .cloned()
-        .collect();
     Ok(Some(MessageDiff {
         changed,
-        removed,
+        removed: old.into_values().map(|(_, row)| row).collect(),
         stored: stored.len(),
     }))
 }
@@ -339,17 +337,22 @@ fn apply_diff(
         )
         .map_err(internal)?;
     }
-    let gone = changed
-        .iter()
-        .map(|message| message.item_id.as_str())
-        .chain(removed.iter().map(String::as_str));
-    for item in gone {
+    for message in &changed {
         arco_agent_api::blocking::check()?;
-        delete_live_item(conn, id, item)?;
-        if changed.is_empty()
-            && let Some((first, last)) = range
-        {
-            delete_range_item(conn, (first, last), item)?;
+        delete_live_item(conn, id, &message.item_id)?;
+    }
+    // The comparison already found these rows. Looking up each item in a range scans it again.
+    for row in removed {
+        arco_agent_api::blocking::check()?;
+        for sql in [
+            "DELETE FROM messages WHERE rowid=?1",
+            "DELETE FROM message_items WHERE row_id=?1",
+            "DELETE FROM live_messages WHERE row_id=?1",
+        ] {
+            conn.prepare_cached(sql)
+                .map_err(internal)?
+                .execute([row])
+                .map_err(internal)?;
         }
     }
     if changed.is_empty() {
@@ -390,18 +393,19 @@ fn apply_diff(
 
 /// Each stored body row of a thread with its item: the rows of its range by row ID, then its
 /// live rows through their thread index. Two queries, since an OR of both would scan every row.
-fn stored_messages(conn: &Connection, id: &str) -> Result<Vec<(String, String)>> {
+fn stored_messages(conn: &Connection, id: &str) -> Result<Vec<(String, String, i64)>> {
     let mut rows = Vec::new();
     let body = |row: &rusqlite::Row<'_>| {
         Ok((
             row.get::<_, String>(0)?,
             row.get::<_, Option<String>>(1)?.unwrap_or_default(),
+            row.get::<_, i64>(2)?,
         ))
     };
     if let Some((first, last)) = message_range(conn, id)? {
         let mut statement = conn
             .prepare_cached(
-                "SELECT i.item, m.body FROM message_items i JOIN messages m ON m.rowid=i.row_id
+                "SELECT i.item, m.body, i.row_id FROM message_items i JOIN messages m ON m.rowid=i.row_id
                  WHERE i.row_id BETWEEN ?1 AND ?2",
             )
             .map_err(internal)?;
@@ -411,7 +415,7 @@ fn stored_messages(conn: &Connection, id: &str) -> Result<Vec<(String, String)>>
     }
     let mut statement = conn
         .prepare_cached(
-            "SELECT l.item, m.body FROM live_messages l JOIN messages m ON m.rowid=l.row_id
+            "SELECT l.item, m.body, l.row_id FROM live_messages l JOIN messages m ON m.rowid=l.row_id
              WHERE l.thread=?1",
         )
         .map_err(internal)?;
@@ -441,20 +445,6 @@ fn stored_items(conn: &Connection, id: &str) -> Result<Vec<(String, i64)>> {
         rows.push(row.map_err(internal)?);
     }
     Ok(rows)
-}
-
-fn delete_range_item(conn: &Connection, (first, last): (i64, i64), item: &str) -> Result<()> {
-    for sql in [
-        "DELETE FROM messages WHERE rowid IN
-            (SELECT row_id FROM message_items WHERE row_id BETWEEN ?1 AND ?2 AND item=?3)",
-        "DELETE FROM message_items WHERE row_id BETWEEN ?1 AND ?2 AND item=?3",
-    ] {
-        conn.prepare_cached(sql)
-            .map_err(internal)?
-            .execute(params![first, last, item])
-            .map_err(internal)?;
-    }
-    Ok(())
 }
 
 fn delete_live_item(conn: &Connection, id: &str, item: &str) -> Result<()> {

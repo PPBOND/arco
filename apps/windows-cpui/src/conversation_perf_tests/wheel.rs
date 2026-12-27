@@ -2,6 +2,73 @@
 //! No screenshots, accessibility queries or logging in the measured loop.
 use super::*;
 
+#[test]
+fn new_rows_use_the_column_width_and_correct_a_bad_estimate_before_paint() {
+    #[derive(Default)]
+    struct Rows {
+        key: u32,
+        estimate: f32,
+        widths: Vec<f32>,
+    }
+    impl cpui::App for Rows {
+        fn ui(&mut self, ui: &mut cpui::Ui<'_>) {
+            ui.with_width_estimate(self.estimate, |ui| {
+                ui.key(self.key, |ui| {
+                    ui.column().w(210).h(32).children(|ui| {
+                        self.widths.push(ui.available_width());
+                    });
+                });
+            });
+        }
+    }
+    let mut d = crate::test_driver::Driver::new(Rows::default());
+    for (key, estimate, expected) in [
+        (1, 210., &[210.][..]),
+        (2, 180., &[180., 210.]),
+        (2, 190., &[210.]),
+    ] {
+        d.app.key = key;
+        d.app.estimate = estimate;
+        d.app.widths.clear();
+        d.frame();
+        assert_eq!(d.app.widths, expected);
+    }
+}
+
+#[test]
+fn scroll_extent_roundoff_skips_only_the_redundant_layout_pass() {
+    struct View {
+        passes: usize,
+        after_measure: f32,
+    }
+    impl cpui::App for View {
+        fn ui(&mut self, ui: &mut cpui::Ui<'_>) {
+            self.passes += 1;
+            let extent = if self.passes == 1 {
+                10_512.183
+            } else {
+                self.after_measure
+            };
+            ui.scroll().w_fill().h(300).children(|ui| {
+                ui.column().w_fill().h(extent).children(|_| {});
+            });
+        }
+    }
+    let passes = |after_measure| {
+        crate::test_driver::Driver::new(View {
+            passes: 0,
+            after_measure,
+        })
+        .app
+        .passes
+    };
+    let unchanged = passes(10_512.183);
+    assert_eq!(unchanged, 2);
+    assert_eq!(passes(10_512.183_f32.next_up()), unchanged);
+    assert!(passes(10_513.) > unchanged);
+    assert!(passes(299.) > unchanged);
+}
+
 fn tail_y(bench: &Bench) -> f64 {
     bench
         .ctx

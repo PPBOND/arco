@@ -1,5 +1,6 @@
 //! The arguments and variables an agent is started with. The program is its harness's.
 use super::*;
+use crate::settings::controls::SettingText;
 
 #[derive(Debug)]
 pub(in crate::settings) struct LaunchInputError {
@@ -108,9 +109,9 @@ fn own_variable(id: &str, variable: &str) -> bool {
 
 /// What the user types before it is saved.
 struct Draft {
-    program: String,
-    args: String,
-    env: String,
+    program: SettingText,
+    args: SettingText,
+    env: SettingText,
 }
 
 impl Conversation {
@@ -137,21 +138,13 @@ impl Conversation {
         }
         let args = config["extraArgs"].as_array().into_iter().flatten();
         let args: Vec<_> = args.filter_map(Value::as_str).collect();
-        let saved = Draft {
-            program: config["binaryPath"].as_str().unwrap_or("").into(),
-            args: args.join("\n"),
-            env: env_text(&env),
-        };
-        let mut typed = |name: &str, saved: String| {
-            let fields = &mut self.product.dialogs.fields;
-            fields
-                .remove(&format!("agent:{id}:{name}"))
-                .unwrap_or(saved)
-        };
+        let args = args.join("\n");
+        let program = config["binaryPath"].as_str().unwrap_or("").to_owned();
+        let mut text = |name: &str, saved| self.setting_text(format!("agent:{id}:{name}"), saved);
         Draft {
-            program: typed("binary", saved.program),
-            args: typed("args", saved.args),
-            env: typed("env", saved.env),
+            program: text("binary", program),
+            args: text("args", args),
+            env: text("env", env_text(&env)),
         }
     }
 
@@ -169,7 +162,7 @@ impl Conversation {
                 if is_added_agent(&agent.id) {
                     let hint = "settings.binaryOverrideHint";
                     form_field(ui, "settings.binaryOverride", hint, |ui| {
-                        ui.text_input(&mut draft.program)
+                        ui.text_input(&mut draft.program.text)
                             .w_fill()
                             .placeholder(agent.path.as_deref().unwrap_or(""))
                             .aria_label(assets::t("settings.binaryOverride"));
@@ -179,9 +172,9 @@ impl Conversation {
                     (
                         "settings.extraArgs",
                         "settings.extraArgsHint",
-                        &mut draft.args,
+                        &mut draft.args.text,
                     ),
-                    ("settings.env", "settings.envHint", &mut draft.env),
+                    ("settings.env", "settings.envHint", &mut draft.env.text),
                 ] {
                     form_field(ui, label, hint, |ui| {
                         ui.text_input(text)
@@ -198,25 +191,25 @@ impl Conversation {
                 });
             });
         if save {
-            self.save_launch(&agent.id, enabled, &draft);
+            self.save_launch(&agent.id, enabled, &mut draft);
         }
-        for (name, text) in [
-            ("binary", draft.program),
-            ("args", draft.args),
-            ("env", draft.env),
-        ] {
-            let key = format!("agent:{}:{name}", agent.id);
-            self.product.dialogs.fields.insert(key, text);
+        for field in [draft.program, draft.args, draft.env] {
+            self.keep_setting_text(field);
         }
     }
 
-    fn save_launch(&mut self, id: &str, enabled: bool, draft: &Draft) {
-        let parsed = args(&draft.args).and_then(|args| Ok((args, environment(&draft.env)?)));
+    fn save_launch(&mut self, id: &str, enabled: bool, draft: &mut Draft) {
+        let parsed = args(&draft.args.text);
+        let parsed = parsed.and_then(|args| Ok((args, environment(&draft.env.text)?)));
         let (args, mut env) = match parsed {
             Ok(parsed) => parsed,
             Err(error) => return self.report(error.message()),
         };
         env.retain(|key, _| !own_variable(id, key));
+        // As the settings are going to show them.
+        draft.args.text = args.join("\n");
+        draft.env.text = env_text(&json!(env));
+        draft.program.text = draft.program.text.trim().to_owned();
         let saved = self.product.settings["agents"][id]["env"].as_object();
         for (key, value) in saved.into_iter().flatten() {
             if let Some(value) = value.as_str().filter(|_| own_variable(id, key)) {
@@ -228,39 +221,35 @@ impl Conversation {
         }
         let mut patch = json!({"enabled": enabled, "extraArgs": args, "env": env});
         if is_added_agent(id) {
-            let program = draft.program.trim();
+            let program = &draft.program.text;
             patch["binaryPath"] = json!((!program.is_empty()).then_some(program));
         }
         self.save_agent_config(id, patch);
     }
 
-    pub(in crate::settings) fn save_agent_config(&mut self, id: &str, patch: Value) {
-        let mut current = self.product.settings["agents"][id]
-            .as_object()
-            .cloned()
-            .unwrap_or_default();
-        let mut wire_patch = patch.clone();
-        if let Some(environment) = wire_patch.get_mut("env").and_then(Value::as_object_mut) {
-            for key in current
-                .get("env")
-                .and_then(Value::as_object)
-                .into_iter()
-                .flatten()
-                .map(|(key, _)| key)
+    pub(in crate::settings) fn save_agent_config(&mut self, id: &str, mut patch: Value) {
+        let current = &mut self.product.settings["agents"][id];
+        // An absent agent is enabled, but AgentSettings defaults a missing flag to false.
+        if current.is_null() && patch.get("enabled").is_none() {
+            patch["enabled"] = json!(true);
+        }
+        for (key, value) in patch.as_object_mut().into_iter().flatten() {
+            let previous = std::mem::replace(&mut current[key], value.clone());
+            if key == "env"
+                && let Value::Object(old) = previous
+                && let Some(environment) = value.as_object_mut()
             {
-                environment.entry(key.clone()).or_insert(Value::Null);
+                for (name, _) in old {
+                    environment.entry(name).or_insert(Value::Null);
+                }
             }
         }
-        for (key, value) in patch.as_object().into_iter().flatten() {
-            current.insert(key.clone(), value.clone());
-        }
-        self.product.settings["agents"][id] = Value::Object(current);
         self.product.sidebar.dirty = true;
         self.each_pane(Self::restore_new_target);
         *self.product.revisions.entry("settings").or_default() += 1;
         self.fetch(
             "settings.update",
-            json!({"patch":{"agents":{(id):wire_patch}}}),
+            json!({"patch":{"agents":{(id):patch}}}),
             "settings-write",
         );
     }

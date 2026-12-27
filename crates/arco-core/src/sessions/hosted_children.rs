@@ -1,15 +1,15 @@
 //! Child sessions that an agent starts, reads, writes to and stops through Arco's own tools.
-use super::child_access::{Access, Caller, effort_key};
+use super::child_access::{Caller, effort_key};
 use super::child_choices::{child_options, dropped, instead, native, usual_model};
 use super::child_manage::speed;
-use super::child_reports::{Look, SETTLE, Stage, Turn};
+use super::child_reports::{Look, Notice, SETTLE, Stage, Turn};
 use super::inbox::Words;
 use super::{
     Arc, ChildTurnResult, ConfigCategory, ContentBlock, Core, Duration, ItemKind, Mutex,
     NoticeLevel, Result, Session, StopReason, Thread, ThreadStartParams, ThreadStatus,
     ThreadSummary, Timeline, internal,
 };
-use arco_agent_api::{ChildCall, children};
+use arco_agent_api::{ChildCall, ChildDelivery, children};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use tokio::{
@@ -28,6 +28,10 @@ const PART_BYTES: usize = 18_000;
 /// A text of this length is more than a word on the next step. Of 2,000 such notes that Codex and
 /// AGY wrote between two tools, none had more than 500 characters.
 const LONGEST_NOTE: usize = 600;
+
+pub(super) fn turned_off() -> arco_agent_api::AgentError {
+    crate::bad_request("The user has turned off child sessions here")
+}
 
 /// The tool call that asked for a child. The parent's timeline shows the child on that row.
 pub(crate) struct HostedCall {
@@ -112,7 +116,9 @@ impl Core {
             let effort = choice.1.map(|effort| ("effort".into(), effort));
             mode.into_iter().chain(model).chain(effort).collect()
         } else {
-            let access = if plan { Access::Read } else { caller.access() };
+            // The planning mode of most agents asks the user about each step. The task itself says
+            // what the child may not change.
+            let access = caller.access();
             self.home.read_state(|state| {
                 let preferences = state.prefs.get("local").unwrap_or(&Value::Null);
                 child_options(&target, choice, access, &catalogues, preferences)
@@ -135,21 +141,18 @@ impl Core {
         let requested = fingerprint.clone();
         let claim = tokio::task::spawn_blocking(move || {
             core.home.change_state(|state| {
-                let overlay = state
-                    .threads
-                    .get_mut(&parent_id)
-                    .filter(|overlay| {
-                        let chosen = overlay.options.get(arco_proto::CHILD_SESSIONS_OPTION);
-                        chosen.map_or(by_default, |value| value == "enabled")
-                    })
-                    .ok_or_else(|| {
-                        crate::bad_request("The user has turned off child sessions here")
-                    })?;
+                // One that was begun in another program has no entry yet.
+                let options = state.threads.get(&parent_id).map(|own| &own.options);
+                let chosen = options.and_then(|own| own.get(arco_proto::CHILD_SESSIONS_OPTION));
+                if !chosen.map_or(by_default, |value| value == "enabled") {
+                    return Err(turned_off());
+                }
                 // Validate under the same writer lock as the claim. Delayed launches from
                 // an earlier turn cannot evict a newer turn's deduplication records.
                 if !claimant.waits() {
                     return Err(crate::bad_request("The parent turn changed"));
                 }
+                let overlay = state.threads.entry(parent_id).or_default();
                 let turn = claimant.turn_key();
                 let (last_turn, calls) = overlay.child_calls.get_or_insert_with(Default::default);
                 if last_turn != turn {
@@ -224,7 +227,7 @@ impl Core {
             let mut state = parent.state.lock().unwrap();
             state.family.children.insert(child.id.clone());
         }
-        let note = self.sessions.get(&child.id).and_then(|started| {
+        let mut note = self.sessions.get(&child.id).and_then(|started| {
             let runs = started.confirmed_options();
             let keys = ["model".to_owned(), effort_key(&target, &runs)];
             let keys = keys.into_iter().zip(named).filter(|(_, named)| *named);
@@ -232,6 +235,10 @@ impl Core {
                 keys.filter_map(|(key, _)| Some((key.clone(), options.get(&key)?.clone())));
             dropped(&chosen.collect(), &runs)
         });
+        if plan && !own {
+            let told = "It runs with the access of this conversation and not in plan mode, which would ask the user about each step. If it may change nothing, tell it so.";
+            note = Some(note.map_or_else(|| told.into(), |note| [&note, told].join(" ")));
+        }
         // A lost tool reply must not create a second paid turn.
         let id = child.id.clone();
         let core = self.clone();
@@ -264,12 +271,28 @@ impl Core {
             let agent = chosen.get("model").and_then(|model| owner(model));
             return self.child_agent(&parent.agent_id, agent.as_deref());
         };
-        let agent = self.child_agent(&parent.agent_id, Some(&named));
+        let mut agent = self.child_agent(&parent.agent_id, Some(&named));
+        // Some agents hand over all that the user wrote: `@Codex (model, effort)`.
+        if agent.is_err()
+            && let Some((name, said)) = named.strip_suffix(')').and_then(|n| n.rsplit_once('('))
+        {
+            agent = self.child_agent(&parent.agent_id, Some(name));
+            if agent.is_ok() {
+                let said = said.split(',').map(str::trim);
+                for (key, value) in ["model", "effort"].into_iter().zip(said) {
+                    if !value.is_empty() {
+                        chosen.entry(key.into()).or_insert_with(|| value.into());
+                    }
+                }
+                return agent;
+            }
+        }
+        let named = named.trim_start_matches('@');
         if agent.is_err()
             && !chosen.contains_key("model")
-            && let Some(agent) = owner(&named)
+            && let Some(agent) = owner(named)
         {
-            chosen.insert("model".into(), named);
+            chosen.insert("model".into(), named.into());
             return Ok(agent);
         }
         agent
@@ -304,8 +327,10 @@ impl Core {
                         options,
                     )
                     .await?;
-                // A definition from before this choice cannot read a reply later. It did not
-                // know other agents either, so only their children answer in the same call.
+                // Codex keeps the definition of a tool with the conversation. One from before this
+                // choice cannot read a reply later. It did not know other agents either, so only
+                // their children answer in the same call.
+                let wait = wait.or((!caller.starts_its_own()).then_some(false));
                 let waits = wait.unwrap_or_else(|| !id.starts_with(&own));
                 let child = self.thread(&id).await?;
                 let task = Stage::Sent {
@@ -337,14 +362,19 @@ impl Core {
                 id,
                 text,
                 wait,
-                interrupt,
+                delivery,
+                report,
             } => {
                 let child = self.requested_child(&parent.id, &id).await?;
-                let ask = child.write_for_parent(caller, text, interrupt).await?;
-                if !wait {
+                let ask = child
+                    .write_for_parent(caller, text, delivery, report)
+                    .await?;
+                if !wait && report {
                     child.tell_of(ask);
                 }
-                (child, Answer::about(About::Ask(ask), wait))
+                let mut answer = Answer::about(About::Ask(ask), wait);
+                answer.report = report;
+                (child, answer)
             }
             ChildCall::Agents { agent } => {
                 let agents = self.list_child_agents(&parent, agent.as_deref()).await?;
@@ -393,6 +423,7 @@ enum About {
 pub(super) struct Answer {
     about: About,
     wait: bool,
+    report: bool,
     /// Where to go on in a long text, in characters.
     offset: usize,
     /// The call started the child, so its parent does not know yet what it runs on.
@@ -406,6 +437,7 @@ impl Answer {
         Self {
             about,
             wait,
+            report: true,
             offset: 0,
             started: false,
             note: None,
@@ -419,7 +451,9 @@ impl Answer {
 
     /// The call was answered already, so a message tells the parent of the end.
     pub(super) fn leave_to_news(&self, child: &Arc<Thread>) {
-        if let About::Ask(ask) = self.about {
+        if self.report
+            && let About::Ask(ask) = self.about
+        {
             child.tell_of(ask);
         }
     }
@@ -511,9 +545,12 @@ impl Timeline {
             Some(Stage::Waiting) if !awaiting => Progress::Running,
             _ => now(),
         };
-        let latest = || match (now(), self.ended_turns()) {
-            (Progress::Settling, turns) if turns > 0 => Progress::Over(turns),
-            (now, _) => now,
+        let latest = || match now() {
+            Progress::Settling => match self.ended_turns() {
+                0 => Progress::Settling,
+                turns => Progress::Over(turns),
+            },
+            progress => progress,
         };
         Ok(match answer.about {
             About::Ask(id) => ask(id),
@@ -622,18 +659,17 @@ impl Timeline {
 
     /// What the parent's call gets back.
     fn child_report(&self, progress: &Progress, answer: &Answer) -> Result<String> {
-        let ended = self.ended_turns();
         let mut notes: Vec<String> = answer.note.iter().cloned().collect();
         let mut report = json!({"id": self.summary.id});
         if let Progress::Over(number) = progress {
-            self.report_turn(&mut report, *number, ended, answer, &mut notes);
+            self.report_turn(&mut report, *number, answer, &mut notes);
         } else {
             report["status"] = match progress {
                 Progress::AwaitingUser => "waiting_for_user",
                 _ => "running",
             }
             .into();
-            self.report_wait(&mut report, ended, answer, &mut notes);
+            self.report_wait(&mut report, answer, &mut notes);
         }
         if !notes.is_empty() {
             report["note"] = notes.join(" ").into();
@@ -645,11 +681,11 @@ impl Timeline {
         &self,
         report: &mut Value,
         number: u32,
-        ended: u32,
         answer: &Answer,
         notes: &mut Vec<String>,
     ) {
         let mut turns = self.turns();
+        let ended = self.ended_in(&turns);
         // What Arco saw goes before the agent's own history, which is all that there is of the
         // turns before the last one.
         let seen = (self.summary.last_turn.as_ref()).filter(|_| number >= ended);
@@ -716,26 +752,22 @@ impl Timeline {
                 "The child ended this turn without taking up the message that you wrote during it."
                     .into(),
             );
-        } else if self.asks.on_its_way().is_some() {
-            notes.push(
+        } else if let Some(ask) = self.asks.on_its_way().and_then(|id| self.asks.get(id)) {
+            let note = if ask.tell() {
                 "The child has a later message of yours as well. Arco wakes you when it is done with that."
-                    .into(),
-            );
+            } else {
+                "The child has a later message of yours as well."
+            };
+            notes.push(note.into());
         }
         if let Some(why) = self.asks.lost() {
             notes.push(format!("Your last message never reached the child: {why}"));
         }
     }
 
-    fn report_wait(
-        &self,
-        report: &mut Value,
-        ended: u32,
-        answer: &Answer,
-        notes: &mut Vec<String>,
-    ) {
+    fn report_wait(&self, report: &mut Value, answer: &Answer, notes: &mut Vec<String>) {
         if self.active() {
-            report["turn"] = (ended + 1).into();
+            report["turn"] = (self.ended_turns() + 1).into();
         }
         if answer.started {
             self.describe_run(report, false);
@@ -755,6 +787,7 @@ impl Timeline {
                     );
                     "not_confirmed"
                 }
+                Stage::Waiting if self.inbox.queued_for_next_turn(*id) => "queued",
                 Stage::Waiting => {
                     notes.push(
                         "The child cannot take the message now. Arco hands it over as soon as it can."
@@ -767,7 +800,7 @@ impl Timeline {
             };
             report["message"] = how.into();
         }
-        if answer.wait || asked.is_some_and(|ask| ask.tell) {
+        if answer.report && (answer.wait || asked.is_some_and(|ask| ask.tell())) {
             notes.push(
                 "Arco wakes you when there is an answer. Do not poll: go on with other work or end your turn."
                     .into(),
@@ -834,25 +867,60 @@ impl Thread {
         self: &Arc<Self>,
         caller: &Caller,
         text: String,
-        interrupt: bool,
+        delivery: ChildDelivery,
+        report: bool,
     ) -> Result<u64> {
-        let session = {
-            let _operation = self.operations.lock().await;
-            self.attach(None).await?
+        // Whoever holds this lock can wait for the child to confirm another message.
+        let session = match self.session() {
+            Some(session) => session,
+            None => {
+                let _operation = self.operations.lock().await;
+                self.attach(None).await?
+            }
         };
         let agent = self.state.lock().unwrap().summary.agent_id.clone();
         let asking = Arc::new(Mutex::new(None));
         let vouch = caller.clone().vouch_for(agent, asking.clone());
         vouch(session.as_ref())?;
-        if interrupt {
+        let interrupt = delivery == ChildDelivery::Interrupt;
+        // The delivery loop takes this lock before choosing a letter. Keep it until the
+        // replacement is first in the inbox, even if the stop already woke that loop.
+        let operation = if interrupt {
+            let operation = self.lock_for_stop(None).await?;
             self.cut_short(session.as_ref()).await?;
-        }
+            Some(operation)
+        } else {
+            None
+        };
         let ask = {
             let mut state = self.state.lock().unwrap();
-            state.asks.add(true, false, Stage::Waiting)
+            let notice = if report {
+                Notice::Pending
+            } else {
+                Notice::Silent
+            };
+            let ask = state.asks.add(true, notice, Stage::Waiting);
+            let next_turn = delivery == ChildDelivery::NextTurn;
+            state.inbox.enqueue_words(
+                Words {
+                    ask,
+                    text,
+                    vouch,
+                    next_turn,
+                },
+                interrupt,
+            );
+            ask
         };
-        self.deliver_words(Words { ask, text, vouch }, interrupt)
+        drop(operation);
+        if interrupt {
+            self.wait_until(|state| {
+                !state.active()
+                    || !matches!(state.asks.get(ask).map(|a| &a.stage), Some(Stage::Waiting))
+            })
             .await;
+        }
+        self.deliver_words().await;
         if interrupt {
             self.wait_until(|state| {
                 let stage = state.asks.get(ask).map(|ask| &ask.stage);
@@ -889,21 +957,36 @@ impl Thread {
     /// Ends the running turn for a message that its parent wants taken up first. What the user
     /// queued stays.
     async fn cut_short(self: &Arc<Self>, session: &dyn Session) -> Result<()> {
+        let (generation, number, asked, turn) = {
+            let mut state = self.state.lock().unwrap();
+            let Some(number) = state.begin_parent_stop() else {
+                return Ok(());
+            };
+            (
+                state.generation,
+                number,
+                state.asks.take_sent(),
+                state.relay.turn.take(),
+            )
+        };
+        let stopped = session.interrupt().await;
         {
-            let _operation = self.operations.lock().await;
-            {
-                let mut state = self.state.lock().unwrap();
-                if !state.active() {
-                    return Ok(());
+            let mut state = self.state.lock().unwrap();
+            state.finish_parent_stop(number, stopped.is_ok());
+            if stopped.is_err() {
+                state.asks.restore(asked);
+                // An autonomous turn can start before the refusal arrives.
+                if state.generation == generation
+                    && state.active()
+                    && state.relay.turn.is_none()
+                    && state.ended_turns() + 1 == number
+                {
+                    state.relay.turn = turn;
                 }
-                // The parent knows what becomes of this turn.
-                state.asks.drop_sent();
-                state.relay.turn = None;
             }
-            session.interrupt().await?;
         }
-        self.wait_until(|state| !state.active()).await;
-        Ok(())
+        self.settle_asks(Look::Event);
+        stopped
     }
 
     /// The user stopped this conversation, or its parent did. Its children go on, but do not begin
@@ -914,6 +997,7 @@ impl Thread {
             let mut state = self.state.lock().unwrap();
             state.quiet_native_children();
             state.inbox.rest();
+            state.asks.stop_messages();
             let at = state.items.len();
             for words in state.inbox.take_words() {
                 let joined = true;
@@ -921,6 +1005,7 @@ impl Thread {
             }
         }
         self.settle_asks(Look::Event);
+        self.save_family();
     }
 
     /// Answers the parent's call about this child. Waiting ends with the child's turn, or when
@@ -935,7 +1020,10 @@ impl Thread {
         let wake = Arc::new(Notify::new());
         let mut promise = Promise {
             child: self,
-            ask: None,
+            ask: match answer.about {
+                About::Ask(id) if answer.wait && answer.report => Some(id),
+                _ => None,
+            },
         };
         let gives_up = caller.patience.map(|patience| Instant::now() + patience);
         let mut settled_at = None;
@@ -945,8 +1033,11 @@ impl Thread {
             tokio::pin!(notified);
             notified.as_mut().enable();
             let late = gives_up.is_some_and(|at| Instant::now() >= at);
-            let waiting = answer.wait && !late && caller.waits();
-            let until = {
+            // Nobody takes the answer then, so the parent has not read anything.
+            let gone = caller.is_gone();
+            let waiting = answer.wait && !late && !gone && caller.waits();
+            let mut save = false;
+            let report = {
                 let mut state = self.state.lock().unwrap();
                 let mut progress = state.progress(&answer)?;
                 if matches!(progress, Progress::Settling) {
@@ -962,41 +1053,56 @@ impl Thread {
                     promise.ask = None;
                     return Err(crate::bad_request(why));
                 }
-                if let Progress::Over(turn) = progress {
+                if let Progress::Over(turn) = progress
+                    && !gone
+                {
                     promise.ask = None;
                     let report = state.child_report(&progress, &answer);
+                    let named = state.asks.unread.clone();
                     drop(state);
-                    self.turn_was_read(turn);
+                    self.turn_was_read(turn, &named);
                     return report;
                 }
-                if answer.wait {
-                    promise.ask = match answer.about {
-                        About::Ask(id) => Some(id),
-                        About::Turn(_) => Some(state.watched()),
-                        About::Stopped => None,
-                    };
+                if answer.wait
+                    && matches!(answer.about, About::Turn(_))
+                    && !matches!(progress, Progress::Over(_))
+                {
+                    let (ask, changed) = state.watched();
+                    promise.ask = Some(ask);
+                    save = changed;
                 }
-                if !waiting {
-                    return state.child_report(&progress, &answer);
+                if waiting {
+                    state.workflow_waiter = Arc::downgrade(&wake);
+                    None
+                } else {
+                    Some(state.child_report(&progress, &answer))
                 }
-                state.workflow_waiter = Arc::downgrade(&wake);
-                let check = Instant::now() + PARENT_CHECK.min(SETTLE);
-                gives_up.map_or(check, |at| at.min(check))
             };
-            let _ = tokio::time::timeout_at(until, notified).await;
+            if save {
+                self.save_family();
+            }
+            if let Some(report) = report {
+                return report;
+            }
+            let check = Instant::now() + PARENT_CHECK.min(SETTLE);
+            let until = gives_up.map_or(check, |at| at.min(check));
+            tokio::select! {
+                _ = tokio::time::timeout_at(until, notified) => {}
+                () = caller.gone() => {}
+            }
         }
     }
 }
 
 impl Timeline {
     /// The question that the running turn is about, also if only the user asked for that turn.
-    fn watched(&mut self) -> u64 {
-        self.asks.open().unwrap_or_else(|| {
+    fn watched(&mut self) -> (u64, bool) {
+        self.asks.watch_open().unwrap_or_else(|| {
             let running = Stage::Sent {
                 at: self.running_since(),
                 joined: false,
             };
-            self.asks.add(false, false, running)
+            (self.asks.add(false, Notice::Pending, running), true)
         })
     }
 }

@@ -138,6 +138,56 @@ fn hunk_offsets_and_both_sides_remain_distinct() {
 }
 
 #[test]
+fn a_turn_leaving_history_respects_the_shared_draft_limit() {
+    use crate::workspace::review::MAX_DRAFTS;
+    use cpui::accesskit::Role;
+    struct Page(Conversation);
+    impl cpui::App for Page {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            self.0.review_notes_bar(ui);
+            self.0.review_gutter(ui, "new", 1, 40.);
+            self.0.note_drag_end(ui);
+        }
+    }
+    let mut app = Conversation::default();
+    app.selected = "owner".into();
+    let tools = imbl::Vector::from(vec![(5, "tool".to_owned())]);
+    let begin = |app: &mut Conversation, end| {
+        let mut files = Files::new();
+        files
+            .entry("file.rs".into())
+            .or_default()
+            .parts
+            .push((0, 0));
+        app.workspace.turn = Some(Review::new(
+            "owner", "C:/root", end, files, "file.rs", &tools,
+        ));
+        app.workspace.preview_thread = app.selected.clone();
+        app.workspace.open = true;
+        app.workspace
+            .begin_detail(Detail::Empty, "file.rs".into(), None);
+        app.workspace.review = json!({"snapshot":format!("turn:{end}:5:0")});
+        app.workspace.restore_note();
+    };
+    for i in 0..MAX_DRAFTS {
+        begin(&mut app, 6 + i as u64);
+        app.workspace.selection = Some(("new".into(), 1, 1));
+        app.workspace.note = format!("draft {i}");
+        app.refresh_turn_review();
+        assert!(app.workspace.turn.is_none() && app.workspace.note.is_empty());
+    }
+    begin(&mut app, 100);
+    let mut d = crate::test_driver::Driver::with_size(Page(app), 600., 500.);
+    d.click(Role::Button, "1");
+    assert!(d.app.0.workspace.selection.is_none() && d.app.0.workspace.drafts_open);
+    d.app.0.refresh_turn_review();
+    assert_eq!(d.app.0.workspace.parked_notes.len(), MAX_DRAFTS);
+    begin(&mut d.app.0, 6);
+    assert_eq!(d.app.0.workspace.note, "draft 0");
+    assert_eq!(d.app.0.workspace.parked_notes.len(), MAX_DRAFTS - 1);
+}
+
+#[test]
 fn folders_keep_distinct_files_and_fold_only_their_subtree() {
     let mut files = Files::new();
     for path in ["lib/x.rs", "lib/tests/x.rs", "lib2/x.rs"] {

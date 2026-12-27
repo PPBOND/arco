@@ -4,8 +4,9 @@ use super::{
 #[path = "source/markdown.rs"]
 mod markdown;
 struct SourceLayout {
-    generation: u64,
+    generation: (u64, usize),
     number_width: f32,
+    review_through: u64,
     lane: f32,
     blame: bool,
     pitch: f32,
@@ -15,12 +16,22 @@ struct SourceLayout {
 
 impl Conversation {
     pub(super) fn source_ui(&mut self, ui: &mut Ui<'_>) {
-        if self.workspace.file["content"]["kind"] == "unsupported" {
+        self.poll_preview(ui);
+        let content = &self.workspace.file["content"];
+        if content["kind"] == "unsupported" {
             self.unsupported_file(ui);
             return;
         }
-        let truncated = self.workspace.file["content"]["truncated"] == true;
-        if !self.workspace.source && self.workspace.file["content"]["language"] == "markdown" {
+        let truncated = content["truncated"] == true;
+        if self
+            .workspace
+            .note_jump
+            .as_ref()
+            .is_some_and(|(side, _)| side == "source")
+        {
+            self.workspace.source = true;
+        }
+        if !self.workspace.source && content["language"] == "markdown" {
             self.markdown_preview(ui);
             if truncated {
                 bottom_notice(ui, assets::t("preview.truncated"), 16.);
@@ -30,10 +41,15 @@ impl Conversation {
         if !self.workspace.blame.error.is_empty() {
             self.blame_notice(ui);
         }
-        let generation = self.workspace.detail_revision;
+        self.workspace.prepare_source();
+        let generation = self.workspace.selection_generation();
         let lines = std::mem::take(&mut self.workspace.lines);
         let mut highlighted = std::mem::take(&mut self.workspace.code.source);
+        highlighted.begin_frame(|| ui.waker());
         let visible = self.source_list(ui, generation, &lines, &mut highlighted);
+        if let Some(wait) = highlighted.end_frame() {
+            ui.request_repaint_after(wait);
+        }
         if truncated {
             bottom_notice(ui, assets::t("preview.truncated"), 16.);
         }
@@ -44,7 +60,7 @@ impl Conversation {
                 range,
             ));
         }
-        if generation == self.workspace.detail_revision {
+        if generation == self.workspace.selection_generation() {
             self.workspace.lines = lines;
             self.workspace.code.source = highlighted;
             if let Some((first, end)) = visible {
@@ -82,7 +98,7 @@ impl Conversation {
     fn source_list(
         &mut self,
         ui: &mut Ui<'_>,
-        generation: u64,
+        generation: (u64, usize),
         lines: &[String],
         highlighted: &mut crate::code_view::SourceRuns,
     ) -> Option<(usize, usize)> {
@@ -105,7 +121,7 @@ impl Conversation {
         let info = assets::color(&assets::current_palette()["info"]);
         ui.with_theme(code_theme, |ui| {
             let text_width = Self::source_text_width(ui, wrap, gutter);
-            let list = crate::code_view::preview_scrollbar(ui.list(lines.len()).fill());
+            let list = crate::code_view::preview_list(ui, lines.len());
             let list = if wrap {
                 list.estimated_row_height_px(pitch)
             } else {
@@ -115,6 +131,9 @@ impl Conversation {
             let layout = SourceLayout {
                 generation,
                 number_width,
+                review_through: self.workspace.file["review"]["lastLine"]
+                    .as_u64()
+                    .unwrap_or(0),
                 lane,
                 blame,
                 pitch,
@@ -128,6 +147,8 @@ impl Conversation {
             });
             if let Some((side, line)) = &self.workspace.note_jump
                 && side == "source"
+                // A remembered copy can end before the line that a link names.
+                && (!self.workspace.file_unconfirmed || *line as usize <= lines.len())
             {
                 ui.set_top_row(&response, (*line as usize).saturating_sub(1), 0.);
                 self.workspace.note_jump = None;
@@ -155,6 +176,7 @@ impl Conversation {
         let SourceLayout {
             generation,
             number_width,
+            review_through,
             lane,
             blame,
             pitch,
@@ -162,6 +184,9 @@ impl Conversation {
             text_width,
         } = *layout;
         let number = i as u32 + 1;
+        // A plain line number needs no hit box. Move its padding into the adjacent gaps.
+        let review = u64::from(number) <= review_through;
+        let pad = if review { 0. } else { 8. };
         let target = self
             .workspace
             .selection
@@ -174,8 +199,8 @@ impl Conversation {
             .row()
             .w_fill()
             .min_h(pitch)
-            .pl(2)
-            .gap(8)
+            .pl(2. + if blame { 0. } else { pad })
+            .gap(8. + pad)
             .items_start()
             .bg(info.alpha(if target { 0.15 } else { 0. }))
             .children_with_response(|ui| {
@@ -185,11 +210,22 @@ impl Conversation {
                 if blame {
                     self.blame_lane(ui, i, lane);
                 }
-                let line = number;
-                let gutter = self.source_number(ui, line, number_width);
-                self.source_line_menu(ui, &gutter, line, generation, lines);
+                let gutter = if review {
+                    self.review_gutter(ui, "source", number, number_width)
+                } else {
+                    let muted = ui.theme().muted_foreground.alpha(0.6);
+                    ui.text(number)
+                        .mono()
+                        .text_sm()
+                        .line_height(20.)
+                        .text_color(muted)
+                        .text_align(cpui::Align::End)
+                        .w(number_width - 16.)
+                        .response()
+                };
+                self.source_line_menu(ui, &gutter, number, generation, lines);
                 let text = Self::source_text(ui, lines, i, highlighted, generation, text_width);
-                self.source_line_menu(ui, &text, line, generation, lines);
+                self.source_line_menu(ui, &text, number, generation, lines);
             });
         self.source_line_menu(ui, &row, number, generation, lines);
     }
@@ -203,36 +239,12 @@ impl Conversation {
             .bg(info)
             .children(|_| {});
     }
-    fn source_number(&mut self, ui: &mut Ui<'_>, line: u32, number_width: f32) -> cpui::Response {
-        if self.workspace.file["review"]["lastLine"]
-            .as_u64()
-            .is_some_and(|last| line as u64 <= last)
-        {
-            self.review_gutter(ui, "source", line, number_width)
-        } else {
-            // Web: `px-2 text-end text-muted-foreground/60`.
-            let muted = ui.theme().muted_foreground.alpha(0.6);
-            ui.row()
-                .w(number_width)
-                .px(8)
-                .children_with_response(|ui| {
-                    ui.text(line)
-                        .mono()
-                        .text_sm()
-                        .line_height(20.)
-                        .text_color(muted)
-                        .text_align(cpui::Align::End)
-                        .w_fill();
-                })
-                .1
-        }
-    }
     fn source_text(
         ui: &mut Ui<'_>,
         lines: &[String],
         i: usize,
         highlighted: &mut crate::code_view::SourceRuns,
-        generation: u64,
+        generation: (u64, usize),
         text_width: cpui::Sizing,
     ) -> cpui::Response {
         ui.selection_block(("source", generation), [i as u64, 0, 0], |ui| {

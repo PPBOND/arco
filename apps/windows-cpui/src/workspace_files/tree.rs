@@ -388,6 +388,8 @@ impl Conversation {
         self.workspace.files.term.clear();
         self.workspace.files.due = None;
         self.workspace.files.search_serial = None;
+        self.workspace.files.search_ready = false;
+        self.workspace.files.search_paths.clear();
         self.workspace.files.reveal(&path);
         if let Some(old) = change {
             self.read_diff(path, old, None);

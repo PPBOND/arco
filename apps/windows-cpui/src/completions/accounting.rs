@@ -58,7 +58,7 @@ impl Conversation {
             self.model_policies(ui, zh);
         }
         if save || reset {
-            self.save_budget(zh, reset);
+            self.save_budget(reset);
             return;
         }
         if !self.product.usage_view.details || !has_details || self.product.usage_view.edit {

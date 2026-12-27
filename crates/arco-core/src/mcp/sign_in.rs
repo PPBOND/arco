@@ -88,7 +88,8 @@ impl Access {
 
     fn codex_command(&self, args: &[&str]) -> SpawnSpec {
         let mut spec = self.spec.clone();
-        let server = launch_args(std::slice::from_ref(&self.server), false);
+        let server = std::slice::from_ref(&self.server);
+        let server = launch_args(server, false, &Given::default());
         spec.args.extend(server.into_iter().map(Into::into));
         spec.args.push("mcp".into());
         spec.args.extend(args.iter().map(Into::into));
@@ -214,7 +215,8 @@ impl Claude {
             "",
         ];
         spec.args.extend(args.map(Into::into));
-        let server = launch_args(std::slice::from_ref(&access.server), true);
+        let server = std::slice::from_ref(&access.server);
+        let server = launch_args(server, true, &Given::default());
         spec.args.extend(server.into_iter().map(Into::into));
         let log = Arc::new(WireLog::new(64 * 1024));
         let (process, lines) = Process::start(spec, log)

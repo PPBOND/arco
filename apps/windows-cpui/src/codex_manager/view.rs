@@ -3,7 +3,7 @@ use super::*;
 pub(super) fn toolbar(
     ui: &mut Ui<'_>,
     busy: bool,
-    disabled: bool,
+    locked: bool,
     zh: bool,
     task: &mut Option<Task>,
 ) {
@@ -22,7 +22,7 @@ pub(super) fn toolbar(
             .button(tr("检测版本", "Scan"))
             .small()
             .ghost()
-            .disabled(busy)
+            .disabled(locked)
             .clicked()
         {
             *task = Some(Task::Scan);
@@ -31,7 +31,7 @@ pub(super) fn toolbar(
             .button(tr("检查更新", "Check for updates"))
             .small()
             .outline()
-            .disabled(disabled || busy)
+            .disabled(locked)
             .clicked()
         {
             *task = Some(Task::Online);
@@ -56,9 +56,11 @@ pub(super) fn status(ui: &mut Ui<'_>, panel: &mut Panel, zh: bool) {
                 .ghost()
                 .clicked()
             {
+                if matches!(panel.task, Some(Task::Apply(Change::Follow))) {
+                    panel.skip_follow();
+                }
                 panel.retry = None;
                 panel.task = None;
-                panel.skipped = panel.snapshot.as_ref().and_then(|s| s.automatic.clone());
             }
         });
     }
@@ -79,7 +81,7 @@ pub(super) fn status(ui: &mut Ui<'_>, panel: &mut Panel, zh: bool) {
 pub(super) fn release(
     ui: &mut Ui<'_>,
     panel: &Panel,
-    agent: &arco_proto::AgentInfo,
+    current_version: Option<&str>,
     locked: bool,
     zh: bool,
     task: &mut Option<Task>,
@@ -90,7 +92,7 @@ pub(super) fn release(
             ui.text(format!("{}  {version}", tr("官方稳定版", "Latest stable")))
                 .w_fill()
                 .text_size(13.);
-            if agent.version.as_deref() == Some(version.as_str()) {
+            if current_version == Some(version.as_str()) {
                 ui.text(tr("已是当前版本", "Up to date"))
                     .text_size(12.)
                     .muted();
@@ -114,17 +116,12 @@ pub(super) fn release(
 pub(super) fn current(
     ui: &mut Ui<'_>,
     snapshot: &Snapshot,
-    agent: &arco_proto::AgentInfo,
+    version: &str,
     locked: bool,
     zh: bool,
     task: &mut Option<Task>,
 ) {
     let tr = |cn, en| if zh { cn } else { en };
-    let version = snapshot
-        .version
-        .as_deref()
-        .or(agent.version.as_deref())
-        .unwrap_or("—");
     let mode = if snapshot.follow {
         tr("自动跟随", "Follow latest")
     } else if snapshot.configured.is_some() {

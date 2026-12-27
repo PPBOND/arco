@@ -397,6 +397,39 @@ fn a_sign_in_shows_where_to_go_on_and_takes_the_code() {
 }
 
 #[test]
+fn pasted_codes_stay_with_the_sign_in_that_asked_for_them() {
+    let mut scene = Scene::open("agents/claude");
+    let running = |id: &str| SignIn {
+        agent_id: id.into(),
+        method_id: "claudeai".into(),
+        takes_code: true,
+        ..SignIn::default()
+    };
+    let prompt = "如果页面显示了代码，粘贴到这里";
+    scene.sign_in("claude", Some(running("claude")));
+    scene.sign_in(WORK, Some(running(WORK)));
+    scene.fill(Role::TextInput, prompt, "first");
+    scene.app().product.settings_page = Some(format!("agents/{WORK}"));
+    scene.settle();
+    assert!(scene.driver.node(Role::Button, "继续").is_disabled());
+    scene.fill(Role::TextInput, prompt, "second");
+    scene.sign_in("claude", None);
+    assert_eq!(
+        scene.driver.node(Role::TextInput, prompt).value(),
+        Some("second")
+    );
+    let mut replacement = running(WORK);
+    replacement.url = Some("https://example.invalid/new".into());
+    scene
+        .app()
+        .product
+        .accounts
+        .replace_sign_ins(vec![replacement]);
+    scene.settle();
+    assert!(scene.driver.node(Role::Button, "继续").is_disabled());
+}
+
+#[test]
 fn a_device_code_is_easy_to_read_and_signing_out_asks_first() {
     let mut scene = Scene::open("agents/codex");
     scene.click(Role::Button, "退出登录");
@@ -522,20 +555,26 @@ fn a_connected_gateway_is_changed_and_disconnected() {
 #[test]
 fn a_gateway_that_answers_after_the_dialog_was_closed_is_not_kept() {
     let mut scene = Scene::open("agents/pi");
-    let connect = |scene: &mut Scene| {
+    let fill = |scene: &mut Scene| {
         scene.click(Role::Button, "接入服务…");
         scene.fill(Role::TextInput, "名称", "Gate");
         scene.fill(Role::TextInput, "地址", "gate.example");
-        scene.click(Role::Button, "接入");
-        scene.click(Role::Button, "取消");
-        scene.requests();
     };
-    connect(&mut scene);
+    fill(&mut scene);
+    scene.click(Role::Button, "接入");
+    scene.click(Role::Button, "取消");
+    scene.requests();
+    fill(&mut scene);
+    assert!(scene.driver.node(Role::Button, "接入").is_disabled());
     scene.answer(CONNECT, Ok(json!({"id": "gate", "models": 3})));
     let params = json!({"agentId": "pi", "id": "gate"});
     assert_eq!(scene.requests(), [("agents.disconnectService", params)]);
+    assert!(scene.driver.node(Role::Button, "接入").is_disabled());
+    scene.answer("agents.disconnectService", Ok(json!({})));
+    assert!(!scene.driver.node(Role::Button, "接入").is_disabled());
     // A failure no longer concerns the user either.
-    connect(&mut scene);
+    scene.click(Role::Button, "接入");
+    scene.click(Role::Button, "取消");
     scene.answer(CONNECT, Err(("agent_unavailable", "It did not answer")));
     assert!(scene.app().status.is_empty(), "{}", scene.app().status);
 }
@@ -641,6 +680,124 @@ fn an_agent_is_added_renamed_and_removed() {
     scene.settle();
     let params = json!({"agentId": WORK, "signOut": false});
     assert_eq!(scene.requests(), [("agents.remove", params)]);
+}
+
+#[test]
+fn a_rename_follows_the_agent_until_the_user_edits_its_name() {
+    let mut scene = Scene::open(&format!("agents/{WORK}"));
+    let rename = |scene: &mut Scene, name: &str| {
+        let mut agents = scene.app().product.agents.clone();
+        agents.iter_mut().find(|a| a.id == WORK).unwrap().name = name.into();
+        scene
+            .app()
+            .server_event(ServerEvent::AgentsUpdated { agents });
+        scene.settle();
+    };
+    rename(&mut scene, "Work");
+    assert_eq!(
+        scene.driver.node(Role::TextInput, "名称").value(),
+        Some("Work")
+    );
+    scene.fill(Role::TextInput, "名称", "2");
+    rename(&mut scene, "Remote");
+    assert_eq!(
+        scene.driver.node(Role::TextInput, "名称").value(),
+        Some("Work2")
+    );
+    assert!(scene.requests().is_empty());
+}
+
+/// Another client can change what these fields show.
+#[test]
+fn a_field_follows_the_settings_until_the_user_types_there() {
+    let changed = |scene: &mut Scene, settings: Value| {
+        scene.app().server_event(ServerEvent::SettingsChanged {});
+        let read = scene.app().product.next;
+        scene.app().receive_reply(read, settings);
+        scene.settle();
+    };
+    let mut scene = Scene::new("agents/codex", false, (1080., 1200.));
+    let codex = |args: &str, env: Value| json!({"agents": {"codex": {"enabled": true, "extraArgs": [args], "env": env}}});
+    changed(&mut scene, codex("--one", json!({"A": "1"})));
+    scene.click(Role::Button, "启动参数与环境变量");
+    assert!(scene.has("--one") && scene.has("A=1"));
+    scene.fill(Role::MultilineTextInput, "额外参数", " --mine");
+    changed(&mut scene, codex("--one", json!({"A": "1", "B": "2"})));
+    scene.save("launch");
+    assert!(scene.has("--one --mine") && scene.has("A=1\nB=2"));
+    scene.click(Role::Button, "保存");
+    let saved = codex("--one --mine", json!({"A": "1", "B": "2"}));
+    let sent = scene.requests();
+    assert_eq!(sent, [("settings.update", json!({"patch": saved.clone()}))]);
+    // It is the user's until the core has taken it.
+    let pending = |scene: &mut Scene, key: &str| {
+        let mut pending = scene.app().product.pending.iter();
+        let asked = pending.find(|(_, pending)| matches!(pending, crate::application::Pending::Data(asked, ..) if *asked == key));
+        *asked.expect("a request under way").0
+    };
+    let write = pending(&mut scene, "settings-write");
+    scene
+        .app()
+        .reject_reply(write, "busy".into(), "busy".into());
+    scene.settle();
+    let read = pending(&mut scene, "settings");
+    let before = codex("--one", json!({"A": "1"}));
+    scene.app().receive_reply(read, before);
+    scene.settle();
+    assert!(scene.has("--one --mine") && scene.has("A=1"));
+    changed(&mut scene, saved);
+    changed(&mut scene, codex("--two", json!({"C": "3"})));
+    assert!(scene.has("--two") && scene.has("C=3"));
+
+    let mut scene = Scene::new("voice", false, (1080., 1600.));
+    let voice = |host: &str| {
+        let url = format!("http://{host}.example/v1");
+        json!({"voice": {"cleanupUrl": url, "terms": [host]}})
+    };
+    changed(&mut scene, voice("old"));
+    changed(&mut scene, voice("new"));
+    scene.save("fields");
+    assert!(scene.has("http://new.example/v1") && scene.has("new"));
+    // Going through the fields writes nothing back.
+    for (role, field) in [
+        (Role::TextInput, "本地模型接口"),
+        (Role::MultilineTextInput, "术语"),
+        (Role::TextInput, "本地模型接口"),
+    ] {
+        scene.click(role, field);
+    }
+    assert_eq!(scene.requests(), []);
+}
+
+#[test]
+fn a_harness_that_disappears_does_not_offer_a_different_account() {
+    let mut scene = Scene::open("harnesses/claude");
+    assert!(scene.has("添加智能体"));
+    let app = scene.app();
+    app.product
+        .agents
+        .iter_mut()
+        .find(|a| a.id == "claude")
+        .unwrap()
+        .installed = false;
+    assert_eq!(app.addable_harness(None), Some("codex"));
+    scene.settle();
+    assert!(!scene.has("添加智能体"));
+}
+
+#[test]
+fn a_manual_harness_check_covers_the_first_automatic_check() {
+    let mut scene = Scene::open("harnesses");
+    let app = scene.app();
+    let mut list: Vec<arco_proto::rpc::HarnessInfo> = serde_json::from_value(harnesses()).unwrap();
+    for item in &mut list {
+        item.checked_at = None;
+    }
+    app.product.harnesses.replace(list);
+    app.check_harnesses();
+    let request = app.product.revisions["harness-check"];
+    scene.settle();
+    assert_eq!(scene.app().product.revisions["harness-check"], request);
 }
 
 #[test]

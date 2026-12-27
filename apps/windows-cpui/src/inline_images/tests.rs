@@ -182,6 +182,11 @@ fn image_labels_stay_in_paragraphs_and_table_cells_before_their_previews() {
 }
 #[test]
 fn local_candidates_include_agent_output_but_reject_network_paths() {
+    for root in ["/", "C:\\"] {
+        assert_eq!(local_path(root, "a.png").as_deref(), Some("a.png"));
+    }
+    assert!(local_path("", "a.png").is_none());
+    assert!(!candidate("png"));
     assert_eq!(
         local_path("C:/work", "./images/a%20b.PNG"),
         Some("images/a b.PNG".into())
@@ -228,6 +233,10 @@ fn local_candidates_include_agent_output_but_reject_network_paths() {
 #[test]
 fn tool_file_urls_keep_absolute_paths_but_reject_network_locations() {
     assert_eq!(
+        tool_file_url("file:///tmp/100%25.png").as_deref(),
+        Some("/tmp/100%.png")
+    );
+    assert_eq!(
         tool_file_url("file:///C:/generated/a%201.png").as_deref(),
         Some("C:/generated/a 1.png")
     );
@@ -247,7 +256,11 @@ fn tool_file_urls_keep_absolute_paths_but_reject_network_locations() {
 
 #[test]
 fn only_raster_tool_paths_can_request_host_previews() {
-    for s in [r"C:\generated\art 1.png", "/tmp/files/image.jpg", "a.webp"] {
+    for s in [
+        r"C:\generated\art 1.png",
+        "/tmp/files/image.jpg",
+        "100%.webp",
+    ] {
         assert!(tool_path(s), "{s}");
     }
     for s in [
@@ -261,6 +274,67 @@ fn only_raster_tool_paths_can_request_host_previews() {
     ] {
         assert!(!tool_path(s), "{s}");
     }
+}
+
+#[test]
+fn size_batches_stay_bounded_and_keep_paths_with_their_folder() {
+    let mut images = Images::default();
+    for i in 0..SIZES {
+        images.expect("/a", &format!("{i}.png"));
+    }
+    images.expect("/b", "end.png");
+    assert!(images.measure().is_none());
+    images.frame();
+    let mut count = 0;
+    while let Some((params, keys)) = images.measure() {
+        assert!((1..=64).contains(&keys.len()));
+        for (key, path) in keys.iter().zip(params["paths"].as_array().unwrap()) {
+            assert_eq!(params["cwd"], key.cwd);
+            assert_eq!(key.source, Source::Reply(path.as_str().unwrap().into()));
+        }
+        count += keys.len();
+        if params["cwd"] == "/b" {
+            assert_eq!(params["paths"], json!(["end.png"]));
+            assert_eq!(count, SIZES);
+        }
+    }
+    assert_eq!(count, SIZES);
+}
+
+#[test]
+fn a_stale_picture_waits_for_a_free_slot_after_returning_to_view() {
+    let mut images = Images::default();
+    images.frame();
+    images.get("C:/work", "old.png");
+    let key = images.requests().pop().unwrap();
+    images.finish(key.clone(), png("old"));
+    assert!(images.copy_of(&key).is_some());
+    images.expire(&key);
+    assert!(images.copy_of(&key).is_none());
+    images.frame();
+    for i in 0..READS {
+        images.get("C:/work", &format!("{i}.png"));
+    }
+    let busy = images.requests();
+    images.frame();
+    assert!(images.get("C:/work", "old.png").is_some());
+    assert!(images.requests().is_empty());
+    images.finish(busy[0].clone(), None);
+    images.frame();
+    assert!(images.get("C:/work", "old.png").is_some());
+    assert_eq!(images.requests(), [key.clone()]);
+    images.finish(
+        key.clone(),
+        Some(FilePreviewContent::Image {
+            mime_type: "image/png".into(),
+            base64: "old".into(),
+            full_size: Some((800, 600)),
+        }),
+    );
+    assert_eq!(images.known_size(&key), Some((800, 600)));
+    images.frame();
+    images.get("C:/work", "old.png");
+    assert!(images.requests().is_empty());
 }
 
 #[test]
@@ -478,9 +552,12 @@ fn a_picture_that_left_the_cache_keeps_its_place() {
 fn transient_reads_retry_once_after_a_delay_and_wait_while_disconnected() {
     let mut images = Images::default();
     images.frame();
+    let size = (600, 400);
+    images.measured(vec![shown("a.png")], vec![Some(size)]);
     images.get("C:/work", "a.png");
     let key = images.requests().pop().unwrap();
     images.failed(key.clone(), true);
+    assert!(matches!(images.look(&key), Preview::Loading(Some(known)) if known == size));
     assert!(images.retry_after().is_some());
     images.expire(&key);
     images.begin(false, false, 1.);
@@ -489,6 +566,10 @@ fn transient_reads_retry_once_after_a_delay_and_wait_while_disconnected() {
     images.frame();
     images.get("C:/work", "a.png");
     assert_eq!(images.requests(), vec![key.clone()]);
+    assert!(
+        images.retry_after().is_none(),
+        "the retry is already in flight"
+    );
     images.failed(key.clone(), true);
     assert!(images.retry_after().is_none());
     images.get("C:/work", "a.png");
