@@ -1,7 +1,16 @@
 use super::*;
 
+pub(crate) struct StartOrigin {
+    pub generation: u64,
+    pub project: String,
+    pub receipt: String,
+}
+
 #[derive(Default)]
 pub(crate) struct Composer {
+    pub starting: Option<FirstMessage>,
+    /// The request can name a new worktree, and a recovery query can run in another pane.
+    pub starts: HashMap<String, StartOrigin>,
     /// Keep a rejected send readable after its toast disappears, only in the originating view.
     pub send_failure: Option<(u64, String, String)>,
     pub stopping: Option<StopRequest>,
@@ -13,6 +22,7 @@ pub(crate) struct Composer {
     pub reply_bounds: Option<cpui::Rect>,
     pub attachments: crate::drafts::Attachments,
     pub reviews: HashMap<String, Vec<crate::review::Draft>>,
+    /// Unconfirmed receipts only. In flight, Pending::Sent owns this draft.
     pub review_receipts: HashMap<
         String,
         (
@@ -29,6 +39,13 @@ pub(crate) struct Composer {
     pub question_drafts: HashMap<(String, String), AnswerDraft>,
     /// Messages being sent, by conversation, until the agent's copy arrives or the send settles.
     pub outgoing: HashMap<String, Outgoing>,
+}
+
+/// A new thread has no ID until the start reply. Keep only its bounded preview in this pane.
+pub(crate) struct FirstMessage {
+    pub generation: u64,
+    pub preview: String,
+    pub attachments: usize,
 }
 
 pub(crate) struct StopRequest {

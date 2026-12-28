@@ -597,7 +597,7 @@ fn failed_open_preparation_reports_over_existing_rows_or_shows_retry() {
 
         assert!(!app.opening && !app.snapshot_ready && !app.history.active(Lane::Main));
         assert!(app.pending.is_empty());
-        assert_eq!(app.history.main_pending_bytes, 0);
+        assert_eq!(app.pending.bytes, 0);
         assert!(app.status.contains("History worker stopped"));
         assert_eq!(app.timeline.item_count(), usize::from(loaded));
         assert_eq!(app.open_error.as_ref(), (!loaded).then_some(&app.status));
@@ -814,6 +814,113 @@ fn replayed(app: &Conversation, lane: Lane) -> (u64, String) {
 }
 
 #[test]
+fn opening_runs_charge_each_escaped_event_and_release_only_the_covered_prefix() {
+    let id = "id\"\\\n";
+    let parts = ["中\n", "", "\u{0}\"", "🙂\\"];
+    let run = crate::backend::Deltas {
+        thread: "t".into(),
+        item: id.into(),
+        first: 1,
+        text: parts.concat(),
+        ends: vec![4, 4, 6, 11],
+    };
+    let charges = parts.map(|delta| {
+        serde_json::to_vec(&ThreadEvent::TextDelta {
+            item_id: id.into(),
+            delta: delta.into(),
+        })
+        .unwrap()
+        .len()
+    });
+    let bytes: usize = charges.iter().sum();
+    for (extra_events, extra_bytes) in [(0, 0), (1, 0), (0, 1)] {
+        // The rest of the main budget is still in replay.
+        let mut pending = PendingEvents {
+            count: PENDING_EVENTS - parts.len() + extra_events,
+            bytes: PENDING_BYTES - bytes + extra_bytes,
+            ..Default::default()
+        };
+        pending.deltas(run.clone(), 0);
+        if extra_events + extra_bytes != 0 {
+            assert!(pending.resync && pending.is_empty());
+            continue;
+        }
+        assert_eq!(
+            (pending.count, pending.bytes),
+            (PENDING_EVENTS, PENDING_BYTES)
+        );
+        assert_eq!(pending.events.len(), 1);
+        pending.cover(Lane::Main, 2, None, &mut Timeline::default());
+        assert_eq!(pending.count, PENDING_EVENTS - 2);
+        assert_eq!(pending.bytes, PENDING_BYTES - charges[0] - charges[1]);
+        assert_eq!(pending.events[0].ends, [2, 7]);
+    }
+}
+
+#[test]
+fn opening_runs_replay_once_per_delivery_and_stop_at_a_gap_in_either_lane() {
+    for lane in [Lane::Main, Lane::Child] {
+        let mut app = fixture();
+        let mut page = open(&app, vec![item(2, "T", true)]);
+        page.seq = 2;
+        if lane == Lane::Main {
+            app.opening = true;
+        } else {
+            page.thread.id = "codex:replay-child".into();
+            app.open_child(page.thread.id.clone(), None);
+        }
+        let thread = page.thread.id.clone();
+        app.update_model(crate::Update::Deltas(crate::backend::Deltas {
+            thread: thread.clone(),
+            item: "message-2".into(),
+            first: 1,
+            text: "甲".repeat(64),
+            ends: (1..=64).map(|n| n * 3).collect(),
+        }));
+        let (generation, epoch) = (app.generation, app.child.epoch);
+        let reply = |app: &mut Conversation, page| match lane {
+            Lane::Main => app.begin_history_open(generation, page),
+            Lane::Child => app.child_reply(
+                epoch,
+                crate::child::Read::Open,
+                crate::backend::HistoryReply::Opened(Box::new(page)),
+            ),
+        };
+        reply(&mut app, page.clone());
+        app.update_model(merged_text(&thread, 64));
+        app.update_model(merged_text(&thread, 67));
+        ready(&mut app, lane);
+        let mut now = Instant::now();
+        for expected in [2, 64, 65] {
+            app.poll_history_with_clock(Waker::new(|| {}), || {
+                now += Duration::from_millis(20);
+                now
+            });
+            assert_eq!(replayed(&app, lane).0, expected, "{lane:?}");
+        }
+        let timeline = match lane {
+            Lane::Main => &app.timeline,
+            Lane::Child => app.child_history_timeline(),
+        };
+        assert_eq!(timeline.last_text(), format!("T{}乙", "甲".repeat(62)));
+        match lane {
+            Lane::Main => assert_eq!(app.pending.count, 2),
+            Lane::Child => assert_eq!(app.take_child_history_events().count, 0),
+        }
+        finish(&mut app);
+        match lane {
+            Lane::Main => assert!(app.generation > generation && app.timeline.provisional),
+            Lane::Child => {
+                assert!(app.child.epoch > epoch && app.child_history_timeline().provisional)
+            }
+        }
+        reply(&mut app, page);
+        assert!(!app.history.active(lane));
+        assert_eq!((app.pending.count, app.pending.bytes), (0, 0));
+    }
+}
+
+#[test]
 fn a_new_draft_releases_events_from_the_interrupted_open() {
     let mut app = fixture();
     app.begin_history_open(1, open(&app, vec![]));
@@ -823,10 +930,11 @@ fn a_new_draft_releases_events_from_the_interrupted_open() {
             item: item(1, "Old", false),
         },
     );
-    assert!(!app.pending.is_empty());
+    app.update_model(merged_text(&app.selected, 2));
+    assert_eq!(app.pending.count, 3);
     app.new_thread(None);
     assert!(app.pending.is_empty());
-    assert_eq!(app.history.main_pending_bytes, 0);
+    assert_eq!(app.pending.bytes, 0);
 }
 
 #[test]
@@ -838,9 +946,9 @@ fn covered_events_leave_room_for_live_updates_during_preparation() {
     };
     let events = (1..=last).map(|seq| (seq, event())).collect();
     let mut app = open_after(Lane::Main, last, events);
-    assert!(app.pending.capacity() >= PENDING_EVENTS);
+    assert!(app.pending.events.capacity() >= PENDING_EVENTS);
     app.event(last, event());
-    assert_eq!(app.history.main_pending_bytes, 0);
+    assert_eq!(app.pending.bytes, 0);
     app.event(
         last + 1,
         ThreadEvent::ItemAdded {
@@ -849,7 +957,7 @@ fn covered_events_leave_room_for_live_updates_during_preparation() {
     );
     assert_eq!(replay_jobs(&mut app, Lane::Main), [1]);
     assert_eq!((app.generation, app.seq), (1, last + 1));
-    assert_eq!(app.history.main_pending_bytes, 0);
+    assert_eq!(app.pending.bytes, 0);
 }
 
 #[test]
@@ -870,7 +978,7 @@ fn updates_that_the_snapshot_covers_are_never_prepared() {
             assert_eq!(seq, 128 + live, "{lane:?}");
             assert!(rows.contains("Snapshot") && !rows.contains("Covered"));
             assert_eq!(rows.contains("Live 168"), live != 0, "{lane:?}: {rows}");
-            assert_eq!(app.history.main_pending_bytes, 0);
+            assert_eq!(app.pending.bytes, 0);
             assert!(app.pending.is_empty());
         }
     }
@@ -921,6 +1029,6 @@ fn a_gap_after_the_snapshot_reads_again_before_anything_is_prepared() {
             Lane::Child => assert!(app.child.epoch > before.1),
         }
         assert!(!replayed(&app, lane).1.contains("Behind the gap"));
-        assert_eq!(app.history.main_pending_bytes, 0);
+        assert_eq!(app.pending.bytes, 0);
     }
 }

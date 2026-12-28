@@ -1,6 +1,6 @@
 //! The user message bubble, which folds a long message as the original timeline does.
 
-use crate::assets;
+use crate::{assets, hot_sessions::Budget};
 use cpui::{FontKind, Ui};
 use std::collections::{BTreeMap, HashMap};
 #[path = "user_message/code.rs"]
@@ -233,24 +233,10 @@ impl Folds {
     }
 
     pub(crate) fn cache_bytes(&self, limit: usize) -> Option<usize> {
-        let mut budget = crate::hot_sessions::Budget::new(limit);
-        budget.add(
-            self.folds
-                .len()
-                .checked_mul(std::mem::size_of::<Fold>() + 64)?,
-        )?;
+        let mut budget = Budget::new(limit);
+        budget.add(self.folds.len().checked_mul(Fold::ENTRY_BYTES)?)?;
         for fold in self.folds.values() {
-            if let Some(spans) = &fold.spans {
-                budget.add(spans.capacity().checked_mul(std::mem::size_of::<Span>())?)?;
-                for span in spans.iter() {
-                    if let Some(body) = &span.body {
-                        budget.string(body)?;
-                    }
-                    if let Some(link) = &span.link {
-                        budget.string(link)?;
-                    }
-                }
-            }
+            fold.count_spans(&mut budget)?;
         }
         for panels in self.panels.values() {
             budget.add(
@@ -454,10 +440,42 @@ fn calls_follow_agent_changes_without_overriding_links_or_code() {
     );
     assert!(fold.message_spans("再问@Pi")[0].call);
     assert_eq!(fold.message_spans(text).len(), 5);
+    let mut past = PastBubbles::default();
+    let label = past.with_spans(0, text, |s| {
+        assert_eq!(s.iter().filter(|span| span.call).count(), 3);
+        s[1].text(text).as_ptr()
+    });
+    past.with_spans(0, text, |s| assert_eq!(s[1].text(text).as_ptr(), label));
     set_callees(&[]);
+    past.with_spans(0, text, |s| {
+        assert_eq!(s.len(), 2);
+        assert_eq!(s[0].text(text).as_ptr(), label);
+    });
     let plain = fold.message_spans(text);
     assert_eq!(plain.len(), 2);
     assert_eq!(plain[0].link.as_deref(), Some("https://example.org"));
+}
+
+#[test]
+fn past_bubbles_bound_retained_rows_and_markdown_bodies() {
+    let mut past = PastBubbles::default();
+    for line in 0..=PastBubbles::ROWS {
+        past.with_spans(line, "`small`", |_| {});
+    }
+    assert_eq!(past.rows.len(), PastBubbles::ROWS);
+    assert!(!past.rows.contains_key(&0));
+    let large = format!("`{}`", "x".repeat(PastBubbles::LIMIT / 2));
+    for line in [101, 100] {
+        past.with_spans(line, &large, |s| assert_eq!(s.len(), 1));
+        assert!((PastBubbles::LIMIT / 2..=PastBubbles::LIMIT).contains(&past.bytes));
+    }
+    assert_eq!(past.rows.len(), 1);
+    assert!(past.rows.contains_key(&100));
+    let oversized = format!("`{}`", "x".repeat(PastBubbles::LIMIT));
+    let before = past.bytes;
+    past.with_spans(99, &oversized, |s| assert_eq!(s.len(), 1));
+    assert!(!past.rows.contains_key(&99));
+    assert_eq!(past.bytes, before);
 }
 
 #[test]
@@ -559,6 +577,83 @@ pub(crate) fn bubble_of(
     folds: Option<(&mut Folds, (u64, usize))>,
     look: Look,
 ) -> Option<String> {
+    let mut temporary;
+    let body = match folds {
+        Some((folds, key)) => Body::Folded(folds, key),
+        None => {
+            temporary = Fold::default();
+            Body::Whole(temporary.message_spans(text))
+        }
+    };
+    draw_bubble(ui, text, size, font, body, look)
+}
+
+enum Body<'a> {
+    Folded(&'a mut Folds, (u64, usize)),
+    Whole(&'a [Span]),
+}
+
+/// Lines counted from the end stay fixed for the lifetime of one immutable history snapshot.
+#[derive(Default)]
+pub(crate) struct PastBubbles {
+    rows: BTreeMap<usize, (Fold, usize)>,
+    pub(crate) bytes: usize,
+}
+
+impl PastBubbles {
+    const LIMIT: usize = 1024 * 1024;
+    const ROWS: usize = 64;
+
+    pub(crate) fn with_spans<R>(
+        &mut self,
+        line: usize,
+        text: &str,
+        draw: impl FnOnce(&[Span]) -> R,
+    ) -> R {
+        let (fold, bytes) = self.rows.entry(line).or_default();
+        let previous = (fold.bytes, fold.callees);
+        let result = draw(fold.message_spans(text));
+        if previous == (fold.bytes, fold.callees) {
+            return result;
+        }
+        // Only a new row or a change in agent names can change retained spans.
+        self.bytes -= *bytes;
+        let mut budget = Budget::new(Self::LIMIT - Fold::ENTRY_BYTES);
+        if fold.count_spans(&mut budget).is_none() {
+            self.rows.remove(&line);
+            return result;
+        }
+        *bytes = Fold::ENTRY_BYTES + budget.finish();
+        self.bytes += *bytes;
+        // Keep the rows nearest the reader, whichever way they scroll.
+        while self.rows.len() > Self::ROWS || self.bytes > Self::LIMIT {
+            let first = *self.rows.first_key_value().unwrap().0;
+            let last = *self.rows.last_key_value().unwrap().0;
+            let far = if line - first > last - line {
+                self.rows.pop_first()
+            } else {
+                self.rows.pop_last()
+            };
+            let (_, (_, removed)) = far.unwrap();
+            self.bytes -= removed;
+        }
+        result
+    }
+}
+
+pub(crate) fn past_bubble(ui: &mut Ui<'_>, text: &str, spans: &[Span]) -> Option<String> {
+    let (size, font) = assets::chat_style();
+    draw_bubble(ui, text, size, font, Body::Whole(spans), Look::Filled)
+}
+
+fn draw_bubble(
+    ui: &mut Ui<'_>,
+    text: &str,
+    size: f32,
+    font: FontKind,
+    body: Body<'_>,
+    look: Look,
+) -> Option<String> {
     let palette = assets::current_palette();
     let theme = ui.theme();
     let surface = match look {
@@ -591,8 +686,7 @@ pub(crate) fn bubble_of(
                 // The outer bubble fits short messages. Once it has been capped,
                 // every inner column and text node must wrap at the padded width.
                 // A fit-sized child can otherwise grow back to a path's min-content width.
-                let mut body = |ui: &mut Ui<'_>, fold: &mut Fold| {
-                    let styled = fold.message_spans(text);
+                let mut draw = |ui: &mut Ui<'_>, styled: &[Span]| {
                     if !styled.is_empty() {
                         let ink = ui.theme().foreground;
                         let code = ink.alpha(if ui.theme().is_dark() { 0.14 } else { 0.08 });
@@ -607,10 +701,15 @@ pub(crate) fn bubble_of(
                     }
                     plain_bubble(ui, text, size, font, line)
                 };
-                if let Some((folds, key)) = folds {
-                    folds.folded_body(ui, key, maximum, metrics, surface, body);
-                } else {
-                    body(ui, &mut Fold::default());
+                match body {
+                    Body::Folded(folds, key) => {
+                        folds.folded_body(ui, key, maximum, metrics, surface, |ui, fold| {
+                            draw(ui, fold.message_spans(text))
+                        });
+                    }
+                    Body::Whole(styled) => {
+                        draw(ui, styled);
+                    }
                 }
             });
     });
@@ -618,6 +717,23 @@ pub(crate) fn bubble_of(
 }
 
 impl Fold {
+    const ENTRY_BYTES: usize = size_of::<Self>() + 64;
+
+    fn count_spans(&self, budget: &mut Budget) -> Option<()> {
+        if let Some(spans) = &self.spans {
+            budget.add(spans.capacity().checked_mul(size_of::<Span>())?)?;
+            for span in spans {
+                if let Some(body) = &span.body {
+                    budget.string(body)?;
+                }
+                if let Some(link) = &span.link {
+                    budget.string(link)?;
+                }
+            }
+        }
+        Some(())
+    }
+
     fn message_spans(&mut self, text: &str) -> &[Span] {
         if self.bytes != text.len() {
             self.spans = None;

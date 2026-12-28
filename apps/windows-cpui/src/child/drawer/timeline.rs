@@ -47,7 +47,7 @@ impl Conversation {
         let cwd = summary.and_then(|t| t.cwd.as_deref()).unwrap_or_default();
         let child = &mut self.child;
         let running = work_projection::at_work(summary);
-        if child.timeline.reveal(std::time::Instant::now()) {
+        if child.timeline.reveal_frame(ui.elapsed()) {
             ui.request_repaint_after(crate::timeline::reveal::STEP);
         }
         child.timeline.projection.set_running(running);

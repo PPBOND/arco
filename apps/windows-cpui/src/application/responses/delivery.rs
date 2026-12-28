@@ -1,15 +1,19 @@
 use super::{Conversation, HashMap, HashSet, Pending, ThreadSummary, Value, assets};
-use arco_proto::conversation::{Phase, Receipt};
+use arco_proto::conversation::{Op, Phase, Receipt};
 
 struct Delivery {
     destination: Option<ThreadSummary>,
     awaiting: bool,
+    #[cfg(windows)]
+    route: Option<Op>,
 }
 
-fn accepted(thread: ThreadSummary, awaiting: bool) -> Delivery {
+fn accepted(thread: ThreadSummary, op: Option<Op>) -> Delivery {
     Delivery {
         destination: Some(thread),
-        awaiting,
+        awaiting: op.as_ref().is_some_and(|op| op.phase == Phase::Possible),
+        #[cfg(windows)]
+        route: op,
     }
 }
 
@@ -37,8 +41,9 @@ fn validate_delivery(
                 return Err(unknown);
             }
             match receipt.op.phase {
-                Phase::Confirmed | Phase::Settled => Ok(accepted(receipt.thread, false)),
-                Phase::Possible => Ok(accepted(receipt.thread, true)),
+                Phase::Confirmed | Phase::Settled | Phase::Possible => {
+                    Ok(accepted(receipt.thread, Some(receipt.op)))
+                }
                 Phase::Rejected | Phase::Cancelled => Err((
                     "rejected",
                     "Rejected delivery. Open Usage on the desktop to choose a member.",
@@ -60,11 +65,13 @@ fn validate_delivery(
             {
                 return Err(invalid);
             }
-            Ok(accepted(thread, false))
+            Ok(accepted(thread, None))
         }
         _ if value.is_object() => Ok(Delivery {
             destination: None,
             awaiting: false,
+            #[cfg(windows)]
+            route: None,
         }),
         _ => Err(invalid),
     }
@@ -119,15 +126,33 @@ impl Conversation {
         self.product.pending_sends.remove(&thread);
         self.product.recovery.remove(&thread);
         self.mark_draft(&thread);
-        let follow = !delivery.awaiting
-            && params["recoverOnly"] != true
-            && self.generation == generation
-            && self.draft_owner() == thread;
+        // The project picker can change the empty draft's project without a new generation.
+        let recovering = params["recoverOnly"] == true;
+        let current = self.generation == generation;
+        let current = if method == "threads.start" {
+            let origin = self.product.composer.starts.remove(&thread);
+            current
+                && self.draft_owner() == thread
+                && origin.is_some_and(|start| {
+                    start.generation == generation
+                        && params["clientMessageId"] == start.receipt
+                        && self.in_start_project(&start.project)
+                })
+        } else {
+            current
+        };
+        let follow = current && !delivery.awaiting && !recovering && self.draft_owner() == thread;
         if let Some(summary) = delivery.destination {
+            #[cfg(windows)]
+            if summary.id != thread
+                && let Some(op) = delivery.route
+            {
+                self.bind_browser_handoff(&thread, &summary.id, &op);
+            }
             self.open_destination(
                 method,
                 &thread,
-                generation,
+                current,
                 &params,
                 summary,
                 delivery.awaiting,
@@ -136,6 +161,14 @@ impl Conversation {
         if follow {
             self.follow_sent = Some(self.generation);
         }
+    }
+
+    fn in_start_project(&self, from: &str) -> bool {
+        let to = &self.product.cwd;
+        from == to
+            || (!from.starts_with('/')
+                && !to.starts_with('/')
+                && crate::sidebar::path_key(from) == crate::sidebar::path_key(to))
     }
 
     fn remove_sent_context(
@@ -195,7 +228,7 @@ impl Conversation {
         &mut self,
         method: &str,
         thread: &str,
-        generation: u64,
+        current: bool,
         params: &Value,
         summary: ThreadSummary,
         awaiting: bool,
@@ -204,13 +237,31 @@ impl Conversation {
         self.product.composer.drafts.child_models.remove(thread);
         let target = summary.id.clone();
         if method == "threads.start" {
+            #[cfg(windows)]
+            let keep_page = params["clientMessageId"]
+                .as_str()
+                .is_some_and(|receipt| self.finish_browser_start(thread, receipt, Some(&target)));
             let parent = params["parentId"].as_str();
             if parent.is_none() {
                 self.product.worktrees.draft.started(params["cwd"].as_str());
             }
             self.upsert(vec![summary]);
-            if self.generation == generation {
-                self.open(parent.map(str::to_owned).unwrap_or(target));
+            if current {
+                let generation = self.generation;
+                let preview = self.product.composer.starting.take();
+                self.open(parent.map(str::to_owned).unwrap_or_else(|| target.clone()));
+                #[cfg(windows)]
+                if keep_page {
+                    self.follow_browser_start(&target);
+                }
+                if parent.is_none()
+                    && self.opening
+                    && self.selected == target
+                    && let Some(mut first) = preview.filter(|first| first.generation == generation)
+                {
+                    first.generation = self.generation;
+                    self.product.composer.starting = Some(first);
+                }
             }
             return;
         }
@@ -220,7 +271,7 @@ impl Conversation {
             ids.push(target.clone());
         }
         self.request_bindings(ids);
-        if self.generation == generation && self.selected == thread {
+        if current && self.selected == thread {
             // A confirmed send to the current member is already covered by its event stream.
             if target != self.selected {
                 self.open(target);

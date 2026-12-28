@@ -292,7 +292,7 @@ impl RowPainter<'_> {
                     let (segment, number) = row.id();
                     let spot = Spot::Past(segment, number, part);
                     leads.row(ui, i, (spot, lead, 0.), above, |ui| {
-                        self.past_row(ui, (row, part), inset, zh);
+                        self.past_row(ui, (past, row, part), inset, zh);
                         if index == 0 {
                             let agent = self.view.group.split(':').next().unwrap_or_default();
                             let mut agents = self.view.tools.agents.iter();
@@ -322,7 +322,13 @@ impl RowPainter<'_> {
     }
 
     /// Draws one part of a message of an earlier session. Only an answer has several.
-    fn past_row(&mut self, ui: &mut Ui<'_>, (row, part): (&PastRow, usize), inset: f32, zh: bool) {
+    fn past_row(
+        &mut self,
+        ui: &mut Ui<'_>,
+        (past, row, part): (&Past, &PastRow, usize),
+        inset: f32,
+        zh: bool,
+    ) {
         let (first, last) = (part == 0, part + 1 == row.lines());
         ui.column()
             .w_fill()
@@ -337,9 +343,10 @@ impl RowPainter<'_> {
                         ui.text(text).text_sm().muted().w_fill().selectable();
                     }
                     Said::User(text) => {
-                        let (size, font) = assets::chat_style();
-                        if let Some(link) = crate::user_message::bubble(ui, text, size, font, None)
-                        {
+                        let link = past.with_user_spans(row, text, |spans| {
+                            crate::user_message::past_bubble(ui, text, spans)
+                        });
+                        if let Some(link) = link {
                             *self.clicked_link = Some(link);
                         }
                     }

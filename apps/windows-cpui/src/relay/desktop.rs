@@ -8,6 +8,9 @@ pub(crate) struct Computers {
     pub(super) directory: Workspace,
     /// Opened computers, each a complete view with its own relay backend.
     pub(crate) guests: HashMap<String, Box<Conversation>>,
+    /// Available during a guest frame for the window-wide WebView budget.
+    pub(crate) local_browser: Option<Box<crate::browser::Browser>>,
+    pub(crate) detached_windows: crate::browser::DetachedWindows,
     /// Closed computers whose drafts are still on their way to disk.
     pub(super) leaving: HashMap<String, super::closing::Leaving>,
     // None is local. An empty id selects the invitation and card management form.
@@ -64,6 +67,8 @@ impl Computers {
             directory: Workspace::new(&home),
             home,
             guests: HashMap::new(),
+            local_browser: None,
+            detached_windows: Default::default(),
             leaving: HashMap::new(),
             active: None,
             last_shown: None,

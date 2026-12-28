@@ -58,9 +58,15 @@ fn first_send_shows_progress_and_rejection_keeps_a_single_retryable_draft() {
     let send = t("composer.send");
     let before = d.node(Role::Button, send).bounds().unwrap();
     d.click(Role::Button, send);
+    d.frame();
+    assert_eq!(first_bubbles(&d), 1);
     settle(&mut d);
     let busy = d.node(Role::Button, &format!("{send}…"));
-    assert_eq!(busy.bounds().unwrap(), before);
+    assert!(
+        busy.bounds().unwrap().y0 > before.y0,
+        "the composer moves below the first message"
+    );
+    save(&mut d, "first-message-sending");
     assert!(
         d.node(Role::MultilineTextInput, t("native.messageLabel"))
             .value()
@@ -82,8 +88,65 @@ fn first_send_shows_progress_and_rejection_keeps_a_single_retryable_draft() {
         .0
         .reject_reply(sent[0].0, "not_sent".into(), "unavailable".into());
     settle(&mut d);
+    assert_eq!(first_bubbles(&d), 0);
     assert_eq!(d.app.0.drafts[""], "first message");
     assert!(d.app.0.composer_enabled());
+}
+
+fn first_bubbles(d: &Driver<Page>) -> usize {
+    d.nodes()
+        .iter()
+        .filter(|(_, node)| {
+            node.role() != Role::MultilineTextInput && node.value() == Some("first message")
+        })
+        .count()
+}
+
+#[test]
+fn first_message_stays_visible_until_open_and_never_follows_a_new_draft() {
+    for leave in [true, false] {
+        let (mut app, mut commands) = fixture(false, "zh");
+        app.product.agent = "codex".into();
+        let mut d = driver(app, 1024., 720.);
+        d.app.0.drafts.insert(String::new(), "first message".into());
+        d.app.0.send_draft();
+        let request = rpcs(&mut commands)
+            .into_iter()
+            .find(|(_, m, _)| *m == "threads.start")
+            .unwrap()
+            .0;
+        d.frame();
+        assert_eq!(first_bubbles(&d), 1);
+        if leave {
+            d.app.0.new_thread(Some("C:/other".into()));
+            d.frame();
+            assert_eq!(first_bubbles(&d), 0);
+        }
+        let thread = json!({"id":"codex:started","nativeId":"started","agentId":"codex",
+            "title":"Created","cwd":CWD,"source":"cli","status":"running","updatedAt":0,
+            "live":true,"resumable":true,"childCount":0,"archived":false});
+        d.app.0.receive_reply(request, json!({"thread":thread}));
+        settle(&mut d);
+        if leave {
+            assert!(d.app.0.selected.is_empty());
+            assert_eq!(first_bubbles(&d), 0);
+            continue;
+        }
+        assert!(d.app.0.opening);
+        assert_eq!(first_bubbles(&d), 1);
+        let page = json!({"thread":thread,"seq":1,"hasMore":false,"options":[],"commands":[],
+            "queue":[],"usage":arco_proto::ThreadUsage::default(),
+            "items":[{"id":"actual","ordinal":1,"type":"user_message","content":[{"type":"text","text":"first message"}]}]});
+        let app = &mut d.app.0;
+        app.update_model(crate::backend::Update::opened(
+            app.generation,
+            serde_json::from_value(page).unwrap(),
+        ));
+        app.finish_history_for_test();
+        settle(&mut d);
+        assert_eq!(first_bubbles(&d), 1);
+        assert!(d.app.0.product.composer.starting.is_none());
+    }
 }
 
 #[test]

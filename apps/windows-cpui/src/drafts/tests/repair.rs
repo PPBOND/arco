@@ -11,7 +11,7 @@ fn a_touched_draft_keeps_new_text_and_restores_its_earlier_send_receipt() {
         "owner".into(),
         Saved {
             text: "older text".into(),
-            attempt: Some(attempt("owner", "old-receipt")),
+            attempt: Some(attempt("owner", "old-receipt").into()),
             ..Default::default()
         },
     )])));
@@ -66,7 +66,7 @@ fn fatal_and_per_record_restore_errors_block_only_unknown_send_ownership() {
         "broken".into(),
         Saved {
             text: "old draft".into(),
-            attempt: Some(attempt("broken", "recovered")),
+            attempt: Some(attempt("broken", "recovered").into()),
             ..Default::default()
         },
     )])));
@@ -82,7 +82,7 @@ fn fatal_and_per_record_restore_errors_block_only_unknown_send_ownership() {
 fn retrying_healthy_records_does_not_revive_already_settled_transactions() {
     let mut app = Conversation::default();
     let saved = Saved {
-        attempt: Some(attempt("owner", "settled")),
+        attempt: Some(attempt("owner", "settled").into()),
         queued_edits: vec![QueuedEdit {
             id: "queue".into(),
             content: vec![ContentBlock::Text {
@@ -113,7 +113,7 @@ fn conflicting_receipts_preserve_both_owners_until_an_explicit_retry() {
     app.drafts.insert("owner".into(), "current text".into());
     app.mark_draft("owner");
     let old = Saved {
-        attempt: Some(attempt("owner", "earlier")),
+        attempt: Some(attempt("owner", "earlier").into()),
         ..Default::default()
     };
     app.draft_reply(loaded(HashMap::from([("owner".into(), old.clone())])));
@@ -141,7 +141,7 @@ fn repaired_records_keep_transactions_until_the_ui_has_imported_them() {
         ..Default::default()
     };
     let previous = Saved {
-        attempt: Some(attempt("owner", "earlier")),
+        attempt: Some(attempt("owner", "earlier").into()),
         queued_edits: vec![QueuedEdit {
             id: "queue".into(),
             content: vec![ContentBlock::Text {
@@ -190,7 +190,7 @@ fn repaired_records_keep_transactions_until_the_ui_has_imported_them() {
 fn a_restart_claim_cannot_acknowledge_an_unreadable_record() {
     let mut journal = Journal::default();
     let old = Saved {
-        attempt: Some(attempt("owner", "earlier")),
+        attempt: Some(attempt("owner", "earlier").into()),
         ..Default::default()
     };
     journal.observe("owner", &old);
@@ -250,7 +250,7 @@ fn exiting_after_a_fatal_retry_preserves_unconsumed_transactions_and_new_text() 
         &root,
         "owner",
         &Saved {
-            attempt: Some(attempt("owner", "old-receipt")),
+            attempt: Some(attempt("owner", "old-receipt").into()),
             ..Default::default()
         },
         2,

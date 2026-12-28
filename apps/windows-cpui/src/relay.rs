@@ -362,6 +362,16 @@ impl Conversation {
                 .is_some_and(|c| c.active.is_some())
     }
 
+    /// A switch requested inside a guest frame takes effect before its browser polls for work.
+    pub(crate) fn leaving_computer(&self) -> bool {
+        self.guest.as_ref().is_some_and(|guest| {
+            self.relay
+                .computers
+                .as_ref()
+                .is_some_and(|c| c.active.as_ref() != Some(&guest.computer.card))
+        })
+    }
+
     /// Shows the local view again. A computer's view stays on that computer: its own controls
     /// never send the window back.
     pub(crate) fn return_local(&mut self) {
@@ -393,12 +403,22 @@ impl Conversation {
         }
         let shown = self.shown_computer().map(str::to_owned);
         self.conceal_left_view(ui, shown.as_deref());
+        if let Some(c) = self.relay.computers.as_mut() {
+            for (id, guest) in &mut c.guests {
+                if Some(id) != shown.as_ref()
+                    && let Some(browser) = &mut guest.browser
+                {
+                    browser.idle(ui);
+                }
+            }
+        }
         let Some(id) = shown else {
             return false;
         };
         let c = self.relay.computers.as_mut().unwrap();
         let mut guest = c.guests.remove(&id).unwrap();
         c.shown = Some(desktop::Shown::of(&id, &guest));
+        c.local_browser = self.browser.take();
         self.share_preferences(&mut guest);
         guest.set_computer_visible(self.product.host.visible);
         // The view renders the shared device list in its sidebar and can switch the window. It
@@ -413,6 +433,7 @@ impl Conversation {
         let requests = Requests::take(&mut guest);
         let c = self.relay.computers.as_mut().unwrap();
         c.shown = None;
+        self.browser = c.local_browser.take();
         if c.closing.as_deref() == Some(&id) {
             // Disconnected from its own sidebar: its circuit closes now, its drafts stay.
             c.closing = None;
@@ -453,6 +474,7 @@ impl Conversation {
                 }
             }
             None => {
+                self.hide_browser_pane(ui);
                 self.each_pane(Self::cancel_voice);
             }
         }
@@ -515,6 +537,7 @@ impl Conversation {
         for (id, guest) in std::mem::take(&mut c.guests) {
             c.close(id, guest);
         }
+        self.detached_windows.append(&mut c.detached_windows);
         if c.removing_cards() {
             c.poll_directory(true);
         }

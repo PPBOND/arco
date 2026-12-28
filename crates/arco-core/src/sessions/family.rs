@@ -3,6 +3,7 @@
 //! The agents keep the messages of Arco and of a parent like those of the user. This tells them
 //! apart again when a history is read.
 use super::child_news::{self, ChildNews, KeptNews};
+use super::child_reports::Turn;
 use super::{
     Arc, ChildTurn, ChildTurnResult, ContentBlock, Core, Duration, HashSet, MessageSource, Thread,
     Timeline,
@@ -12,7 +13,7 @@ use std::{
     borrow::Cow,
     collections::VecDeque,
     sync::{
-        Mutex,
+        Mutex, MutexGuard,
         atomic::{AtomicBool, Ordering},
     },
 };
@@ -81,6 +82,10 @@ pub(super) fn words(content: &[ContentBlock]) -> Option<Cow<'_, str>> {
 }
 
 impl Family {
+    pub(super) fn kept_child(&self) -> Option<&ChildRecord> {
+        self.kept.child.as_ref()
+    }
+
     pub fn delivered(&self, at: Option<i64>) -> bool {
         self.delivery
             .as_ref()
@@ -146,35 +151,43 @@ impl Family {
 }
 
 impl Timeline {
+    fn family_turns(&self) -> Vec<Turn> {
+        if self.family.parent.is_some() && !self.paged_history {
+            self.turns()
+        } else {
+            Vec::new()
+        }
+    }
+
     /// What the parent knows of this child. A page of the history does not hold the turns.
-    pub(super) fn child_record(&self) -> Option<ChildRecord> {
+    pub(super) fn child_record(&self, turns: &[Turn]) -> Option<ChildRecord> {
         self.family.parent.as_ref()?;
         if self.paged_history {
-            return self.family.kept.child.clone();
+            return self.family.kept_child().cloned();
         }
         Some(ChildRecord {
             asked: self.asks.needs_recovery(),
-            unread: self.unread_turns(),
+            unread: self.unread_in(turns),
             from_parent: self.family.from_parent.iter().cloned().collect(),
-            turns: self.ended_turns(),
+            turns: self.ended_in(turns),
             taken_up: self.family.taken_up,
         })
     }
 
     /// Whether the file counts another number of turns of this child that are over.
     pub(super) fn has_uncounted_turns(&self, ended: usize) -> bool {
-        let kept = self.family.kept.child.as_ref();
+        let kept = self.family.kept_child();
         !self.paged_history && ended != kept.map_or(0, |child| child.turns as usize)
     }
 
     /// Remember the latest snapshot even if another one is still being written.
-    fn remember_family(&mut self) {
-        self.recount();
+    fn remember_family(&mut self, turns: &[Turn]) {
+        self.recount_in(turns);
         let has_children = !self.family.children.is_empty();
         let kept = Kept {
             news: self.inbox.kept(),
             notes: self.family.notes.iter().cloned().collect(),
-            child: self.child_record(),
+            child: self.child_record(turns),
             // Nothing else begins turns here, so most conversations write no file for a stop.
             rests: if has_children {
                 self.inbox.rests()
@@ -302,17 +315,25 @@ impl Core {
 impl Thread {
     /// Saves the news that this conversation has not got, and what its parent has read of it.
     pub(super) fn save_family(self: &Arc<Self>) {
+        let state = self.state.lock().unwrap();
+        let turns = state.family_turns();
+        self.save_family_from(state, &turns);
+    }
+
+    pub(super) fn save_family_from(
+        self: &Arc<Self>,
+        mut state: MutexGuard<'_, Timeline>,
+        turns: &[Turn],
+    ) {
         let Some(core) = self.core.upgrade() else {
             return;
         };
-        {
-            let mut state = self.state.lock().unwrap();
-            state.remember_family();
-            if !state.family.dirty() || state.family.writing && !core.keeps_messages() {
-                return;
-            }
-            state.family.writing = true;
+        state.remember_family(turns);
+        if !state.family.dirty() || state.family.writing && !core.keeps_messages() {
+            return;
         }
+        state.family.writing = true;
+        drop(state);
         if core.keeps_messages() {
             // Nobody waits for another task any more.
             self.write_family(&core);
@@ -325,7 +346,11 @@ impl Thread {
     /// The agent keeps only the text. Persist its association with the children before handing
     /// over a message that cannot be recognized by its words alone.
     pub(super) async fn save_before_delivery(self: &Arc<Self>, core: &Arc<Core>) -> bool {
-        self.state.lock().unwrap().remember_family();
+        {
+            let mut state = self.state.lock().unwrap();
+            let turns = state.family_turns();
+            state.remember_family(&turns);
+        }
         let thread = self.clone();
         let core = core.clone();
         tokio::task::spawn_blocking(move || thread.write_family(&core))
@@ -397,6 +422,39 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn an_empty_child_reports_a_stop_without_saving_a_phantom_turn() {
+        use crate::sessions::child_reports::{Look, Notice, Stage};
+
+        let root = tempfile::tempdir().unwrap();
+        let home = crate::home::Home::open(root.path().join("arco"), root.path().into()).unwrap();
+        let core = Core::new(home, crate::registry::Registry::default());
+        let summary = crate::sessions::new_summary("codex", "child", "Child".into(), None);
+        let mut state = Timeline::new(summary);
+        state.family.parent = Some("codex:parent".into());
+        let ask = state.asks.add(
+            false,
+            Notice::Silent,
+            Stage::Sent {
+                at: 0,
+                joined: false,
+            },
+        );
+        let child = Arc::new(Thread::new(&core, state));
+        child.settle_asks(Look::Settled);
+        child.flush_family();
+        let state = child.state.lock().unwrap();
+        assert!(matches!(
+            state.asks.get(ask).unwrap().stage,
+            Stage::Answered { turn: 1, .. }
+        ));
+        let record = state.family.kept_child().unwrap();
+        assert_eq!(record.turns, 0);
+        assert_eq!(record.unread.len(), 1);
+        assert_eq!(record.unread[0].turn, 1);
+        assert_eq!(record.unread[0].reply, None);
+    }
+
+    #[tokio::test]
     async fn shutdown_drains_the_family_snapshot_even_during_retry_backoff() {
         let root = tempfile::tempdir().unwrap();
         let home = crate::home::Home::open(root.path().join("arco"), root.path().into()).unwrap();
@@ -405,7 +463,7 @@ mod tests {
         let mut state = Timeline::new(summary);
         state.family.children.insert("codex:child".into());
         state.inbox.rest();
-        state.remember_family();
+        state.remember_family(&[]);
         state.family.retrying = true;
         let thread = core.sessions.insert(Arc::new(Thread::new(&core, state)));
         assert!(thread.state.lock().unwrap().family.dirty());

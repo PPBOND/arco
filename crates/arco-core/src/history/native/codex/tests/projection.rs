@@ -81,6 +81,40 @@ fn projected_commands_keep_the_original_command_and_output() {
 }
 
 #[test]
+fn file_only_child_shows_its_task_before_work_without_inherited_mail() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("history.jsonl");
+    let task = |id: &str, ordinal: i64| {
+        json!({"type":"response_item","ordinal":ordinal,"payload":{
+            "type":"agent_message","author":"/root","recipient":"/root/reviewer","id":id,
+            "content":[{"type":"input_text","text":"Message Type: NEW_TASK\nPayload:\nReview the fixture"}]
+        }})
+    };
+    let rows = [
+        task("inherited", 1),
+        task("task", 2),
+        json!({"type":"event_msg","ordinal":3,"payload":{
+            "type":"exec_command_begin","call_id":"run","command":["git","status"]
+        }}),
+    ];
+    fs::write(&path, rows.map(|row| row.to_string()).join("\n")).unwrap();
+    let mut span = Span::whole("child", Some(path));
+    span.first = 2;
+    span.of_child = true;
+    let read = |span: Span| super::super::read_rollouts(&[span], "child").unwrap().items;
+    let items = read(span.clone());
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0].id, "task");
+    assert!(
+        matches!(&items[0].kind, ItemKind::UserMessage { content, .. }
+        if matches!(content.as_slice(), [ContentBlock::Text { text }] if text == "Review the fixture"))
+    );
+    assert!(matches!(items[1].kind, ItemKind::ToolCall(_)));
+    span.of_child = false;
+    assert_eq!(read(span).len(), 1);
+}
+
+#[test]
 fn restores_user_images_when_reopening_a_rollout() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("history.jsonl");

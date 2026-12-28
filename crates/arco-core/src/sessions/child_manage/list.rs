@@ -69,12 +69,28 @@ impl Child {
 
     fn describe(&self, core: &Core, parent: &ThreadSummary) -> Value {
         let thread = &self.summary;
+        let (turns, unread): (u32, Vec<u32>) = self.for_parent(
+            core,
+            |state| {
+                let unread = match &state.asks.stored {
+                    Some(stored) => stored.iter().map(|entry| entry.turn).collect(),
+                    None => state.asks.unread.iter().copied().collect(),
+                };
+                (state.ended_turns(), unread)
+            },
+            |record| {
+                (
+                    record.turns,
+                    record.unread.iter().map(|entry| entry.turn).collect(),
+                )
+            },
+        );
         let mut child = json!({
             "id": thread.id,
             "title": thread.title.lines().next().unwrap_or_default(),
             "agent": thread.agent_id,
             "status": self.state(),
-            "turns": self.record.turns + u32::from(self.works()),
+            "turns": turns + u32::from(self.works()),
         });
         let mut add = |name: &str, value: Option<Value>| {
             if let Some(value) = value {
@@ -83,14 +99,12 @@ impl Child {
         };
         add("model", thread.model.clone().map(Value::from));
         add("context", self.context(core).map(Value::from));
-        let unread = self.record.unread.iter().map(|unread| unread.turn);
-        let unread: Vec<_> = unread.collect();
         add("unread_turns", (!unread.is_empty()).then(|| unread.into()));
         let own_folder = thread
             .cwd
-            .clone()
-            .filter(|cwd| parent.cwd.as_ref() != Some(cwd));
-        add("worktree", own_folder.map(Value::from));
+            .as_ref()
+            .filter(|cwd| parent.cwd.as_ref() != Some(*cwd));
+        add("worktree", own_folder.cloned().map(Value::from));
         add("archived", thread.archived.then_some(true.into()));
         child
     }
@@ -101,31 +115,36 @@ impl Core {
     /// it asks for them.
     pub(super) async fn list_children(
         self: &Arc<Self>,
-        parent: &ThreadSummary,
+        parent: ThreadSummary,
         archived: bool,
     ) -> Result<String> {
-        let mut children = self.children_of(&parent.id).await?;
-        let away = children.iter().filter(|c| c.summary.archived).count();
-        if !archived {
-            children.retain(|child| !child.summary.archived);
-        }
-        let starting = self.child_tools.starts.pending(&parent.id);
         let core = self.clone();
-        let parent = parent.clone();
-        let list = tokio::task::spawn_blocking(move || {
-            let shown = children.iter().take(LISTED);
+        tokio::task::spawn_blocking(move || {
+            let children = core.read_children(&parent.id)?;
+            let starting = core.child_tools.starts.pending(&parent.id);
             let mut listed: Vec<_> = starting.iter().map(|start| start.report()).collect();
-            listed.extend(shown.map(|child| child.describe(&core, &parent)));
-            let mut list = json!({"children": listed});
-            if children.len() > LISTED {
-                list["older"] = (children.len() - LISTED).into();
+            let (mut away, mut older) = (0usize, 0usize);
+            for child in children {
+                if !archived && child.summary.archived {
+                    away += 1;
+                } else if listed.len() >= starting.len() + LISTED {
+                    older += 1;
+                } else {
+                    listed.push(child.describe(&core, &parent));
+                }
             }
-            if !archived && away > 0 {
+            let mut list = json!({});
+            list["children"] = Value::Array(listed);
+            if older > 0 {
+                list["older"] = older.into();
+            }
+            if away > 0 {
                 list["archived"] = away.into();
             }
-            list
-        });
-        serde_json::to_string(&list.await.map_err(internal)?).map_err(internal)
+            serde_json::to_string(&list).map_err(internal)
+        })
+        .await
+        .map_err(internal)?
     }
 }
 

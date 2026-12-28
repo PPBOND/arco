@@ -120,9 +120,11 @@ pub(crate) struct MessageDigests {
 
 struct Digests {
     mark: String,
-    /// Row ID and text digest by item.
-    items: HashMap<String, (i64, u64)>,
+    items: ItemDigests,
 }
+
+/// Row ID and text digest by item.
+type ItemDigests = HashMap<String, (i64, u64)>;
 
 /// Enough for the sessions being written at once; a long session has a few thousand items, and a
 /// larger one is compared by its bodies instead of holding megabytes here.
@@ -145,13 +147,10 @@ impl MessageDigests {
         recent.remove(position).map(|(_, digests)| digests)
     }
 
-    fn keep(&self, id: &str, mark: &str, rows: Vec<(String, i64)>, digests: HashMap<&str, u64>) {
-        let mut items = HashMap::with_capacity(rows.len());
-        for (item, row) in rows {
-            let Some(&digest) = digests.get(item.as_str()) else {
-                return;
-            };
-            items.insert(item, (row, digest));
+    fn keep(&self, id: &str, mark: &str, mut items: ItemDigests) {
+        // Repeated small deletions can leave a large table behind a small item count.
+        if items.capacity() > 2 * items.len() {
+            items.shrink_to_fit();
         }
         let mut recent = self.recent.lock().unwrap();
         recent.retain(|(thread, _)| thread != id);
@@ -182,6 +181,13 @@ struct MessageDiff<'a> {
     stored: usize,
 }
 
+impl MessageDiff<'_> {
+    fn incremental(&self, incoming: usize) -> bool {
+        self.stored > 0
+            && 2 * (self.changed.len() + self.removed.len()) <= self.stored.max(incoming)
+    }
+}
+
 /// Writes a complete projection by changing only the rows of items whose text changed, appeared
 /// or went away. A transcript that grew by a few lines then updates a few search rows instead of
 /// deleting and inserting every message. A projection where more than half of the rows change is
@@ -210,58 +216,86 @@ pub(super) fn update_messages(
             return replace_messages(conn, id, messages);
         }
     }
-    let diff = match cached {
-        Some(cached) => match compare_digests(conn, id, messages, &fresh, cached)? {
-            Some(diff) => Some(diff),
-            None => compare_bodies(conn, id, messages)?,
-        },
-        None => compare_bodies(conn, id, messages)?,
-    };
-    match diff {
-        Some(diff) => apply_diff(conn, id, messages, diff)?,
-        None => replace_messages(conn, id, messages)?,
-    }
-    if let Some(mark) = mark
-        && messages.len() <= DIGEST_ITEMS
+    let mark = mark.filter(|_| messages.len() <= DIGEST_ITEMS);
+    let (diff, mut verified) = if let Some(mut cached) = cached
+        && let Some(diff) = compare_digests(conn, id, messages, &fresh, &mut cached.items)?
     {
-        digests.keep(id, mark, stored_items(conn, id)?, fresh);
+        (Some(diff), mark.map(|_| cached.items))
+    } else {
+        (compare_bodies(conn, id, messages)?, None)
+    };
+    if let Some(diff) = diff.filter(|diff| diff.incremental(messages.len())) {
+        // Moving a range into live_messages preserves its row IDs. Only inserts assign new ones.
+        apply_diff(conn, id, diff, |message, row| {
+            if let Some(items) = &mut verified {
+                items.insert(
+                    message.item_id.clone(),
+                    (row, fresh[message.item_id.as_str()]),
+                );
+            }
+        })?;
+    } else {
+        verified = None;
+        replace_messages(conn, id, messages)?;
+    }
+    if let Some(mark) = mark {
+        if verified.is_none() {
+            verified = read_digests(conn, id, &fresh)?;
+        }
+        if let Some(items) = verified {
+            digests.keep(id, mark, items);
+        }
     }
     Ok(())
 }
 
-/// Compares through the digests the last write recorded, or `None` when the stored rows are no
-/// longer the ones it wrote.
+fn read_digests(
+    conn: &Connection,
+    id: &str,
+    fresh: &HashMap<&str, u64>,
+) -> Result<Option<ItemDigests>> {
+    let mut items = HashMap::with_capacity(fresh.len());
+    let rows = stored_items(conn, id, |item, row| {
+        if let Some(&digest) = fresh.get(item) {
+            items.insert(item.to_owned(), (row, digest));
+        }
+    })?;
+    Ok((rows == fresh.len() && items.len() == rows).then_some(items))
+}
+
+/// Validate row IDs in the write transaction and discard removed items in the same pass.
 fn compare_digests<'a>(
     conn: &Connection,
     id: &str,
     messages: &'a [IndexedMessage],
     fresh: &HashMap<&str, u64>,
-    cached: Digests,
+    items: &mut ItemDigests,
 ) -> Result<Option<MessageDiff<'a>>> {
-    let stored = stored_items(conn, id)?;
-    if stored.len() != cached.items.len()
-        || stored
-            .iter()
-            .any(|(item, row)| cached.items.get(item).is_none_or(|(kept, _)| kept != row))
-    {
+    let stored = items.len();
+    let mut valid = true;
+    let mut removed = Vec::new();
+    let rows = stored_items(conn, id, |item, row| {
+        if items.get(item).is_none_or(|(kept, _)| *kept != row) {
+            valid = false;
+        } else if !fresh.contains_key(item) {
+            items.remove(item);
+            removed.push(row);
+        }
+    })?;
+    if !valid || rows != stored {
         return Ok(None);
     }
     let changed = messages
         .iter()
         .filter(|message| {
             let item = message.item_id.as_str();
-            cached.items.get(item).map(|(_, digest)| digest) != fresh.get(item)
+            items.get(item).map(|(_, digest)| digest) != fresh.get(item)
         })
-        .collect();
-    let removed = cached
-        .items
-        .into_iter()
-        .filter_map(|(item, (row, _))| (!fresh.contains_key(item.as_str())).then_some(row))
         .collect();
     Ok(Some(MessageDiff {
         changed,
         removed,
-        stored: stored.len(),
+        stored,
     }))
 }
 
@@ -303,21 +337,13 @@ fn compare_bodies<'a>(
 fn apply_diff(
     conn: &Connection,
     id: &str,
-    messages: &[IndexedMessage],
     MessageDiff {
-        changed,
-        removed,
-        stored,
+        changed, removed, ..
     }: MessageDiff<'_>,
+    mut inserted: impl FnMut(&IndexedMessage, i64),
 ) -> Result<()> {
-    if stored == 0 {
-        return replace_messages(conn, id, messages);
-    }
     if changed.is_empty() && removed.is_empty() {
         return Ok(());
-    }
-    if 2 * (changed.len() + removed.len()) > stored.max(messages.len()) {
-        return replace_messages(conn, id, messages);
     }
     let range = message_range(conn, id)?;
     if !changed.is_empty()
@@ -387,9 +413,15 @@ fn apply_diff(
             .map_err(internal)?
             .execute(params![row, id, message.item_id])
             .map_err(internal)?;
+        inserted(message, row);
     }
     Ok(())
 }
+
+pub(super) const LIVE_BODIES: &str =
+    "SELECT l.item, m.body, l.row_id FROM live_messages l JOIN messages m ON m.rowid=l.row_id
+     WHERE l.thread=?1";
+pub(super) const LIVE_ITEMS: &str = "SELECT item, row_id FROM live_messages WHERE thread=?1";
 
 /// Each stored body row of a thread with its item: the rows of its range by row ID, then its
 /// live rows through their thread index. Two queries, since an OR of both would scan every row.
@@ -413,12 +445,7 @@ fn stored_messages(conn: &Connection, id: &str) -> Result<Vec<(String, String, i
             rows.push(row.map_err(internal)?);
         }
     }
-    let mut statement = conn
-        .prepare_cached(
-            "SELECT l.item, m.body, l.row_id FROM live_messages l JOIN messages m ON m.rowid=l.row_id
-             WHERE l.thread=?1",
-        )
-        .map_err(internal)?;
+    let mut statement = conn.prepare_cached(LIVE_BODIES).map_err(internal)?;
     for row in statement.query_map([id], body).map_err(internal)? {
         rows.push(row.map_err(internal)?);
     }
@@ -427,24 +454,30 @@ fn stored_messages(conn: &Connection, id: &str) -> Result<Vec<(String, String, i
 
 /// Each stored row of a thread as its item and row ID, read the same two ways as
 /// [`stored_messages`] without touching the bodies.
-fn stored_items(conn: &Connection, id: &str) -> Result<Vec<(String, i64)>> {
-    let mut rows = Vec::new();
-    let item = |row: &rusqlite::Row<'_>| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?));
-    if let Some((first, last)) = message_range(conn, id)? {
-        let mut statement = conn
-            .prepare_cached("SELECT item, row_id FROM message_items WHERE row_id BETWEEN ?1 AND ?2")
-            .map_err(internal)?;
-        for row in statement.query_map([first, last], item).map_err(internal)? {
-            rows.push(row.map_err(internal)?);
+fn stored_items(conn: &Connection, id: &str, mut visit: impl FnMut(&str, i64)) -> Result<usize> {
+    let mut count = 0;
+    let mut read = |mut rows: rusqlite::Rows<'_>| -> rusqlite::Result<()> {
+        while let Some(row) = rows.next()? {
+            visit(row.get_ref(0)?.as_str()?, row.get(1)?);
+            count += 1;
         }
-    }
-    let mut statement = conn
-        .prepare_cached("SELECT item, row_id FROM live_messages WHERE thread=?1")
+        Ok(())
+    };
+    if let Some((first, last)) = message_range(conn, id)? {
+        conn.prepare_cached(
+            "SELECT item, row_id FROM message_items WHERE row_id BETWEEN ?1 AND ?2",
+        )
+        .map_err(internal)?
+        .query([first, last])
+        .and_then(&mut read)
         .map_err(internal)?;
-    for row in statement.query_map([id], item).map_err(internal)? {
-        rows.push(row.map_err(internal)?);
     }
-    Ok(rows)
+    conn.prepare_cached(LIVE_ITEMS)
+        .map_err(internal)?
+        .query([id])
+        .and_then(read)
+        .map_err(internal)?;
+    Ok(count)
 }
 
 fn delete_live_item(conn: &Connection, id: &str, item: &str) -> Result<()> {

@@ -72,6 +72,10 @@ impl Conversation {
     pub(crate) fn leave_screen(&mut self) {
         self.inline_images.hidden();
         #[cfg(windows)]
+        if let Some(browser) = &mut self.browser {
+            browser.put_away();
+        }
+        #[cfg(windows)]
         self.each_pane(Self::cancel_voice);
     }
     fn update_window_settings(&mut self, app: &mut cpui::AppControl<'_>) {
@@ -144,7 +148,7 @@ impl Conversation {
             }
         }
         if actions.hide {
-            self.close_browser();
+            self.park_browsers_for_tray();
             app.hide_window(cpui::Window::MAIN);
         }
         if actions.end_session {
@@ -256,12 +260,12 @@ fn an_unavailable_notification_service_has_a_bounded_backlog() {
 impl App for Conversation {
     fn update(&mut self, app: &mut cpui::AppControl<'_>) {
         if self.shutting_down() {
-            #[cfg(windows)]
-            self.close_browser();
             self.update_shutdown_window(app);
             return;
         }
         self.update_presence(app);
+        #[cfg(windows)]
+        self.poll_tray_audio();
         #[cfg(windows)]
         self.product.notices.focus(shell::focused());
         self.pump_backend();

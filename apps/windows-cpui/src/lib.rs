@@ -180,6 +180,8 @@ struct Conversation {
     #[cfg(windows)]
     browser: Option<Box<browser::Browser>>,
     #[cfg(windows)]
+    detached_windows: browser::DetachedWindows,
+    #[cfg(windows)]
     web_comment: Option<Box<browser::comments::Editor>>,
     #[cfg(windows)]
     link_ui: web_links::LinkUi,
@@ -224,7 +226,7 @@ struct Conversation {
     snapshot_seq: u64,
     history_before: Option<u64>,
     seq: u64,
-    pending: Vec<(u64, ThreadEvent, usize)>,
+    pending: history_load::PendingEvents,
     history: history_load::History,
     upward: history_load::Upward,
     timeline: Timeline,

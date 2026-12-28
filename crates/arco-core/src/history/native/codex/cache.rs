@@ -137,6 +137,58 @@ impl ProjectionCache {
         }
     }
 
+    /// The public task of a single confirmed spawn in this account. A wait can name the same child.
+    pub(in crate::history) fn stored_spawn(
+        &self,
+        root: &Path,
+        parent: &str,
+        child: &str,
+    ) -> Result<Option<(String, Option<i64>, String)>> {
+        let Some(reader) = self.lease(root)? else {
+            return Ok(None);
+        };
+        let result = reader.read(|conn| {
+            if !has_typed_items(conn)? {
+                return Ok(None);
+            }
+            let mut query = conn
+                .prepare_cached(
+                    "SELECT item_json, coalesce(started_at_ms,created_at_ms) FROM thread_items
+                     WHERE thread_id=?1 AND item_type='collabAgentToolCall'
+                       AND instr(item_json, ?2)>0",
+                )
+                .map_err(internal)?;
+            let mut rows = query.query([parent, child]).map_err(internal)?;
+            let mut found = None;
+            while let Some(row) = rows.next().map_err(internal)? {
+                let raw: String = row.get(0).map_err(internal)?;
+                let Ok(mut call) = serde_json::from_str::<Value>(&raw) else {
+                    continue;
+                };
+                if call["type"] != "collabAgentToolCall"
+                    || call["tool"] != "spawnAgent"
+                    || call["status"] != "completed"
+                    || !matches!(call["receiverThreadIds"].as_array().map(Vec::as_slice),
+                        Some([id]) if id == child)
+                {
+                    continue;
+                }
+                let (Some(id), Some(prompt)) =
+                    (take_text(&mut call, "id"), take_text(&mut call, "prompt"))
+                else {
+                    return Ok(None);
+                };
+                if found.is_some() {
+                    return Ok(None);
+                }
+                found = Some((id, row.get(1).map_err(internal)?, prompt));
+            }
+            Ok(found)
+        });
+        self.give_back(reader);
+        result
+    }
+
     /// Reads a page of a conversation from the items that Codex has prepared of its files. A
     /// `plain` one is no child of another.
     pub(in crate::history) fn page(

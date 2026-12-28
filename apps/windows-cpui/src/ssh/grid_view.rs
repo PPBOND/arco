@@ -52,6 +52,10 @@ pub(super) fn grid(
     }
     if ui.is_focused(&response) && ui.input().preedit.is_empty() && !input_blocked {
         terminal_shortcuts(ui, tab, header, rows);
+        // CPUI also uses Tab for focus traversal after the terminal reads the shortcuts.
+        if tab.exited.is_none() {
+            ui.take_key(Key::Tab);
+        }
     }
 }
 

@@ -28,7 +28,7 @@ impl Archived {
 
 impl Child {
     /// Why this child must not be put away now, if it must not.
-    pub(super) fn stays(&self) -> Option<String> {
+    pub(super) fn stays(&self, core: &Core) -> Option<String> {
         match self.summary.status {
             ThreadStatus::Running => return Some("It is still working".into()),
             ThreadStatus::AwaitingInput => {
@@ -62,7 +62,11 @@ impl Child {
         if self.summary.pinned {
             return Some("The user pinned it".into());
         }
-        if self.record.taken_up {
+        if self.for_parent(
+            core,
+            |state| state.family.taken_up,
+            |record| record.taken_up,
+        ) {
             return Some("The user went on with it after its last turn for you".into());
         }
         None
@@ -102,7 +106,7 @@ impl Core {
                     continue;
                 }
             };
-            match child.stays() {
+            match child.stays(self) {
                 Some(why) => result.kept.push((id, why)),
                 None => {
                     locks.push(lock);
@@ -139,7 +143,7 @@ impl Core {
             if child.summary.archived || except.contains(id) || ids.contains(id) {
                 continue;
             }
-            if child.record.unread.is_empty() || child.works() {
+            if child.works() || !child.has_unread(self) {
                 ids.push(id.clone());
             } else {
                 unread.push((id.clone(), "You have not read its reply".to_owned()));
@@ -179,7 +183,7 @@ impl Core {
 
 /// How a child is named where several are listed for its parent.
 pub(super) fn named(thread: &ThreadSummary) -> String {
-    let title: String = thread.title.lines().next().unwrap_or_default().into();
+    let title = thread.title.lines().next().unwrap_or_default();
     let title: String = title.chars().take(80).collect();
     format!("{} \"{title}\"", thread.id)
 }

@@ -215,8 +215,21 @@ impl Live {
             let turn = &reply["turn"];
             let mut state = live.state.lock().unwrap();
             if let Some(id) = string(turn, "id") {
-                if !state.closed && state.pending_users.contains(&local_user.id) {
+                if !state.closed
+                    && let Some(at) = state
+                        .pending_users
+                        .iter()
+                        .position(|id| *id == local_user.id)
+                {
+                    let local_id = state.pending_users.remove(at).unwrap();
                     local_user.turn_id = Some(id.clone());
+                    if !state.closed_turns.contains(&id) {
+                        state.pending_start = Some(PendingStart {
+                            id: local_id,
+                            turn: id.clone(),
+                            text: plain_input(&local_user.kind).map(str::to_owned),
+                        });
+                    }
                     live.emit(SessionEvent::Item(local_user));
                 }
                 if !state.closed
@@ -285,6 +298,7 @@ impl Stream {
         let mut state = self.state.lock().unwrap();
         if !state.closed {
             state.closed = true;
+            state.pending_start = None;
             state.output_timing = None;
             state.usage.output_speed = None;
             self.emit(SessionEvent::Usage(state.usage.clone()));

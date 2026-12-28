@@ -535,7 +535,7 @@ fn snapshot_replay_deduplicates_events_and_bounds_the_opening_queue() {
     app.finish_history_for_test();
     assert_eq!(app.child.seq, 11);
     assert!(app.child.pending.is_empty());
-    assert_eq!(app.child.pending_bytes, 0);
+    assert_eq!(app.child.pending.bytes, 0);
     let text = app.child.timeline.selection_text(cpui::SelectionRange {
         start: cpui::SelectionPoint {
             order: [1, 0, 0],
@@ -564,12 +564,12 @@ fn snapshot_replay_deduplicates_events_and_bounds_the_opening_queue() {
                 app.child_event(seq, ThreadEvent::Options { options: vec![] });
             }
         }
-        assert!(app.child.resync);
+        assert!(app.child.pending.resync);
         assert!(app.child.pending.is_empty());
         app.receive_reply(request, opened("child", 999, json!([]), false));
         app.finish_history_for_test();
         assert!(app.child.epoch > epoch && app.child.opening);
-        assert!(!app.child.resync);
+        assert!(!app.child.pending.resync);
     }
 }
 
@@ -797,7 +797,7 @@ fn covered_child_events_release_their_budget_before_preparation() {
     }
     app.receive_reply(app.product.next, opened("child", last, json!([]), false));
     assert!(app.child.pending.is_empty());
-    assert_eq!(app.child.pending_bytes, 0);
+    assert_eq!(app.child.pending.bytes, 0);
     app.child_event(
         last + 1,
         ThreadEvent::ItemAdded {

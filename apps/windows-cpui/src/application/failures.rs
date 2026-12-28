@@ -73,8 +73,17 @@ impl Conversation {
         {
             return;
         }
-        if let Pending::RoutePreview(thread, intent, _) = pending {
-            self.switch_refused(thread, &intent, &code, message);
+        if let Pending::RoutePreview(thread, intent, step) = pending {
+            let mut params = match step {
+                super::PreviewStep::Preview => {
+                    let Some(params) = self.take_preview(&thread, &intent) else {
+                        return self.show_failure(message);
+                    };
+                    params
+                }
+                _ => intent.into(),
+            };
+            self.switch_refused(&thread, &mut params, &code, message, false);
             return;
         }
         let ordinary_send = matches!(&pending,
@@ -121,28 +130,7 @@ impl Conversation {
                 }
                 self.reread_settings();
             }
-            Pending::Sent {
-                thread,
-                mut text,
-                cleared_text,
-                method,
-                params,
-                ..
-            } => {
-                self.product
-                    .composer
-                    .attachments
-                    .thumbnails
-                    .invalidate(&thread);
-                if cleared_text && !text.is_empty() {
-                    if let Some(next) = self.drafts.get(&thread).filter(|s| !s.is_empty()) {
-                        text.push_str("\n\n");
-                        text.push_str(next);
-                    }
-                    self.drafts.insert(thread.clone(), text);
-                }
-                self.delivery_failure(thread, method, params, &code, message);
-            }
+            pending @ Pending::Sent { .. } => self.delivery_failure(pending, &code, message),
             Pending::EditQueue {
                 thread, content, ..
             } => {
@@ -547,35 +535,70 @@ impl Conversation {
         self.show_failure(message);
     }
 
-    fn delivery_failure(
-        &mut self,
-        thread: String,
-        method: &'static str,
-        params: std::sync::Arc<serde_json::Value>,
-        code: &str,
-        message: String,
-    ) {
+    fn delivery_failure(&mut self, pending: Pending, code: &str, message: String) {
+        let Pending::Sent {
+            thread,
+            mut text,
+            cleared_text,
+            reviews,
+            replies,
+            method,
+            mut params,
+            ..
+        } = pending
+        else {
+            unreachable!()
+        };
+        self.product
+            .composer
+            .attachments
+            .thumbnails
+            .invalidate(&thread);
+        self.product.composer.outgoing.remove(&thread);
         self.product.pending_sends.remove(&thread);
         self.mark_draft(&thread);
         // A receipt query that never ran, unsent or refused as busy by the client or the core,
         // leaves the original send as uncertain as before. Any other error is the core's answer
         // about the original, such as a failed start.
         let query = params["recoverOnly"] == true;
-        if code == "delivery_unknown"
+        let uncertain = code == "delivery_unknown"
             || (query && matches!(code, "not_sent" | "busy"))
-            || (query && method == "conversations.submit" && code != "rejected")
-        {
-            self.product
-                .recovery
-                .insert(thread.clone(), (method, (*params).clone()));
-            self.product.dialogs.recovery_shown = false;
-        } else if let Some(receipt) = params["clientMessageId"].as_str() {
-            self.product.composer.review_receipts.remove(receipt);
+            || (query && method == "conversations.submit" && code != "rejected");
+        if !uncertain && method == "threads.start" {
+            self.product.composer.starts.remove(&thread);
+            #[cfg(windows)]
+            if let Some(receipt) = params["clientMessageId"].as_str() {
+                self.finish_browser_start(&thread, receipt, None);
+            }
+        }
+        if cleared_text && !text.is_empty() {
+            let mut restored = if uncertain {
+                text.clone()
+            } else {
+                std::mem::take(&mut text)
+            };
+            if let Some(next) = self.drafts.get(&thread).filter(|s| !s.is_empty()) {
+                restored.push_str("\n\n");
+                restored.push_str(next);
+            }
+            self.drafts.insert(thread.clone(), restored);
         }
         if method == "conversations.submit" {
-            self.switch_refused(thread, &params, code, message);
+            self.switch_refused(&thread, &mut params, code, message, uncertain);
         } else {
             self.show_failure(message);
+        }
+        if uncertain {
+            if let Some(receipt) = params["clientMessageId"].as_str() {
+                self.product
+                    .composer
+                    .review_receipts
+                    .insert(receipt.into(), (text, reviews, replies));
+            }
+            self.product
+                .recovery
+                .insert(thread, (method, std::sync::Arc::unwrap_or_clone(params)));
+            self.product.dialogs.recovery_shown = false;
         }
     }
 

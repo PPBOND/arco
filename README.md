@@ -292,11 +292,15 @@ Amp 需要另装 ACP 适配器：`npm install -g amp-acp`。只装 `amp` 本体�
 </table>
 
 <details>
-<summary><strong>可选：通过 Arco Browser MCP 让 AI 操作内置浏览器（含授权边界）</strong></summary>
+<summary><strong>Windows 浏览器、设备模拟与可选的 AI 控制</strong></summary>
 
-Arco 默认不向任何智能体注入浏览器工具。若要让 AI 操作内置浏览器中的网页，请按 [Arco Browser MCP 文档](apps/windows-cpui/README.md#optional-ai-control-over-mcp) 手动在可信客户端中配置 `arco-desktop.exe --browser-mcp`，访问目标网页后点击地址栏星光图标并用单次配对码确认授权。
+每个会话保留自己的标签页和选中位置。一个窗口最多同时保留 8 个活动网页，超过时会释放最久没看的可回收页面。再次查看会重新加载网址。内置网页共用登录状态。
 
-**仅对可信客户端允许脚本。** 授权后，AI 可在当前标签页读取内容、执行 JavaScript 并以登录身份提交表单。页面底部状态栏会显示当前操作者；点击「接管」暂停新调用，点击「交还」恢复。切换标签、跳转页面、收起面板、关闭网页或超时均会自动撤销授权（已发出的请求或已启动的脚本仍可能继续运行）。
+打开网页后，点「浏览器工具」切换手机、平板或桌面尺寸，也可选择 Chrome 或 Edge，用临时配置在独立窗口打开网页。独立窗口不使用日常浏览器的标签页和登录状态。将 Arco 收到托盘会撤销 AI 控制，保留标签页和独立窗口。退出 Arco 会关闭这些临时窗口，请先保存工作。
+
+Arco 默认不向任何智能体注入浏览器工具。请按 [Arco Browser MCP 文档](apps/windows-cpui/README.md#optional-ai-control-over-mcp) 手动配置 `arco-desktop.exe --browser-mcp`。点目标旁的星光图标配对，核对页面后授权。可用工具切换模拟尺寸，或按需查看网络状态和控制台事件摘要。
+
+**仅对可信客户端允许脚本。** AI 可读取授权网页、执行 JavaScript 并以登录身份提交表单。在同一会话切换内置标签时，AI 仍操作原先授权的页面。底部状态栏可查看目标、接管、交还或撤销。离开会话、跳转页面、收起面板、关闭目标或超时会撤销授权。已经发出的请求或启动的脚本可能继续运行。
 
 </details>
 

@@ -41,6 +41,14 @@ impl Conversation {
                 && let Some(id) = params["threadId"].as_str()
             {
                 ui.text(id).text_sm().muted().w_fill().selectable();
+                #[cfg(windows)]
+                if self.browser_uses_thread(id) && self.has_external_window() {
+                    ui.text(if zh {
+                        "独立浏览器窗口将保持打开。请在退出 Arco 前保存网页内容。"
+                    } else {
+                        "Temporary browser windows will stay open. Save your work before exiting Arco."
+                    }).text_sm().w_fill();
+                }
                 if let Some(cwd) = self
                     .catalog
                     .iter()
@@ -151,7 +159,7 @@ impl Conversation {
                 if !check && !history {
                     return;
                 }
-                let Some((thread, (method, params))) = self
+                let Some((thread, _)) = self
                     .product
                     .recovery
                     .get_key_value(self.draft_owner())
@@ -160,13 +168,16 @@ impl Conversation {
                     return;
                 };
                 let thread = thread.clone();
-                if check && self.recover_send(thread.clone(), method, params.clone()) {
+                if check && self.recover_send(&thread) {
                     ui.close_dialog(key);
                 } else if history {
                     if let Some((_, old)) = self.product.recovery.remove(&thread)
                         && let Some(id) = old["clientMessageId"].as_str()
                     {
                         self.product.composer.review_receipts.remove(id);
+                        self.product.composer.starts.remove(&thread);
+                        #[cfg(windows)]
+                        self.finish_browser_start(&thread, id, None);
                     }
                     self.mark_draft(&thread);
                     ui.close_dialog(key);

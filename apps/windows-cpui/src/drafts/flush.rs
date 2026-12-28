@@ -57,6 +57,25 @@ impl State {
         }
     }
 
+    fn cached_attempt(
+        &mut self,
+        key: &str,
+        method: &str,
+        params: &Value,
+        capture: impl FnOnce() -> Attempt,
+    ) -> Arc<Attempt> {
+        if let Some(cached) = self.attempts.get(key)
+            && cached.method == method
+            && let Some(receipt) = params["clientMessageId"].as_str()
+            && cached.params["clientMessageId"] == receipt
+        {
+            return cached.clone();
+        }
+        let attempt = Arc::new(capture());
+        self.attempts.insert(key.to_owned(), attempt.clone());
+        attempt
+    }
+
     fn begin_write(&mut self, key: &str) -> u64 {
         self.next += 1;
         self.latest.insert(key.to_owned(), self.next);
@@ -302,32 +321,54 @@ impl Conversation {
                 draft.transaction_images.extend(capture.images);
                 draft.queued_edits.push(capture.value);
             }
-            let pending = sends.get(key.as_str()).copied();
-            // A restart before the receipt must still show the unconfirmed message.
-            if draft.text.is_empty()
-                && let Some(Pending::Sent {
-                    cleared_text: true,
-                    text,
-                    ..
-                }) = pending
+            let composer = &mut self.product.composer;
+            draft.attempt = if let Some(Pending::Sent {
+                cleared_text,
+                text,
+                reviews,
+                replies,
+                method,
+                params,
+                ..
+            }) = sends.get(key.as_str()).copied()
             {
-                draft.text.clone_from(text);
-            }
-            if !self.restore_cached_attempt(&key, pending, &mut draft) {
-                self.product.composer.drafts.attempts.remove(&key);
-                draft.attempt = if let Some(pending) = pending {
-                    Self::pending_attempt(pending, &draft.images)
-                } else {
-                    self.recovery_attempt(&key, &draft)
-                };
-                if let Some(attempt) = &draft.attempt {
-                    self.product
-                        .composer
-                        .drafts
-                        .attempts
-                        .insert(key.clone(), attempt.clone());
+                // A restart before the receipt must still show the unconfirmed message.
+                if *cleared_text && draft.text.is_empty() {
+                    draft.text.clone_from(text);
                 }
-            }
+                Some(composer.drafts.cached_attempt(&key, method, params, || {
+                    let mut attempt = Attempt::capture(
+                        method,
+                        params,
+                        &draft.images,
+                        text.clone(),
+                        reviews.clone(),
+                        replies.clone(),
+                    );
+                    if !params["content"].is_array() {
+                        attempt.params["content"] = Value::Array(Vec::new());
+                    }
+                    attempt
+                }))
+            } else if let Some((method, params)) = self.product.recovery.get(&key) {
+                Some(composer.drafts.cached_attempt(&key, method, params, || {
+                    let (text, reviews, replies) = params["clientMessageId"]
+                        .as_str()
+                        .and_then(|id| composer.review_receipts.get(id))
+                        .cloned()
+                        .unwrap_or_else(|| {
+                            (
+                                draft.text.clone(),
+                                draft.reviews.clone(),
+                                draft.replies.clone(),
+                            )
+                        });
+                    Attempt::capture(method, params, &draft.images, text, reviews, replies)
+                }))
+            } else {
+                composer.drafts.attempts.remove(&key);
+                None
+            };
             if let Some(attempt) = &draft.attempt {
                 draft
                     .transaction_images
@@ -361,83 +402,6 @@ impl Conversation {
             }
             self.draft_status();
         }
-    }
-
-    fn restore_cached_attempt(
-        &self,
-        key: &str,
-        pending: Option<&Pending>,
-        draft: &mut Saved,
-    ) -> bool {
-        let receipt = if let Some(Pending::Sent { params, .. }) = pending {
-            params["clientMessageId"].as_str()
-        } else {
-            self.product
-                .recovery
-                .get(key)
-                .and_then(|(_, params)| params["clientMessageId"].as_str())
-        };
-        let Some(receipt) = receipt else {
-            return false;
-        };
-        let Some(cached) = self.product.composer.drafts.attempts.get(key) else {
-            return false;
-        };
-        if cached.params["clientMessageId"].as_str() != Some(receipt) {
-            return false;
-        }
-        draft.attempt = Some(cached.clone());
-        true
-    }
-
-    fn pending_attempt(pending: &Pending, images: &[Arc<Blob>]) -> Option<Attempt> {
-        let Pending::Sent {
-            text,
-            reviews,
-            replies,
-            method,
-            params,
-            ..
-        } = pending
-        else {
-            return None;
-        };
-
-        let mut attempt = Attempt::capture(
-            method,
-            params,
-            images,
-            text.clone(),
-            reviews.clone(),
-            replies.clone(),
-        );
-        if !params["content"].is_array() {
-            attempt.params["content"] = Value::Array(Vec::new());
-        }
-        Some(attempt)
-    }
-
-    fn recovery_attempt(&self, key: &str, draft: &Saved) -> Option<Attempt> {
-        let (method, params) = self.product.recovery.get(key)?;
-        let (text, reviews, replies) = params["clientMessageId"]
-            .as_str()
-            .and_then(|id| self.product.composer.review_receipts.get(id))
-            .cloned()
-            .unwrap_or_else(|| {
-                (
-                    draft.text.clone(),
-                    draft.reviews.clone(),
-                    draft.replies.clone(),
-                )
-            });
-        Some(Attempt::capture(
-            method,
-            params,
-            &draft.images,
-            text,
-            reviews,
-            replies,
-        ))
     }
 
     fn saved_draft(

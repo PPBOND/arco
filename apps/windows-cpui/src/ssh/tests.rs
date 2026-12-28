@@ -477,6 +477,24 @@ fn application_shortcuts_leave_a_focused_terminal_alone() {
         .1;
     d.click_node(&terminal);
     assert!(d.app.0.ssh.focused);
+    let tab = cpui::Shortcut::new(Key::Tab);
+    d.ctx.input.push_shortcut(tab);
+    d.ctx.input.push_shortcut(tab);
+    d.ctx.input.text.push_str("next");
+    d.frame();
+    assert!(d.app.0.ssh.focused);
+    d.ctx.input.push_shortcut(tab.shift());
+    d.frame();
+    assert_eq!(
+        d.app.0.ssh.tabs[0].inputs,
+        [
+            ("\t".into(), false),
+            ("\t".into(), false),
+            ("next".into(), false),
+            ("\x1b[Z".into(), false),
+        ]
+    );
+    assert!(d.app.0.ssh.focused);
     for key in ['k', 'b'] {
         d.ctx.input.shortcuts.push(cpui::Shortcut::command(key));
         d.frame();
@@ -488,10 +506,7 @@ fn application_shortcuts_leave_a_focused_terminal_alone() {
         );
         assert_ne!(d.app.0.product.prefs["sidebarCollapsed"], true);
     }
-    d.ctx
-        .input
-        .shortcuts
-        .push(cpui::Shortcut::new(Key::Tab).ctrl());
+    d.ctx.input.push_shortcut(tab.ctrl());
     d.frame();
     d.frame();
     assert_eq!(

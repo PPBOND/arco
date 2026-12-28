@@ -324,8 +324,10 @@ impl Conversation {
                     .chain(self.split.others().map(|pane| &pane.child))
                     .any(|panel| panel.id == *id || panel.list.as_ref() == Some(id))
         });
+        #[cfg(windows)]
+        requested.retain(|id| !self.browser_uses_thread(id));
         if !requested.is_empty() {
-            self.remove_threads(requested);
+            self.prune_threads(requested);
         }
         self.upsert_page(page.threads, started);
     }

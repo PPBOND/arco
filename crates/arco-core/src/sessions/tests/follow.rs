@@ -153,9 +153,67 @@ async fn abandoning_a_child_open_releases_only_its_own_watch() {
     until(|| family.listeners() == 0).await;
 }
 
+fn spawn(receiver: &str, prompt: &str) -> ItemDraft {
+    let mut spawn = command("spawn", ToolStatus::Completed);
+    let ItemKind::ToolCall(call) = &mut spawn.kind else {
+        unreachable!()
+    };
+    call.kind = ToolKind::Agent;
+    call.name = Some("spawnAgent".into());
+    call.input = Some(prompt.into());
+    call.child_thread_ids = vec![receiver.into()];
+    spawn
+}
+
+#[tokio::test]
+async fn a_native_child_opens_with_its_confirmed_spawn_before_live_tools() {
+    let family = Family::new(ThreadStatus::Running).await;
+    let prompt = "  Review the patch\nKeep the examples.  ";
+    let parent = family.core.sessions.get("codex:parent").unwrap();
+    parent.state.lock().unwrap().item(spawn(CHILD, prompt));
+    *family.owner.under_way.lock().unwrap() = vec![command("make", ToolStatus::InProgress)];
+
+    for _ in 0..2 {
+        let viewer = Viewer::open(&family).await;
+        assert_eq!(
+            rows(&viewer.opened.items),
+            ["codex-spawn:spawn: user", "make: InProgress"]
+        );
+        let first = &viewer.opened.items[0];
+        assert_eq!(first.ordinal, 1);
+        assert_eq!(
+            first.kind,
+            ItemKind::UserMessage {
+                content: vec![ContentBlock::Text {
+                    text: prompt.into()
+                }],
+                from: Some(MessageSource::Parent {
+                    thread_id: "codex:parent".into()
+                }),
+            }
+        );
+    }
+    assert!(family.child.snapshot(None).queue.is_empty());
+}
+
+#[tokio::test]
+async fn a_display_link_cannot_supply_a_native_task() {
+    let family = Family::new(ThreadStatus::Running).await;
+    let parent = family.core.sessions.get("codex:parent").unwrap();
+    {
+        let mut state = parent.state.lock().unwrap();
+        state.children.insert("spawn".into(), vec![CHILD.into()]);
+        state.item(spawn("codex:elsewhere", "Another task"));
+    }
+    let viewer = Viewer::open(&family).await;
+    assert!(viewer.opened.items.is_empty());
+}
+
 #[tokio::test]
 async fn a_child_at_work_shows_what_it_did_and_then_each_step() {
     let family = Family::new(ThreadStatus::Running).await;
+    let parent = family.core.sessions.get("codex:parent").unwrap();
+    parent.state.lock().unwrap().item(spawn(CHILD, "Do it"));
     *family.codex.saved.lock().unwrap() = vec![
         user("task", Some("turn"), "Do it"),
         assistant("first", Some("turn"), "On it."),

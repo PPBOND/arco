@@ -97,6 +97,7 @@ pane! {
     worktree: crate::chat::new_worktree::State = worktrees.draft,
     // The composer. What it holds of a conversation is kept by the ID of that conversation.
     send_failure: Option<(u64, String, String)> = composer.send_failure,
+    starting: Option<state::FirstMessage> = composer.starting,
     stopping: Option<StopRequest> = composer.stopping,
     request_focus: bool = composer.request_focus,
     focused: bool = composer.focused,

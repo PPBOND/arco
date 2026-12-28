@@ -45,7 +45,7 @@ pub(super) fn read_images(root: &Path, draft: &mut Saved) -> Result<(), String> 
     if let Some(parts) = draft
         .attempt
         .as_mut()
-        .and_then(|attempt| attempt.params["content"].as_array_mut())
+        .and_then(|attempt| Arc::make_mut(attempt).params["content"].as_array_mut())
     {
         for part in parts.iter_mut().filter(|part| part["type"] == "image") {
             if let Some(hash) = part["uri"]

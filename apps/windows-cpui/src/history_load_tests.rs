@@ -236,16 +236,17 @@ fn events_wait_for_the_snapshot_then_replay_once_in_sequence() {
     assert!(app.timeline.rows.is_empty());
     let expected: usize = app
         .pending
+        .events
         .iter()
-        .map(|(_, event, bytes)| {
-            assert_eq!(Some(*bytes), event_bytes(event));
-            *bytes
+        .map(|entry| {
+            assert_eq!(Some(entry.bytes), json_bytes(&entry.event));
+            entry.bytes
         })
         .sum();
-    assert_eq!(app.history.main_pending_bytes, expected);
+    assert_eq!(app.pending.bytes, expected);
     ready(&mut app, Lane::Main);
     finish(&mut app);
-    assert_eq!(app.history.main_pending_bytes, 0);
+    assert_eq!(app.pending.bytes, 0);
     assert_eq!(app.seq, 2);
     assert!(app.pending.is_empty());
     assert!(!app.opening);
@@ -468,13 +469,13 @@ fn event_overflow_requests_a_fresh_snapshot_without_unbounded_growth() {
             },
         );
     }
-    assert!(app.history.main_resync);
+    assert!(app.pending.resync);
     assert!(app.pending.len() <= PENDING_EVENTS);
     app.poll_history(Waker::new(|| {}));
     assert!(app.generation > generation);
     assert!(app.opening);
     assert!(app.pending.is_empty());
-    assert!(!app.history.main_resync);
+    assert!(!app.pending.resync);
 }
 
 #[test]

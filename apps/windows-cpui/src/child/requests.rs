@@ -44,7 +44,7 @@ impl Conversation {
 
     pub(crate) fn reload_child(&mut self) {
         // Discarded updates may have changed rows outside the new tail.
-        if self.child.resync
+        if self.child.pending.resync
             || !self.child.pending.is_empty()
             || self
                 .history
@@ -132,36 +132,37 @@ impl Conversation {
             return;
         }
         if self.child.opening {
-            self.child.buffer_event(seq, event);
-            return;
+            self.child.pending.push(seq, event);
+        } else if seq != self.child.seq + 1 {
+            self.child.timeline.provisional = true;
+            self.reload_child();
+        } else {
+            self.replay_child_history_event(seq, event);
         }
-        self.replay_child_history_event(seq, event);
     }
 
-    pub(crate) fn child_deltas(&mut self, run: &crate::backend::Deltas) -> bool {
+    pub(crate) fn child_deltas(&mut self, run: crate::backend::Deltas) {
         if self.child.opening {
-            return false;
+            self.child.pending.deltas(run, self.child.seq);
+            return;
         }
         let (seq, loading) = (self.child.seq, self.child.loading);
+        if run.last() <= seq {
+            return;
+        }
         if self
             .history
             .earlier(crate::history_load::Lane::Child)
-            .deltas(self.child.history_target(), loading, seq, run)
+            .deltas(self.child.history_target(), loading, seq, &run)
         {
             self.child.seq = run.last();
         } else {
             self.child.timeline.provisional = true;
             self.reload_child();
         }
-        true
     }
 
     pub(crate) fn replay_child_history_event(&mut self, seq: u64, event: ThreadEvent) {
-        if seq != self.child.seq + 1 {
-            self.child.timeline.provisional = true;
-            self.reload_child();
-            return;
-        }
         self.child.seq = seq;
         let earlier = self.history.earlier(crate::history_load::Lane::Child);
         match event {
@@ -220,7 +221,7 @@ impl Conversation {
             },
             Read::Open => match value.opened() {
                 Ok(mut open) => {
-                    if self.child.resync {
+                    if self.child.pending.resync {
                         self.reload_child();
                         return;
                     }
@@ -407,7 +408,7 @@ impl Conversation {
         if epoch != self.child.epoch || !self.child.visible() {
             return false;
         }
-        if self.child.resync {
+        if self.child.pending.resync {
             self.reload_child();
             return false;
         }
@@ -418,10 +419,9 @@ impl Conversation {
         self.child.seq
     }
 
-    pub(crate) fn take_child_history_events(&mut self) -> Vec<(u64, ThreadEvent, usize)> {
+    pub(crate) fn take_child_history_events(&mut self) -> crate::history_load::PendingEvents {
         // A cancelled replay must not leave an unconfirmed prefix reusable.
         self.child.timeline.provisional |= !self.child.pending.is_empty();
-        self.child.pending_bytes = 0;
         std::mem::take(&mut self.child.pending)
     }
 

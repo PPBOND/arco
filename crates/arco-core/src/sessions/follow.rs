@@ -1,8 +1,9 @@
 //! Shows a child at work as it works. Its agent runs it inside the session of its parent and saves
 //! what it has completed. That session tells the rest as it happens.
 use super::{
-    Arc, AtomicU64, Core, ItemDraft, ItemKind, Ordering, Result, SessionEvent, Thread, ThreadEvent,
-    ThreadSummary, Timeline, ToolStatus, Transcript, Weak, events::Events, internal, mpsc,
+    Arc, AtomicU64, Core, ItemDraft, ItemKind, LinkConfidence, Ordering, Result, SessionEvent,
+    Thread, ThreadEvent, ThreadSummary, Timeline, ToolStatus, Transcript, Weak, events::Events,
+    internal, mpsc,
 };
 use arco_agent_api::EventFlow;
 
@@ -39,13 +40,15 @@ impl Core {
     /// Opens the conversation of a child at work with all that it did, and shows each step from
     /// then on. Any other conversation stays as it is.
     pub(super) async fn follow_child(self: &Arc<Self>, id: &str) -> Option<ChildWatch> {
-        if !self.runs_child(id) {
-            return None;
-        }
         let followed = async {
             let thread = match self.sessions.get(id) {
                 Some(thread) => thread,
                 None => {
+                    // Only a cold open lacks a parent to look up. Avoid reading the catalogue
+                    // for every ordinary conversation.
+                    if !self.runs_child(id) {
+                        return Ok(None);
+                    }
                     let store = self.store.clone();
                     let key = id.to_owned();
                     let indexed = tokio::task::spawn_blocking(move || store.get_catalog(&key))
@@ -59,9 +62,12 @@ impl Core {
                     self.sessions.insert(Arc::new(Thread::new(self, state)))
                 }
             };
+            if !thread.state.lock().unwrap().can_follow() {
+                return Ok(None);
+            }
             thread.add_subscriber();
             let watch = ChildWatch(thread);
-            watch.0.follow().await?;
+            watch.0.follow(self).await?;
             Ok(Some(watch))
         };
         let result: Result<_> = followed.await;
@@ -77,14 +83,18 @@ impl Core {
         }
     }
 
-    /// Whether a session here has a child of this id at work. Opening asks this of every
-    /// conversation, so it reads nothing.
+    /// Whether a session here has a child of this id at work.
     fn runs_child(&self, id: &str) -> bool {
-        let native = id.split_once(':').map_or(id, |(_, native)| native);
+        let Some((agent, native)) = id.split_once(':') else {
+            return false;
+        };
         self.sessions.snapshot().iter().any(|thread| {
             let state = thread.state.lock().unwrap();
-            let child = state.child_activity.get(native);
-            child.is_some_and(|child| child.works())
+            state.summary.agent_id == agent
+                && state.session.is_some()
+                && state
+                    .native_child(native)
+                    .is_some_and(|child| child.works())
         })
     }
 
@@ -92,6 +102,9 @@ impl Core {
         let owner = self.child_owner(child)?;
         let (session, incarnation) = {
             let state = owner.state.lock().unwrap();
+            state
+                .native_child(&child.native_id)
+                .filter(|now| now.works())?;
             (state.session.clone()?, state.relay.incarnation())
         };
         let (sink, events) = mpsc::unbounded_channel();
@@ -103,23 +116,38 @@ impl Core {
     }
 
     fn child_works(&self, child: &ThreadSummary) -> bool {
-        self.child_activity(child).is_some_and(|now| now.works())
+        let Some(owner) = self.child_owner(child) else {
+            return false;
+        };
+        let state = owner.state.lock().unwrap();
+        state.session.is_some()
+            && state
+                .native_child(&child.native_id)
+                .is_some_and(|now| now.works())
     }
 
     /// Shows a child live that works, that somebody looks at and whose parent is known. Each of the
     /// three can be the last one to become true.
     pub(crate) fn follow_if_open(self: &Arc<Self>, id: &str) {
-        let open = self.sessions.get(id).is_some_and(|thread| {
+        let Some(thread) = self.sessions.get(id) else {
+            return;
+        };
+        {
             let state = thread.state.lock().unwrap();
-            state.subscribers > 0 && state.following.is_none()
-        });
-        if open && self.runs_child(id) {
-            let core = self.clone();
-            let id = id.to_owned();
-            tokio::spawn(async move {
-                let _watch = core.follow_child(&id).await;
-            });
+            if state.subscribers == 0 || state.following.is_some() || !state.can_follow() {
+                return;
+            }
         }
+        let core = self.clone();
+        tokio::spawn(async move {
+            if let Err(error) = thread.follow(&core).await {
+                let id = thread.state.lock().unwrap().summary.id.clone();
+                core.home.log(&format!(
+                    "Following {id} failed ({:?}): {error}",
+                    error.code
+                ));
+            }
+        });
     }
 
     /// Whether an open conversation has to show what is read for the index. One that shows a child
@@ -132,25 +160,21 @@ impl Core {
 }
 
 impl Thread {
-    async fn follow(self: &Arc<Self>) -> Result<()> {
-        let core = self.core();
+    async fn follow(self: &Arc<Self>, core: &Arc<Core>) -> Result<()> {
         let _operation = self.operations.lock().await;
         let summary = {
             let state = self.state.lock().unwrap();
-            if state.following.is_some() || state.session.is_some() || state.history_reload_needed {
+            if state.subscribers == 0 || state.following.is_some() || !state.can_follow() {
                 return Ok(());
             }
             state.summary.clone()
         };
-        if !core.child_works(&summary) {
-            return Ok(());
-        }
         let Some(heard) = core.listen_to_child(&summary) else {
             return Ok(());
         };
         // What is not saved by now comes as an event.
-        self.read_what_is_saved(&core, summary).await?;
-        self.show_what_follows(&core, heard);
+        self.read_what_is_saved(core, summary).await?;
+        self.show_what_follows(core, heard);
         Ok(())
     }
 
@@ -179,7 +203,7 @@ impl Thread {
 
     fn show_what_follows(self: &Arc<Self>, core: &Core, heard: Heard) {
         let mut state = self.state.lock().unwrap();
-        if state.paged_history || state.session.is_some() {
+        if state.subscribers == 0 || state.paged_history || state.session.is_some() {
             return;
         }
         state.relay.follow(heard.incarnation);
@@ -253,6 +277,14 @@ impl Thread {
 }
 
 impl Timeline {
+    fn can_follow(&self) -> bool {
+        self.session.is_none()
+            && !self.history_reload_needed
+            && self.summary.parent.as_ref().is_some_and(|parent| {
+                !parent.delegated && parent.confidence == LinkConfidence::Exact
+            })
+    }
+
     /// Nobody looks at this child any more. What it asks waits in the session of its parent, which
     /// tells it again to whoever looks next.
     pub(super) fn stop_following(&mut self, core: &Core) {

@@ -4,16 +4,11 @@ use std::sync::Arc;
 pub(crate) struct FirstSend {
     draft: OutgoingDraft,
     params: Value,
-    receipt: String,
 }
 
 impl FirstSend {
-    pub(super) fn new(draft: OutgoingDraft, params: Value, receipt: String) -> Self {
-        Self {
-            draft,
-            params,
-            receipt,
-        }
+    pub(super) fn new(draft: OutgoingDraft, params: Value) -> Self {
+        Self { draft, params }
     }
 }
 
@@ -25,7 +20,33 @@ pub(super) struct OutgoingDraft {
 }
 
 impl OutgoingDraft {
-    pub(super) fn content(&self, app: &Conversation, thread: &str) -> Value {
+    fn content(&self, app: &Conversation, thread: &str) -> Value {
+        let mut content = Vec::with_capacity(self.attachments + 1);
+        self.visit_blocks(app, thread, |block| content.push(json!(block)));
+        Value::Array(content)
+    }
+
+    pub(super) fn matches_content(
+        &self,
+        app: &Conversation,
+        thread: &str,
+        content: &Value,
+    ) -> bool {
+        let Some(parts) = content.as_array() else {
+            return false;
+        };
+        let mut sent = parts.iter();
+        let mut same = true;
+        self.visit_blocks(app, thread, |block| {
+            same = same
+                && sent
+                    .next()
+                    .is_some_and(|part| super::state::same_block(part, block, false));
+        });
+        same && sent.next().is_none()
+    }
+
+    fn visit_blocks(&self, app: &Conversation, thread: &str, mut visit: impl FnMut(&ContentBlock)) {
         let Self {
             text,
             reviews,
@@ -55,25 +76,23 @@ impl OutgoingDraft {
                     .filter(|b| !matches!(b, ContentBlock::Text { .. }))
                     .eq(attachments.iter())
             {
-                return json!(original);
+                return original.iter().for_each(visit);
             }
         }
-        let mut content = Vec::with_capacity(attachments.len() + 1);
         if let Some(message) = self.message() {
-            content.push(json!(ContentBlock::Text { text: message }));
+            visit(&ContentBlock::Text { text: message });
         }
-        content.extend(attachments.iter().map(|part| json!(part)));
+        attachments.iter().for_each(&mut visit);
         if let Some(paths) = app.product.composer.mentioned.get(thread) {
             for path in paths {
                 if text.contains(&format!("@{path}")) {
-                    content.push(json!(ContentBlock::File {
+                    visit(&ContentBlock::File {
                         path: path.clone(),
                         name: path.rsplit(['/', '\\']).next().map(str::to_owned),
-                    }));
+                    });
                 }
             }
         }
-        Value::Array(content)
     }
 
     fn message(&self) -> Option<String> {
@@ -119,11 +138,7 @@ impl Conversation {
         else {
             return;
         };
-        let send = FirstSend {
-            draft,
-            params,
-            receipt,
-        };
+        let send = FirstSend::new(draft, params);
         if thread.is_empty() && self.wants_new_worktree() {
             // Freeze content, model, owner and receipt before asynchronous creation.
             self.product.worktrees.draft.first_send = Some(Box::new(send));
@@ -172,15 +187,7 @@ impl Conversation {
             reviews: Vec::new(),
             replies: Vec::new(),
         };
-        self.dispatch_submission(
-            thread,
-            "threads.send",
-            FirstSend {
-                draft,
-                params,
-                receipt,
-            },
-        );
+        self.dispatch_submission(thread, "threads.send", FirstSend::new(draft, params));
     }
 
     pub(super) fn dispatch_submission(
@@ -189,21 +196,13 @@ impl Conversation {
         method: &'static str,
         send: FirstSend,
     ) {
-        let FirstSend {
-            draft,
-            params,
-            receipt,
-        } = send;
+        let FirstSend { draft, params } = send;
         let OutgoingDraft {
             text,
             attachments,
             reviews,
             replies,
         } = draft;
-        self.product.composer.review_receipts.insert(
-            receipt.clone(),
-            (text.clone(), reviews.clone(), replies.clone()),
-        );
         if attachments != 0 {
             self.product
                 .composer
@@ -212,6 +211,22 @@ impl Conversation {
                 .invalidate(&thread);
         }
         self.product.pending_sends.insert(thread.clone());
+        if method == "threads.start"
+            && let Some(receipt) = params["clientMessageId"].as_str()
+        {
+            self.product.composer.starts.insert(
+                thread.clone(),
+                super::state::StartOrigin {
+                    generation: self.generation,
+                    project: self.product.cwd.clone(),
+                    receipt: receipt.to_owned(),
+                },
+            );
+            #[cfg(windows)]
+            if let Some(browser) = self.browser.as_deref_mut() {
+                browser.start_draft(&thread, self.generation, &self.product.cwd, receipt);
+            }
+        }
         if self.draft_owner() == thread {
             self.product.composer.send_failure = None;
             self.see_failed_children();
@@ -244,12 +259,11 @@ impl Conversation {
     /// Shows the message at the end of an idle conversation at once. Before an agent echoes it,
     /// Codex may resume the thread, start its MCP servers and run hooks, which can take seconds.
     /// The core queues a message behind a turn, and the queue shows it. One that follows a stop
-    /// goes before the queue. A new conversation keeps its centred composer in place and shows the
-    /// message when it opens.
+    /// goes before the queue. For a start the preview belongs to the pane until the first open.
     pub(super) fn show_outgoing(&mut self, thread: &str, method: &str, params: &Arc<Value>) {
         if !matches!(
             method,
-            "threads.send" | "conversations.submit" | "conversations.preview"
+            "threads.start" | "threads.send" | "conversations.submit" | "conversations.preview"
         ) || crate::work_projection::running(self.product.thread.as_ref())
         {
             return;
@@ -269,6 +283,14 @@ impl Conversation {
             _ => preview(&texts.join("\n\n")),
         };
         let attachments = blocks.len() - texts.len();
+        if method == "threads.start" {
+            self.product.composer.starting = Some(super::state::FirstMessage {
+                generation: self.generation,
+                preview,
+                attachments,
+            });
+            return;
+        }
         let drops_files = self
             .product
             .thread
@@ -482,7 +504,7 @@ impl Conversation {
         }
         if self.product.continuity.routes.contains_key(thread) {
             // It goes out once the core has prepared the switch.
-            self.begin_switch(thread, content);
+            self.begin_switch(thread, content, receipt);
             return None;
         }
         let mut params = json!({"threadId":thread,"mode":mode,"clientMessageId":receipt});
@@ -575,45 +597,42 @@ impl Conversation {
         }
         self.mark_draft(thread);
     }
-    pub(super) fn recover_send(
-        &mut self,
-        thread: String,
-        method: &'static str,
-        mut params: Value,
-    ) -> bool {
-        let content = match serde_json::from_value::<Vec<ContentBlock>>(params["content"].clone()) {
-            Ok(content) => content,
-            Err(error) => {
-                self.status = error.to_string();
-                return false;
-            }
+    pub(super) fn recover_send(&mut self, thread: &str) -> bool {
+        let Some((_, params)) = self.product.recovery.get(thread) else {
+            return false;
         };
-        let text = content
-            .iter()
-            .filter_map(|part| {
-                if let ContentBlock::Text { text } = part {
-                    Some(text.as_str())
-                } else {
-                    None
+        let content =
+            match <Vec<ContentBlock> as serde::Deserialize>::deserialize(&params["content"]) {
+                Ok(content) => content,
+                Err(error) => {
+                    self.status = error.to_string();
+                    return false;
                 }
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
+            };
         let attachments = content
-            .into_iter()
+            .iter()
             .filter(|part| !matches!(part, ContentBlock::Text { .. }))
             .count();
+        // A rejected query can put both the request and its draft back synchronously.
+        let (method, mut params) = self.product.recovery.remove(thread).unwrap();
         let (text, reviews, replies) = params["clientMessageId"]
             .as_str()
-            .and_then(|id| self.product.composer.review_receipts.get(id))
-            .cloned()
-            .unwrap_or((text, Vec::new(), Vec::new()));
+            .and_then(|id| self.product.composer.review_receipts.remove(id))
+            .unwrap_or_else(|| {
+                let text = content
+                    .iter()
+                    .filter_map(|part| match part {
+                        ContentBlock::Text { text } => Some(text.as_str()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                (text, Vec::new(), Vec::new())
+            });
         params["recoverOnly"] = json!(true);
-        self.product.pending_sends.insert(thread.clone());
-        // Before the request: a query refused at once stores the recovery again.
-        self.product.recovery.remove(&thread);
+        self.product.pending_sends.insert(thread.into());
         self.send_rpc(Pending::Sent {
-            thread: thread.clone(),
+            thread: thread.into(),
             text,
             cleared_text: false,
             attachments,
@@ -623,7 +642,7 @@ impl Conversation {
             params: Arc::new(params),
             generation: self.generation,
         });
-        self.mark_draft(&thread);
+        self.mark_draft(thread);
         true
     }
 }

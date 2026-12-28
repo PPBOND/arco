@@ -3,7 +3,7 @@
 //! presses Send wants the conversation to go on there.
 use super::{Conversation, Pending, PreviewStep, Value, json};
 use arco_agent_api::TARGET_ACCESS_WIDER;
-use arco_proto::conversation::{ModelTarget, Preview};
+use arco_proto::conversation::{ModelTarget, Preview, Target};
 use std::sync::Arc;
 
 /// How often a switch is tried again for a reason that has nothing to do with it.
@@ -14,6 +14,8 @@ const RETRIES: u8 = 3;
 pub(crate) struct Switching {
     retries: u8,
     cwd: String,
+    /// RoutePreview holds just the message ID while the backend and the bubble share this body.
+    preview: Option<Arc<Value>>,
     /// The user stays with the model that the conversation has.
     pub(crate) cancelled: bool,
 }
@@ -77,8 +79,16 @@ fn wider(access: &[String]) -> Option<&str> {
         .map(|(_, setting, _)| setting)
 }
 
+// A retry carries neither the previous approval and handoff nor the owner's budget.
+fn switch_intent(thread: &str, target: &Target, content: Value, receipt: &str) -> Value {
+    let mut intent = json!({"threadId": thread, "target": target,
+        "carryAccess": true, "clientMessageId": receipt});
+    intent["content"] = content;
+    intent
+}
+
 impl Conversation {
-    pub(super) fn begin_switch(&mut self, thread: &str, content: Value) {
+    pub(super) fn begin_switch(&mut self, thread: &str, content: Value, receipt: &str) {
         let current = self.product.thread.as_ref();
         let cwd = current.and_then(|thread| thread.cwd.clone());
         let Some(selection) = self.product.continuity.routes.get_mut(thread) else {
@@ -89,18 +99,44 @@ impl Conversation {
             cwd: cwd.unwrap_or_default(),
             ..Switching::default()
         });
-        // The owner of a conversation decides about its budget, not a switch.
-        let mut intent =
-            json!({"threadId": thread, "target": selection.target, "carryAccess": true});
-        intent["content"] = content;
-        self.show_outgoing(thread, "conversations.preview", &Arc::new(intent.clone()));
+        let intent = switch_intent(thread, &selection.target, content, receipt);
         self.preview_switch(thread.to_owned(), intent);
     }
 
-    fn preview_switch(&mut self, thread: String, mut intent: Value) {
-        let pending = Pending::RoutePreview(thread, intent.clone(), PreviewStep::Preview);
-        intent["clientMessageId"] = json!(uuid::Uuid::new_v4().to_string());
-        self.rpc("conversations.preview", intent, pending);
+    fn preview_switch(&mut self, thread: String, intent: Value) {
+        let Some(sending) = self
+            .product
+            .continuity
+            .routes
+            .get_mut(&thread)
+            .and_then(|selection| selection.sending.as_mut())
+        else {
+            return;
+        };
+        let intent = Arc::new(intent);
+        sending.preview = Some(intent.clone());
+        if self.draft_owner() == thread {
+            self.show_outgoing(&thread, "conversations.preview", &intent);
+        }
+        let pending = Pending::RoutePreview(
+            thread,
+            intent["clientMessageId"].clone(),
+            PreviewStep::Preview,
+        );
+        self.queue_rpc(pending, |id| {
+            crate::backend::Command::Submission(id, "conversations.preview", intent)
+        });
+    }
+
+    pub(super) fn take_preview(&mut self, thread: &str, id: &Value) -> Option<Arc<Value>> {
+        self.product
+            .continuity
+            .routes
+            .get_mut(thread)?
+            .sending
+            .as_mut()?
+            .preview
+            .take_if(|intent| intent["clientMessageId"] == *id)
     }
 
     /// Whether the user still waits for this message to go to this model.
@@ -122,7 +158,10 @@ impl Conversation {
         true
     }
 
-    pub(super) fn switch_prepared(&mut self, thread: String, mut intent: Value, reply: Value) {
+    pub(super) fn switch_prepared(&mut self, thread: String, id: Value, reply: Value) {
+        let Some(intent) = self.take_preview(&thread, &id) else {
+            return;
+        };
         if !self.continue_switch(&thread, &intent)
             || self.product.pending_sends.contains(&thread)
             || self.product.recovery.contains_key(&thread)
@@ -140,7 +179,7 @@ impl Conversation {
             return self.end_switch(&thread, reason);
         }
         let draft = self.outgoing_draft(&thread);
-        if draft.content(self, &thread) != intent["content"] {
+        if !draft.matches_content(self, &thread, &intent["content"]) {
             // The user goes on writing, so this is not the message any more that they sent.
             let selection = self.product.continuity.routes.get_mut(&thread);
             let sending = selection.and_then(|selection| selection.sending.take());
@@ -158,17 +197,21 @@ impl Conversation {
         };
         let earlier = |label: &&String| label.starts_with("Earlier source · ");
         let earlier: Vec<_> = preview.access.iter().filter(earlier).collect();
-        let receipt = uuid::Uuid::new_v4().to_string();
-        intent["approval"] = json!(preview.digest);
+        // The submission replaces the bubble. Reuse the preview's allocation once the RPC lets go.
+        if self.draft_owner() == thread {
+            self.product.composer.outgoing.remove(&thread);
+        }
+        let mut intent = Arc::unwrap_or_clone(intent);
+        intent["approval"] = Value::String(preview.digest);
         intent["allowAccessChange"] = json!(true);
         intent["allowTransfer"] = json!(!history.is_empty());
         intent["approvedSources"] = json!(earlier);
         intent["handoff"] = Value::String(history);
-        intent["clientMessageId"] = json!(receipt);
+        intent["clientMessageId"] = Value::String(uuid::Uuid::new_v4().to_string());
         self.dispatch_submission(
             thread,
             "conversations.submit",
-            super::submission::FirstSend::new(draft, intent, receipt),
+            super::submission::FirstSend::new(draft, intent),
         );
     }
 
@@ -176,22 +219,24 @@ impl Conversation {
     /// because the user has pressed Send already. A message that may have arrived is left alone.
     pub(super) fn switch_refused(
         &mut self,
-        thread: String,
-        params: &Value,
+        thread: &str,
+        params: &mut Arc<Value>,
         code: &str,
         message: String,
+        uncertain: bool,
     ) {
-        let mut routes = self.product.continuity.routes.get_mut(&thread).into_iter();
+        let mut routes = self.product.continuity.routes.get_mut(thread).into_iter();
         let selection = routes.find(|selection| json!(selection.target) == params["target"]);
         let Some(selection) = selection else {
             return self.show_failure(message);
         };
         let sending = selection.sending.take().unwrap_or_default();
-        if sending.cancelled && !self.product.recovery.contains_key(&thread) {
-            self.cancel_switch(&thread);
+        if sending.cancelled && !uncertain && !self.product.recovery.contains_key(thread) {
+            self.cancel_switch(thread);
             return;
         }
-        if sending.retries < RETRIES
+        if !uncertain
+            && sending.retries < RETRIES
             && params["recoverOnly"] != true
             && !sending.cwd.is_empty()
             && let Some(stale) = stale(code, &message)
@@ -201,26 +246,24 @@ impl Conversation {
                 retries: sending.retries + 1,
                 ..sending
             });
-            let mut intent = params.clone();
-            if let Some(intent) = intent.as_object_mut() {
-                for used in [
-                    "approval",
-                    "allowAccessChange",
-                    "allowTransfer",
-                    "approvedSources",
-                    "handoff",
-                    "clientMessageId",
-                ] {
-                    intent.remove(used);
-                }
-            }
+            self.product.composer.outgoing.remove(thread);
+            let content = match Arc::get_mut(params) {
+                Some(params) => params["content"].take(),
+                None => params["content"].clone(),
+            };
+            let intent = switch_intent(
+                thread,
+                &selection.target,
+                content,
+                &uuid::Uuid::new_v4().to_string(),
+            );
             match stale {
-                Stale::Preview => self.preview_switch(thread, intent),
-                Stale::Models => self.refresh_models(thread, intent, cwd),
+                Stale::Preview => self.preview_switch(thread.to_owned(), intent),
+                Stale::Models => self.refresh_models(thread.to_owned(), intent, cwd),
             }
             return;
         }
-        self.end_switch(&thread, message);
+        self.end_switch(thread, message);
     }
 
     /// Says in one line why the message was not sent. It is in the editor again.

@@ -85,6 +85,9 @@ impl Conversation {
                 self.sign_in_hint(ui, inset);
                 self.model_warning(ui, inset);
                 self.composer(ui, inset);
+                if self.product.composer.starting.is_some() {
+                    ui.request_repaint();
+                }
             });
     }
 

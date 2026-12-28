@@ -10,8 +10,8 @@ fn target() -> Value {
         "label": "Astra", "version": "fixture"})
 }
 
-/// A conversation with a message in the editor and another account selected. Send was pressed.
-fn sent_once() -> (Conversation, String) {
+/// A conversation with a message in the editor and another account selected.
+fn ready_to_switch() -> (Conversation, String) {
     let mut app = crate::render_tests::conversation_fixture();
     app.product.prefs["language"] = json!("en");
     let (backend, _commands) = crate::backend::Backend::recording();
@@ -21,6 +21,11 @@ fn sent_once() -> (Conversation, String) {
     let selection = Selection::new(serde_json::from_value(target()).unwrap());
     app.product.continuity.routes.insert(id.clone(), selection);
     app.drafts.insert(id.clone(), "  Go on  ".into());
+    (app, id)
+}
+
+fn sent_once() -> (Conversation, String) {
+    let (mut app, id) = ready_to_switch();
     app.send_draft();
     (app, id)
 }
@@ -41,8 +46,14 @@ fn waits(app: &Conversation, method: &str) -> Vec<(u64, Value)> {
             params,
             ..
         } if method == "submit" => Some((*id, (**params).clone())),
-        Pending::RoutePreview(_, params, PreviewStep::Preview) if method == "preview" => {
-            Some((*id, params.clone()))
+        Pending::RoutePreview(thread, receipt, PreviewStep::Preview) if method == "preview" => {
+            let params = app.product.continuity.routes[thread]
+                .sending
+                .as_ref()?
+                .preview
+                .as_ref()?;
+            assert_eq!(params["clientMessageId"], *receipt);
+            Some((*id, (**params).clone()))
         }
         _ => None,
     });
@@ -118,6 +129,71 @@ fn one_press_of_send_is_enough_for_every_switch() {
             assert!(params.get(policy).is_none());
         }
     }
+}
+
+#[test]
+fn a_switch_shares_its_picture_through_preview_submit_and_retry() {
+    use crate::backend::{Backend, Command};
+    let (mut app, thread) = ready_to_switch();
+    let (backend, mut commands) = Backend::recording();
+    app.backend = Some(backend);
+    app.product
+        .agents
+        .push(crate::application::tests::agent(AGENT));
+    let image = |data: &str| arco_proto::ContentBlock::Image {
+        mime_type: "image/png".into(),
+        data: Some(data.into()),
+        uri: None,
+    };
+    app.product
+        .composer
+        .attachments
+        .insert(thread.clone(), vec![image("AA==")]);
+    app.send_draft();
+    let Command::Submission(id, "conversations.preview", body) = commands.try_recv().unwrap()
+    else {
+        panic!()
+    };
+    let sending = app.product.continuity.routes[&thread]
+        .sending
+        .as_ref()
+        .unwrap();
+    assert!(Arc::ptr_eq(&body, sending.preview.as_ref().unwrap()));
+    assert!(Arc::ptr_eq(
+        &body,
+        &app.product.composer.outgoing[&thread].params
+    ));
+    let data = |params: &Value| params["content"][1]["data"].as_str().unwrap().as_ptr();
+    let original = data(&body);
+    let preview_id = body["clientMessageId"].clone();
+    drop(body);
+    app.receive_reply(id, prepared(&[]));
+    let Command::Submission(id, "conversations.submit", body) = commands.try_recv().unwrap() else {
+        panic!()
+    };
+    assert_eq!(original, data(&body));
+    assert_ne!(preview_id, body["clientMessageId"]);
+    drop(body);
+    app.reject_reply(
+        id,
+        "busy".into(),
+        "Review refreshed context before sending".into(),
+    );
+    let Command::Submission(id, "conversations.preview", retry) = commands.try_recv().unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(original, data(&retry));
+    assert_ne!(preview_id, retry["clientMessageId"]);
+    assert!(retry.get("handoff").is_none() && retry.get("approval").is_none());
+    app.product
+        .composer
+        .attachments
+        .insert(thread.clone(), vec![image("AQ==")]);
+    app.receive_reply(id, prepared(&[]));
+    assert!(commands.try_recv().is_err());
+    assert_eq!(app.drafts[&thread], "  Go on  ");
+    assert_eq!(app.product.composer.attachments[&thread], [image("AQ==")]);
 }
 
 #[test]
@@ -268,17 +344,14 @@ fn an_outdated_list_of_models_is_read_again() {
     let effort = json!({"id": "effort", "name": "Effort", "category": "thought_level",
         "currentValue": "low", "choices": [{"value": "low", "name": "Low"}]});
     for (account, found) in [("Work", true), ("Someone else", false)] {
-        let (mut app, id) = sent_once();
+        let (mut app, id) = ready_to_switch();
         let selection = app.product.continuity.routes.get_mut(&id).unwrap();
         selection
             .target
             .inference
             .insert("effort".into(), "ultra".into());
-        // The request has to be about the same target.
+        app.send_draft();
         let request = only(&app, "preview").0;
-        if let Some(Pending::RoutePreview(_, intent, _)) = app.product.pending.get_mut(&request) {
-            intent["target"]["inference"] = json!({"effort": "ultra"});
-        }
         app.reject_reply(
             request,
             "bad_request".into(),

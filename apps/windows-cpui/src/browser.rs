@@ -4,6 +4,8 @@ pub(super) mod comments;
 mod loader;
 pub(super) mod mcp;
 #[cfg(test)]
+mod perf;
+#[cfg(test)]
 mod test_view;
 use super::{Conversation, assets, shell};
 use cpui::{Rect, Ui};
@@ -77,9 +79,16 @@ fn address(input: &str) -> Option<String> {
 }
 
 mod background;
+mod cdp;
 mod control;
+mod diagnostics;
+mod external;
+mod freeze;
 mod pane;
 mod preview;
+mod sessions;
+mod tools;
+pub(crate) use sessions::DetachedWindows;
 
 #[derive(Default)]
 struct Tab {
@@ -91,9 +100,18 @@ struct Tab {
     picking: Option<comments::Picking>,
     address: String,
     pending: Option<String>,
+    restoring: bool,
+    navigation: Option<Rc<Navigation>>,
     updates: Rc<RefCell<Option<String>>>,
     bounds: Option<(i32, i32, u32, u32)>,
     hidden: Option<background::Hidden>,
+    tray_audio_token: Option<i64>,
+    clean: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    waiting_for_slot: bool,
+    freeze: freeze::Freeze,
+    cdp: cdp::State,
+    external: Option<external::External>,
+    confirm_close: Option<tools::Close>,
     cutout: Option<[i32; 6]>,
     /// The size and the round corners that the page was last cut to.
     shape: Option<[i32; 4]>,
@@ -103,6 +121,7 @@ struct Tab {
     source_dirty: Rc<std::cell::Cell<bool>>,
     source_events: bool,
     grant: Option<mcp::Grant>,
+    paired_elsewhere: bool,
     navigated: std::sync::Arc<std::sync::atomic::AtomicU64>,
     title: Rc<RefCell<String>>,
     focus: bool,
@@ -118,6 +137,17 @@ struct Runtime {
 
 pub(super) struct Browser {
     tabs: Vec<Tab>,
+    owner: Option<Rc<str>>,
+    parked: std::collections::HashMap<Rc<str>, sessions::Saved>,
+    starts: std::collections::HashMap<String, sessions::Start>,
+    draft_cwd: String,
+    /// Destinations reported by a send before the corresponding bindings arrive.
+    handoffs: std::collections::HashMap<String, (Rc<str>, u64)>,
+    live: Vec<sessions::Live>,
+    idle_at: Option<std::time::Instant>,
+    external_revision: u64,
+    /// The only tab that may have a pairing, even while another tab is selected.
+    target: Option<usize>,
     expanded: bool,
     generation: u64,
     viewport: Option<Rect>,
@@ -135,6 +165,15 @@ impl Browser {
     fn new(zh: bool) -> Self {
         Self {
             tabs: Vec::new(),
+            owner: None,
+            parked: Default::default(),
+            starts: Default::default(),
+            draft_cwd: String::new(),
+            handoffs: Default::default(),
+            live: Vec::new(),
+            idle_at: None,
+            external_revision: external::External::completion_revision(),
+            target: None,
             expanded: true,
             generation: 0,
             viewport: None,
@@ -151,11 +190,19 @@ impl Browser {
         if self.active != index
             && let Some(tab) = self.tabs.get_mut(self.active)
         {
-            tab.grant = None;
-            tab.hide(true);
+            // Never offer approval for a page the user cannot see.
+            if !tab.approved() {
+                tab.stop_pairing();
+                if self.target == Some(self.active) {
+                    self.target = None;
+                }
+            }
+            self.background(self.active);
         }
         self.active = index;
-        self.tabs[index].focus = self.tabs[index].view.is_none();
+        let tab = &mut self.tabs[index];
+        tab.waiting_for_slot = false;
+        tab.focus = tab.view.is_none() && tab.pending.is_none();
     }
 
     fn add(&mut self, pending: Option<String>) {
@@ -169,12 +216,18 @@ impl Browser {
     }
 
     fn remove_active(&mut self) {
-        let id = self.tabs.remove(self.active).id;
-        self.previews.close_tab(id);
+        let mut tab = self.tabs.remove(self.active);
+        self.forget_index(self.active);
+        tab.close_view(&mut self.previews);
         if self.tabs.is_empty() {
-            self.context = None;
+            self.active = 0;
+            self.expanded = false;
         } else {
-            self.activate(self.active.min(self.tabs.len() - 1));
+            self.active = self.active.min(self.tabs.len() - 1);
+            self.activate(self.active);
+        }
+        if self.live.is_empty() {
+            self.context = None;
         }
     }
 
@@ -250,7 +303,13 @@ impl Browser {
                                 ui.with_theme(small, |ui| {
                                     let icon = assets::icon_color_at(
                                         ui,
-                                        if tab.page.is_some() { "file" } else { "globe" },
+                                        if tab.approved() {
+                                            "sparkles"
+                                        } else if tab.page.is_some() {
+                                            "file"
+                                        } else {
+                                            "globe"
+                                        },
                                         false,
                                         if active {
                                             theme.foreground
@@ -310,7 +369,16 @@ impl Browser {
                 ui.request_repaint();
             }
             if close {
-                self.remove_active();
+                let tab = &mut self.tabs[self.active];
+                if tab
+                    .external
+                    .as_ref()
+                    .is_some_and(|window| !window.finished())
+                {
+                    tab.confirm_close = Some(tools::Close::Tab);
+                } else {
+                    self.remove_active();
+                }
             } else if new {
                 self.add(None);
             } else if let Some(index) = selected
@@ -322,6 +390,7 @@ impl Browser {
                 return;
             }
             let tab = &mut self.tabs[self.active];
+            tab.paired_elsewhere = self.target.is_some_and(|i| i != self.active);
             // A preview keeps its toolbar even if its page could not open, to show the source.
             let chrome = tab.view.is_some() || tab.pending.is_some() || tab.page.is_some();
             if chrome {
@@ -333,6 +402,14 @@ impl Browser {
                 crate::settings::divider(ui);
             }
             tab.pairing_bar(ui, zh);
+            if tab.external_bar(ui, zh) {
+                self.remove_active();
+                self.viewport = None;
+                return;
+            }
+            if tab.grant.is_some() {
+                self.target = Some(self.active);
+            }
             if let Some(error) = &tab.error {
                 ui.row()
                     .w_fill()
@@ -341,6 +418,12 @@ impl Browser {
                     .items_center()
                     .children(|ui| {
                         ui.text(error).w_fill().truncate().text_size(12.);
+                        if tab.waiting_for_slot
+                            && ui.button(assets::t("common.retry")).small().clicked()
+                        {
+                            tab.waiting_for_slot = false;
+                            ui.request_repaint();
+                        }
                     });
             }
             let (_, area) = ui
@@ -349,7 +432,9 @@ impl Browser {
                 .gap(0)
                 .bg(theme.background)
                 .children_with_response(|ui| {
-                    if tab.view.is_none() && tab.pending.is_none() {
+                    if tab.view.is_some() {
+                        tab.paint_still(ui);
+                    } else if tab.pending.is_none() {
                         ui.column()
                             .fill()
                             .px(24)
@@ -392,7 +477,7 @@ impl Browser {
                     }
                 });
             self.viewport = Some(area.rect());
-            tab.control_bar(ui, zh);
+            self.control_bar(ui, zh);
         });
         !self.tabs.is_empty()
     }
@@ -468,7 +553,7 @@ impl Tab {
                     self.editing = false;
                 } else if go {
                     match address(&self.address) {
-                        Some(url) => self.pending = Some(url),
+                        Some(url) => self.navigate(url),
                         None => {
                             self.error = Some(
                                 tr(
@@ -576,7 +661,10 @@ impl Tab {
                 }
                 self.address_field(ui, zh, false);
                 self.comment_button(ui);
-                self.pair_button(ui, zh);
+                if self.external.is_none() {
+                    self.pair_button(ui, zh);
+                }
+                self.browser_tools(ui, zh);
                 if let Some(page) = &self.page
                     && assets::button(ui, "code", tr("查看源码", "View source"))
                 {
@@ -605,6 +693,18 @@ impl Tab {
         source
     }
 
+    fn navigate(&mut self, url: String) {
+        self.restoring = false;
+        self.waiting_for_slot = false;
+        self.pending = Some(url);
+    }
+
+    fn take_pending(&mut self) -> Option<(String, bool)> {
+        let url = self.pending.take()?;
+        let focus = !std::mem::take(&mut self.restoring);
+        Some((url, focus))
+    }
+
     fn sync(
         &mut self,
         ui: &mut Ui<'_>,
@@ -627,18 +727,21 @@ impl Tab {
         {
             view.set_bounds(rect()).map_err(|e| e.to_string())?;
             self.bounds = Some(bounds);
+            self.cdp.fit(view);
         }
         self.restore_visibility()?;
-        let Some(url) = self.pending.take() else {
+        let Some((url, focus)) = self.take_pending() else {
             return Ok(());
         };
         self.error = None;
-        self.grant = None;
+        self.stop_pairing();
+        self.cdp.reset();
         self.editing = false;
         self.updates.borrow_mut().take();
         self.show_url(&url, previews);
+        let navigation = self.navigation.get_or_insert_default();
         if let Some(view) = &self.view {
-            view.load_url(&url).map_err(|e| e.to_string())?;
+            navigation.load(view, &url, self.source_events)?;
         } else {
             let root = std::env::var_os("ARCO_HOME")
                 .map(PathBuf::from)
@@ -663,7 +766,8 @@ impl Tab {
             };
             let view = builder
                 .with_bounds(rect())
-                .with_url(url)
+                .with_focused(focus)
+                .with_initialization_script(background::TRACK_EDITS)
                 .with_autoplay(false)
                 .with_permission_handler(|_| wry::PermissionResponse::Deny)
                 .with_download_started_handler(|_, _| false)
@@ -693,14 +797,63 @@ impl Tab {
                 )
                 .build_as_child(ui)
                 .map_err(|e| e.to_string())?;
-            let dirty = self.source_dirty.clone();
-            let wake = ui.waker();
+            // Wry's Started is ContentLoading, after the initial request. Navigations
+            // can overlap, and a redirect repeats NavigationStarting with the same ID.
+            let page = view.webview();
+            let starting = navigation.clone();
+            let completed = navigation.clone();
             let mut token = 0;
+            // SAFETY: the controller owns these callbacks and runs them on this UI thread.
+            unsafe {
+                page.add_NavigationStarting(
+                    &webview2_com::NavigationStartingEventHandler::create(Box::new(
+                        move |_, args| {
+                            if let Some(args) = args {
+                                let mut id = 0;
+                                args.NavigationId(&mut id)?;
+                                starting.start(id);
+                            }
+                            Ok(())
+                        },
+                    )),
+                    &mut token,
+                )
+                .map_err(|e| e.to_string())?;
+                page.add_NavigationCompleted(
+                    &webview2_com::NavigationCompletedEventHandler::create(Box::new(
+                        move |_, args| {
+                            if let Some(args) = args {
+                                let mut id = 0;
+                                args.NavigationId(&mut id)?;
+                                completed.finish(id);
+                            }
+                            Ok(())
+                        },
+                    )),
+                    &mut token,
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            let dirty = self.source_dirty.clone();
+            let epoch = self.navigated.clone();
+            let source = navigation.clone();
+            let wake = ui.waker();
             // The controller owns this subscription until the tab closes. Same-document
             // navigation changes Source even when it produces no page-load callback.
             self.source_events = unsafe {
-                view.webview().add_SourceChanged(
-                    &webview2_com::SourceChangedEventHandler::create(Box::new(move |_, _| {
+                page.add_SourceChanged(
+                    &webview2_com::SourceChangedEventHandler::create(Box::new(move |_, args| {
+                        if source.queued.get()
+                            && let Some(args) = args
+                        {
+                            let mut new_document = windows::core::BOOL::default();
+                            if args.IsNewDocument(&mut new_document).is_ok()
+                                && !new_document.as_bool()
+                            {
+                                source.queued.set(false);
+                            }
+                        }
+                        epoch.fetch_add(1, std::sync::atomic::Ordering::Release);
                         if !dirty.replace(true) {
                             wake.wake();
                         }
@@ -710,6 +863,7 @@ impl Tab {
                 )
             }
             .is_ok();
+            navigation.load(&view, &url, self.source_events)?;
             self.bounds = Some(bounds);
             runtime
                 .environment
@@ -721,10 +875,44 @@ impl Tab {
             self.view = Some(view);
             ui.request_repaint();
         }
-        if let Some(view) = &self.view {
+        if focus && let Some(view) = &self.view {
             let _ = view.focus();
         }
         Ok(())
+    }
+}
+
+#[derive(Default)]
+struct Navigation {
+    queued: std::cell::Cell<bool>,
+    active: RefCell<Vec<u64>>,
+}
+
+impl Navigation {
+    fn load(&self, view: &WebView, url: &str, source_events: bool) -> Result<(), String> {
+        // Navigate returns before NavigationStarting. A fragment-only change may
+        // produce only SourceChanged on runtimes that support it.
+        self.queued.set(source_events);
+        view.load_url(url).map_err(|e| {
+            self.queued.set(false);
+            e.to_string()
+        })
+    }
+
+    fn start(&self, id: u64) {
+        self.queued.set(false);
+        let mut active = self.active.borrow_mut();
+        if !active.contains(&id) {
+            active.push(id);
+        }
+    }
+
+    fn finish(&self, id: u64) {
+        self.active.borrow_mut().retain(|active| *active != id);
+    }
+
+    fn busy(&self) -> bool {
+        self.queued.get() || !self.active.borrow().is_empty()
     }
 }
 

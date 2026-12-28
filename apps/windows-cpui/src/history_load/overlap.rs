@@ -8,6 +8,15 @@ use crate::backend::Deltas;
 use arco_proto::{Item, ItemKind};
 use std::collections::HashMap;
 
+// Number of covered events and their UTF-8 byte length, including empty deltas.
+pub(super) fn covered_prefix(first: u64, ends: &[usize], through: u64) -> (usize, usize) {
+    if through < first {
+        return (0, 0);
+    }
+    let covered = (through - first) as usize;
+    (covered + 1, ends[covered])
+}
+
 #[derive(Default)]
 pub(crate) struct Earlier {
     through: u64,
@@ -90,8 +99,7 @@ impl Earlier {
         if through >= run.last() {
             return true;
         }
-        let skip = (through + 1 - run.first) as usize;
-        let start = if skip == 0 { 0 } else { run.ends[skip - 1] };
+        let (skip, start) = covered_prefix(run.first, &run.ends, through);
         if loading && !timeline.has_item(&run.item) {
             // The reply can cut this run in two. Keep byte offsets, not a string per token.
             return self

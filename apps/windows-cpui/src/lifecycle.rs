@@ -50,7 +50,10 @@ impl Conversation {
         }
         // Opened computers save their drafts and close their circuits before the local core.
         #[cfg(windows)]
-        self.close_computers();
+        {
+            self.close_computers();
+            self.close_browser();
+        }
         self.shutdown = Shutdown::Drafts(action);
     }
 
@@ -139,6 +142,11 @@ impl Conversation {
             Shutdown::FinalDrafts(action) => {
                 self.flush_shutdown_drafts();
                 if !self.shutdown_drafts_saved() || !self.finish_draft_shutdown() {
+                    self.shutdown = Shutdown::FinalDrafts(action);
+                    return false;
+                }
+                #[cfg(windows)]
+                if browser::Browser::external_cleanup_pending() {
                     self.shutdown = Shutdown::FinalDrafts(action);
                     return false;
                 }

@@ -11,7 +11,10 @@ const listeners = new Map();
 const listen = (type, listener) => void listeners.set(type, [...(listeners.get(type) ?? []), listener]);
 const memory = () => {
   const map = new Map();
-  return { getItem: (key) => map.get(key) ?? null, setItem: (key, value) => void map.set(key, String(value)), removeItem: (key) => void map.delete(key) };
+  return {
+    get length() { return map.size; }, key: (i) => [...map.keys()][i] ?? null,
+    getItem: (key) => map.get(key) ?? null, setItem: (key, value) => void map.set(key, String(value)), removeItem: (key) => void map.delete(key),
+  };
 };
 const element = () => ({ classList: { add() {}, remove() {}, toggle() {}, contains: () => false }, style: { setProperty() {}, removeProperty() {} }, dataset: {}, append() {} });
 const { setTimeout: later } = globalThis;
@@ -47,11 +50,11 @@ async function until(check, what) {
   assert.fail(`never came: ${what}`);
 }
 
-async function connect(host) {
+async function connect(host, session = memory()) {
   globalThis.WebSocket = socketFor(host);
   listeners.clear();
   globalThis.localStorage = memory();
-  globalThis.sessionStorage = memory();
+  globalThis.sessionStorage = session;
   const runner = pageRunner();
   const { initClient } = await runner.import("/src/api/client.ts");
   const { actions, startSync, useStore } = await runner.import("/src/state/store.ts");
@@ -87,6 +90,75 @@ async function connect(host) {
 }
 
 const texts = (segments) => segments.map(({ items }) => items.flatMap((item) => item.type === "user_message" ? [item.content[0].text] : []));
+
+test("duplicate summary events keep the catalogue and open view stable", async () => {
+  const host = createHost();
+  const app = await connect(host);
+  await app.open();
+  const thread = { ...host.summaries.get(THIRD), title: "Renamed", lastTurn: { stopReason: "end_turn", endedAt: 42 } };
+  host.emit({ event: "thread.event", data: { threadId: THIRD, seq: ++host.seq, event: { type: "summary", thread } } });
+  const { threads, open } = app.state();
+  assert.equal(threads[THIRD].title, thread.title);
+  const publish = () => host.emit({ event: "threads.upserted", data: { threads: [thread] } });
+  publish();
+  assert.equal(app.state().threads, threads);
+  assert.equal(app.state().open, open);
+  thread.lastTurn.endedAt++;
+  publish();
+  assert.equal(app.state().open[THIRD].summary.lastTurn.endedAt, 43);
+  host.say(THIRD, "Next message");
+  assert.equal(app.state().open[THIRD].items.at(-1).text, "Next message");
+});
+
+test("paired drafts write only the changed entry and stay isolated across reload and sign-out", async () => {
+  const storage = memory();
+  const pair = "a".repeat(32);
+  const session = pair + "." + "b".repeat(64);
+  const prefix = "arco:remote-drafts:" + pair;
+  const other = "arco:remote-drafts:" + "c".repeat(32) + ":" + FIRST;
+  storage.setItem("arco:session", session);
+  storage.setItem(other, "another pairing");
+  storage.setItem(prefix, JSON.stringify({ [FIRST]: { text: "x".repeat(8192) }, [SECOND]: { text: "legacy" } }));
+  const load = (host = createHost()) => {
+    const answer = host.answer;
+    host.answer = async (method, params) => {
+      const result = await answer(method, params);
+      if (method === "app.hello") result.remoteClient = true;
+      return result;
+    };
+    return connect(host, storage);
+  };
+  const app = await load();
+  assert.equal(app.state().drafts[SECOND].text, "legacy");
+  const put = storage.setItem;
+  const writes = [];
+  storage.setItem = (k, v) => { writes.push([k, v.length]); put(k, v); };
+  for (let i = 0; i < 100; i++) app.actions.updateDraft(THIRD, (d) => ({ ...d, text: d.text + "a" }));
+  app.actions.updateDraft(THIRD, (d) => d);
+  assert.equal(writes.length, 100);
+  assert(writes.every(([k, length]) => k === prefix + ":" + THIRD && length < 200));
+  app.actions.updateDraft(SECOND, (d) => ({ ...d, text: "" }));
+  const host = createHost();
+  const again = await load(host);
+  assert.equal(again.state().drafts[THIRD].text, "a".repeat(100));
+  assert.equal(again.state().drafts[FIRST].text.length, 8192);
+  assert.equal(again.state().drafts[SECOND], undefined);
+  const content = [{ type: "text", text: "a".repeat(100) }];
+  host.fail("threads.send", "disconnected", "fixture");
+  await assert.rejects(again.actions.send(THIRD, content, "queue"));
+  const receipt = again.asked("threads.send")[0].clientMessageId;
+  assert.equal(JSON.parse(storage.getItem(prefix + ":" + THIRD)).pending.id, receipt);
+  const restored = await load();
+  await restored.actions.send(THIRD, content, "queue");
+  const retry = restored.asked("threads.send")[0];
+  assert.equal(retry.clientMessageId, receipt);
+  assert.equal(retry.recoverOnly, true);
+  assert.equal(JSON.parse(storage.getItem(prefix + ":" + THIRD)).pending, undefined);
+  const { clearSession } = await runners.at(-1).import("/src/api/session.ts");
+  clearSession(session);
+  assert.equal(storage.length, 1);
+  assert.equal(storage.getItem(other), "another pairing");
+});
 
 test("the reader gets from the present model back to the first message of the earliest", async () => {
   const host = createHost();

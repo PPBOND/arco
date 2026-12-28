@@ -1054,7 +1054,7 @@ pub(super) async fn test_host_child() {
     })
     .await
     .unwrap();
-    let (sink, _events) = mpsc::unbounded_channel();
+    let (sink, mut child_events) = mpsc::unbounded_channel();
     let child = parent
         .start_child(&turn, req.clone(), sink.clone())
         .await
@@ -1085,6 +1085,31 @@ pub(super) async fn test_host_child() {
         .steer("turn-2", vec![text("Keep the patch small")])
         .await
         .unwrap();
+    let mut messages = BTreeMap::new();
+    let mut saw_tool = false;
+    while let Ok(event) = child_events.try_recv() {
+        if let SessionEvent::Item(item) = event {
+            match item.kind {
+                ItemKind::UserMessage { content, .. } => {
+                    if let Some(previous) = messages.insert(item.id, content.clone()) {
+                        assert_eq!(previous, content, "an echo replaced the task");
+                    }
+                }
+                ItemKind::ToolCall(_) => {
+                    assert_eq!(messages.values().next(), Some(&vec![text("Child task")]));
+                    saw_tool = true;
+                }
+                _ => {}
+            }
+        }
+    }
+    assert!(saw_tool);
+    assert_eq!(messages.len(), 2);
+    assert!(
+        messages
+            .values()
+            .any(|v| *v == [text("Keep the patch small")])
+    );
     let refused = parent.start_child(&turn, req, sink).await.err().unwrap();
     assert!(refused.message.contains("access"));
     child.detach().await;

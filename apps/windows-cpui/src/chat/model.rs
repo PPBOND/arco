@@ -143,11 +143,7 @@ impl Conversation {
             self.product.model_catalog.focus = None;
         }
         let mut changed = None;
-        let width = if enabled && self.product.continuity.switch_menu.page.is_some() {
-            picker_width(ui).min(360.)
-        } else {
-            picker_width(ui)
-        };
+        let width = picker_width(ui);
         // The panel's corners are rounder than a menu's; what is inside keeps the theme's.
         let inner = ui.theme();
         let mut panel = inner;
@@ -342,14 +338,14 @@ impl Conversation {
             enabled,
             ..
         } = menu;
+        if enabled && self.product.continuity.switch_menu.page.is_some() {
+            self.switch_menu_ui(ui, direct, menu.width);
+            return None;
+        }
         let options = &self.product.options;
         let catalog = &mut self.product.model_catalog;
         let models = parts.model.map(|index| &options[index]);
         let look = menu.appearance(ui, catalog, models);
-        if enabled && self.product.continuity.switch_menu.page.is_some() {
-            self.switch_menu_ui(ui, direct, &look);
-            return None;
-        }
         let mut search = self
             .product
             .dialogs
@@ -369,9 +365,11 @@ impl Conversation {
                 self.product.composer.request_focus = true;
             }
         }
-        if let Some(setting) = ModelMenu::settings(parts, ui, &look, options) {
-            changed = Some(setting);
-        }
+        ui.column().w_fill().px(4).children(|ui| {
+            if let Some(setting) = ModelMenu::settings(parts, ui, &look, options) {
+                changed = Some(setting);
+            }
+        });
         let caption = ModelMenu::caption(models, lit.or(catalog.current));
         // Loading reasoning settings reads the selected model from product.options.
         self.model_recovery(ui, chip);

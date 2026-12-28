@@ -21,6 +21,24 @@ fn a_pending_send_keeps_the_original_on_disk_and_new_input_on_failure() {
 }
 
 #[test]
+fn draft_writes_share_one_attempt_until_its_receipt_settles() {
+    let mut app = Conversation::default();
+    let writes = recording_writer(&mut app);
+    app.product.pending.insert(1, exit_send());
+    let first = snapshot(&mut app, &writes, "owner").attempt.unwrap();
+    app.drafts.insert("owner".into(), "new input".into());
+    let second = snapshot(&mut app, &writes, "owner");
+    assert_eq!(second.text, "new input");
+    assert!(Arc::ptr_eq(&first, second.attempt.as_ref().unwrap()));
+    app.reject_reply(1, "delivery_unknown".into(), "offline".into());
+    let recovery = snapshot(&mut app, &writes, "owner").attempt.unwrap();
+    assert!(Arc::ptr_eq(&first, &recovery));
+    app.product.recovery.remove("owner");
+    assert!(snapshot(&mut app, &writes, "owner").attempt.is_none());
+    assert!(!app.product.composer.drafts.attempts.contains_key("owner"));
+}
+
+#[test]
 fn destructive_rpc_waits_for_its_durable_intent_and_discards_late_acks() {
     let mut app = Conversation::default();
     let (backend, mut outbound) = crate::backend::Backend::recording();

@@ -53,8 +53,10 @@ fn preview_windows_keep_utf16_limits_without_splitting_emoji() {
     for _ in 0..100 {
         thought.delta("🙂中文");
     }
-    assert!(thought.tail.encode_utf16().count() <= TAIL_UNITS);
-    assert!(thought.preview.is_char_boundary(thought.preview.len()));
+    assert_eq!(thought.preview, suffix(&thought.source));
+    let end = "中".repeat(TAIL_UNITS - 1);
+    thought.delta(&format!("**Old**\n🙂{end}"));
+    assert_eq!(thought.preview, end);
 }
 #[test]
 fn collapsed_history_does_not_parse_and_streaming_body_uses_linear_budget() {
@@ -76,7 +78,7 @@ fn collapsed_history_does_not_parse_and_streaming_body_uses_linear_budget() {
         parsed <= line.len() * 6000 * 5,
         "{parsed}, initial {initial}"
     );
-    assert!(t.tail.encode_utf16().count() <= TAIL_UNITS);
+    assert_eq!(t.preview, preview(suffix(&t.source), true));
     assert_eq!(t.source.len(), line.len() * 6000 + 1);
 }
 #[test]

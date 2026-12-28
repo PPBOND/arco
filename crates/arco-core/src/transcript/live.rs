@@ -1,7 +1,6 @@
 //! What a live event carries to a client that reads images on request.
-use super::page::{INLINE_IMAGE_BYTES, leave_out_images};
-use arco_proto::{ContentBlock, Item, ItemKind, ThreadEvent, ToolContent, rpc::ServerEvent};
-use serde_json::Value;
+use super::page::{has_large_image, leave_out_images};
+use arco_proto::{ThreadEvent, rpc::ServerEvent};
 use std::sync::Arc;
 
 /// The event without the larger images of its item. A generated picture would otherwise go to every
@@ -14,7 +13,7 @@ pub(crate) fn without_images(event: Arc<ServerEvent>) -> Arc<ServerEvent> {
     else {
         return event;
     };
-    if !may_embed(item) {
+    if !has_large_image(item) {
         return event;
     }
     let mut light = ServerEvent::clone(&event);
@@ -26,31 +25,4 @@ pub(crate) fn without_images(event: Arc<ServerEvent>) -> Arc<ServerEvent> {
         leave_out_images(std::slice::from_mut(item));
     }
     Arc::new(light)
-}
-
-/// Whether the item holds anything long enough to be such an image, so that others are not copied.
-fn may_embed(item: &Item) -> bool {
-    let long = |text: &str| text.len() > INLINE_IMAGE_BYTES;
-    match &item.kind {
-        ItemKind::UserMessage { content, .. } => content.iter().any(|block| {
-            matches!(block, ContentBlock::Image { data, uri, .. }
-                if [data, uri].into_iter().flatten().any(|text| long(text)))
-        }),
-        ItemKind::ToolCall(call) => {
-            call.content
-                .iter()
-                .any(|block| matches!(block, ToolContent::Image { data, .. } if long(data)))
-                || call.output.as_ref().is_some_and(long_text)
-        }
-        _ => false,
-    }
-}
-
-fn long_text(value: &Value) -> bool {
-    match value {
-        Value::String(text) => text.len() > INLINE_IMAGE_BYTES,
-        Value::Array(values) => values.iter().any(long_text),
-        Value::Object(fields) => fields.values().any(long_text),
-        _ => false,
-    }
 }

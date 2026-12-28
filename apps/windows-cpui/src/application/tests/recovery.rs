@@ -557,6 +557,51 @@ fn an_uncertain_queue_edit_restores_content_into_the_existing_draft() {
 }
 
 #[test]
+fn only_uncertain_sends_keep_a_receipt_draft_between_queries() {
+    let mut app = Conversation::default();
+    app.product.connected = true;
+    app.selected = "chat".into();
+    app.drafts.insert("chat".into(), "first".into());
+    app.product.composer.replies.insert(
+        "chat".into(),
+        vec![crate::replies::Reply {
+            id: "quoted".into(),
+            quote: "source".into(),
+            text: "before".into(),
+        }],
+    );
+    app.send_draft();
+    let Pending::Sent { params, .. } = &app.product.pending[&app.product.next] else {
+        panic!()
+    };
+    let receipt = params["clientMessageId"].as_str().unwrap().to_owned();
+    assert!(app.product.composer.review_receipts.is_empty());
+    app.drafts.insert("chat".into(), "next".into());
+    app.product.composer.replies.get_mut("chat").unwrap()[0].text = "edited".into();
+    app.reject_reply(
+        app.product.next,
+        "delivery_unknown".into(),
+        "offline".into(),
+    );
+    for busy in [true, false] {
+        let original = &app.product.composer.review_receipts[&receipt];
+        assert_eq!(original.0, "first");
+        assert_eq!(original.2[0].text, "before");
+        assert!(app.recover_send("chat"));
+        assert!(app.product.composer.review_receipts.is_empty());
+        assert!(app.product.recovery.is_empty());
+        if busy {
+            app.reject_reply(app.product.next, "busy".into(), "busy".into());
+        }
+    }
+    app.receive_reply(app.product.next, json!({}));
+    assert!(app.product.composer.review_receipts.is_empty());
+    assert!(app.product.recovery.is_empty());
+    assert_eq!(app.drafts["chat"], "first\n\nnext");
+    assert_eq!(app.product.composer.replies["chat"][0].text, "edited");
+}
+
+#[test]
 fn recovering_the_original_send_keeps_a_newer_draft_and_attachments() {
     let mut app = Conversation::default();
     let image = |data: &str| ContentBlock::Image {
@@ -567,13 +612,13 @@ fn recovering_the_original_send_keeps_a_newer_draft_and_attachments() {
     let params = json!({"threadId":"chat","clientMessageId":"receipt-a","content":[ContentBlock::Text{text:"A".into()},image("A")]});
     app.product
         .recovery
-        .insert("chat".into(), ("threads.send", params.clone()));
+        .insert("chat".into(), ("threads.send", params));
     app.drafts.insert("chat".into(), "B".into());
     app.product
         .composer
         .attachments
         .insert("chat".into(), vec![image("B")]);
-    assert!(app.recover_send("chat".into(), "threads.send", params));
+    assert!(app.recover_send("chat"));
     let id = app.product.next;
     assert!(
         matches!(&app.product.pending[&id],Pending::Sent{text,attachments,params,..} if text=="A"&&*attachments==1&&params["content"][1]==json!(image("A"))&&params["recoverOnly"]==true)
@@ -616,12 +661,12 @@ fn a_receipt_query_refused_at_once_keeps_its_recovery() {
     let params = json!({"threadId":"chat","clientMessageId":"original","content":[{"type":"text","text":"kept"}]});
     app.product
         .recovery
-        .insert("chat".into(), ("threads.send", params.clone()));
+        .insert("chat".into(), ("threads.send", params));
     app.product
         .composer
         .review_receipts
         .insert("original".into(), ("kept".into(), Vec::new(), Vec::new()));
-    assert!(app.recover_send("chat".into(), "threads.send", params));
+    assert!(app.recover_send("chat"));
     assert!(app.product.pending.is_empty());
     assert_eq!(
         app.product.recovery["chat"].1["clientMessageId"],
@@ -646,8 +691,8 @@ fn a_receipt_query_that_returns_a_failed_start_ends_its_recovery() {
     let params = json!({"agentId":"missing","cwd":"C:/work","clientMessageId":"start","content":[{"type":"text","text":"kept"}]});
     app.product
         .recovery
-        .insert(String::new(), ("threads.start", params.clone()));
-    assert!(app.recover_send(String::new(), "threads.start", params));
+        .insert(String::new(), ("threads.start", params));
+    assert!(app.recover_send(""));
     let id = app.product.next;
     app.reject_reply(
         id,
@@ -668,12 +713,12 @@ fn a_receipt_query_refused_as_busy_keeps_its_recovery() {
     let params = json!({"threadId":"chat","clientMessageId":"original","content":[{"type":"text","text":"kept"}]});
     app.product
         .recovery
-        .insert("chat".into(), ("threads.send", params.clone()));
+        .insert("chat".into(), ("threads.send", params));
     app.product
         .composer
         .review_receipts
         .insert("original".into(), ("kept".into(), Vec::new(), Vec::new()));
-    assert!(app.recover_send("chat".into(), "threads.send", params));
+    assert!(app.recover_send("chat"));
     let id = app.product.next;
     app.reject_reply(id, "busy".into(), "Too many requests".into());
     assert_eq!(

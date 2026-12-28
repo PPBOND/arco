@@ -1,10 +1,10 @@
 use super::*;
 use crate::application::WorkspaceRequest;
 use crate::instance::ScopedKey;
-#[derive(Default)]
-struct NoteActions {
-    jump: Option<ReviewNote>,
-    stage: Option<Value>,
+
+enum NoteAction {
+    Jump,
+    Stage,
 }
 impl Conversation {
     /// Web GitReview's stale-snapshot notice and the saved-comment bar that sit above the code.
@@ -22,7 +22,7 @@ impl Conversation {
         if count == 0 {
             return;
         }
-        let mut actions = NoteActions::default();
+        let mut action = None;
         let theme = ui.theme();
         ui.column()
             .w_fill()
@@ -31,16 +31,16 @@ impl Conversation {
             .children(|ui| {
                 self.notes_toggle(ui, count);
                 if self.workspace.notes_open {
-                    self.note_cards(ui, &mut actions);
+                    action = self.note_cards(ui);
                 }
             });
         ui.separator();
-        let NoteActions { stage, jump } = actions;
-        if let Some(value) = stage {
-            self.stage_review(self.review_stage_target(), &value);
-        }
-        if let Some(note) = jump {
-            self.jump_to_note(note);
+        match action {
+            Some((NoteAction::Stage, note)) => {
+                self.stage_file_note(self.review_stage_target(), note)
+            }
+            Some((NoteAction::Jump, note)) => self.jump_to_note(note),
+            None => {}
         }
     }
 
@@ -174,89 +174,77 @@ impl Conversation {
             }
         });
     }
-    fn note_cards(&self, ui: &mut Ui<'_>, actions: &mut NoteActions) {
-        let Some(review) = self.note_review() else {
-            return;
-        };
+    fn note_cards(&self, ui: &mut Ui<'_>) -> Option<(NoteAction, ReviewNote)> {
+        let review = self.note_review()?;
         let snapshot = review["snapshot"].as_str().unwrap_or("");
-        let Some(notes) = review["notes"].as_array() else {
-            return;
-        };
+        let notes = review["notes"].as_array()?;
+        let mut action = None;
         let theme = ui.theme();
-        ui.scroll().w_fill().max_h(160).children(|ui| {
-            ui.column().w_fill().px(12).pb(8).gap(8).children(|ui| {
-                for value in notes {
-                    let Ok(note) = <ReviewNote as serde::Deserialize>::deserialize(value) else {
-                        continue;
-                    };
-                    let stale = note.snapshot != snapshot;
-                    ui.key(&note.id, |ui| {
-                        ui.column()
+        ui.list(notes.len())
+            .style(cpui::Style::column().w_fill().max_h(160).px(12))
+            .estimated_row_height(88)
+            .row_key(|i| notes[i]["id"].as_str().ok_or(i))
+            .show(|ui, i| {
+                let Ok(note) = <ReviewNote as serde::Deserialize>::deserialize(&notes[i]) else {
+                    return;
+                };
+                ui.column()
+                    .w_fill()
+                    .mb(8)
+                    .px(8)
+                    .py(6)
+                    .gap(4)
+                    .rounded(6)
+                    .border(1, theme.border)
+                    .children(|ui| {
+                        let clicked = self.note_actions(ui, &note, note.snapshot != snapshot);
+                        ui.text(&note.path)
+                            .text_sm()
+                            .mono()
+                            .muted()
+                            .truncate()
                             .w_fill()
-                            .px(8)
-                            .py(6)
-                            .gap(4)
-                            .rounded(6)
-                            .border(1, theme.border)
-                            .children(|ui| {
-                                self.note_actions(ui, &note, value, stale, actions);
-                                ui.text(&note.path)
-                                    .text_sm()
-                                    .mono()
-                                    .muted()
-                                    .truncate()
-                                    .w_fill()
-                                    .tooltip(&note.path);
-                                ui.text(&note.text).text_sm().w_fill().selectable();
-                            });
+                            .tooltip(&note.path);
+                        ui.text(&note.text).text_sm().w_fill().selectable();
+                        if let Some(clicked) = clicked {
+                            action = Some((clicked, note));
+                        }
                     });
-                }
             });
-        });
+        action
     }
-    fn note_actions(
-        &self,
-        ui: &mut Ui<'_>,
-        note: &ReviewNote,
-        value: &Value,
-        stale: bool,
-        actions: &mut NoteActions,
-    ) {
+    fn note_actions(&self, ui: &mut Ui<'_>, note: &ReviewNote, stale: bool) -> Option<NoteAction> {
         let xs = xs_theme(ui);
         ui.row().w_fill().gap(4).items_center().children(|ui| {
-            ui.with_theme(xs, |ui| {
-                if ui
-                    .button(crate::review::describe(note))
-                    .link()
-                    .small()
-                    .disabled(stale || self.workspace.note_blocked)
-                    .clicked()
-                {
-                    actions.jump = Some(note.clone());
-                }
-            });
+            let jump = ui
+                .with_theme(xs, |ui| {
+                    ui.button(crate::review::describe(note))
+                        .link()
+                        .small()
+                        .disabled(stale || self.workspace.note_blocked)
+                        .clicked()
+                })
+                .then_some(NoteAction::Jump);
             if stale {
                 ui.text(assets::t("review.stale")).text_sm().muted();
             }
             // Turn comments already live in the conversation draft.
             if self.workspace.turn.is_some() {
-                return;
+                return jump;
             }
             ui.spacer();
             let mut muted = xs;
             muted.foreground = muted.muted_foreground;
             ui.with_theme(muted, |ui| {
-                if ui
-                    .button(assets::t("review.toComposer"))
+                ui.button(assets::t("review.toComposer"))
                     .ghost()
                     .small()
                     .disabled(self.selected.is_empty())
                     .clicked()
-                {
-                    actions.stage = Some(value.clone());
-                }
-            });
-        });
+                    .then_some(NoteAction::Stage)
+            })
+            .or(jump)
+        })
     }
 
     /// The comment form for the selected line range, as the original's popover under the

@@ -17,18 +17,20 @@ impl Conversation {
     }
 
     pub(super) fn event(&mut self, seq: u64, event: ThreadEvent) {
-        use history_load::Lane;
-        if self.history_event_buffering() {
-            self.buffer_history_event(seq, event);
-            return;
-        }
         if seq <= self.seq {
             return;
         }
-        if seq != self.seq + 1 {
+        if self.opening {
+            self.pending.push(seq, event);
+        } else if seq != self.seq + 1 {
             self.reopen_changed_history();
-            return;
+        } else {
+            self.replay_main_history_event(seq, event);
         }
+    }
+
+    pub(crate) fn replay_main_history_event(&mut self, seq: u64, event: ThreadEvent) {
+        use history_load::Lane;
         self.seq = seq;
         self.product.tools.raw.dirty = true;
         match event {
@@ -376,52 +378,28 @@ impl Conversation {
             }
             return;
         }
+        if run.thread == self.child.id {
+            self.child_deltas(run);
+            return;
+        }
+        if self.opening {
+            self.pending.deltas(run, self.seq);
+            return;
+        }
         let last = run.last();
-        let child = run.thread == self.child.id;
-        let covered = if child {
-            self.child_history_seq()
+        if last <= self.seq {
+            return;
+        }
+        if self.history.earlier(history_load::Lane::Main).deltas(
+            &mut self.timeline,
+            self.loading,
+            self.seq,
+            &run,
+        ) {
+            self.seq = last;
+            self.product.tools.raw.dirty = true;
         } else {
-            self.seq
-        };
-        if last <= covered {
-            return;
-        }
-        if child {
-            if self.child_deltas(&run) {
-                return;
-            }
-        } else if !self.history_event_buffering() {
-            if self.history.earlier(history_load::Lane::Main).deltas(
-                &mut self.timeline,
-                self.loading,
-                self.seq,
-                &run,
-            ) {
-                self.seq = last;
-                self.product.tools.raw.dirty = true;
-            } else {
-                self.reopen_changed_history();
-            }
-            return;
-        }
-        // An open snapshot can still supersede any prefix of this run.
-        let mut begin = 0;
-        for (index, end) in run.ends.into_iter().enumerate() {
-            let seq = run.first + index as u64;
-            if seq <= covered {
-                begin = end;
-                continue;
-            }
-            let event = ThreadEvent::TextDelta {
-                item_id: run.item.clone(),
-                delta: run.text[begin..end].to_owned(),
-            };
-            if child {
-                self.child_event(seq, event);
-            } else {
-                self.event(seq, event);
-            }
-            begin = end;
+            self.reopen_changed_history();
         }
     }
 
@@ -753,10 +731,9 @@ mod tests {
             text: "旧的尾".into(),
             ends: vec![3, 6, 9],
         }));
-        let pending = app.take_child_history_events();
-        assert!(
-            matches!(pending.as_slice(), [(4, ThreadEvent::TextDelta { delta, .. }, _)] if delta == "尾")
-        );
+        app.finish_history_for_test();
+        assert_eq!(app.child_history_seq(), 4);
+        assert_eq!(app.child_history_timeline().last_text(), "Reply尾");
     }
 
     #[cfg(windows)]

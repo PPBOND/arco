@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 use std::{
     borrow::Cow,
     collections::{HashMap, VecDeque},
+    rc::Rc,
     sync::{
         Arc, Mutex, PoisonError,
         atomic::{AtomicBool, Ordering},
@@ -26,6 +27,7 @@ use wry::{
 pub(super) const SCHEME: &str = "arco-preview";
 /// The first label of every preview host.
 const HOST: &str = "arco-preview.";
+const PREFIX: &str = "https://arco-preview.";
 /// Opened pages whose tokens are kept. The least recently used is forgotten first.
 const PAGES: usize = 64;
 /// Asset reads in flight per view. Later requests wait their turn.
@@ -54,7 +56,7 @@ pub(super) fn names_preview(text: &str) -> bool {
 
 /// Only the origin matters for a canonical URL. A normal page can mention a preview in its path.
 pub(super) fn preview_address(url: &str) -> bool {
-    url.starts_with("https://arco-preview.")
+    url.starts_with(PREFIX)
 }
 
 /// A file on a conversation's host, which may run Windows or a POSIX system.
@@ -135,6 +137,8 @@ pub(super) struct Shown {
     pub(super) path: String,
     /// The file is on this PC, so the system browser can open it too.
     pub(super) local: bool,
+    // A link into a subfolder still resolves resources against the original root.
+    origin: Rc<Origin>,
 }
 
 impl Shown {
@@ -375,10 +379,15 @@ struct Chunk {
 }
 
 /// An opened page: the host folder its origin serves and the file it opens with.
-struct Page {
+#[derive(Debug, PartialEq, Eq)]
+struct Origin {
     token: String,
     folder: String,
     name: String,
+}
+
+struct Page {
+    origin: Rc<Origin>,
     local: bool,
 }
 
@@ -475,6 +484,8 @@ fn partial(chunk: Asset, first: u64, last: Option<u64>) -> Response<Body> {
 pub(super) struct Previews {
     inbox: Arc<Inbox>,
     pages: Vec<Page>,
+    // A live controller can request a lazy asset long after its last visible frame.
+    live: HashMap<u64, Rc<Origin>>,
     waiting: VecDeque<Job>,
     reading: HashMap<u64, Job>,
     /// A loop sends reads, so a read refused inside it does not start another.
@@ -486,28 +497,75 @@ impl Previews {
         self.inbox.clone()
     }
 
-    /// The token of `file`'s page, the same each time it opens.
-    fn open(&mut self, file: &HostFile, local: bool) -> String {
+    /// Only checked under controller pressure, never on a frame or a chunk.
+    pub(super) fn has_pending(&self, tab: u64) -> bool {
+        self.reading
+            .values()
+            .any(|job| job.tab == tab && !job.closed)
+            || self.waiting.iter().any(|job| job.tab == tab)
+            || (self.inbox.ready.load(Ordering::Acquire)
+                && self
+                    .inbox
+                    .requests
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .iter()
+                    .any(|request| request.tab == tab))
+    }
+
+    fn open(&mut self, folder: &str, name: &str, local: bool) -> Rc<Origin> {
         let known = self.pages.iter().position(|page| {
-            page.folder == file.folder && page.name == file.name && page.local == local
+            page.origin.folder == folder && page.origin.name == name && page.local == local
         });
         if let Some(index) = known {
             let page = self.pages.remove(index);
-            let token = page.token.clone();
+            let origin = page.origin.clone();
             self.pages.push(page);
-            return token;
+            return origin;
         }
         if self.pages.len() >= PAGES {
-            self.pages.remove(0);
+            let oldest = self.pages.iter().position(|page| {
+                !self
+                    .live
+                    .values()
+                    .any(|origin| Rc::ptr_eq(origin, &page.origin))
+            });
+            self.pages.remove(oldest.unwrap_or(0));
         }
-        let token = token();
+        let origin = Rc::new(Origin {
+            token: token(),
+            folder: folder.into(),
+            name: name.into(),
+        });
         self.pages.push(Page {
-            token: token.clone(),
-            folder: file.folder.clone(),
-            name: file.name.clone(),
+            origin: origin.clone(),
             local,
         });
-        token
+        origin
+    }
+
+    /// The address can outlive the bounded registry. Change only its origin token.
+    pub(super) fn restore(&mut self, tab: &mut Tab) {
+        let (Some(shown), Some(url)) = (&mut tab.page, &mut tab.pending) else {
+            return;
+        };
+        let old = &shown.origin;
+        if self
+            .pages
+            .last()
+            .is_some_and(|page| Rc::ptr_eq(&page.origin, old))
+            || !url
+                .strip_prefix(PREFIX)
+                .and_then(|rest| rest.strip_prefix(old.token.as_str()))
+                .is_some_and(|suffix| suffix.starts_with(".localhost/"))
+        {
+            return;
+        }
+        let origin = self.open(&old.folder, &old.name, shown.local);
+        if !Rc::ptr_eq(old, &origin) {
+            url.replace_range(PREFIX.len()..PREFIX.len() + old.token.len(), &origin.token);
+            shown.origin = origin;
+        }
     }
 
     /// The host file a preview address shows.
@@ -518,11 +576,16 @@ impl Previews {
         let url = Url::parse(url).ok()?;
         let host = url.host_str()?.strip_prefix(HOST)?;
         let (token, path) = target(host, url.path())?;
-        let page = self.pages.iter().find(|page| page.token == token)?;
-        let path = if path.is_empty() { &page.name } else { &path };
+        let page = self.pages.iter().find(|page| page.origin.token == token)?;
+        let path = if path.is_empty() {
+            &page.origin.name
+        } else {
+            &path
+        };
         Some(Shown {
-            path: HostFile::resolve(&page.folder, path)?.path,
+            path: HostFile::resolve(&page.origin.folder, path)?.path,
             local: page.local,
+            origin: page.origin.clone(),
         })
     }
 
@@ -551,7 +614,7 @@ impl Previews {
             let Some((folder, path)) = uri
                 .host()
                 .and_then(|host| target(host, uri.path()))
-                .and_then(|(token, path)| self.page(token, path))
+                .and_then(|(token, path)| self.page(tab, token, path))
             else {
                 reply.send(text(StatusCode::NOT_FOUND, ""));
                 continue;
@@ -577,18 +640,27 @@ impl Previews {
         queued
     }
 
-    /// The folder and file a request of the page `token` reads, marking the page recently used.
-    fn page(&mut self, token: &str, path: String) -> Option<(String, String)> {
-        let index = self.pages.iter().position(|page| page.token == token)?;
-        let page = self.pages.remove(index);
+    /// Resolve subsequent assets of the same document without scanning the origin registry.
+    fn page(&mut self, tab: u64, token: &str, path: String) -> Option<(String, String)> {
+        let origin = match self.live.get(&tab) {
+            Some(origin) if origin.token == token => origin,
+            _ => {
+                let index = self
+                    .pages
+                    .iter()
+                    .position(|page| page.origin.token == token)?;
+                let page = self.pages.remove(index);
+                self.live.insert(tab, page.origin.clone());
+                self.pages.push(page);
+                &self.live[&tab]
+            }
+        };
         let path = if path.is_empty() {
-            page.name.clone()
+            origin.name.clone()
         } else {
             path
         };
-        let folder = page.folder.clone();
-        self.pages.push(page);
-        Some((folder, path))
+        Some((origin.folder.clone(), path))
     }
 
     /// The next waiting request to read, while fewer than `READS` reads are in flight.
@@ -628,6 +700,7 @@ impl Previews {
 
     /// A closed tab's waiting requests end now, and its reads with the chunk in flight.
     pub(super) fn close_tab(&mut self, tab: u64) {
+        self.live.remove(&tab);
         // Answer outside the lock: the responder calls back into WebView2.
         let closed = self
             .inbox
@@ -650,23 +723,24 @@ impl Previews {
 impl Browser {
     /// Shows `file` rendered. The tab already on it reads it anew; otherwise a new tab opens.
     pub(super) fn open_page(&mut self, file: HostFile, local: bool, fragment: Option<&str>) {
-        let token = self.previews.open(&file, local);
-        let url = page_url(&token, &file.name, fragment);
+        let origin = self.previews.open(&file.folder, &file.name, local);
+        let url = page_url(&origin.token, &file.name, fragment);
         let open = self.tabs.iter().position(|tab| {
             tab.page
                 .as_ref()
-                .is_some_and(|page| same_path(&page.path, &file.path))
+                .is_some_and(|page| page.local == local && same_path(&page.path, &file.path))
         });
         match open {
             Some(index) => self.activate(index),
             None => self.add(None),
         }
         let tab = &mut self.tabs[self.active];
-        tab.pending = Some(url);
+        tab.navigate(url);
         tab.address.clone_from(&file.path);
         tab.page = Some(Shown {
             path: file.path,
             local,
+            origin,
         });
     }
 }

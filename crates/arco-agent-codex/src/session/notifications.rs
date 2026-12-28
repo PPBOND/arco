@@ -325,6 +325,13 @@ impl Stream {
             return;
         };
         state.last_completed = Some(id.to_owned());
+        if state
+            .pending_start
+            .as_ref()
+            .is_some_and(|start| start.turn == id)
+        {
+            state.pending_start = None;
+        }
         state.failed = turn["status"] == "failed";
         state.interrupted = turn["status"] == "interrupted";
         if state.failed

@@ -365,17 +365,19 @@ impl Conversation {
             self.workspace.detail.commit_id().map(str::to_owned),
         )
     }
-    pub(crate) fn stage_review(
+    pub(crate) fn stage_review(&mut self, target: (String, String, Option<String>), value: &Value) {
+        if let Ok(note) = <ReviewNote as serde::Deserialize>::deserialize(value) {
+            self.stage_file_note(target, note);
+        }
+    }
+    fn stage_file_note(
         &mut self,
         (thread, base, commit): (String, String, Option<String>),
-        value: &Value,
+        note: ReviewNote,
     ) {
         if thread.is_empty() {
             return;
         }
-        let Ok(note) = serde_json::from_value::<ReviewNote>(value.clone()) else {
-            return;
-        };
         let agent_path = if note.side == ReviewSide::Source {
             base
         } else {

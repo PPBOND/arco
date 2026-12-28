@@ -2,8 +2,8 @@
 //! them away, stops them cleanly and gives them folders of their own.
 use super::child_access::Caller;
 use super::hosted_children::{Answer, Outcome, turned_off};
-use super::{Arc, Core, Duration, Result, Thread, ThreadStatus, ThreadSummary, internal};
-use crate::home::{ChildRecord, ThreadOverlay};
+use super::{Arc, Core, Duration, Result, Thread, ThreadStatus, ThreadSummary, Timeline, internal};
+use crate::home::ChildRecord;
 use arco_agent_api::ChildCall;
 use serde_json::{Map, Value};
 use tokio::{sync::Semaphore, time::Instant};
@@ -78,7 +78,6 @@ fn with(report: String, mut more: Map<String, Value>) -> Result<String> {
 struct Child {
     /// With what holds at this moment.
     summary: ThreadSummary,
-    record: ChildRecord,
     /// In memory, which it always is while it does something.
     thread: Option<Arc<Thread>>,
 }
@@ -93,6 +92,44 @@ impl Child {
 
     fn call(&self) -> Option<&str> {
         self.summary.parent.as_ref()?.call_id.as_deref()
+    }
+
+    /// Read only what this operation needs. A partial history still uses the saved record.
+    fn for_parent<T: Default>(
+        &self,
+        core: &Core,
+        live: impl FnOnce(&Timeline) -> T,
+        saved: impl FnOnce(&ChildRecord) -> T,
+    ) -> T {
+        if let Some(thread) = &self.thread {
+            let state = thread.state.lock().unwrap();
+            if state.family.parent.is_some() {
+                if !state.paged_history {
+                    return live(&state);
+                }
+                if let Some(record) = state.family.kept_child() {
+                    return saved(record);
+                }
+            }
+        }
+        core.home.read_state(|state| {
+            let record = state
+                .threads
+                .get(&self.summary.id)
+                .and_then(|t| t.child.as_ref());
+            record.map(saved).unwrap_or_default()
+        })
+    }
+
+    fn has_unread(&self, core: &Core) -> bool {
+        self.for_parent(
+            core,
+            |state| match &state.asks.stored {
+                Some(stored) => !stored.is_empty(),
+                None => !state.asks.unread.is_empty(),
+            },
+            |record| !record.unread.is_empty(),
+        )
     }
 }
 
@@ -110,7 +147,7 @@ impl Core {
             Err(answer) => return Ok(answer.into()),
         };
         match call {
-            ChildCall::List { archived } => Ok(self.list_children(&parent, archived).await?.into()),
+            ChildCall::List { archived } => Ok(self.list_children(parent, archived).await?.into()),
             ChildCall::Archive {
                 ids,
                 all_read,
@@ -151,37 +188,33 @@ impl Core {
         }
     }
 
-    /// The children that the agent of a conversation started, the latest first. Those that the user
-    /// deleted are gone.
     async fn children_of(self: &Arc<Self>, parent: &str) -> Result<Vec<Child>> {
         let core = self.clone();
         let parent = parent.to_owned();
-        let children = tokio::task::spawn_blocking(move || {
-            let kept: std::collections::HashMap<String, ChildRecord> =
-                core.home.read_state(|state| {
-                    let own = state.threads.iter().filter(|(_, child)| {
-                        child.delegated_parent.as_ref() == Some(&parent)
-                            && child.delegated_call.is_some()
-                            && !child.deleted
-                    });
-                    let record = |child: &ThreadOverlay| child.child.clone().unwrap_or_default();
-                    own.map(|(id, child)| (id.clone(), record(child))).collect()
-                });
-            let ids: Vec<_> = kept.keys().cloned().collect();
-            let children = core.store.lookup_catalog(&ids)?.into_iter();
-            Ok(children
-                .map(|summary| {
-                    let thread = core.sessions.get(&summary.id);
-                    let live = |thread: &Arc<Thread>| thread.state.lock().unwrap().child_record();
-                    let live = thread.as_ref().and_then(live);
-                    Child {
-                        record: live.unwrap_or_else(|| kept[&summary.id].clone()),
-                        summary: core.overlay_with_live(summary),
-                        thread,
-                    }
-                })
-                .collect::<Vec<_>>())
+        tokio::task::spawn_blocking(move || Ok(core.read_children(&parent)?.collect()))
+            .await
+            .map_err(internal)?
+    }
+
+    /// The children that the agent of a conversation started, the latest first. Those that the user
+    /// deleted are gone.
+    fn read_children(&self, parent: &str) -> Result<impl Iterator<Item = Child> + '_> {
+        let ids: Vec<_> = self.home.read_state(|state| {
+            let own = state.threads.iter().filter(|(_, child)| {
+                child.delegated_parent.as_deref() == Some(parent)
+                    && child.delegated_call.is_some()
+                    && !child.deleted
+            });
+            own.map(|(id, _)| id.clone()).collect()
         });
-        children.await.map_err(internal)?
+        let children = if ids.is_empty() {
+            Vec::new()
+        } else {
+            self.store.lookup_catalog(&ids)?
+        };
+        Ok(children.into_iter().map(move |summary| Child {
+            thread: self.sessions.get(&summary.id),
+            summary: self.overlay_with_live(summary),
+        }))
     }
 }

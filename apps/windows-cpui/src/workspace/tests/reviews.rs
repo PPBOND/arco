@@ -1,6 +1,51 @@
 use super::*;
 
 #[test]
+fn expanded_notes_virtualize_mixed_heights_and_keep_actions_on_their_rows() {
+    use cpui::accesskit::Role;
+    struct Page(Conversation);
+    impl cpui::App for Page {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            self.0.review_notes_bar(ui);
+        }
+    }
+    let mut app = Conversation::default();
+    app.selected = "chat".into();
+    app.workspace.detail = Detail::File { blame: false };
+    app.workspace.path = "a.rs".into();
+    app.workspace.notes_open = true;
+    let mut notes: Vec<_> = (1..=500)
+        .map(|n| {
+            json!({
+                "id":format!("n{n}"), "snapshot":"now", "side":"source", "path":"a.rs",
+                "startLine":n, "endLine":n, "text":"note\n".repeat(if n % 3 == 1 { 6 } else { 1 })
+            })
+        })
+        .collect();
+    notes[0]["snapshot"] = json!("old");
+    app.workspace.file["review"] = json!({"snapshot":"now","notes":notes});
+    let mut d = crate::test_driver::Driver::with_size(Page(app), 700., 400.);
+    let stage = assets::t("review.toComposer");
+    assert!(d.node(Role::Button, "1").is_disabled());
+    assert!(
+        d.nodes()
+            .iter()
+            .filter(|(_, n)| n.label() == Some(stage))
+            .count()
+            < 12
+    );
+    d.click(Role::Button, stage);
+    assert_eq!(d.app.0.product.composer.reviews["chat"][0].id(), "n1");
+
+    d.ctx.input.pointer = Some((300., 100.));
+    d.ctx.input.scroll = 100_000.;
+    d.frame();
+    d.frame();
+    d.click(Role::Button, "500");
+    assert_eq!(d.app.0.workspace.note_jump, Some(("source".into(), 500)));
+}
+
+#[test]
 fn upper_confirmation_owns_escape_before_file_and_git_notes() {
     use cpui::{Key, accesskit::Role};
     struct Page(Conversation);

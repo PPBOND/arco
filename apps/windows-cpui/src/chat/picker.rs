@@ -19,6 +19,11 @@ pub(super) struct PickerLook {
 }
 
 impl PickerLook {
+    pub(super) fn models(ui: &Ui<'_>, width: f32, rated: bool) -> Self {
+        // Leave room for the name beside the three meters.
+        Self::new(ui, width - 2. * (4. + 8.), width >= 300. && rated)
+    }
+
     /// The colors of the theme, with this room inside a row.
     pub(super) fn new(ui: &Ui<'_>, row: f32, meters: bool) -> Self {
         let palette = assets::current_palette();
@@ -115,7 +120,7 @@ pub(super) fn rating_meters(
 /// What a model row reports: whether it was chosen, and whether the pointer or the keyboard is
 /// on it.
 pub(super) struct RowState {
-    pub(super) chosen: bool,
+    pub(super) row: cpui::Response,
     pub(super) lit: bool,
 }
 
@@ -137,10 +142,7 @@ pub(super) fn picker_row(
         lit = now;
         picker_line(ui, look, mark, choice, entry, (lit, checked));
     });
-    RowState {
-        chosen: row.clicked(),
-        lit,
-    }
+    RowState { row, lit }
 }
 
 /// The same row where a text field keeps the keyboard and says that its keys are `here`.
@@ -157,10 +159,7 @@ pub(super) fn field_row(
         lit = here || row.hovered();
         picker_line(ui, look, mark, choice, entry, (lit, checked));
     });
-    RowState {
-        chosen: row.clicked(),
-        lit,
-    }
+    RowState { row, lit }
 }
 
 fn picker_line(

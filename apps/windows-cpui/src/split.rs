@@ -5,7 +5,9 @@
 //! the view to draw such a conversation, to give it its replies and events, and for its timers.
 //! Drafts and all else that is kept by the ID of a conversation are shared, and so is the window.
 use crate::{Conversation, application, backend::Update};
-use arco_proto::{ThreadEvent, ThreadSummary, rpc::ServerEvent};
+#[cfg(all(test, windows))]
+use arco_proto::ThreadEvent;
+use arco_proto::{ThreadSummary, rpc::ServerEvent};
 use std::{
     sync::Arc,
     time::{Duration, Instant},
@@ -71,7 +73,7 @@ pane! {
     behind: bool,
     seq: u64,
     snapshot_seq: u64,
-    pending: Vec<(u64, ThreadEvent, usize)>,
+    pending: crate::history_load::PendingEvents,
     timeline: crate::timeline::Timeline,
     // Its earlier pages.
     history: crate::history_load::History,
@@ -545,8 +547,10 @@ impl Conversation {
 
     /// Runs `work` for the conversation with the side panel, or for the one with the focus.
     pub(crate) fn with_panel<R>(&mut self, work: impl FnOnce(&mut Self) -> R) -> R {
-        let pane = self.split.holder.unwrap_or(self.split.current);
-        self.with_pane(pane, work)
+        let holder = self.split.holder;
+        #[cfg(windows)]
+        let holder = holder.or_else(|| self.browser_holder());
+        self.with_pane(holder.unwrap_or(self.split.current), work)
     }
 
     /// Hands an update to the conversation it is for.

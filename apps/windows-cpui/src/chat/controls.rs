@@ -19,10 +19,10 @@ pub(super) fn effort_control(
         .collect();
     let fits = effort_fits(ui, look.row, &names);
 
-    // The card's 4-pixel inset and a row's 8, as the model rows above.
+    // Match the model rows inside the panel's inset.
     ui.column()
         .w_fill()
-        .px(12)
+        .px(8)
         .pt(8)
         .pb(10)
         .gap(8)
@@ -315,7 +315,10 @@ fn access_groups(
                 let mark =
                     assets::icon_color_at(ui, composer_style::level_icon(choice), false, tint, 16.);
                 let checked = choice.value == option.current_value;
-                if picker_row(ui, &row, &mark, choice, PickerEntry::Access, checked).chosen {
+                if picker_row(ui, &row, &mark, choice, PickerEntry::Access, checked)
+                    .row
+                    .clicked()
+                {
                     if !checked {
                         *picked = Some((option.id.clone(), choice.value.clone()));
                     }

@@ -32,13 +32,24 @@ struct Part {
 }
 
 impl Mail {
+    pub(super) fn into_item(self) -> ItemDraft {
+        self.message
+    }
+
     /// Reads a line of a rollout, if it is a message from above that the user can read.
     pub fn read(line: &[u8]) -> Option<Self> {
         // The kind of a record stands at its start. Most of them are long, and none of these.
         let head = &line[..line.len().min(256)];
         memchr::memmem::find(head, b"\"agent_message\"")?;
         memchr::memmem::find(head, b"\"response_item\"")?;
-        let record: Record = serde_json::from_slice(line).ok()?;
+        Self::from_record(serde_json::from_slice(line).ok()?)
+    }
+
+    pub(super) fn from_row(row: Value) -> Option<Self> {
+        Self::from_record(serde_json::from_value(row).ok()?)
+    }
+
+    fn from_record(record: Record) -> Option<Self> {
         let letter = record.payload;
         // A child of this one also writes here when it is done.
         let from_above = (letter.recipient.strip_prefix(&letter.author))
@@ -94,14 +105,15 @@ pub(super) fn add_mail(
             continue;
         }
         let at = page.items.partition_point(|item| item.ordinal < ordinal);
+        let message = one.into_item();
         page.items.insert(
             at,
             Item {
-                id: one.message.id,
+                id: message.id,
                 ordinal,
-                ts: one.message.ts,
+                ts: message.ts,
                 turn_id: None,
-                kind: one.message.kind,
+                kind: message.kind,
             },
         );
     }

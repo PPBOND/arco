@@ -176,7 +176,7 @@ struct Saved {
     #[serde(default)]
     replies: Vec<crate::replies::Reply>,
     #[serde(default)]
-    attempt: Option<Attempt>,
+    attempt: Option<Arc<Attempt>>,
     #[serde(default, rename = "queuedEdits", skip_serializing_if = "Vec::is_empty")]
     queued_edits: Vec<QueuedEdit>,
 }
@@ -333,7 +333,7 @@ pub(crate) struct State {
     error: String,
     deferred: BTreeMap<u64, Deferred>,
     images: HashMap<String, Vec<Arc<Blob>>>,
-    attempts: HashMap<String, Attempt>,
+    attempts: HashMap<String, Arc<Attempt>>,
     edits: HashMap<u64, Captured<QueuedEdit>>,
 }
 struct Deferred {
@@ -366,7 +366,8 @@ impl Journal {
             && (draft.attempt.is_some() || !draft.queued_edits.is_empty())
         {
             self.unclaimed.entry(key.into()).or_insert_with(|| Saved {
-                attempt: draft.attempt.clone(),
+                // Keep the restore copy on the worker so the UI can move the original into recovery.
+                attempt: draft.attempt.as_deref().cloned().map(Arc::new),
                 queued_edits: draft.queued_edits.clone(),
                 ..Default::default()
             });

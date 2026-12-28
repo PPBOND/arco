@@ -170,7 +170,7 @@ fn check_question_state(app: &mut Conversation, ingress: i32) {
         }
     }
 }
-fn agent(id: &str) -> AgentInfo {
+pub(super) fn agent(id: &str) -> AgentInfo {
     serde_json::from_value(json!({"id":id,"name":id,"kind":"codex","installed":true,"auth":{"state":"ok","methods":[]},"capabilities":{"imageInput":true,"midTurnInput":true,"resume":true,"listSessions":true}})).unwrap()
 }
 #[test]

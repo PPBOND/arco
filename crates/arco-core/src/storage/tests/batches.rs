@@ -117,20 +117,26 @@ fn cancelled_batches_roll_back_every_thread() {
 
 #[test]
 fn rolled_back_replacement_does_not_mask_a_same_mark_retry() {
-    let index = Index::temporary();
-    let mut histories = indexed_histories(&[batch_thread(0), batch_thread(1)]);
-    index.index_histories(&histories[..1]).unwrap();
-    // The first thread reuses its row IDs. The second aborts the batch after the first was cached.
-    for message in &mut histories[0].projection.messages {
-        message.text = "replacement".into();
+    // Editing the last row and replacing both rows can each reuse the original row IDs.
+    for edits in [1, 2] {
+        let index = Index::temporary();
+        let mut histories = indexed_histories(&[batch_thread(0), batch_thread(1)]);
+        index.index_histories(&histories[..1]).unwrap();
+        let messages = &mut histories[0].projection.messages;
+        for message in messages.iter_mut().rev().take(edits) {
+            message.text = "replacement".into();
+        }
+        // The second thread aborts the batch after the first was cached.
+        let token = cancel_after(&index, "message_items", edits + 1);
+        assert!(token.scope(|| index.index_histories(&histories)).is_err());
+        clear_hook(&index);
+        assert_eq!(search_rows(&index, "Shared").len(), 1);
+        assert_eq!(search_rows(&index, "timeline").len(), 1);
+        index.index_histories(&histories[..1]).unwrap();
+        assert_eq!(search_rows(&index, "Shared").is_empty(), edits == 2);
+        assert!(search_rows(&index, "timeline").is_empty());
+        assert_eq!(search_rows(&index, "replacement").len(), 1);
     }
-    let token = cancel_after(&index, "message_items", 3);
-    assert!(token.scope(|| index.index_histories(&histories)).is_err());
-    clear_hook(&index);
-    assert_eq!(search_rows(&index, "Shared").len(), 1);
-    index.index_histories(&histories[..1]).unwrap();
-    assert!(search_rows(&index, "Shared").is_empty());
-    assert_eq!(search_rows(&index, "replacement").len(), 1);
 }
 
 fn clear_hook(index: &Index) {

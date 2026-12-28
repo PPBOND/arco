@@ -602,6 +602,35 @@ async fn a_parent_finds_its_children_again() {
     assert!(listed[0]["unread_turns"].is_null());
 }
 
+#[tokio::test]
+async fn a_partial_child_history_keeps_its_unread_reply_in_the_list_and_out_of_all_read() {
+    let family = Family::new("bypassPermissions").await;
+    let child = family.child("Check the README").await;
+    family.end(&child, "Done").await;
+    until(|| {
+        child
+            .state
+            .lock()
+            .unwrap()
+            .family
+            .kept_child()
+            .is_some_and(|r| !r.unread.is_empty())
+    })
+    .await;
+    {
+        let mut state = child.state.lock().unwrap();
+        state.paged_history = true;
+        state.asks.unread.clear();
+        state.clear_items();
+    }
+    let listed = family.list().await;
+    assert_eq!(listed[0]["turns"], 1);
+    assert_eq!(listed[0]["unread_turns"], json!([1]));
+    let result = family.archive(json!({"all_read": true})).await;
+    assert_eq!(result["archived"], json!([]));
+    assert_eq!(result["skipped"][0]["id"], id(&child));
+}
+
 /// The parent asks after Arco has started again, and none of its children is in memory.
 #[tokio::test]
 async fn a_child_still_says_how_it_ended_after_a_restart() {
@@ -957,6 +986,12 @@ async fn a_full_list_says_which_children_can_make_room() {
     );
     assert!(
         lines[1..].iter().any(|line| line.contains("pinned")),
+        "{error}"
+    );
+    let blocked = json!({"replaces": [id(&running), id(&pinned)]});
+    let error = family.start("Still full", blocked).await.unwrap_err();
+    assert!(
+        error.contains("still working") && error.contains("pinned"),
         "{error}"
     );
     // The new one takes the place of an old one, and says which it could not replace.

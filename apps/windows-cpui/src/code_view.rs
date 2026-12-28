@@ -31,18 +31,26 @@ fn source_render_limit(rows: usize) -> usize {
     }
 }
 
+type FontMetrics = (String, u32, u64);
+
+/// Only the maximum and its font travel with a cached patch, never the row caches.
+pub(crate) struct DiffWidth {
+    metrics: FontMetrics,
+    width: f32,
+}
+
 #[derive(Default)]
 pub(crate) struct CodeView {
     pub(crate) source: SourceRuns,
     diff: HashMap<String, Vec<Run>>,
     widths: HashMap<String, f32>,
-    metrics: Option<(String, u32, u64)>,
+    metrics: Option<FontMetrics>,
     pub(crate) width: f32,
     source_measured: bool,
     diff_measured: bool,
     inserted: Vec<String>,
     #[cfg(test)]
-    measured_bytes: usize,
+    pub(crate) measured_bytes: usize,
 }
 impl CodeView {
     pub(crate) fn source(&mut self, text: &str, language: &str) {
@@ -184,6 +192,20 @@ impl CodeView {
             self.inserted.extend(candidates.map(str::to_owned));
         }
     }
+    pub(crate) fn take_diff_width(&mut self) -> Option<DiffWidth> {
+        if !self.diff_measured || !self.inserted.is_empty() {
+            return None;
+        }
+        Some(DiffWidth {
+            metrics: self.metrics.take()?,
+            width: self.width,
+        })
+    }
+    pub(crate) fn restore_diff_width(&mut self, saved: DiffWidth) {
+        self.metrics = Some(saved.metrics);
+        self.width = saved.width;
+        self.diff_measured = true;
+    }
 }
 /// Consecutive rows of a file. Every batch but the last has `BATCH` of them.
 type Batch = Vec<Vec<Run>>;
@@ -297,7 +319,7 @@ enum Reader {
     Running(mpsc::Receiver<Batch>, Arc<Progress>),
 }
 
-/// The colored rows of a file. Each frame calls `begin_frame`, `get` for the rows it draws, and
+/// The colored rows of a file. Each layout pass calls `begin_frame`, `get` for the rows it draws, and
 /// `end_frame`.
 #[derive(Default)]
 pub(crate) struct SourceRuns {
@@ -308,7 +330,8 @@ pub(crate) struct SourceRuns {
     /// What the worker has read, from the first row on.
     read: Vec<Batch>,
     reader: Reader,
-    /// The first row of this frame that is not in `read`.
+    frame: Option<Duration>,
+    /// The first row of this pass that is not in `read`.
     unread: Option<usize>,
     /// When this frame stops coloring rows on its own.
     guess_until: Option<Instant>,
@@ -339,11 +362,14 @@ impl SourceRuns {
         }
     }
 
-    /// Takes what the worker has read, once for all rows of the frame.
-    pub(crate) fn begin_frame(&mut self, waker: impl FnOnce() -> cpui::Waker) {
+    pub(crate) fn begin_frame(&mut self, frame: Duration, waker: impl FnOnce() -> cpui::Waker) {
+        // Layout can change the visible rows without advancing the frame clock.
         self.unread = None;
-        self.guess_until = None;
         self.deferred = false;
+        if self.frame.replace(frame) == Some(frame) {
+            return;
+        }
+        self.guess_until = None;
         self.collect_ready();
         self.start(waker);
     }
@@ -596,6 +622,9 @@ pub(crate) fn theme(ui: &Ui<'_>) -> cpui::Theme {
     theme
 }
 
+/// CPUI reserves the 10 px vertical bar and a 2 px inset on each side.
+pub(crate) const PREVIEW_GUTTER: f32 = 14.;
+
 /// Web's `.file-preview-scrollbar`: shown whenever the content overflows, 10 px down the side and
 /// 6 px along the bottom, in the theme's scrollbar colors. Like Web's, it keeps its own strip so
 /// that it never covers text.
@@ -724,7 +753,7 @@ mod tests {
             code.source(&"a line\n".repeat(rows), "");
             assert!(code.source.rows.is_empty());
             code.source
-                .begin_frame(|| panic!("plain text needs no worker"));
+                .begin_frame(Duration::ZERO, || panic!("plain text needs no worker"));
             assert!(code.source.get(0, "a line").is_none());
             assert_eq!(code.source.end_frame(), None);
         }
@@ -737,7 +766,8 @@ mod tests {
         let mut text = format!("{line}{}", "\n".repeat(EAGER_ROWS + 1));
         code.source(&text, "rust");
         assert!(code.source.rows.is_empty());
-        code.source.begin_frame(|| panic!("no row needs colors"));
+        code.source
+            .begin_frame(Duration::ZERO, || panic!("no row needs colors"));
         assert!(code.source.get(0, &line).is_none());
         assert_eq!(code.source.end_frame(), None);
 
@@ -885,7 +915,7 @@ mod tests {
         assert_eq!(joined(code.source.get(1, lines[1]).unwrap()), lines[1]);
 
         let (mut source, work) = reading(&format!("{text}\n{}", "\n".repeat(EAGER_ROWS)));
-        source.begin_frame(idle);
+        source.begin_frame(Duration::ZERO, idle);
         assert!(source.get(1, lines[1]).is_none());
         assert!(source.get(5, "").unwrap().is_empty());
         assert_eq!(source.on_demand, 0);
@@ -893,7 +923,7 @@ mod tests {
         let (waker, wakes) = counting();
         work.run(&waker);
         assert_eq!(wakes.load(Ordering::SeqCst), 0);
-        source.begin_frame(idle);
+        source.begin_frame(Duration::from_millis(16), idle);
         for i in [1, 3] {
             assert!(source.read[0][i].is_empty());
             assert!(source.get(i, lines[i]).is_none());
@@ -943,7 +973,7 @@ mod tests {
         let (mut source, work) = long_comment(1000);
         let (waker, wakes) = counting();
         let line = inside(500);
-        source.begin_frame(idle);
+        source.begin_frame(Duration::ZERO, idle);
         let guess = source.get(500, &line).unwrap();
         assert_eq!(joined(guess), line);
         assert!(guess.iter().all(|run| run.role != Some(1)));
@@ -953,7 +983,7 @@ mod tests {
         work.run(&waker);
         assert!(source.settled());
         assert_eq!(wakes.load(Ordering::SeqCst), 1, "16 batches, one on screen");
-        source.begin_frame(idle);
+        source.begin_frame(Duration::from_millis(16), idle);
         assert_eq!(source.read.len(), 1000usize.div_ceil(BATCH));
         let row = source.get(500, &line).unwrap();
         // The same text, so a selection keeps its place.
@@ -1048,17 +1078,17 @@ mod tests {
     fn rows_read_while_a_frame_draws_are_not_missed_and_a_closed_file_stops_the_worker() {
         let (mut source, work) = long_comment(300);
         let (waker, wakes) = counting();
-        source.begin_frame(idle);
+        source.begin_frame(Duration::ZERO, idle);
         source.get(10, &inside(10)).unwrap();
         work.run(&waker);
         assert_eq!(wakes.load(Ordering::SeqCst), 0);
         assert_eq!(source.end_frame(), Some(Duration::ZERO));
-        source.begin_frame(idle);
+        source.begin_frame(Duration::from_millis(16), idle);
         assert_eq!(source.get(10, &inside(10)).unwrap()[0].role, Some(1));
         assert_eq!(source.end_frame(), None);
 
         let (mut source, work) = long_comment(300);
-        source.begin_frame(idle);
+        source.begin_frame(Duration::ZERO, idle);
         source.get(10, &inside(10)).unwrap();
         source.end_frame();
         drop(source);
@@ -1075,7 +1105,7 @@ mod tests {
             work.send.send(vec![Vec::new(); BATCH]).unwrap();
         }
         work.progress.read.store(rows, Ordering::SeqCst);
-        source.begin_frame(idle);
+        source.begin_frame(Duration::ZERO, idle);
         assert_eq!(source.read.len(), FRAME_BATCHES);
         for i in 0..100 {
             source.get(i, "drawn").unwrap();
@@ -1084,11 +1114,34 @@ mod tests {
         assert_eq!(source.end_frame(), None, "nothing on screen waits");
         source.get(rows - 1, "last").unwrap();
         assert_eq!(source.end_frame(), Some(Duration::ZERO));
-        source.begin_frame(idle);
+        source.begin_frame(Duration::from_millis(16), idle);
         assert_eq!(source.read.len(), FRAME_BATCHES + 1);
         assert!(source.get(rows - 1, "last").unwrap().is_empty());
         assert_eq!(source.end_frame(), None);
         assert_eq!(source.on_demand, 1);
+    }
+
+    #[test]
+    fn layout_passes_share_highlight_time_and_ready_batches() {
+        let (mut source, work) = long_comment(BATCH + 1);
+        source.begin_frame(Duration::ZERO, idle);
+        source.get(1, &inside(1)).unwrap();
+        assert_eq!(source.end_frame(), None);
+        source.guess_until = Some(Instant::now());
+        work.send.send(vec![Vec::new(); BATCH]).unwrap();
+        work.progress.read.store(BATCH, Ordering::SeqCst);
+
+        source.begin_frame(Duration::ZERO, idle);
+        assert!(source.read.is_empty());
+        assert!(source.get(BATCH, &inside(BATCH)).is_none());
+        assert_eq!(source.on_demand, 1);
+        assert_eq!(source.end_frame(), Some(Duration::ZERO));
+        assert_eq!(work.progress.wanted.load(Ordering::SeqCst), BATCH);
+
+        source.begin_frame(Duration::from_millis(16), idle);
+        assert_eq!(source.read.len(), 1);
+        assert!(source.get(BATCH, &inside(BATCH)).is_some());
+        assert_eq!(source.end_frame(), None);
     }
 
     #[test]
@@ -1098,7 +1151,7 @@ mod tests {
             rows: vec![None, None],
             ..Default::default()
         };
-        source.begin_frame(idle);
+        source.begin_frame(Duration::ZERO, idle);
         let first = source.get(0, &inside(0)).unwrap();
         assert!(first.iter().any(|run| run.role == Some(2)));
         source.guess_until = Some(Instant::now());
@@ -1107,7 +1160,7 @@ mod tests {
         assert_eq!(source.on_demand, 1);
         assert_eq!(source.end_frame(), Some(Duration::ZERO));
 
-        source.begin_frame(idle);
+        source.begin_frame(Duration::from_millis(16), idle);
         source.get(0, &inside(0)).unwrap();
         let late = source.get(1, &inside(1)).unwrap();
         assert_eq!(joined(late), inside(1));

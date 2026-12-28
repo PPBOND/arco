@@ -28,7 +28,6 @@ pub(crate) struct Thought {
     /// The line in bold that a finished thought starts with, and where what follows it begins.
     title: Option<(String, usize)>,
     clock: Option<String>,
-    tail: String,
     viewport: f32,
     disclosure_epoch: u64,
     /// The row of the body whose code was just opened or folded. The timeline takes it.
@@ -37,6 +36,9 @@ pub(crate) struct Thought {
     code_open: crate::timeline::CodeOpen,
 }
 fn suffix(text: &str) -> &str {
+    if text.len() <= TAIL_UNITS {
+        return text;
+    }
     let mut units = 0;
     let mut start = text.len();
     for (at, c) in text.char_indices().rev() {
@@ -147,9 +149,8 @@ impl Thought {
     pub(crate) fn cache_text_bytes(&self, limit: usize) -> Option<usize> {
         let mut budget = crate::hot_sessions::Budget::new(limit);
         budget.add(std::mem::size_of::<Self>())?;
-        for text in [&self.source, &self.preview, &self.tail] {
-            budget.string(text)?;
-        }
+        budget.string(&self.source)?;
+        budget.string(&self.preview)?;
         if let Some(clock) = &self.clock {
             budget.string(clock)?;
         }
@@ -164,11 +165,6 @@ impl Thought {
         Some(budget.finish())
     }
     pub fn new(text: String, streaming: bool, ts: Option<i64>) -> Self {
-        let tail = if streaming {
-            suffix(&text).to_owned()
-        } else {
-            String::new()
-        };
         let title = if streaming { None } else { title(&text) };
         let first_text = match &title {
             Some((_, next)) => (*next < text.len()).then_some(*next),
@@ -176,7 +172,7 @@ impl Thought {
         };
         let preview = preview(
             if streaming {
-                &tail
+                suffix(&text)
             } else {
                 &text[first_text.unwrap_or(text.len())..]
             },
@@ -193,7 +189,6 @@ impl Thought {
             streaming,
             preview,
             clock,
-            tail,
             viewport: 0.,
             disclosure_epoch: 0,
             fold: None,
@@ -263,14 +258,7 @@ impl Thought {
             self.parse();
         }
         if self.streaming {
-            if text.encode_utf16().count() >= TAIL_UNITS {
-                self.tail = suffix(text).to_owned();
-            } else {
-                self.tail.push_str(text);
-                let start = self.tail.len() - suffix(&self.tail).len();
-                self.tail.drain(..start);
-            }
-            self.preview = preview(&self.tail, true);
+            self.preview = preview(suffix(&self.source), true);
         } else {
             self.preview = preview(
                 &self.source[self.first_text.unwrap_or(self.source.len())..],

@@ -1,13 +1,16 @@
 use super::*;
 use crate::backend::{Backend, Command, Update};
+use crate::browser::sessions::discard_oldest;
 use crate::test_driver::Driver;
 use arco_proto::rpc::{FilePreviewContent, WorkspaceFileResult};
 use cpui::accesskit::Role;
 use tokio::sync::mpsc::UnboundedReceiver;
 
-/// What each page request was answered: its number, status, body and headers.
+/// Request number, status, body and headers.
+type Answer = (usize, u16, Vec<u8>, HeaderMap);
+
 #[derive(Clone, Default)]
-struct Answers(Arc<Mutex<Vec<(usize, u16, Vec<u8>, HeaderMap)>>>);
+struct Answers(Arc<Mutex<Vec<Answer>>>);
 
 impl Answers {
     /// Records the answer to request `number`, as WebView2 would take it.
@@ -59,7 +62,9 @@ fn view() -> (Conversation, UnboundedReceiver<Command>, String) {
     let mut browser = Browser::new(false);
     let token = browser
         .previews
-        .open(&HostFile::resolve("C:/site", "index.html").unwrap(), true);
+        .open(r"C:\site", "index.html", true)
+        .token
+        .clone();
     app.browser = Some(Box::new(browser));
     (app, commands, token)
 }
@@ -119,6 +124,13 @@ fn webview_renders_page_with_relative_styles_and_script() {
             pump(|| {
                 app.serve_previews();
                 for (id, params) in reads(&mut commands) {
+                    if params["path"] == "index.html" {
+                        let previews = &mut app.browser.as_mut().unwrap().previews;
+                        for n in 0..PAGES {
+                            previews.open("/other", &format!("{n}.html"), false);
+                        }
+                        assert_eq!(previews.pages.len(), PAGES);
+                    }
                     let (mime, body) = match params["path"].as_str().unwrap() {
                         "index.html" => (
                             "text/html",
@@ -193,17 +205,20 @@ fn addresses_name_a_page_token_and_a_file_inside_its_folder() {
 #[test]
 fn each_page_gets_a_random_origin_and_its_address_shows_the_file() {
     let mut previews = Previews::default();
-    let site = HostFile::resolve("C:/site", "index.html").unwrap();
-    let first = previews.open(&site, true);
+    let site = r"C:\site";
+    let first = previews.open(site, "index.html", true).token.clone();
     assert_eq!(first.len(), 32);
     assert!(
         first
             .bytes()
             .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
     );
-    assert_eq!(previews.open(&site, true), first, "a page keeps its origin");
-    let other = previews.open(&HostFile::resolve("C:/site", "b.html").unwrap(), true);
-    assert_ne!(other, first);
+    assert_eq!(
+        previews.open(site, "index.html", true).token,
+        first,
+        "a page keeps its origin"
+    );
+    assert_ne!(previews.open(site, "b.html", true).token, first);
     let url = page_url(&first, "a b#?%.html", Some("part-2"));
     assert!(url.starts_with(&format!(
         "https://arco-preview.{first}.localhost/a%20b%23%3F%25.html"
@@ -234,10 +249,7 @@ fn each_page_gets_a_random_origin_and_its_address_shows_the_file() {
     assert!(tab.page.is_none());
     // Only the most recently used pages are kept.
     for n in 0..PAGES {
-        previews.open(
-            &HostFile::resolve("/srv", &format!("{n}.html")).unwrap(),
-            false,
-        );
+        previews.open("/srv", &format!("{n}.html"), false);
     }
     assert_eq!(previews.pages.len(), PAGES);
     assert_eq!(previews.shown(&url), None);
@@ -351,6 +363,110 @@ fn html_links_open_rendered_and_other_files_as_source() {
         assert_eq!(reads.last().unwrap().1["path"], path);
     }
     assert_eq!(app.browser.as_ref().unwrap().tabs.len(), 1);
+}
+
+#[test]
+fn lru_waits_for_preview_inbox_queue_and_final_chunk() {
+    let mut browser = Browser::new(false);
+    browser.select_session("one", 1);
+    browser.open_page(
+        HostFile::resolve("/site", "index.html").unwrap(),
+        false,
+        None,
+    );
+    browser.used();
+    let tab = &mut browser.tabs[0];
+    let id = tab.id;
+    let url = tab.pending.take().unwrap();
+    let token = &tab.page.as_ref().unwrap().origin.token;
+    let answers = Answers::default();
+    browser.previews.inbox.push(Incoming {
+        tab: id,
+        request: request("GET", token, "/style.css"),
+        reply: answers.reply(1),
+    });
+    let discard = |b: &mut Browser| discard_oldest(std::iter::once(b), |_| Some(url.clone()));
+    assert!(!discard(&mut browser), "inbox");
+    assert!(!browser.previews.has_pending(id + 1));
+    assert!(browser.previews.admit());
+    assert!(!discard(&mut browser), "waiting");
+    assert!(browser.previews.next_read(7).is_some());
+    assert!(!discard(&mut browser), "reading");
+    let part = |data: &[u8]| {
+        Ok(Asset {
+            mime_type: "text/css".into(),
+            data: data.to_vec(),
+            size_bytes: 3,
+        })
+    };
+    assert!(browser.previews.receive(7, part(b"p")).is_some());
+    assert!(!discard(&mut browser), "between chunks");
+    assert!(answers.statuses().is_empty());
+    assert!(browser.previews.receive(7, part(b"{}")).is_none());
+    assert_eq!(answers.get(1).1, b"p{}");
+    assert!(discard(&mut browser));
+    assert!(browser.previews.live.is_empty());
+    assert_ne!(browser.tabs[0].id, id);
+}
+
+#[test]
+fn cold_preview_restores_its_host_root_fragment_and_relative_assets_after_eviction() {
+    for local in [false, true] {
+        let mut app = Conversation::default();
+        let b = app.reveal_browser();
+        b.open_page(
+            HostFile::resolve("/site", "start.html").unwrap(),
+            local,
+            None,
+        );
+        b.used();
+        let tab = &mut b.tabs[0];
+        let start = Url::parse(&tab.pending.take().unwrap()).unwrap();
+        let tail = "docs/a%20b.html?theme=dark#part%202";
+        let old = start.join(tail).unwrap();
+        if local {
+            // A hidden toolbar can still show the website visited before going back.
+            tab.show_url("https://example.test/", &b.previews);
+        } else {
+            tab.show_url(old.as_str(), &b.previews);
+        }
+        assert!(discard_oldest(std::iter::once(&mut *b), |_| Some(
+            old.to_string()
+        )));
+        for n in 0..PAGES {
+            b.previews.open("/other", &format!("{n}.html"), local);
+        }
+        assert!(b.previews.shown(old.as_str()).is_none());
+        let other = b.previews.open("/site", "start.html", !local);
+        assert!(app.reserve_webview());
+        let b = app.browser.as_mut().unwrap();
+        let (url, focus) = b.tabs[0].take_pending().unwrap();
+        assert!(!focus);
+        assert!(url.ends_with(tail));
+        let shown = b.previews.shown(&url).unwrap();
+        assert_eq!(shown.path, "/site/docs/a b.html");
+        assert_eq!(shown.local, local);
+        assert_ne!(shown.origin.token, other.token);
+        assert_eq!(b.previews.pages.len(), PAGES);
+        let resource = Url::parse(&url).unwrap().join("../css/site.css").unwrap();
+        let answers = Answers::default();
+        for (n, path) in ["/", resource.path()].into_iter().enumerate() {
+            b.previews.inbox.push(Incoming {
+                tab: b.tabs[0].id,
+                request: request("GET", &shown.origin.token, path),
+                reply: answers.reply(n),
+            });
+        }
+        assert!(b.previews.admit());
+        for (id, path) in [(1, "start.html"), (2, "css/site.css")] {
+            assert_eq!(
+                b.previews.next_read(id).unwrap(),
+                json!({
+                    "root": "/site", "path": path, "offset": 0
+                })
+            );
+        }
+    }
 }
 
 #[test]
@@ -579,7 +695,9 @@ fn a_reopened_browser_ignores_the_previous_pages_reply() {
     let mut browser = Browser::new(false);
     let token = browser
         .previews
-        .open(&HostFile::resolve("C:/other", "index.html").unwrap(), true);
+        .open(r"C:\other", "index.html", true)
+        .token
+        .clone();
     app.browser = Some(Box::new(browser));
     ask(&app, 1, request("GET", &token, "/"), answers.reply(1));
     app.serve_previews();
@@ -749,12 +867,8 @@ fn preview_tabs_show_the_host_file_and_its_actions() {
         app.backend = Some(backend);
         app.product.connected = true;
         let mut browser = Browser::new(true);
-        browser.add(None);
-        browser.tabs[0].address = path.into();
-        browser.tabs[0].page = Some(Shown {
-            path: path.into(),
-            local,
-        });
+        browser.open_page(HostFile::resolve("", path).unwrap(), local, None);
+        browser.tabs[0].pending = None;
         app.browser = Some(Box::new(browser));
         let mut d = Driver::with_size(Fixture(app), 1280., 800.);
         d.frame();

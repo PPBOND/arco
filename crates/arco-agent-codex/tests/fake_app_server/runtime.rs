@@ -370,6 +370,17 @@ impl<F: FnMut(Value)> Server<F> {
                 if self.started == 2 {
                     assert_eq!(params["effort"], "high");
                     assert_eq!(params["input"][0]["text"], "Child task");
+                    // No usable echo of the task, even as the first tool runs before the reply.
+                    (self.send)(event(
+                        "item/started",
+                        json!({"threadId":"host-2","turnId":"turn-2",
+                            "item":{"type":"userMessage","id":"empty","content":[]}}),
+                    ));
+                    (self.send)(event(
+                        "item/completed",
+                        json!({"threadId":"host-2","turnId":"turn-2",
+                            "item":{"type":"commandExecution","id":"check","command":"pwd","status":"completed"}}),
+                    ));
                 }
                 let turn = format!("turn-{}", self.started);
                 self.respond(
@@ -394,6 +405,11 @@ impl<F: FnMut(Value)> Server<F> {
                 assert_eq!(params["threadId"], "host-2");
                 assert_eq!(params["expectedTurnId"], "turn-2");
                 assert_eq!(params["input"][0]["text"], "Keep the patch small");
+                (self.send)(event(
+                    "item/completed",
+                    json!({"threadId":"host-2","turnId":"turn-2",
+                        "item":{"type":"userMessage","id":"follow-up","content":params["input"]}}),
+                ));
                 json!({"turnId":"turn-2"})
             }
             "" if message["id"] == "tool-request" => {

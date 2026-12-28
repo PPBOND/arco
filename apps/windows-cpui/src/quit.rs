@@ -97,6 +97,17 @@ impl Conversation {
         for title in self.ssh.live_titles() {
             add("square-terminal", title, tr("终端已连接", "Open terminal"));
         }
+        #[cfg(windows)]
+        if self.has_external_window() {
+            add(
+                "globe",
+                tr("独立浏览器窗口", "Temporary browser windows"),
+                tr(
+                    "退出将关闭窗口，请先保存网页内容",
+                    "Save your work before quitting. These windows will close.",
+                ),
+            );
+        }
         if self.pending_delivery() {
             add(
                 "arrow-up",

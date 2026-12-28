@@ -1,6 +1,22 @@
 use super::*;
 
 impl State {
+    fn take_local_user(&mut self, item: &ItemDraft) -> Option<String> {
+        // A steer may be the first message echoed. Its ID must not replace the opening task.
+        if let Some(start) = self.pending_start.take_if(|start| {
+            item.turn_id.as_ref().is_none_or(|turn| *turn == start.turn)
+                && match (start.text.as_deref(), plain_input(&item.kind)) {
+                    (Some(sent), Some(echo)) => sent == echo,
+                    _ => self.pending_users.is_empty(),
+                }
+        }) {
+            return Some(start.id);
+        }
+        let id = self.pending_users.pop_front()?;
+        self.steered.retain(|other| *other != id);
+        Some(id)
+    }
+
     // An interrupted turn can omit item/completed. Publish the text already
     // received before the turn boundary, without copying the accumulated body.
     pub(super) fn finish_streams(
@@ -220,11 +236,20 @@ impl Stream {
             }
             return;
         };
-        if matches!(item.kind, ItemKind::UserMessage { .. }) {
+        if let ItemKind::UserMessage { content, .. } = &item.kind {
+            if content
+                .iter()
+                .all(|part| matches!(part, ContentBlock::Text { text } if text.trim().is_empty()))
+            {
+                if !started {
+                    let id = state.user_aliases.get(&item.id).unwrap_or(&item.id);
+                    state.items.remove(id);
+                }
+                return;
+            }
             let alias = if let Some(existing) = state.user_aliases.get(&item.id).cloned() {
                 Some(existing)
-            } else if let Some(local) = state.pending_users.pop_front() {
-                state.steered.retain(|id| *id != local);
+            } else if let Some(local) = state.take_local_user(&item) {
                 state.user_aliases.insert(item.id.clone(), local.clone());
                 self.emit(SessionEvent::UserMessageAlias {
                     item_id: local.clone(),
@@ -402,6 +427,48 @@ fn append_reasoning(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_missing_task_echo_does_not_claim_the_next_turn() {
+        let (sink, _events) = mpsc::unbounded_channel();
+        let stream = Stream::new(sink, State::default());
+        let mut state = stream.state.lock().unwrap();
+        state.pending_start = Some(PendingStart {
+            id: "first".into(),
+            turn: "one".into(),
+            text: Some("Repeat".into()),
+        });
+        stream.finish_turn(&mut state, &json!({"id":"one","status":"completed"}));
+        assert!(state.pending_start.is_none());
+        let next =
+            json!({"type":"userMessage","id":"second","content":[{"type":"text","text":"Repeat"}]});
+        stream.item_update(&mut state, &next, Some("two"), false);
+        assert!(state.user_aliases.is_empty());
+    }
+
+    #[test]
+    fn a_spawn_keeps_its_prompt_when_only_the_completion_names_the_child() {
+        let (sink, mut events) = mpsc::unbounded_channel();
+        let stream = Stream::new(sink, State::default());
+        let mut item = json!({"type":"collabAgentToolCall","id":"spawn","tool":"spawnAgent",
+            "status":"inProgress","senderThreadId":"parent","receiverThreadIds":[],
+            "agentsStates":{},"prompt":"Read the fixture"});
+        let mut state = stream.state.lock().unwrap();
+        stream.item_update(&mut state, &item, Some("turn"), true);
+        item["status"] = json!("completed");
+        item["receiverThreadIds"] = json!(["worker"]);
+        item["prompt"] = Value::Null;
+        stream.item_update(&mut state, &item, Some("turn"), false);
+        events.try_recv().unwrap();
+        let SessionEvent::Item(item) = events.try_recv().unwrap() else {
+            panic!("missing completed spawn")
+        };
+        let ItemKind::ToolCall(call) = item.kind else {
+            panic!("spawn must stay a tool call")
+        };
+        assert_eq!(call.input, Some(json!("Read the fixture")));
+        assert_eq!(call.child_thread_ids, ["codex:worker"]);
+    }
 
     #[test]
     fn reasoning_keeps_the_original_suffix_or_replacement_contract() {

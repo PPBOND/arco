@@ -651,6 +651,55 @@ mod tool_cards {
         .unwrap()
     }
 
+    #[tokio::test]
+    async fn deferred_images_share_long_text_events_and_isolate_raw_images() {
+        let (_root, state, _stop) = super::super::desktop_tests::fixture();
+        state.core.sessions.insert_test_status(
+            &state.core,
+            "images",
+            arco_proto::ThreadStatus::Idle,
+        );
+        let id = "codex:images";
+        let mut connection = Connection {
+            hello: true,
+            ..Default::default()
+        };
+        let thread = state.core.sessions.get(id).unwrap();
+        connection
+            .subscriptions
+            .insert(id.into(), Subscription::new(thread, 0, Some(true)));
+        let event = |seq, output| {
+            let mut item = card();
+            let ItemKind::ToolCall(tool) = &mut item.kind else {
+                unreachable!()
+            };
+            tool.output = Some(output);
+            Arc::new(ServerEvent::Thread {
+                thread_id: id.into(),
+                seq,
+                event: ThreadEvent::ItemUpdated { item },
+            })
+        };
+        let large = "A".repeat(8 * 1024 + 4);
+        let text = event(
+            1,
+            json!({"content":[{"mimeType":"text/plain","data":large}, {"text":large}]}),
+        );
+        assert!(Arc::ptr_eq(&text, &connection.event(text.clone()).unwrap()));
+
+        let image = event(
+            2,
+            json!({"content":[{"media_type":"image/png","base64":large}]}),
+        );
+        let projected = connection.event(image.clone()).unwrap();
+        assert!(!Arc::ptr_eq(&image, &projected));
+        let payload = |frame: &ServerEvent| {
+            json!(frame)["data"]["event"]["item"]["output"]["content"][0]["base64"].take()
+        };
+        assert_eq!(payload(&image), large);
+        assert_eq!(payload(&projected), "[6 KB image]");
+    }
+
     #[test]
     fn mixed_summaries_match_the_visible_parts_after_every_event() {
         let mut last = None;

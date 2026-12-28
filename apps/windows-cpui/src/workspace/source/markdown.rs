@@ -1,15 +1,48 @@
 use super::*;
 
 use crate::document::Block;
+
+const PAGE_PAD: f32 = 20.;
+const NOTE_LEFT: f32 = 10.;
+const NOTE_RIGHT: f32 = 20.;
+
 type SelectionGroup = (&'static str, (u64, usize));
 struct Preview<'a> {
     blocks: &'a [Block],
+    width: f32,
     group: SelectionGroup,
     base: &'a str,
     info: cpui::Color,
     accent: cpui::Color,
     note_icon: std::cell::OnceCell<cpui::Bitmap>,
     last_line: Option<u64>,
+}
+
+#[test]
+fn markdown_new_rich_text_uses_the_pane_and_note_insets_in_one_pass() {
+    struct Page(Conversation);
+    impl cpui::App for Page {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            ui.column()
+                .w(320)
+                .h(160)
+                .children(|ui| self.0.markdown_preview(ui));
+        }
+    }
+    for annotated in [false, true] {
+        let mut app = Conversation::default();
+        app.workspace.preview_width = Some(320.);
+        if annotated {
+            app.workspace.file["review"]["lastLine"] = serde_json::json!(1);
+        }
+        // Warm the row height without asking CPUI for the paragraph's width.
+        (app.workspace.markdown, app.workspace.markdown_ranges) =
+            crate::document::markdown_with_ranges("one two");
+        let mut d = crate::test_driver::Driver::new(Page(app));
+        d.app.0.workspace.markdown = crate::document::markdown("one **two**");
+        d.frame();
+        assert_eq!(d.ctx.frame_times().passes, 1, "annotated={annotated}");
+    }
 }
 
 #[test]
@@ -41,8 +74,13 @@ impl Conversation {
         let base = self.workspace.markdown_base();
         let mut clicked_link = None;
         let palette = assets::current_palette();
+        let width = self
+            .workspace
+            .preview_width
+            .unwrap_or_else(|| ui.available_width());
         let preview = Preview {
             blocks: &blocks,
+            width: width - crate::code_view::PREVIEW_GUTTER - 2. * PAGE_PAD,
             group,
             base: &base,
             info: assets::color(&palette["info"]),
@@ -137,17 +175,27 @@ impl Conversation {
             shown,
         } = self.annotation(i, preview.last_line);
         let Preview { blocks, info, .. } = *preview;
-        let count = blocks.len();
-        let (top, bottom) = Self::block_spacing(blocks, i, count);
+        let content = blocks[i].content();
+        let (top, bottom) = Self::block_spacing(content, i, blocks.len());
+        // Seed new rows only. CPUI keeps measured widths and corrects nested indents.
+        let mut width = preview.width;
+        if range.is_some() {
+            width -= NOTE_LEFT + NOTE_RIGHT;
+        }
+        if matches!(content, Block::Highlighted(_)) {
+            width -= 2. * (crate::painting::CODE_PAD + 1.);
+        }
         let row = ui
             .column()
             .w(cpui::Sizing::Percent(1.))
-            .px(20)
+            .px(PAGE_PAD)
             .pt(top)
             .pb(bottom);
         let paint = |ui: &mut Ui<'_>| {
             crate::rich_text::with_texts(texts, || {
-                self.paint_markdown(ui, i, preview, clicked_link);
+                ui.with_width_estimate(width, |ui| {
+                    self.paint_markdown(ui, i, preview, clicked_link)
+                });
             });
             if active || marked {
                 ui.column()
@@ -168,8 +216,8 @@ impl Conversation {
             row.children(|ui| {
                 ui.column()
                     .w_fill()
-                    .pl(10)
-                    .pr(20)
+                    .pl(NOTE_LEFT)
+                    .pr(NOTE_RIGHT)
                     .rounded(4)
                     .bg(info.alpha(if active { 0.15 } else { 0. }))
                     .children_with_response(paint)
@@ -222,13 +270,11 @@ impl Conversation {
             }
         });
     }
-    fn block_spacing(blocks: &[Block], i: usize, count: usize) -> (f32, f32) {
+    fn block_spacing(content: &Block, i: usize, count: usize) -> (f32, f32) {
         // Web's body is `px-5 py-4` with about 10 px between blocks. A code block's
         // rows join into one framed card, so only its last row keeps the gap.
-        let gap = match blocks[i].content() {
-            crate::document::Block::CodeHeader(..)
-            | crate::document::Block::Highlighted(_)
-            | crate::document::Block::CodeFold(_) => 0.,
+        let gap = match content {
+            Block::CodeHeader(..) | Block::Highlighted(_) | Block::CodeFold(_) => 0.,
             _ => 10.,
         };
         let top = if i == 0 { 16. } else { 0. };

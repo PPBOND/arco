@@ -3,7 +3,20 @@ use arco_proto::{ContentBlock, Item, ItemKind, ToolCall, ToolContent, ToolKind, 
 use serde_json::Value;
 pub(crate) const INLINE_OUTPUT_BYTES: usize = 8 * 1024;
 /// A smaller embedded image stays in the page. It costs less than another request.
-pub(super) const INLINE_IMAGE_BYTES: usize = 8 * 1024;
+const INLINE_IMAGE_BYTES: usize = 8 * 1024;
+const IMAGE_DEPTH: usize = 12;
+
+/// Check the same payloads as `leave_out_images` before copying a shared event.
+pub(super) fn has_large_image(item: &Item) -> bool {
+    let (blocks, output) = match &item.kind {
+        ItemKind::UserMessage { content, .. } => (content.len(), None),
+        ItemKind::ToolCall(call) => (call.content.len(), call.output.as_ref()),
+        _ => return false,
+    };
+    (0..blocks).any(|index| {
+        embedded_image(item, index).is_some_and(|(_, data)| data.len() > INLINE_IMAGE_BYTES)
+    }) || output.is_some_and(|value| has_output_image(value, 0))
+}
 
 /// Empties the larger images that messages and tool calls embed. One screenshot weighs more than a
 /// long conversation, and a client reads those it shows in the size it shows them. A tool's raw
@@ -64,10 +77,40 @@ pub(crate) fn embedded_image(item: &Item, index: usize) -> Option<(&str, &str)> 
     }
 }
 
-/// Agents name an image's type beside its payload (`mimeType`, `media_type`) or in a `data:` URI.
+fn image_object(fields: &serde_json::Map<String, Value>) -> bool {
+    ["mimeType", "mime_type", "media_type"].iter().any(|name| {
+        fields
+            .get(*name)
+            .and_then(Value::as_str)
+            .is_some_and(is_image)
+    })
+}
+
+/// Agents name an image's type beside its payload or in a `data:` URI.
+fn image_field(name: &str, text: &str, image: impl FnOnce() -> bool) -> bool {
+    text.len() > INLINE_IMAGE_BYTES
+        && (text.strip_prefix("data:").is_some_and(is_image)
+            || matches!(name, "data" | "base64") && image())
+}
+
+fn has_output_image(value: &Value, depth: usize) -> bool {
+    if depth > IMAGE_DEPTH {
+        return false;
+    }
+    match value {
+        Value::Array(values) => values
+            .iter()
+            .any(|value| has_output_image(value, depth + 1)),
+        Value::Object(fields) => fields.iter().any(|(name, value)| match value {
+            Value::String(text) => image_field(name, text, || image_object(fields)),
+            value => has_output_image(value, depth + 1),
+        }),
+        _ => false,
+    }
+}
+
 fn empty_images(value: &mut Value, depth: usize) {
-    const DEPTH: usize = 12;
-    if depth > DEPTH {
+    if depth > IMAGE_DEPTH {
         return;
     }
     match value {
@@ -77,18 +120,11 @@ fn empty_images(value: &mut Value, depth: usize) {
             }
         }
         Value::Object(fields) => {
-            let image = ["mimeType", "mime_type", "media_type"].iter().any(|name| {
-                fields
-                    .get(*name)
-                    .and_then(Value::as_str)
-                    .is_some_and(is_image)
-            });
+            let image = image_object(fields);
             for (name, value) in fields {
                 match value {
-                    Value::String(text) if text.len() > INLINE_IMAGE_BYTES => {
-                        if image && matches!(name.as_str(), "data" | "base64")
-                            || text.strip_prefix("data:").is_some_and(is_image)
-                        {
+                    Value::String(text) => {
+                        if image_field(name, text, || image) {
                             *text = format!("[{} KB image]", text.len() / 4 * 3 / 1024);
                         }
                     }
@@ -304,6 +340,29 @@ mod tests {
     }
 
     #[test]
+    fn image_detection_matches_page_limits_for_uris_and_nested_output() {
+        let payload = "A".repeat(INLINE_IMAGE_BYTES);
+        let uri = format!("data:image/png;base64,{payload}");
+        let message = |uri: &str| {
+            item(json!({"type":"user_message","content":[
+                {"type":"image","mimeType":"image/png","data":null,"uri":uri}
+            ]}))
+        };
+        assert!(!has_large_image(&message(&format!(
+            "https://example.org/{payload}"
+        ))));
+        assert!(!has_large_image(&message(&uri)));
+        assert!(has_large_image(&message(&format!("{uri}AAAA"))));
+
+        let mut output = json!({"image_url":uri});
+        for _ in 0..IMAGE_DEPTH {
+            output = Value::Array(vec![output]);
+        }
+        assert!(has_output_image(&output, 0));
+        assert!(!has_output_image(&output, 1));
+    }
+
+    #[test]
     fn a_page_leaves_out_large_images_wherever_an_agent_puts_them() {
         let large = "A".repeat(INLINE_IMAGE_BYTES + 4);
         let small = "A".repeat(64);
@@ -330,7 +389,9 @@ mod tests {
             ),
         ];
         let whole = items.clone();
+        assert!(items.iter().all(has_large_image));
         leave_out_images(&mut items);
+        assert!(!items.iter().any(has_large_image));
 
         let ItemKind::UserMessage { content, .. } = &items[0].kind else {
             panic!("expected a message")

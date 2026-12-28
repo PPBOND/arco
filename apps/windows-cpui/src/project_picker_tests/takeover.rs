@@ -642,8 +642,13 @@ fn an_open_page_of_models_is_not_looked_through_for_every_frame() {
         d.frame();
     }
     assert!(has(&d, Role::ListBoxOption, "Model 0"));
+    assert!(!has(&d, Role::ListBoxOption, "Model 39"));
     assert!(!has(&d, Role::ListBoxOption, "Model 40"));
     assert_eq!(looks(&d), 100);
+    d.key(Key::Up);
+    settle(&mut d);
+    assert!(has(&d, Role::ListBoxOption, "Model 39"));
+    assert!(!has(&d, Role::ListBoxOption, "Model 0"));
 }
 
 #[test]

@@ -688,6 +688,41 @@ async fn a_child_that_codex_runs_is_active_while_it_works() {
 }
 
 #[tokio::test]
+async fn a_nested_child_is_followed_only_while_a_viewer_remains() {
+    let family = Family::new(ThreadStatus::Running).await;
+    let nested = Family::thread(&family.core, "nested", "codex:child");
+    family
+        .parent
+        .state
+        .lock()
+        .unwrap()
+        .observe_child(
+            "nested".into(),
+            ChildThreadState {
+                status: Some(ThreadStatus::Running),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let operation = nested.operations.lock().await;
+    nested.add_subscriber();
+    family.core.follow_if_open("codex:nested");
+    tokio::task::yield_now().await;
+    nested.remove_subscriber();
+    drop(operation);
+    // Wait behind the follow that was queued while the viewer was present.
+    drop(nested.operations.lock().await);
+    assert!(family.owner.listeners.lock().unwrap().is_empty());
+    assert_eq!(family.codex.reads.load(Ordering::Relaxed), 0);
+
+    let watch = family.core.follow_child("codex:nested").await.unwrap();
+    assert!(nested.state.lock().unwrap().following.is_some());
+    assert_eq!(family.owner.listeners.lock().unwrap()[0].0, "nested");
+    drop(watch);
+    assert!(nested.state.lock().unwrap().following.is_none());
+}
+
+#[tokio::test]
 async fn the_child_of_a_child_is_reached_through_the_conversation_at_the_top() {
     let family = Family::new(ThreadStatus::Running).await;
     let nested = Family::thread(&family.core, "nested", "codex:child");

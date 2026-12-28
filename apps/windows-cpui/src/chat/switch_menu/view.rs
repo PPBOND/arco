@@ -5,7 +5,7 @@ impl MenuView<'_> {
         let mut action = MenuAction::default();
         let zh = self.zh;
         let page = state.page.clone().unwrap_or_default();
-        ui.column().w_fill().p(5).gap(2).children(|ui| {
+        ui.column().w_fill().p(4).gap(2).children(|ui| {
             if busy {
                 ui.text(if zh {
                     "当前消息正在处理，请稍后再切换"
@@ -154,24 +154,21 @@ impl MenuView<'_> {
         action: &mut MenuAction,
     ) -> bool {
         let Self {
-            look,
-            agents,
-            width,
-            zh,
-            ..
+            agents, width, zh, ..
         } = *self;
         let Some(AgentInfo { name, auth, .. }) = agents.iter().find(|a| a.id == page) else {
             state.page = Some(String::new());
             return false;
         };
         state.list.open(&state.targets, page);
+        let look = PickerLook::models(ui, width, state.list.rated);
         let models = state.list.models();
         let profile = models
             .first()
             .and_then(|m| state.targets[m.at].target.account.as_deref())
             .or(auth.account.as_deref());
         let mark = assets::icon_color_at(ui, page, true, look.strong, 16.);
-        if picker_title(ui, look, width, (name, profile)) {
+        if picker_title(ui, &look, width, (name, profile)) {
             state.page = Some(String::new());
             state.search.clear();
             if state.loading || !state.error.is_empty() {
@@ -189,16 +186,15 @@ impl MenuView<'_> {
         let tried = state.prepared_for.as_deref() == Some(page);
         // A cached Dario catalogue is already scoped to this workspace and
         // adapter version. Preparing again can create a fresh native session.
-        let mut rows = models.iter().map(|m| &state.targets[m.at]);
-        let cached = page == "dario" && rows.any(|row| row.access_mode.is_some());
+        let cached = page == "dario" && state.list.has_access;
         if state.error.is_empty() && !state.loading && !tried && !cached {
             action.prepare = Some(page.to_owned());
         }
         if !models.is_empty() {
-            self.models(ui, state, &mark, action);
+            self.models(ui, state, &mark, &look, action);
         } else if state.error.is_empty() {
             if state.loading || !tried {
-                picker_loading(ui, look, width, &mark);
+                picker_loading(ui, &look, width, &mark);
             } else if retry_empty(ui, zh) {
                 action.prepare = Some(page.to_owned());
             }
@@ -211,12 +207,16 @@ impl MenuView<'_> {
         ui: &mut Ui<'_>,
         state: &mut SwitchMenu,
         mark: &cpui::Bitmap,
+        look: &PickerLook,
         action: &mut MenuAction,
     ) {
-        let Self {
-            width, look, zh, ..
-        } = *self;
+        let Self { width, zh, .. } = *self;
         let tr = |cn: &'static str, en: &'static str| if zh { cn } else { en };
+        let selected = self
+            .draft_target
+            .filter(|t| state.page.as_deref() == Some(t.agent_id.as_str()))
+            .and_then(|t| state.target_index(t))
+            .or(state.list.active);
         let SwitchMenu {
             search,
             targets,
@@ -224,62 +224,99 @@ impl MenuView<'_> {
             ..
         } = state;
         model_filter(ui, search, list.models().len());
-        list.search(search);
-        let (targets, list) = (&*targets, &*list);
-        let rows = || list.models().iter().map(move |m| &targets[m.at]);
-        let look = PickerLook {
-            row: width - 26.,
-            compact: true,
-            meters: width >= 330. && list.rated,
-            ..*look
-        };
-        picker_head(ui, &look, assets::t("composer.model"));
-        let selected = self
-            .draft_target
-            .and_then(|t| rows().find(|m| m.target.same_model(t)))
-            .or_else(|| rows().find(|m| m.active));
+        let filtered = list.search(search);
+        let targets = &*targets;
+        let count = list.count();
+        let target = list.focus;
+        let mut focused = None;
+        picker_head(ui, look, assets::t("composer.model"));
+        let selected = selected.map(|at| &targets[at]);
         let mut caption = selected.and_then(|m| m.description.as_deref());
-        ui.scroll().w_fill().max_h(260).gap(0).children(|ui| {
-            for entry in list.found() {
-                let row = &targets[entry.at];
-                let model = &row.target;
-                let detail = row.description.as_deref().unwrap_or_else(|| {
-                    if model.model.eq_ignore_ascii_case(&model.label) {
-                        ""
-                    } else {
-                        &model.model
-                    }
+        let mut paint = |ui: &mut Ui<'_>, index: usize| {
+            let entry = list.found(index);
+            let row = &targets[entry.at];
+            let model = &row.target;
+            let detail = row.description.as_deref().unwrap_or_else(|| {
+                if model.model.eq_ignore_ascii_case(&model.label) {
+                    ""
+                } else {
+                    &model.model
+                }
+            });
+            let response = self.model_row(ui, (model, &entry.choice), detail, mark, look);
+            if target == Some(index) {
+                ui.focus(&response.row);
+            }
+            if ui.is_focused(&response.row) {
+                focused = Some(index);
+            }
+            if response.lit {
+                caption = Some(if detail.is_empty() {
+                    &model.label
+                } else {
+                    detail
                 });
-                let response = self.model_row(ui, (model, &entry.choice), detail, mark, &look);
-                if response.lit {
-                    caption = Some(if detail.is_empty() {
-                        &model.label
-                    } else {
-                        detail
-                    });
-                }
-                if response.chosen {
-                    action.picked = Some(
-                        self.draft_target
-                            .filter(|t| t.same_model(model))
-                            .unwrap_or(model)
-                            .clone(),
-                    );
-                    if row.settings.is_none()
-                        && (model.agent_id == "dario" || rows().any(|m| m.settings.is_some()))
-                    {
-                        if model.agent_id != "dario" {
-                            action.prepare = Some(model.agent_id.clone());
-                        }
-                    } else if row.settings.as_ref().is_none_or(Vec::is_empty) {
-                        ui.close_popover();
+            }
+            if response.row.clicked() {
+                action.picked = Some(
+                    self.draft_target
+                        .filter(|t| t.same_model(model))
+                        .unwrap_or(model)
+                        .clone(),
+                );
+                if row.settings.is_none()
+                    && (model.agent_id == "dario"
+                        || list
+                            .models()
+                            .iter()
+                            .any(|m| targets[m.at].settings.is_some()))
+                {
+                    if model.agent_id != "dario" {
+                        action.prepare = Some(model.agent_id.clone());
                     }
+                } else if row.settings.as_ref().is_none_or(Vec::is_empty) {
+                    ui.close_popover();
                 }
             }
-            if list.found().next().is_none() {
-                ui.text(assets::t("find.noResults")).text_sm().muted();
+        };
+        if count == 0 {
+            ui.text(assets::t("find.noResults")).text_sm().muted();
+        } else if count < 8 {
+            // A short list sizes itself to the descriptions and the user's text scale.
+            ui.scroll().w_fill().max_h(260).gap(0).children(|ui| {
+                for index in 0..count {
+                    paint(ui, index);
+                }
+            });
+        } else {
+            let shown = ui
+                .list(count)
+                .estimated_row_height(44.)
+                .h(260.)
+                .row_key(|index| list.found(index).at)
+                .show(paint);
+            let navigating = ui.input().preedit.is_empty();
+            let down = navigating && ui.take_key(super::super::Key::Down);
+            let up = navigating && ui.take_key(super::super::Key::Up);
+            if down || up {
+                let from = target.or(focused);
+                list.focus = Some(if down {
+                    from.map_or(0, |i| (i + 1) % count)
+                } else {
+                    (from.unwrap_or(0) + count - 1) % count
+                });
+            } else if target == focused {
+                list.focus = None;
             }
-        });
+            if let Some(index) = list.focus.or(target) {
+                ui.scroll_to_row(&shown, index);
+                if list.focus.is_some() {
+                    ui.waker().wake();
+                }
+            } else if filtered {
+                ui.set_top_row(&shown, 0, 0.);
+            }
+        }
         if let Some(row) = selected
             && row.target.agent_id == "dario"
             && row.settings.is_none()
@@ -320,7 +357,7 @@ impl MenuView<'_> {
                 ui.separator();
             }
             if let Some((id, value)) =
-                super::super::model::ModelMenu::settings(&parts, ui, &look, &options)
+                super::super::model::ModelMenu::settings(&parts, ui, look, &options)
             {
                 let mut target = target.clone();
                 target.inference.insert(id, value);
@@ -330,9 +367,9 @@ impl MenuView<'_> {
         ui.separator();
         picker_foot(
             ui,
-            &look,
+            look,
             caption.unwrap_or(tr("选择后，下次发送时切换", "Switches on your next send")),
-            width - 10.,
+            width - 8.,
         );
     }
 

@@ -325,6 +325,16 @@ impl Timeline {
                     .cloned()
                     .unwrap_or_default();
             }
+            // A native spawn has a receipt in the parent's history, not a digest in Family.
+            ItemKind::UserMessage {
+                from: Some(arco_proto::MessageSource::Parent { thread_id }),
+                ..
+            } if crate::history::is_codex(&self.summary.agent_id)
+                && self.summary.parent.as_ref().is_some_and(|parent| {
+                    !parent.delegated
+                        && parent.confidence == arco_proto::LinkConfidence::Exact
+                        && parent.thread_id == *thread_id
+                }) => {}
             ItemKind::UserMessage { content, from } => *from = self.family.source(content),
             _ => {}
         }

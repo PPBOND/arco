@@ -108,6 +108,69 @@ fn select_model(d: &mut crate::test_driver::Driver<crate::project_picker_tests::
 }
 
 #[test]
+fn switching_codex_accounts_keeps_model_rows_and_seven_effort_segments() {
+    let account = "codex-0123456789abcdef";
+    let (mut d, mut rx) = super::composer::existing_picker(true);
+    let product = &mut d.app.0.product;
+    let mut other = product.agents[0].clone();
+    other.id = account.into();
+    other.name = "Codex · Work".into();
+    product.agents.push(other);
+    product.options[1]
+        .choices
+        .push(serde_json::from_value(json!({"value":"persistent","name":"persistent"})).unwrap());
+    let mut rows: Vec<_> = product.options[0]
+        .choices
+        .iter()
+        .enumerate()
+        .map(|(i, choice)| {
+            json!({
+                "agentId":account,"account":"Work","optionId":"model","model":choice.value,
+                "label":choice.name,"version":"fixture","active":i == 0,
+                "description":choice.description,"settings":&product.options[1..]
+            })
+        })
+        .collect();
+    // Exercise the searchable, virtualized list on the other account.
+    for id in ["gpt-6.2-astra", "gpt-6.3-astra"] {
+        rows.push(
+            json!({"agentId":account,"optionId":"model","model":id,"label":id,"version":"fixture"}),
+        );
+    }
+    d.click(Role::Button, "GPT-6.1-Sol High");
+    settle(&mut d);
+    let layout = |d: &Driver<Page>| {
+        let row = d.node(Role::ListBoxOption, "GPT-6.1-Sol").bounds().unwrap();
+        let low = d.node(Role::RadioButton, "Low").bounds().unwrap();
+        let last = d.node(Role::RadioButton, "Persistent").bounds().unwrap();
+        assert_eq!(low.y0, last.y0);
+        (row.width(), row.height(), last.x1 - low.x0)
+    };
+    let native = layout(&d);
+    save(&mut d, "codex-current");
+    d.click(Role::Button, "切换智能体");
+    settle(&mut d);
+    let request = rpcs(&mut rx)
+        .into_iter()
+        .find(|(_, method, _)| *method == "conversations.targets")
+        .unwrap()
+        .0;
+    d.app.0.receive_reply(request, json!(rows));
+    settle(&mut d);
+    d.click(Role::Button, "Codex · Work");
+    settle(&mut d);
+    save(&mut d, "codex-work");
+    assert_eq!(layout(&d), native);
+    d.click(Role::RadioButton, "Persistent");
+    settle(&mut d);
+    let app = &d.app.0;
+    let target = &app.product.continuity.routes[&app.selected].target;
+    assert_eq!(target.agent_id, account);
+    assert_eq!(target.inference["reasoning_effort"], "persistent");
+    assert_eq!(app.product.options[1].current_value, "high");
+}
+
+#[test]
 fn the_model_picker_fits_a_narrow_window() {
     let width = 380.;
     let (mut app, _commands) = fixture(false, "zh");

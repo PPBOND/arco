@@ -99,14 +99,14 @@ fn takeover_file_round_trip_keeps_destination_and_exact_body() {
         &Saved {
             target: Some(serde_json::from_value(target).unwrap()),
             text: "newer draft".into(),
-            attempt: Some(Attempt {
+            attempt: Some(Arc::new(Attempt {
                 image_slots: vec![],
                 method: "conversations.submit".to_owned(),
                 params: params.clone(),
                 text: "sent".into(),
                 reviews: vec![],
                 replies: vec![],
-            }),
+            })),
             ..Default::default()
         },
         1,
@@ -215,7 +215,7 @@ fn malformed_receipts_block_only_their_own_draft() {
             version: 2,
             key: key.into(),
             draft: Saved {
-                attempt: Some(receipt),
+                attempt: Some(receipt.into()),
                 ..Default::default()
             },
         };

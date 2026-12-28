@@ -447,6 +447,66 @@ impl cpui::App for SelectionPage {
 
 #[cfg(windows)]
 #[test]
+fn unwrapped_patch_reuses_width_until_scale_context_or_snapshot_changes() {
+    let mut app = Conversation::default();
+    app.product.prefs["codeWrap"] = json!(false);
+    app.read_diff("a.rs".into(), None, None);
+    let mut base = json!({
+        "path":"a.rs", "snapshot":"s", "binary":false, "truncated":false, "notes":[],
+        "gaps":[{"beforeRow":0,"oldLine":1,"newLine":1,"count":1}],
+        "rows":[{"kind":"context","text":"base","oldLine":2,"newLine":2}]
+    });
+    app.receive_reply(app.product.next, base.clone());
+    let mut d = crate::test_driver::Driver::new(SelectionPage(app));
+    let width = d.app.0.workspace.code.width;
+    assert!(width > 0.);
+    let reopen = |app: &mut Conversation| {
+        app.read_file("other".into());
+        app.read_diff("a.rs".into(), None, None);
+    };
+    reopen(&mut d.app.0);
+    d.frame();
+    assert_eq!(d.app.0.workspace.code.width, width);
+    assert_eq!(d.app.0.workspace.code.measured_bytes, 0);
+    reopen(&mut d.app.0);
+    d.app.0.product.prefs["fontMono"] = json!("fixture mono");
+    d.frame();
+    assert_eq!(d.app.0.workspace.code.measured_bytes, "base".len());
+    reopen(&mut d.app.0);
+    d.ctx.set_system_text_scale(1.5);
+    d.frame();
+    d.frame();
+    let scaled = d.app.0.workspace.code.width;
+    assert!(scaled > width);
+    assert_eq!(d.app.0.workspace.code.measured_bytes, "base".len());
+
+    d.app
+        .0
+        .workspace
+        .insert_context(
+            1,
+            1,
+            1,
+            json!([
+                {"kind":"context","text":"a much wider line","oldLine":1,"newLine":1}
+            ]),
+        )
+        .unwrap();
+    d.frame();
+    assert!(d.app.0.workspace.code.width > scaled);
+    reopen(&mut d.app.0);
+    d.frame();
+    assert_eq!(d.app.0.workspace.code.width, scaled);
+    base["snapshot"] = json!("changed");
+    base["rows"][0]["text"] = json!("x");
+    d.app.0.receive_reply(d.app.0.product.next, base);
+    d.frame();
+    assert!(d.app.0.workspace.code.width < scaled);
+    assert_eq!(d.app.0.workspace.code.measured_bytes, 1);
+}
+
+#[cfg(windows)]
+#[test]
 fn source_and_diff_wrap_short_rows_and_scroll_unwrapped_text_horizontally() {
     for diff in [false, true] {
         for text_scale in [1., 1.5] {

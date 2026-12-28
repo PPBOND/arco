@@ -352,6 +352,74 @@ fn reindexing_a_grown_transcript_rewrites_only_changed_and_new_rows() {
     assert_eq!(found("xigua"), [Some("x".to_owned())]);
 }
 
+#[test]
+fn cached_reindex_reads_item_rows_once_after_append_change_and_delete() {
+    let index = Index::temporary();
+    let thread = batch_thread(0);
+    let mut projection = batch_projection(&thread);
+    // Keep the counters of both statements across the other work of a batch.
+    index
+        .0
+        .lock()
+        .unwrap()
+        .set_prepared_statement_cache_capacity(128);
+    let write = |mark, projection: &Projection| {
+        index
+            .index(&thread, Some(mark), projection, &thread.title)
+            .unwrap();
+        let conn = index.0.lock().unwrap();
+        let runs = |sql| {
+            conn.prepare_cached(sql)
+                .unwrap()
+                .reset_status(rusqlite::StatementStatus::Run)
+        };
+        (runs(messages::LIVE_ITEMS), runs(messages::LIVE_BODIES))
+    };
+    assert_eq!(write("one", &projection), (1, 1));
+    assert_eq!(write("two", &projection), (1, 0));
+    projection.messages.push(IndexedMessage {
+        item_id: "added".into(),
+        text: "apricot".into(),
+    });
+    assert_eq!(write("three", &projection), (1, 0));
+    assert_eq!(write("four", &projection), (1, 0));
+    projection.messages[0].text = "peach".into();
+    assert_eq!(write("five", &projection), (1, 0));
+    projection.messages.pop();
+    assert_eq!(write("six", &projection), (1, 0));
+    assert_eq!(write("seven", &projection), (1, 0));
+    assert!(search_rows(&index, "apricot").is_empty());
+    assert_eq!(
+        search_rows(&index, "peach")[0].1.as_deref(),
+        Some("batch-0:a")
+    );
+}
+
+#[test]
+fn duplicate_item_ids_bypass_cached_digests() {
+    let index = Index::temporary();
+    let thread = batch_thread(0);
+    let mut projection = batch_projection(&thread);
+    let write = |projection: &Projection| {
+        index
+            .index(&thread, Some("same"), projection, &thread.title)
+            .unwrap();
+    };
+    write(&projection);
+    projection.messages.push(IndexedMessage {
+        item_id: projection.messages[0].item_id.clone(),
+        text: "secondbody".into(),
+    });
+    write(&projection);
+    for word in ["shared", "secondbody"] {
+        assert_eq!(search_rows(&index, word)[0].1.as_deref(), Some("batch-0:a"));
+    }
+    projection.messages.pop();
+    write(&projection);
+    assert!(search_rows(&index, "secondbody").is_empty());
+    assert_eq!(search_rows(&index, "shared").len(), 1);
+}
+
 /// Reindexing compares item digests remembered from the last write only while no other writer
 /// touched the thread's rows; a live patch or a row rewritten under the same mark is read back.
 #[test]

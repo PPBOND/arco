@@ -88,12 +88,29 @@ struct State {
     reasoning: HashMap<String, BTreeMap<(bool, u64), String>>,
     pending: HashMap<String, Pending>,
     async_questions: HashSet<String>,
+    /// Acknowledged without an echo. A later steer can still have one.
+    pending_start: Option<PendingStart>,
     pending_users: VecDeque<String>,
     /// Those of `pending_users` that Codex accepted for the running turn.
     steered: Vec<String>,
     user_aliases: HashMap<String, String>,
     /// The thread is a child in the session of its parent, and its turns take no input from here.
     led: bool,
+}
+
+struct PendingStart {
+    id: String,
+    turn: String,
+    text: Option<String>,
+}
+
+fn plain_input(kind: &ItemKind) -> Option<&str> {
+    if let ItemKind::UserMessage { content, .. } = kind
+        && let [ContentBlock::Text { text }] = content.as_slice()
+    {
+        return Some(text);
+    }
+    None
 }
 
 struct TurnTiming {
@@ -312,6 +329,7 @@ fn draft(id: &str, turn: Option<&str>, kind: ItemKind) -> ItemDraft {
 
 fn reconcile(item: &mut ItemDraft, previous: ItemDraft) {
     item.ts = item.ts.or(previous.ts);
+    let same_turn = item.turn_id == previous.turn_id;
     item.turn_id = item.turn_id.take().or(previous.turn_id);
     match (&mut item.kind, previous.kind) {
         (ItemKind::AgentMessage { text, .. }, ItemKind::AgentMessage { text: previous, .. })
@@ -326,6 +344,16 @@ fn reconcile(item: &mut ItemDraft, previous: ItemDraft) {
             *entries = previous;
         }
         (ItemKind::ToolCall(tool), ItemKind::ToolCall(previous)) => {
+            if same_turn
+                && tool.kind == arco_proto::ToolKind::Agent
+                && previous.kind == tool.kind
+                && tool.name.as_deref() == Some("spawnAgent")
+                && previous.name == tool.name
+                && tool.input.is_none()
+                && previous.input.as_ref().is_some_and(Value::is_string)
+            {
+                tool.input = previous.input;
+            }
             if let (
                 Some(ToolContent::Terminal { output, .. }),
                 Some(ToolContent::Terminal {

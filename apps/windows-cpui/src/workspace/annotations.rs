@@ -363,8 +363,9 @@ impl Conversation {
                 .workspace
                 .preview_width
                 .unwrap_or_else(|| ui.available_width());
-            // Reserve the 10 px preview scrollbar and a small text inset.
-            cpui::Sizing::Fixed((width - 2. * number_width - 16. - 2. - 14.).max(1.))
+            cpui::Sizing::Fixed(
+                (width - 2. * number_width - 16. - 2. - crate::code_view::PREVIEW_GUTTER).max(1.),
+            )
         } else {
             cpui::Sizing::FILL
         }

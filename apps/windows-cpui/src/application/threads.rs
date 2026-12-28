@@ -30,6 +30,8 @@ impl Conversation {
         }
         let single = threads.len() == 1;
         for thread in threads {
+            #[cfg(windows)]
+            self.product.continuity.logical.removed.remove(&thread.id);
             if let Some(link) = thread.parent.as_ref().filter(|p| p.delegated) {
                 let delegated = &mut self.product.catalogue.delegated;
                 let children = delegated.entry(link.thread_id.clone()).or_default();
@@ -87,6 +89,16 @@ impl Conversation {
         }
     }
     pub(crate) fn remove_threads(&mut self, ids: Vec<String>) {
+        #[cfg(windows)]
+        self.product
+            .continuity
+            .logical
+            .removed
+            .extend(ids.iter().cloned());
+        self.prune_threads(ids);
+    }
+
+    pub(crate) fn prune_threads(&mut self, ids: Vec<String>) {
         self.product.catalogue.clock += 1;
         for id in &ids {
             self.recent.remove(id);
@@ -102,6 +114,8 @@ impl Conversation {
                 .remove(&crate::catalogue::Scope::Children(id.clone()));
         }
         let removed: HashSet<_> = ids.into_iter().collect();
+        #[cfg(windows)]
+        self.forget_browser_sessions(&removed);
         self.close_removed(&removed);
         self.product.catalogue.delegated.retain(|parent, children| {
             children.retain(|child| !removed.contains(child));

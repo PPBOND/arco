@@ -232,6 +232,7 @@ impl Workspace {
     }
     pub(crate) fn set_review(&mut self, mut value: Value) {
         self.content_revision += 1;
+        self.code = Default::default();
         let rows = value
             .get_mut("rows")
             .and_then(Value::as_array_mut)
@@ -281,13 +282,16 @@ impl Workspace {
         if self.detail != Detail::WorktreeReview || !review["snapshot"].is_string() {
             return;
         }
-        if let Some(gaps) = patch.base_gaps.take() {
+        if let Some((gaps, largest)) = patch.base.take() {
             // Each index refers to the state at insertion time, so undo in reverse.
             for range in patch.insertions.drain(..).rev() {
                 patch.rows.drain(range);
             }
-            patch.largest = largest_lines(&patch.rows);
+            patch.largest = largest;
             review["gaps"] = gaps;
+        } else {
+            // A folded patch cannot reuse a maximum that included expanded context.
+            patch.cached_width = self.code.take_diff_width();
         }
         // Move ownership on navigation. This keeps fresh notes and metadata without
         // cloning a large patch on every refresh or cache hit.
@@ -305,6 +309,9 @@ impl Workspace {
             .iter()
             .position(|((path, old), ..)| path == &self.path && old == &self.old_path)?;
         (_, self.review, self.patch) = self.recent_reviews.remove(at);
+        if let Some(width) = self.patch.cached_width.take() {
+            self.code.restore_diff_width(width);
+        }
         self.index_gaps();
         self.restore_note();
         Some(self.review["snapshot"].clone())
@@ -331,13 +338,13 @@ impl Workspace {
         self.content_revision += 1;
         let inserted = &self.patch.rows[range.clone()];
         self.code.inserted(inserted);
+        if self.patch.base.is_none() {
+            self.patch.base = Some((self.review["gaps"].take(), self.patch.largest));
+        }
         for (max, n) in self.patch.largest.iter_mut().zip(largest_lines(inserted)) {
             *max = (*max).max(n);
         }
         self.patch.insertions.push(range);
-        if self.patch.base_gaps.is_none() {
-            self.patch.base_gaps = Some(self.review["gaps"].take());
-        }
         // Normalize optional metadata exactly as the original whole-review conversion did.
         self.review = json!(review);
         self.context_rows += count as usize;
@@ -585,7 +592,8 @@ pub(crate) struct Patch {
     pub(crate) rows: Vec<GitReviewRow>,
     row_error: Option<String>,
     largest: [u32; 2],
-    base_gaps: Option<Value>,
+    base: Option<(Value, [u32; 2])>,
+    cached_width: Option<crate::code_view::DiffWidth>,
     insertions: Vec<std::ops::Range<usize>>,
 }
 impl Patch {

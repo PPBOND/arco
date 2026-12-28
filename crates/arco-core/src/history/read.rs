@@ -202,12 +202,16 @@ impl Core {
         let id = summary.native_id.clone();
         let profile = arco_proto::is_added_agent(&summary.agent_id);
         let cache = self.native_reads.clone();
-        blocking_history(
+        let mut stored = blocking_history(
             self.history_reads.clone(),
             job("read", &summary.agent_id, Some(&id)),
             move || native::codex_fallback(&root, &id, paths, profile, &cache.codex, for_index),
         )
-        .await
+        .await?;
+        if !for_index && let Some(history) = &mut stored {
+            self.show_codex_task(summary, history).await;
+        }
+        Ok(stored)
     }
 
     #[cfg(feature = "codex")]
@@ -264,10 +268,22 @@ impl Core {
                 defer,
                 open,
             };
-            self.with_projection("page", summary, move |cache, root, id, files, store| {
-                cache.numbered_page(root, id, files, store, at)
-            })
-            .await
+            let mut page = self
+                .with_projection("page", summary, move |cache, root, id, files, store| {
+                    cache.numbered_page(root, id, files, store, at)
+                })
+                .await?;
+            // Native child pages count rollout lines from one. The first line is session_meta.
+            if !page.has_more
+                && page.items.first().is_some_and(|item| {
+                    item.ordinal > 1
+                        && !matches!(item.kind, arco_proto::ItemKind::UserMessage { .. })
+                })
+                && let Some(task) = self.codex_task(summary).await
+            {
+                page.items.insert(0, task);
+            }
+            Some(page)
         }
         #[cfg(not(feature = "codex"))]
         {
@@ -400,6 +416,81 @@ impl Core {
         }
     }
 
+    /// A native Codex child can get an encrypted NEW_TASK. Show the parent's public spawn call
+    /// under its own identity, without interpreting the letter or sending anything to the child.
+    async fn codex_task(&self, child: &ThreadSummary) -> Option<arco_proto::Item> {
+        use arco_proto::{ContentBlock, Item, ItemKind, LinkConfidence, MessageSource};
+
+        let link = child.parent.as_ref()?;
+        let (agent, parent) = link.thread_id.split_once(':')?;
+        if link.delegated
+            || link.confidence != LinkConfidence::Exact
+            || !is_codex(agent)
+            || agent != child.agent_id
+            || parent.is_empty()
+            || parent == child.native_id
+            || child.live
+            || from_desktop_catalog(child)
+            || self.check_thread_visible(&link.thread_id).is_err()
+            || self.thread_purged(&link.thread_id)
+        {
+            return None;
+        }
+        let (id, ts, text) = match self.live_spawn(child) {
+            Some(spawn) => spawn,
+            #[cfg(feature = "codex")]
+            None => {
+                let (root, _) = self.history_projection(child).await?;
+                let (parent, id) = (parent.to_owned(), child.native_id.clone());
+                let cache = self.projections.clone();
+                let job = job("spawn", agent, Some(&id));
+                blocking_history(self.history_reads.clone(), job, move || {
+                    cache.stored_spawn(&root, &parent, &id)
+                })
+                .await
+                .ok()??
+            }
+            #[cfg(not(feature = "codex"))]
+            None => return None,
+        };
+        if id.is_empty()
+            || text.trim().is_empty()
+            || link.call_id.as_ref().is_some_and(|call| *call != id)
+        {
+            return None;
+        }
+        Some(Item {
+            id: format!("codex-spawn:{id}"),
+            ordinal: 1,
+            ts,
+            turn_id: None,
+            kind: ItemKind::UserMessage {
+                content: vec![ContentBlock::Text { text }],
+                from: Some(MessageSource::Parent {
+                    thread_id: link.thread_id.clone(),
+                }),
+            },
+        })
+    }
+
+    async fn show_codex_task(&self, summary: &ThreadSummary, history: &mut Transcript) {
+        if !matches!(
+            history.items.first().map(|i| &i.kind),
+            Some(arco_proto::ItemKind::UserMessage { .. })
+        ) && let Some(task) = self.codex_task(summary).await
+        {
+            history.items.insert(
+                0,
+                arco_agent_api::ItemDraft {
+                    id: task.id,
+                    ts: task.ts,
+                    turn_id: None,
+                    kind: task.kind,
+                },
+            );
+        }
+    }
+
     pub(crate) async fn read_history_items(
         &self,
         agent: &Arc<dyn Agent>,
@@ -437,7 +528,7 @@ impl Core {
         } else {
             Ok(None)
         };
-        let result = self.read_authoritative_history_items(agent, summary).await;
+        let mut result = self.read_authoritative_history_items(agent, summary).await;
         #[cfg(feature = "codex")]
         if is_codex(agent.id())
             && result
@@ -452,6 +543,11 @@ impl Core {
             if let Some(transcript) = local? {
                 return Ok(transcript);
             }
+        }
+        if is_codex(agent.id())
+            && let Ok(history) = &mut result
+        {
+            self.show_codex_task(summary, history).await;
         }
         result
     }

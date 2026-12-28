@@ -92,7 +92,17 @@ pub(super) fn read_rollouts(spans: &[Span], id: &str) -> Result<Transcript> {
     let mut projection = RolloutProjection::default();
     for span in spans {
         visit_events(span, |part, at, row| {
-            projection.observe(row, id, part, at.index);
+            // Without a prepared history there is no separate mailbox merge.
+            if span.of_child
+                && row["type"] == "response_item"
+                && row["payload"]["type"] == "agent_message"
+            {
+                if let Some(mail) = Mail::from_row(row) {
+                    projection.put(mail.into_item());
+                }
+            } else {
+                projection.observe(row, id, part, at.index);
+            }
         })?;
     }
     Ok(Transcript {

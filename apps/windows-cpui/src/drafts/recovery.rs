@@ -569,6 +569,7 @@ impl Conversation {
                 .insert(key.to_owned(), draft.replies);
         }
         if let Some(attempt) = draft.attempt {
+            let attempt = Arc::unwrap_or_clone(attempt);
             let method = match attempt.method.as_str() {
                 "threads.start" => "threads.start",
                 "threads.send" => "threads.send",

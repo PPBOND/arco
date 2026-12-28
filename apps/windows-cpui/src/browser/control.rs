@@ -1,18 +1,64 @@
 //! Pairing and tab ownership are separate from browser navigation. Keep the
 //! handoff controls in native UI, outside the page's hit-test area.
-use super::{Tab, Ui, WebViewExtWindows, allowed, assets, mcp};
+use super::{Browser, Tab, Ui, WebViewExtWindows, allowed, assets, mcp};
 use mcp::Control;
 use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Action {
+    View,
     Handoff,
     Stop,
 }
 
+impl Browser {
+    pub(super) fn control_bar(&mut self, ui: &mut Ui<'_>, zh: bool) {
+        let Some(index) = self.target else { return };
+        let tab = &mut self.tabs[index];
+        let Some(grant) = &tab.grant else { return };
+        let background = index != self.active;
+        let active = grant.recently_active();
+        if active {
+            ui.request_repaint_after(std::time::Duration::from_secs(4));
+        }
+        let action = control_pill(ui, zh, grant.control(), active, background);
+        tab.apply_control(ui, action);
+        if background && matches!(action, Some(Action::View | Action::Handoff)) {
+            self.activate(index);
+            // The page area above was laid out for the previous tab's controls.
+            self.viewport = None;
+        }
+    }
+
+    pub(super) fn sync_target(&mut self, ui: &mut Ui<'_>, open: bool) {
+        let Some(index) = self.target else { return };
+        let tab = &mut self.tabs[index];
+        if index != self.active || !open {
+            tab.sync_control(ui, open);
+        }
+        if tab.grant.is_none() {
+            self.target = None;
+            if index != self.active {
+                self.background(index);
+            }
+        }
+    }
+}
+
 impl Tab {
+    /// Overlays block the child HWND, but the toolbar above it still belongs to the user.
+    pub(super) fn agent_controls_view(&self) -> bool {
+        matches!(&self.grant, Some(g) if g.control() == Control::Agent) && self.external.is_none()
+    }
+
+    pub(super) fn approved(&self) -> bool {
+        self.grant
+            .as_ref()
+            .is_some_and(|grant| matches!(grant.control(), Control::Agent | Control::User))
+    }
+
     pub(super) fn pair_button(&mut self, ui: &mut Ui<'_>, zh: bool) {
-        if self.grant.is_some() {
+        if self.grant.is_some() || self.paired_elsewhere {
             return;
         }
         let label = if zh {
@@ -32,20 +78,39 @@ impl Tab {
         {
             return;
         }
-        let Some(url) = self
-            .view
-            .as_ref()
-            .and_then(|v| v.url().ok())
-            .filter(|s| allowed(s))
-        else {
-            return;
+        let (url, epoch) = if let Some(target) = &self.external {
+            let Some(url) = target
+                .url()
+                .filter(|url| allowed(url) && !super::preview::preview_address(url))
+            else {
+                self.error = Some(
+                    if zh {
+                        "请等待外部网页加载完成"
+                    } else {
+                        "Wait for the external page to load"
+                    }
+                    .into(),
+                );
+                return;
+            };
+            (url, target.epoch())
+        } else {
+            let Some(url) = self
+                .view
+                .as_ref()
+                .and_then(|v| v.url().ok())
+                .filter(|s| allowed(s))
+            else {
+                return;
+            };
+            // A preview keeps showing its file, never its private address.
+            if !super::preview::preview_address(&url) {
+                self.address.clone_from(&url);
+            }
+            (url, self.navigated.clone())
         };
-        // A preview keeps showing its file, never its private address.
-        if !super::preview::preview_address(&url) {
-            self.address.clone_from(&url);
-        }
         self.editing = false;
-        match mcp::Grant::start(url, ui.waker(), self.navigated.clone()) {
+        match mcp::Grant::start(url, ui.waker(), epoch) {
             Ok(grant) => {
                 self.error = None;
                 self.grant = Some(grant);
@@ -76,8 +141,8 @@ impl Tab {
             .children(|ui| {
                 let label = if pending {
                     tr(
-                        "允许 AI 在此页执行任意脚本？它能读取页面数据并以登录身份操作。",
-                        "Allow arbitrary JavaScript? AI can read page data and act as you.",
+                        "允许 AI 在此页执行任意脚本？切到其他标签后，它仍可读取此页并以登录身份操作。",
+                        "Allow arbitrary JavaScript? AI can read this page and act as you even after you switch tabs.",
                     )
                 } else {
                     tr(
@@ -85,6 +150,9 @@ impl Tab {
                         "Share the code with a trusted Arco Browser MCP client.",
                     )
                 };
+                if let Some(target) = &self.external {
+                    ui.text(target.kind().label()).font_medium().text_size(13.);
+                }
                 ui.text(&grant.origin).font_medium().text_size(13.).w_fill();
                 ui.text(label).text_size(12.).muted().w_fill();
                 ui.row().w_fill().gap(6).items_center().children(|ui| {
@@ -121,46 +189,54 @@ impl Tab {
         self.apply_control(ui, action);
     }
 
-    pub(super) fn control_bar(&mut self, ui: &mut Ui<'_>, zh: bool) {
-        let Some(grant) = &self.grant else {
-            return;
-        };
-        let action = control_pill(ui, zh, grant.control(), grant.recently_active());
-        self.apply_control(ui, action);
-    }
-
     fn apply_control(&mut self, ui: &mut Ui<'_>, action: Option<Action>) {
         match action {
+            Some(Action::View) => (),
             Some(Action::Handoff) => {
                 if let Some(grant) = &mut self.grant {
                     grant.handoff();
+                    if grant.control() == Control::User {
+                        self.stop_external_tools();
+                    }
                 }
             }
-            Some(Action::Stop) => self.grant = None,
+            Some(Action::Stop) => self.stop_pairing(),
             None => return,
         }
         ui.request_repaint();
     }
 
+    pub(super) fn stop_pairing(&mut self) {
+        if self.grant.take().is_some() {
+            self.stop_external_tools();
+        }
+    }
+
+    fn stop_external_tools(&mut self) {
+        if let Some(target) = &self.external {
+            target.reset();
+        }
+    }
+
     pub(super) fn sync_control(&mut self, ui: &mut Ui<'_>, open: bool) {
         let Some(view) = &self.view else {
+            self.stop_pairing();
             return;
         };
-        if let Some(grant) = &mut self.grant {
-            let before = (grant.control(), grant.recently_active());
-            if !open || self.pending.is_some() || !grant.poll(view) {
-                self.grant = None;
-                ui.request_repaint();
-            } else if before != (grant.control(), grant.recently_active()) {
-                ui.request_repaint();
-            }
+        if let Some(grant) = &mut self.grant
+            && (!open
+                || self.pending.is_some()
+                || !grant.poll(view, &mut self.cdp, self.external.as_ref(), || {
+                    ui.request_repaint()
+                }))
+        {
+            self.stop_pairing();
+            ui.request_repaint();
         }
-        let agent = self
-            .grant
-            .as_ref()
-            .is_some_and(|g| g.control() == Control::Agent);
-        let blocked = agent || self.cutout.is_some();
-        if self.input_blocked != blocked {
+        let blocked = self.agent_controls_view() || self.cutout.is_some();
+        if self.input_blocked != blocked
+            && let Some(view) = &self.view
+        {
             if blocked {
                 let _ = view.focus_parent();
             }
@@ -174,12 +250,22 @@ impl Tab {
     }
 }
 
-fn control_pill(ui: &mut Ui<'_>, zh: bool, control: Control, active: bool) -> Option<Action> {
+fn control_pill(
+    ui: &mut Ui<'_>,
+    zh: bool,
+    control: Control,
+    active: bool,
+    background: bool,
+) -> Option<Action> {
     let tr = |cn, en| if zh { cn } else { en };
     let (glyph, label, button) = match control {
         Control::Agent => (
             "sparkles",
-            if active {
+            if background && active {
+                tr("AI 正在操作后台标签", "AI active in another tab")
+            } else if background {
+                tr("AI 已连接后台标签", "AI idle in another tab")
+            } else if active {
                 tr("AI 正在使用此标签", "AI is using this tab")
             } else {
                 tr("AI 已连接 · 待命中", "AI connected · idle")
@@ -188,7 +274,11 @@ fn control_pill(ui: &mut Ui<'_>, zh: bool, control: Control, active: bool) -> Op
         ),
         Control::User => (
             "hand",
-            tr("你已接管 · AI 已暂停", "You have control · AI paused"),
+            if background {
+                tr("后台标签 · AI 已暂停", "AI paused in another tab")
+            } else {
+                tr("你已接管 · AI 已暂停", "You have control · AI paused")
+            },
             tr("交还", "Hand back"),
         ),
         _ => return None,
@@ -217,10 +307,10 @@ fn control_pill(ui: &mut Ui<'_>, zh: bool, control: Control, active: bool) -> Op
                 let width = ui.available_width();
                 ui.row()
                     .h(40)
-                    .max_w(width)
+                    .w(width.min(if background { 408. } else { 340. }))
                     .pl(8)
                     .pr(4)
-                    .gap(9)
+                    .gap(if width < 320. { 4 } else { 9 })
                     .items_center()
                     .rounded(13)
                     .bg(theme.surface)
@@ -239,10 +329,16 @@ fn control_pill(ui: &mut Ui<'_>, zh: bool, control: Control, active: bool) -> Op
                                 ui.image(&icon).size(15, 15);
                             });
                         ui.text(label)
+                            .w_fill()
                             .font_medium()
                             .text_size(12.5)
                             .truncate()
                             .tooltip(label);
+                        if background
+                            && assets::button(ui, "eye", tr("查看 AI 标签页", "View AI tab"))
+                        {
+                            action = Some(Action::View);
+                        }
                         if ui.button(button).small().primary().clicked() {
                             action = Some(Action::Handoff);
                         }
@@ -264,4 +360,36 @@ fn control_pill(ui: &mut Ui<'_>, zh: bool, control: Control, active: bool) -> Op
             });
     });
     action
+}
+
+#[test]
+fn background_ai_controls_remain_reachable_in_a_narrow_pane() {
+    use crate::test_driver::Driver;
+    use cpui::accesskit::Role;
+    struct Pill(Option<Action>);
+    impl cpui::App for Pill {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            if let Some(action) = control_pill(ui, false, Control::Agent, true, true) {
+                self.0 = Some(action);
+            }
+        }
+    }
+    let mut d = Driver::with_size(Pill(None), 260., 58.);
+    d.frame();
+    let mut right = 0.;
+    for (button, expected) in [
+        ("View AI tab", Action::View),
+        ("Take over", Action::Handoff),
+        ("Stop and revoke access", Action::Stop),
+    ] {
+        let node = d.node(Role::Button, button);
+        let bounds = node.bounds().unwrap();
+        assert!(
+            bounds.x0 >= right && bounds.x1 <= 260. && bounds.x1 > bounds.x0,
+            "{button} {bounds:?}"
+        );
+        right = bounds.x1;
+        d.click_node(&node);
+        assert_eq!(d.app.0.take(), Some(expected), "{button} {bounds:?}");
+    }
 }

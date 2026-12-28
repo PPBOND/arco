@@ -45,7 +45,7 @@ impl Conversation {
         let generation = self.workspace.selection_generation();
         let lines = std::mem::take(&mut self.workspace.lines);
         let mut highlighted = std::mem::take(&mut self.workspace.code.source);
-        highlighted.begin_frame(|| ui.waker());
+        highlighted.begin_frame(ui.elapsed(), || ui.waker());
         let visible = self.source_list(ui, generation, &lines, &mut highlighted);
         if let Some(wait) = highlighted.end_frame() {
             ui.request_repaint_after(wait);

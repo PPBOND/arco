@@ -36,6 +36,7 @@ impl Computers {
             view.cancel_voice();
             self.voice.take_over(&mut view.voice);
         });
+        self.detached_windows.take_over(&mut view);
         view.close_circuit();
         let reported = false;
         self.leaving.insert(id, Leaving { view, reported });

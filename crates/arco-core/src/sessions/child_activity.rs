@@ -345,6 +345,44 @@ impl Timeline {
 }
 
 impl Core {
+    /// Only the receiver reported by Codex proves who got a spawn. Display links can be inferred.
+    pub(crate) fn live_spawn(
+        &self,
+        child: &ThreadSummary,
+    ) -> Option<(String, Option<i64>, String)> {
+        let link = child.parent.as_ref()?;
+        let parent = self.sessions.get(&link.thread_id)?;
+        let state = parent.state.lock().unwrap();
+        if state.summary.agent_id != child.agent_id || state.history_reload_needed {
+            return None;
+        }
+        let mut calls = state.native_children.iter().filter_map(|(id, ids)| {
+            // The Codex adapter qualifies native receivers with the harness even for a profile.
+            let [receiver] = ids.as_slice() else {
+                return None;
+            };
+            if receiver != &child.id
+                && receiver.strip_prefix("codex:") != Some(child.native_id.as_str())
+            {
+                return None;
+            }
+            let item = &state.items[*state.by_id.get(id)?];
+            let ItemKind::ToolCall(call) = &item.kind else {
+                return None;
+            };
+            (call.kind == ToolKind::Agent
+                && call.name.as_deref() == Some("spawnAgent")
+                && call.status == ToolStatus::Completed)
+                .then_some((call, item.ts))
+        });
+        let (call, ts) = calls.next()?;
+        let prompt = call.input.as_ref()?.as_str()?;
+        calls
+            .next()
+            .is_none()
+            .then(|| (call.call_id.clone(), ts, prompt.to_owned()))
+    }
+
     pub(crate) fn overlay_observed(
         &self,
         mut thread: ThreadSummary,

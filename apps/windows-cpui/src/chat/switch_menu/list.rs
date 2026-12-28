@@ -39,6 +39,9 @@ pub(super) struct ModelList {
     models: Vec<Model>,
     /// The places of those that the search finds.
     found: Vec<usize>,
+    pub(super) focus: Option<usize>,
+    pub(super) active: Option<usize>,
+    pub(super) has_access: bool,
     /// Whether one of them has meters.
     pub(super) rated: bool,
     /// How many rows and models it has looked at.
@@ -55,6 +58,16 @@ impl ModelList {
         let rows = targets.iter().enumerate();
         let rows = rows.filter(|(_, row)| row.target.agent_id == page);
         self.models = rows.map(|(at, row)| Model::new(at, row)).collect();
+        self.active = self
+            .models
+            .iter()
+            .find(|m| targets[m.at].active)
+            .map(|m| m.at);
+        self.has_access = self
+            .models
+            .iter()
+            .any(|m| targets[m.at].access_mode.is_some());
+        self.focus = None;
         let mut models = self.models.iter();
         self.rated =
             models.any(|model| model_rating(&model.choice.value, &model.choice.name).is_some());
@@ -66,10 +79,11 @@ impl ModelList {
         }
     }
 
-    pub(super) fn search(&mut self, search: &str) {
+    pub(super) fn search(&mut self, search: &str) -> bool {
         if self.search == search {
-            return;
+            return false;
         }
+        self.focus = None;
         self.search = search.into();
         let query = search.trim().to_lowercase();
         let models = self.models.iter().enumerate();
@@ -79,14 +93,19 @@ impl ModelList {
         {
             self.looks += self.models.len();
         }
+        true
     }
 
     pub(super) fn models(&self) -> &[Model] {
         &self.models
     }
 
-    pub(super) fn found(&self) -> impl Iterator<Item = &Model> {
-        self.found.iter().map(|&place| &self.models[place])
+    pub(super) fn count(&self) -> usize {
+        self.found.len()
+    }
+
+    pub(super) fn found(&self, index: usize) -> &Model {
+        &self.models[self.found[index]]
     }
 }
 
@@ -144,7 +163,7 @@ mod tests {
                 for _ in 0..60 {
                     list.open(&targets, page);
                     list.search(search);
-                    let found: Vec<_> = list.found().map(|model| model.at).collect();
+                    let found: Vec<_> = (0..list.count()).map(|i| list.found(i).at).collect();
                     assert_eq!(found, filtered(&targets, page, search), "{page} {search}");
                     assert_eq!(*looks.get_or_insert(list.looks), list.looks);
                 }

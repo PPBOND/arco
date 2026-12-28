@@ -31,7 +31,15 @@ pub(super) fn save(
     // Restored version-one intents may still carry inline images. Only copy their
     // transaction fields here, never the restored composer attachment bodies.
     let mut stored;
-    let draft = if draft.attempt.is_some() || !draft.queued_edits.is_empty() {
+    let resolve_images = draft.attempt.as_ref().is_some_and(|attempt| {
+        !attempt.image_slots.is_empty()
+            || attempt.params["content"].as_array().is_some_and(|parts| {
+                parts
+                    .iter()
+                    .any(|part| part["type"] == "image" && part["data"].is_string())
+            })
+    });
+    let draft = if resolve_images || !draft.queued_edits.is_empty() {
         stored = Saved {
             child_model: draft.child_model.clone(),
             target: draft.target.clone(),
@@ -44,7 +52,8 @@ pub(super) fn save(
             ..Default::default()
         };
         let mut images = draft.transaction_images.clone();
-        if let Some(attempt) = &mut stored.attempt {
+        if resolve_images && let Some(attempt) = &mut stored.attempt {
+            let attempt = Arc::make_mut(attempt);
             // Hash on the draft worker, never in the input or paint handler.
             for (index, blob) in &attempt.image_slots {
                 attempt.params["content"][*index]["uri"] =

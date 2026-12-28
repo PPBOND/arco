@@ -24,7 +24,7 @@ pub(super) struct Reveal {
     shown: usize,
     /// Bytes from a cached session still ahead of any live text.
     cached: usize,
-    cached_frame: Option<Duration>,
+    frame: Option<Duration>,
     /// Only live characters follow the typing pace.
     left: usize,
     at: Option<Instant>,
@@ -38,6 +38,13 @@ pub(super) struct Reveal {
 }
 
 impl Reveal {
+    /// Finishing or replacing the text does not start a new layout frame.
+    fn take_pending(&mut self) -> Self {
+        let pending = std::mem::take(self);
+        self.frame = pending.frame;
+        pending
+    }
+
     fn waiting(&self) -> &str {
         &self.text[self.shown..]
     }
@@ -137,6 +144,7 @@ impl Timeline {
             id,
             cached: text.len(),
             text,
+            frame: self.reveal.frame,
             ..Default::default()
         };
     }
@@ -163,16 +171,14 @@ impl Timeline {
     }
 
     pub(crate) fn reveal_frame(&mut self, frame: Duration) -> bool {
+        // CPUI resets repaint requests on each layout pass, even the one after settling.
+        if self.reveal.frame == Some(frame) {
+            return !self.reveal.text.is_empty() || self.has_pending_final();
+        }
         if self.reveal.text.is_empty() {
             return false;
         }
-        // A single frame can run several layout passes. Spend the catch-up budget only once.
-        if self.reveal.cached_frame == Some(frame) {
-            return true;
-        }
-        if self.reveal.cached != 0 {
-            self.reveal.cached_frame = Some(frame);
-        }
+        self.reveal.frame = Some(frame);
         self.reveal(Instant::now())
     }
 
@@ -212,7 +218,7 @@ impl Timeline {
 
     /// Shows all that has arrived.
     pub(crate) fn settle(&mut self) {
-        let waiting = std::mem::take(&mut self.reveal);
+        let waiting = self.reveal.take_pending();
         if !waiting.text.is_empty() {
             self.delta(&waiting.id, waiting.waiting());
         }
@@ -228,12 +234,12 @@ impl Timeline {
             return Some(item);
         }
         let ItemKind::AgentMessage { text, streaming } = &item.kind else {
-            self.reveal = Reveal::default();
+            self.reveal.take_pending();
             return Some(item);
         };
         // Let the final-message worker prepare the authoritative snapshot just once.
         if !streaming && self.reveal.cached != 0 {
-            self.reveal = Reveal::default();
+            self.reveal.take_pending();
             return Some(item);
         }
         let rest = self
@@ -246,7 +252,7 @@ impl Timeline {
             .and_then(|shown| text.strip_prefix(shown))
             .filter(|rest| !rest.is_empty() && rest.starts_with(self.reveal.waiting()));
         let Some(rest) = rest else {
-            self.reveal = Reveal::default();
+            self.reveal.take_pending();
             return Some(item);
         };
         let known = self.reveal.waiting().len();
@@ -258,7 +264,7 @@ impl Timeline {
     /// An item that is replaced whole no longer waits for its text.
     pub(super) fn forget(&mut self, id: &str) {
         if self.reveal.id == id {
-            self.reveal = Reveal::default();
+            self.reveal.take_pending();
         }
     }
 }
@@ -449,6 +455,38 @@ mod tests {
         assert!(scanned <= text.chars().count() + frames as usize);
         assert!(moved <= text.len(), "{moved} of {}", text.len());
         assert!(whole > 4 * text.len(), "{whole} of {}", text.len());
+    }
+
+    #[test]
+    fn a_frame_advances_live_text_only_once_even_when_more_arrives() {
+        let mut timeline = paced();
+        assert!(!timeline.reveal_frame(STEP));
+        timeline.receive("reply", "短句");
+        assert!(!timeline.reveal_frame(STEP));
+        timeline.receive("reply", &"字".repeat(200));
+        assert!(timeline.reveal_frame(STEP));
+        assert_eq!(shown(&timeline), 2);
+        assert!(timeline.reveal_frame(2 * STEP));
+        let before = shown(&timeline);
+        assert!((3..202).contains(&before));
+        timeline.receive("reply", "追加");
+        assert!(timeline.reveal_frame(2 * STEP));
+        assert_eq!(shown(&timeline), before);
+        timeline.reveal_frame(3 * STEP);
+        assert!(shown(&timeline) > before);
+    }
+
+    #[test]
+    fn a_second_layout_pass_still_wakes_the_final_worker() {
+        let mut timeline = paced();
+        // One unbroken word settles in a single cut.
+        let text = "x".repeat(4096);
+        timeline.receive("reply", &text);
+        timeline.set_live(message(&text, false));
+        assert!(timeline.reveal_frame(STEP));
+        assert!(timeline.reveal.text.is_empty() && timeline.has_pending_final());
+        assert!(timeline.reveal_frame(STEP));
+        assert!(!timeline.reveal_frame(2 * STEP));
     }
 
     #[test]

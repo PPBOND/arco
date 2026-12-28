@@ -44,10 +44,10 @@ impl Conversation {
             .upgrade()
             .is_some_and(|core| core.has_active_work());
         #[cfg(windows)]
-        let terminals = self.ssh.has_sessions();
+        let desktop_work = self.ssh.has_sessions() || self.has_external_window();
         #[cfg(not(windows))]
-        let terminals = false;
-        core || terminals || self.pending_delivery()
+        let desktop_work = false;
+        core || desktop_work || self.pending_delivery()
     }
     pub(crate) fn pending_delivery(&self) -> bool {
         !self.product.pending_sends.is_empty()
@@ -138,7 +138,7 @@ impl Conversation {
         });
     }
 
-    fn queue_rpc(
+    pub(super) fn queue_rpc(
         &mut self,
         pending: Pending,
         command: impl FnOnce(u64) -> crate::backend::Command,

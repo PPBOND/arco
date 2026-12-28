@@ -67,6 +67,10 @@ export function clearSession(session: string | null) {
   if (draftsKey) {
     try {
       sessionStorage.removeItem(draftsKey);
+      for (let i = sessionStorage.length - 1; i >= 0; i--) {
+        const key = sessionStorage.key(i);
+        if (key?.startsWith(draftsKey + ":")) sessionStorage.removeItem(key);
+      }
     } catch {
       return;
     }

@@ -136,7 +136,7 @@ impl Conversation {
                             ui,
                             width,
                             self.side_supported(),
-                            self.browser.is_some(),
+                            self.has_browser_tabs(),
                             web,
                         )
                     });

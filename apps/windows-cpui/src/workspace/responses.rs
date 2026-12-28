@@ -85,7 +85,6 @@ impl Conversation {
         }
         self.workspace.context_rows = 0;
         self.workspace.note_jump = None;
-        self.workspace.code = Default::default();
         if self.workspace.review["snapshot"].is_string()
             && self.workspace.review["snapshot"] != value["snapshot"]
         {

@@ -67,7 +67,11 @@ impl Conversation {
         if let Ok(groups) = serde_json::from_value::<Vec<arco_proto::conversation::Binding>>(value)
         {
             for group in groups {
-                self.product.continuity.logical.apply(group);
+                let _applied = self.product.continuity.logical.apply(group);
+                #[cfg(windows)]
+                if let Some((binding, changed)) = _applied {
+                    self.bind_browser_members(&binding, changed);
+                }
             }
             self.product.sidebar.dirty = true;
             self.each_pane(Self::past_routed);

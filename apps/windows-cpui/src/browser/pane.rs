@@ -69,7 +69,33 @@ impl Conversation {
     pub(crate) fn collapse_browser(&mut self) {
         if let Some(browser) = &mut self.browser {
             browser.expanded = false;
+            browser.put_away();
         }
+    }
+
+    fn select_browser_session(&mut self) -> &mut Browser {
+        let browser = self.browser.as_deref_mut().unwrap();
+        if self.selected.is_empty() {
+            let draft = &self.product.new_draft_key;
+            // The first browser page may open after the start was dispatched.
+            if (browser.generation != self.generation || browser.owner.is_none())
+                && !browser.starts.contains_key(draft)
+                && let Some(start) = self.product.composer.starts.get(draft)
+                && start.generation == self.generation
+            {
+                browser.start_draft(draft, start.generation, &start.project, &start.receipt);
+            }
+            let owner = browser.draft_session(draft, self.generation, &self.product.cwd);
+            if browser.draft_cwd != self.product.cwd {
+                browser.draft_cwd.clone_from(&self.product.cwd);
+            }
+            browser.select_session(&owner, self.generation);
+        } else {
+            let root = self.product.continuity.logical.root(&self.selected);
+            let pending = browser.handoffs.get(root).map(|(id, _)| id.clone());
+            browser.select_session(pending.as_deref().unwrap_or(root), self.generation);
+        }
+        browser
     }
 
     /// Puts the browser in the right pane in place of the other tools, keeping its tabs. The
@@ -84,15 +110,37 @@ impl Conversation {
         self.workspace.open = false;
         self.close_beside_others();
         self.product.settings_page = None;
-        let browser = self
-            .browser
+        self.browser
             .get_or_insert_with(|| Box::new(Browser::new(zh)));
+        let browser = self.select_browser_session();
         browser.expanded = true;
         browser
     }
 
     pub(crate) fn browser_expanded(&self) -> bool {
         self.browser.as_ref().is_some_and(|b| b.expanded)
+    }
+
+    pub(crate) fn browser_holder(&self) -> Option<u64> {
+        self.browser
+            .as_ref()
+            .filter(|b| b.expanded)
+            .map(|b| crate::split::pane_of(b.generation))
+    }
+
+    pub(crate) fn has_browser_tabs(&self) -> bool {
+        self.browser.as_ref().is_some_and(|b| {
+            if self.selected.is_empty() {
+                b.has_tabs(&b.draft_session(
+                    &self.product.new_draft_key,
+                    self.generation,
+                    &self.product.cwd,
+                ))
+            } else {
+                let root = self.product.continuity.logical.root(&self.selected);
+                b.has_tabs(b.handoffs.get(root).map_or(root, |(id, _)| id.as_ref()))
+            }
+        })
     }
 
     pub(crate) fn browser_open(&self) -> bool {
@@ -106,32 +154,25 @@ impl Conversation {
     }
 
     pub(crate) fn prepare_browser_pane(&mut self, ui: &mut Ui<'_>) {
-        // What an agent may do in the page ends with the conversation. In a split window that one
-        // is still open while another has the focus.
-        let given = self.browser.as_ref().map(|browser| browser.generation);
-        let open = given.is_some_and(|given| {
-            let mut others = self.split.others();
-            others.any(|pane| pane.generation == given)
-        });
-        if let Some(browser) = &mut self.browser
-            && browser.generation != self.generation
-            && !open
-        {
-            browser.generation = self.generation;
-            if let Some(tab) = browser.tabs.get_mut(browser.active) {
-                tab.grant = None;
-                tab.picking = None;
-                tab.comment.take();
-            }
+        let browser = self.select_browser_session();
+        if browser.tabs.is_empty() {
+            browser.add(None);
+            browser.tabs[0].focus = false;
         }
+        let editing = self.web_comment.is_some();
         self.receive_web_comment(ui);
+        if !editing && self.web_comment.is_some() && !self.has_focus() {
+            self.focus_pane(crate::split::pane_of(self.generation));
+        }
     }
 
     pub(crate) fn browser_pane(&mut self, ui: &mut Ui<'_>) {
         if let Some(b) = self.browser.as_mut() {
             b.zh = assets::language(&self.product.prefs).starts_with("zh");
             if !ui.with_theme(chrome_theme(ui.theme()), |ui| b.show(ui)) {
-                self.browser = None;
+                if b.parked.is_empty() {
+                    self.browser = None;
+                }
                 ui.request_repaint();
             }
         }
@@ -144,18 +185,27 @@ impl Conversation {
     /// Hides the native page when the window stops showing this view, for example when it
     /// switches to another computer. The tabs stay alive and idle out as hidden tabs do.
     pub(crate) fn hide_browser_pane(&mut self, ui: &mut Ui<'_>) {
-        if let Some(b) = self.browser.as_mut()
-            && let Some(tab) = b.tabs.get_mut(b.active)
-        {
-            tab.sync_control(ui, false);
-            tab.hide(true);
+        if let Some(b) = self.browser.as_mut() {
+            b.sync_target(ui, false);
+            b.put_away();
+            b.idle(ui);
         }
     }
 
     // WebView2 is a native child. Apply its bounds only after rendering all
     // panels and overlays so it never covers a dialog or a different tool.
     pub(crate) fn sync_browser(&mut self, ui: &mut Ui<'_>) {
-        let open = self.browser_open();
+        if !self.browser_open()
+            || self.leaving_computer()
+            || self
+                .browser
+                .as_ref()
+                .is_some_and(|b| b.generation != self.generation)
+        {
+            self.hide_browser_pane(ui);
+            return;
+        }
+        // The pane stays visible when keyboard focus moves to a sibling split.
         let viewport = self.browser.as_ref().and_then(|browser| browser.viewport);
         let round = viewport.map_or([0.; 2], |page| self.page_corners(ui, page));
         let card = self
@@ -167,20 +217,8 @@ impl Conversation {
             return;
         };
         let area = b.viewport.take().filter(|r| r.w > 1. && r.h > 1.);
-        if !open && let Some(tab) = b.tabs.get_mut(b.active) {
-            tab.sync_control(ui, false);
-            tab.hide(true);
-        }
-        for (i, tab) in b.tabs.iter_mut().enumerate() {
-            if (!open || i != b.active)
-                && let Some(delay) = tab.reduce_if_idle()
-            {
-                ui.request_repaint_after(delay);
-            }
-        }
-        if !open {
-            return;
-        }
+        b.sync_target(ui, true);
+        b.idle(ui);
         let Some(tab) = b.tabs.get_mut(b.active) else {
             return;
         };
@@ -189,16 +227,51 @@ impl Conversation {
         // must not suspend and restore the page beside it.
         let Some(area) = area.filter(|rect| !ui.overlay_covers(*rect)) else {
             tab.sync_control(ui, true);
-            tab.hide(false);
             if area.is_none() {
+                tab.hide(false);
                 ui.request_repaint_after(std::time::Duration::from_millis(16));
+            } else {
+                tab.cover_page(ui);
             }
             return;
         };
+        if tab.waiting_for_slot {
+            return;
+        }
+        let creating = tab.view.is_none() && tab.pending.is_some();
+        if creating && !self.reserve_webview() {
+            let b = self.browser.as_mut().unwrap();
+            let tab = &mut b.tabs[b.active];
+            tab.waiting_for_slot = true;
+            if tab.page.is_none()
+                && let Some(url) = &tab.pending
+                && !preview::preview_address(url)
+            {
+                tab.address.clone_from(url);
+            }
+            tab.error = Some(
+                if b.zh {
+                    "8 个页面都在使用中，请关闭一个页面后重试。"
+                } else {
+                    "All 8 pages are in use. Close a page and retry."
+                }
+                .into(),
+            );
+            ui.request_repaint();
+            return;
+        }
+        let b = self.browser.as_mut().unwrap();
+        let tab = &mut b.tabs[b.active];
+        let returning = tab.hidden.is_some();
         let had_error = tab.error.is_some();
         if let Err(error) = tab
             .sync(ui, &mut b.context, &b.previews, area)
-            .and_then(|_| tab.clip(card, round, ui.scale_factor()))
+            .and_then(|_| {
+                if tab.wait_for_frame(ui) {
+                    return Ok(());
+                }
+                tab.clip(card, round, ui.scale_factor())
+            })
         {
             tab.error = Some(format!("WebView2 · {error}"));
         }
@@ -206,11 +279,29 @@ impl Conversation {
         if had_error != tab.error.is_some() {
             ui.request_repaint();
         }
+        if creating || returning {
+            if tab.view.is_some() {
+                b.used();
+            } else if b.live.is_empty() {
+                b.context = None;
+            }
+        }
     }
 
     pub(crate) fn close_browser(&mut self) {
-        self.browser = None;
+        self.detached_windows = Default::default();
+        if let Some(mut b) = self.browser.take()
+            && let Some(index) = b.target
+        {
+            b.tabs[index].stop_pairing();
+        }
         self.web_comment = None;
+        if let Some(devices) = self.relay.computers.as_mut() {
+            devices.detached_windows = Default::default();
+            for guest in devices.guests.values_mut() {
+                guest.close_browser();
+            }
+        }
     }
 }
 
@@ -225,6 +316,87 @@ mod tests {
             self.0.render(ui);
         }
     }
+
+    #[test]
+    fn closing_a_tab_requires_confirmation_for_its_temporary_window() {
+        let mut app = crate::render_tests::conversation_fixture();
+        let browser = app.reveal_browser();
+        browser.add(None);
+        let (window, _) = external::External::test_window();
+        browser.tabs[0].external = Some(window);
+        browser.used();
+        let mut d = Driver::with_size(Fixture(app), 1280., 800.);
+        d.frame();
+        d.frame();
+        for close in ["关闭独立窗口", "关闭标签页"] {
+            d.click(Role::Button, close);
+            d.frame();
+            d.click(Role::Button, assets::t("common.cancel"));
+            d.frame();
+            assert!(d.app.0.has_external_window());
+        }
+        d.ctx.input.shortcuts.push(cpui::Shortcut::command('w'));
+        d.frame();
+        d.frame();
+        crate::render_tests::save(&d.r, "browser-confirm-close");
+        d.click(Role::Button, "关闭标签和窗口");
+        d.frame();
+        assert!(d.app.0.browser.is_none());
+    }
+
+    #[test]
+    fn tray_retains_windows_and_only_terminal_workers_release_their_slots() {
+        let mut app = crate::render_tests::conversation_fixture();
+        let (window, finish) = external::External::test_window();
+        let epoch = window.epoch();
+        let browser = app.reveal_browser();
+        browser.add(None);
+        let tab = &mut browser.tabs[0];
+        tab.external = Some(window);
+        tab.grant = Some(
+            mcp::Grant::start(
+                "https://fixture.invalid/".into(),
+                cpui::Waker::new(|| {}),
+                epoch,
+            )
+            .unwrap(),
+        );
+        browser.target = Some(0);
+        browser.used();
+        app.park_browsers_for_tray();
+        assert!(app.has_external_window());
+        assert!(app.native_has_work());
+        let browser = app.browser.as_mut().unwrap();
+        assert!(browser.tabs[0].grant.is_none() && browser.target.is_none());
+        assert!(browser.tabs[0].external.is_some());
+        let previous = browser.owner.clone().unwrap();
+        browser.select_session("codex:other", 17);
+        browser.add(None);
+        app.selected = "codex:other".into();
+        app.receive_working(
+            vec![previous.to_string()],
+            app.product.catalogue.clock,
+            serde_json::json!({"threads":[], "nextCursor":null}),
+        );
+        assert!(
+            app.has_external_window(),
+            "parked window still needs an exit warning"
+        );
+        finish();
+        // Another device can request a slot before this browser's next idle frame.
+        assert!(!sessions::discard_oldest(
+            app.browser.as_deref_mut().into_iter(),
+            |_| None
+        ));
+        assert!(!app.has_external_window());
+        assert!(!app.native_has_work());
+        let browser = app.browser.as_mut().unwrap();
+        browser.select_session(&previous, 18);
+        assert!(browser.tabs[0].external.is_none());
+        assert!(browser.tabs[0].error.is_some());
+        assert!(browser.tabs[0].grant.is_none());
+    }
+
     #[test]
     fn missing_browser_keeps_the_workspace_and_opens_html_as_source() {
         let mut app = crate::render_tests::conversation_fixture();
@@ -350,15 +522,34 @@ mod tests {
             };
             assert_eq!(corners(&d), [true, true, false, false]);
             let first = d.app.0.selected.clone();
+            let browser = d.app.0.browser.as_mut().unwrap();
+            let tab = &mut browser.tabs[0];
+            tab.grant = Some(
+                mcp::Grant::start(
+                    tab.view.as_ref().unwrap().url().unwrap(),
+                    cpui::Waker::new(|| {}),
+                    epoch.clone(),
+                )
+                .unwrap(),
+            );
+            browser.target = Some(0);
+            // Let the pairing bar take its space before comparing split geometry.
+            for _ in 0..4 {
+                d.frame();
+            }
             let place = d.app.0.browser.as_ref().unwrap().tabs[0].bounds;
             d.ctx.input.shortcuts.push(cpui::Shortcut::command('1'));
             for _ in 0..4 {
                 d.frame();
             }
             assert_ne!(d.app.0.selected, first);
+            assert!(d.app.0.browser.as_ref().unwrap().tabs[0].grant.is_some());
             assert_eq!(d.app.0.browser.as_ref().unwrap().tabs[0].bounds, place);
             assert_eq!(corners(&d), [true, true, false, false]);
             assert_eq!(epoch.load(std::sync::atomic::Ordering::Acquire), 1);
+            d.app.0.collapse_browser();
+            assert!(d.app.0.browser.as_ref().unwrap().tabs[0].grant.is_none());
+            d.app.0.browser.as_mut().unwrap().expanded = true;
             // One conversation alone has a row below the page.
             d.app.0.close_split_of("codex:second");
             for _ in 0..4 {

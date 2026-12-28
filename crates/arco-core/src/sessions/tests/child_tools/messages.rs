@@ -410,7 +410,10 @@ async fn a_one_way_update_leaves_its_reply_readable_without_an_extra_wake() {
         .await;
     assert_eq!(result["message"], "started_new_turn");
     assert!(!result.to_string().contains("Arco wakes"));
-    let record = pair.child.state.lock().unwrap().child_record().unwrap();
+    let record = {
+        let state = pair.child.state.lock().unwrap();
+        state.child_record(&state.turns()).unwrap()
+    };
     assert!(
         !record.asked,
         "a silent turn should not become news on restart"

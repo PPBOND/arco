@@ -1,6 +1,6 @@
 use super::{
     Conversation, Pending, PickerEntry, PickerLook, Ui, assets, json, model_rating, picker_foot,
-    picker_head, picker_loading, picker_row, picker_title, picker_width,
+    picker_head, picker_loading, picker_row, picker_title,
 };
 use crate::application::SuggestionsRequest;
 
@@ -16,7 +16,6 @@ use list::ModelList;
 
 struct MenuView<'a> {
     agents: &'a [&'a AgentInfo],
-    look: &'a PickerLook,
     current: &'a str,
     draft_target: Option<&'a Target>,
     native_model: Option<&'a str>,
@@ -137,17 +136,8 @@ impl SwitchMenu {
         if self.cwd != cwd {
             return None;
         }
-        // The composer draws even with the menu closed. Read the effort from the current draft.
-        if self
-            .chip_row
-            .is_none_or(|at| !self.targets[at].target.same_model(target))
-        {
-            self.chip_row = self
-                .targets
-                .iter()
-                .position(|row| row.target.same_model(target));
-        }
-        let option = self.targets[self.chip_row?]
+        let at = self.target_index(target)?;
+        let option = self.targets[at]
             .settings
             .as_ref()?
             .iter()
@@ -158,6 +148,19 @@ impl SwitchMenu {
             .unwrap_or(&option.current_value);
         let choice = option.choices.iter().find(|c| &c.value == value)?;
         Some(super::capitalized(&choice.name))
+    }
+
+    fn target_index(&mut self, target: &Target) -> Option<usize> {
+        if self
+            .chip_row
+            .is_none_or(|at| !self.targets[at].target.same_model(target))
+        {
+            self.chip_row = self
+                .targets
+                .iter()
+                .position(|row| row.target.same_model(target));
+        }
+        self.chip_row
     }
 }
 
@@ -310,7 +313,7 @@ impl Conversation {
             && !self.switch_busy(&self.selected)
     }
 
-    pub(super) fn switch_menu_ui(&mut self, ui: &mut Ui<'_>, direct: bool, look: &PickerLook) {
+    pub(super) fn switch_menu_ui(&mut self, ui: &mut Ui<'_>, direct: bool, width: f32) {
         let state = &mut self.product.continuity.switch_menu;
         if state.owner != self.selected || state.generation != self.generation {
             return;
@@ -333,11 +336,9 @@ impl Conversation {
             .thread
             .as_ref()
             .and_then(|t| t.model.as_deref());
-        let width = picker_width(ui).min(360.);
         let can_cancel = route.is_some();
         let view = MenuView {
             agents: &agents,
-            look,
             current,
             draft_target,
             native_model,

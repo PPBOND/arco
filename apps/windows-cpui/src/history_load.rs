@@ -369,7 +369,7 @@ pub(crate) fn try_background<F: FnOnce() + Send + 'static>(task: F) -> Result<()
     Ok(())
 }
 
-pub(crate) fn event_bytes(event: &ThreadEvent) -> Option<usize> {
+fn json_bytes(value: &impl serde::Serialize) -> Option<usize> {
     struct Count(usize);
     impl std::io::Write for Count {
         fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
@@ -384,8 +384,182 @@ pub(crate) fn event_bytes(event: &ThreadEvent) -> Option<usize> {
         }
     }
     let mut count = Count(0);
-    serde_json::to_writer(&mut count, event).ok()?;
+    serde_json::to_writer(&mut count, value).ok()?;
     Some(count.0)
+}
+
+struct Buffered {
+    first: u64,
+    event: ThreadEvent,
+    // Only merged text needs offsets. A single event has no extra allocation.
+    ends: Vec<usize>,
+    bytes: usize,
+}
+
+impl Buffered {
+    fn count(&self) -> usize {
+        self.ends.len().max(1)
+    }
+
+    fn last(&self) -> u64 {
+        self.first + (self.count() - 1) as u64
+    }
+
+    fn charge(&self) -> Option<usize> {
+        if let ThreadEvent::TextDelta { item_id, delta } = &self.event
+            && self.ends.len() > 1
+        {
+            // JSON escapes concatenate. Count the quoted strings without their two quotes.
+            let empty = ThreadEvent::TextDelta {
+                item_id: String::new(),
+                delta: String::new(),
+            };
+            let header = json_bytes(&empty)? + json_bytes(item_id)? - 2;
+            return header
+                .checked_mul(self.count())?
+                .checked_add(json_bytes(delta)? - 2);
+        }
+        json_bytes(&self.event)
+    }
+
+    // The caller has already ruled out complete coverage.
+    fn trim(&mut self, through: u64) {
+        if through < self.first {
+            return;
+        }
+        let ThreadEvent::TextDelta { delta, .. } = &mut self.event else {
+            unreachable!()
+        };
+        let (skip, start) = overlap::covered_prefix(self.first, &self.ends, through);
+        self.first = through + 1;
+        self.ends.drain(..skip);
+        if start != 0 {
+            // A short suffix must not pin an uncharged prefix throughout preparation.
+            *delta = delta.split_off(start);
+            for end in &mut self.ends {
+                *end -= start;
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct PendingEvents {
+    events: VecDeque<Buffered>,
+    // Main keeps its charge when the queue moves to a replay batch.
+    count: usize,
+    pub(crate) bytes: usize,
+    pub(crate) resync: bool,
+}
+
+impl PendingEvents {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.count
+    }
+
+    pub(crate) fn push(&mut self, first: u64, event: ThreadEvent) {
+        self.enqueue(Buffered {
+            first,
+            event,
+            ends: Vec::new(),
+            bytes: 0,
+        });
+    }
+
+    pub(crate) fn deltas(&mut self, run: crate::backend::Deltas, through: u64) {
+        if self.resync || run.last() <= through {
+            return;
+        }
+        let mut entry = Buffered {
+            first: run.first,
+            event: ThreadEvent::TextDelta {
+                item_id: run.item,
+                delta: run.text,
+            },
+            ends: run.ends,
+            bytes: 0,
+        };
+        entry.trim(through);
+        self.enqueue(entry);
+    }
+
+    fn enqueue(&mut self, mut entry: Buffered) {
+        if self.resync {
+            return;
+        }
+        if self.count + entry.count() <= PENDING_EVENTS
+            && let Some(bytes) = entry.charge()
+            && self.bytes.saturating_add(bytes) <= PENDING_BYTES
+        {
+            self.count += entry.count();
+            self.bytes += bytes;
+            entry.bytes = bytes;
+            self.events.push_back(entry);
+        } else {
+            self.clear();
+            self.resync = true;
+        }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.events.clear();
+        self.count = 0;
+        self.bytes = 0;
+        self.resync = false;
+    }
+
+    fn release(&mut self, count: usize, bytes: usize) {
+        self.count = self.count.saturating_sub(count);
+        self.bytes = self.bytes.saturating_sub(bytes);
+    }
+
+    pub(crate) fn cover(
+        &mut self,
+        lane: Lane,
+        seq: u64,
+        before: Option<u64>,
+        timeline: &mut timeline::Timeline,
+    ) {
+        let mut covered = |entry: &mut Buffered| {
+            if entry.first > seq {
+                return false;
+            }
+            // A covered edit can still invalidate rows outside the returned page.
+            if !timeline.provisional
+                && let Some(first) = before
+            {
+                let id = match &entry.event {
+                    ThreadEvent::ItemAdded { item } | ThreadEvent::ItemUpdated { item } => {
+                        Some(&item.id)
+                    }
+                    ThreadEvent::TextDelta { item_id, .. } => Some(item_id),
+                    _ => None,
+                };
+                timeline.provisional = id
+                    .and_then(|id| timeline.ordinal(id))
+                    .is_some_and(|at| at < first);
+            }
+            self.count -= entry.count();
+            self.bytes -= entry.bytes;
+            if entry.last() <= seq {
+                return true;
+            }
+            entry.trim(seq);
+            entry.bytes = entry.charge().expect("a suffix fits the original charge");
+            self.count += entry.count();
+            self.bytes += entry.bytes;
+            false
+        };
+        match lane {
+            Lane::Main => while self.events.pop_front_if(&mut covered).is_some() {},
+            Lane::Child => self.events.retain_mut(|event| !covered(event)),
+        }
+    }
 }
 
 struct Batch {
@@ -395,7 +569,7 @@ struct Batch {
     waiting: Option<Job>,
     result: oneshot::Receiver<PreparedPage>,
     ready: Option<VecDeque<Chunk>>,
-    replay: VecDeque<(u64, ThreadEvent, usize)>,
+    replay: VecDeque<Buffered>,
     /// The number and the byte charge of each event that is being prepared or waits to apply.
     replaying: VecDeque<(u64, usize)>,
     staged: Option<timeline::Timeline>,
@@ -415,11 +589,8 @@ pub(crate) struct History {
     pub(crate) show_loading_at: Option<Instant>,
     lanes: [Option<Batch>; 2],
     earlier: [overlap::Earlier; 2],
-    replaying: Option<Lane>,
     due: Option<Instant>,
     next_lane: usize,
-    main_pending_bytes: usize,
-    main_resync: bool,
     /// Why an earlier page did not load. The reader tries again.
     pub(crate) failed: Option<String>,
 }
@@ -454,9 +625,6 @@ impl History {
     }
     pub(crate) fn active(&self, lane: Lane) -> bool {
         self.lanes[lane.index()].is_some()
-    }
-    pub(crate) fn replaying(&self, lane: Lane) -> bool {
-        self.replaying == Some(lane)
     }
     fn prepare(&mut self, lane: Lane, waker: &Waker) -> Result<bool, String> {
         let Some(batch) = &mut self.lanes[lane.index()] else {

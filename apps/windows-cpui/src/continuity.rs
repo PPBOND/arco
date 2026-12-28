@@ -22,10 +22,15 @@ use tokio::sync::oneshot;
 pub(crate) struct Routes {
     pub by_id: HashMap<String, Arc<Binding>>,
     pub requested: HashSet<String>,
+    /// Binding updates can lag behind confirmed removals. A filtered catalogue is not a deletion.
+    #[cfg(windows)]
+    pub removed: HashSet<String>,
 }
 
 impl Routes {
-    pub fn apply(&mut self, group: Binding) {
+    /// Returns the accepted binding and whether a different native session took over.
+    pub fn apply(&mut self, group: Binding) -> Option<(Arc<Binding>, bool)> {
+        let mut changed = group.active != group.root;
         // A handoff can replace a member. The old active ID need no longer be in the group.
         if let Some(old) = group
             .members
@@ -39,8 +44,9 @@ impl Routes {
                     && old.active == group.active
                     && old.members == group.members)
             {
-                return;
+                return None;
             }
+            changed = old.active != group.active;
             for id in &old.members {
                 self.by_id.remove(id);
             }
@@ -49,6 +55,7 @@ impl Routes {
         for id in &group.members {
             self.by_id.insert(id.clone(), group.clone());
         }
+        Some((group, changed))
     }
 
     pub fn active<'a>(&'a self, id: &'a str) -> &'a str {
@@ -76,6 +83,8 @@ pub(crate) struct Past {
     incoming: Option<Incoming>,
     /// The newest first.
     rows: Vec<PastRow>,
+    /// A refresh replaces these together with the rows, even for edits of equal byte length.
+    bubbles: std::cell::RefCell<crate::user_message::PastBubbles>,
     speakers: Vec<(i64, Speaker)>,
     /// The same after a change of the history. It takes over once it reaches as far as the reader.
     fresh: Option<Box<Past>>,
@@ -365,7 +374,16 @@ impl Past {
     }
 
     pub(crate) fn bytes(&self) -> usize {
-        self.bytes + self.rows.capacity() * size_of::<PastRow>()
+        self.bytes + self.rows.capacity() * size_of::<PastRow>() + self.bubbles.borrow().bytes
+    }
+
+    pub(crate) fn with_user_spans<R>(
+        &self,
+        row: &PastRow,
+        text: &str,
+        draw: impl FnOnce(&[crate::user_message::Span]) -> R,
+    ) -> R {
+        self.bubbles.borrow_mut().with_spans(row.after, text, draw)
     }
 
     /// Keeps what is loaded while another conversation is open. Nobody takes an answer then.
@@ -854,6 +872,31 @@ mod tests {
     fn code(lines: usize) -> String {
         let code: String = (0..lines).map(|n| format!("let n = {n};\n")).collect();
         ["```rust\n", &code, "```"].concat()
+    }
+
+    #[test]
+    fn refreshed_past_drops_user_spans_even_for_an_equal_length_edit() {
+        let mut app = crate::render_tests::conversation_fixture();
+        let id = app.selected.clone();
+        for (revision, text, count) in [(1, "a`b`", 1), (2, "中!", 0)] {
+            app.request_past();
+            let mut reply = page(json!([{"role":"User", "text":text}]));
+            reply.revision = revision;
+            app.receive_past(&id, app.product.next, Ok(Some(reply)));
+            let past = &app.product.continuity.past;
+            let (row, _) = past.row(0).unwrap();
+            assert_eq!(row.id(), (7, 0));
+            let Said::User(text) = &row.said else {
+                unreachable!()
+            };
+            let before = past.bytes();
+            let spans = || past.with_user_spans(row, text, |s| s.len());
+            assert_eq!(spans(), count);
+            let cached = past.bytes();
+            assert!(cached > before);
+            assert_eq!(spans(), count);
+            assert_eq!(past.bytes(), cached);
+        }
     }
 
     #[test]

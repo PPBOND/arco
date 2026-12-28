@@ -126,3 +126,73 @@ fn a_page_holds_the_messages_of_its_own_stretch() {
     assert_eq!(ids(&earlier), ["reply-2", "said"]);
     assert!(!earlier.has_more);
 }
+
+#[tokio::test]
+async fn only_a_matching_public_spawn_supplies_the_task_on_the_oldest_page_and_replay() {
+    use arco_proto::{LinkConfidence, MessageSource, ThreadParent};
+    use std::sync::Arc;
+
+    let root = tempfile::tempdir().unwrap();
+    let native = root.path().join("codex");
+    fs::create_dir(&native).unwrap();
+    child(&native);
+    let agent: Arc<dyn arco_agent_api::Agent> =
+        Arc::new(arco_agent_codex::CodexAgent::from_spec(None));
+    let registry = crate::registry::Registry::new([agent.clone()])
+        .unwrap()
+        .watch_history("codex", vec![native.clone()]);
+    let home = crate::home::Home::open(root.path().join("arco"), root.path().into()).unwrap();
+    let core = crate::Core::new(home, registry);
+    let mut summary = crate::sessions::new_summary("codex", ID, "Review".into(), None);
+    summary.parent = Some(ThreadParent {
+        thread_id: "codex:parent".into(),
+        call_id: Some("spawn".into()),
+        delegated: false,
+        confidence: LinkConfidence::Exact,
+    });
+    let write = |tool: &str, receiver: &str, status: &str, prompt: Option<&str>| {
+        let history = Connection::open(native.join("thread_history_1.sqlite")).unwrap();
+        let call = json!({"type":"collabAgentToolCall","id":"spawn","tool":tool,
+            "status":status,"receiverThreadIds":[receiver],"prompt":prompt});
+        history
+            .execute("DELETE FROM thread_items WHERE thread_id='parent'", [])
+            .unwrap();
+        history.execute(
+            "INSERT INTO thread_items VALUES ('parent',1,?1,'turn',NULL,1,NULL,'collabAgentToolCall')",
+            [call.to_string()],
+        ).unwrap();
+    };
+    let prompt = Some("  Check the licence.\nReport the result.  ");
+    for (tool, receiver, status, text) in [
+        ("wait", ID, "completed", prompt),
+        ("spawnAgent", "other", "completed", prompt),
+        ("spawnAgent", ID, "failed", prompt),
+        ("spawnAgent", ID, "completed", None),
+    ] {
+        write(tool, receiver, status, text);
+        let history = core.read_history_items(&agent, &summary).await.unwrap();
+        assert_eq!(history.items[0].id, "reply-2");
+    }
+    write("spawnAgent", ID, "completed", prompt);
+    let latest = core
+        .read_history_page(&summary, u64::MAX, 2, true)
+        .await
+        .unwrap();
+    assert!(latest.has_more);
+    assert_eq!(latest.items[0].id, "reply-5");
+    let before = latest.items[0].ordinal;
+    let oldest = core
+        .read_history_page(&summary, before, 2, false)
+        .await
+        .unwrap();
+    assert!(!oldest.has_more);
+    assert_eq!(oldest.items[0].id, "codex-spawn:spawn");
+    assert_eq!(text(&oldest.items[0].kind), prompt);
+    assert!(matches!(&oldest.items[0].kind, ItemKind::UserMessage {
+        from: Some(MessageSource::Parent { thread_id }), ..
+    } if thread_id == "codex:parent"));
+    let history = core.read_history_items(&agent, &summary).await.unwrap();
+    let pages = oldest.items.iter().chain(&latest.items);
+    assert!(pages.map(|i| &i.id).eq(history.items.iter().map(|i| &i.id)));
+    assert_eq!(history.items[0].kind, oldest.items[0].kind);
+}

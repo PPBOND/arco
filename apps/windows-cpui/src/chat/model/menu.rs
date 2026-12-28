@@ -21,17 +21,13 @@ impl ModelMenu<'_> {
         catalog: &ModelCatalog,
         models: Option<&arco_proto::ConfigOption>,
     ) -> PickerLook {
-        let width = self.width;
-        // The meters show when one listed model has a known family, and fit beside the names when
-        // the picker is at least 300 wide.
-        let meters = width >= 300.
-            && models.is_some_and(|option| {
-                catalog.main.iter().any(|&at| {
-                    let choice = &option.choices[at];
-                    model_rating(&choice.value, &choice.name).is_some()
-                })
-            });
-        PickerLook::new(ui, width - 2. * (4. + 8.), meters)
+        let rated = models.is_some_and(|option| {
+            catalog.main.iter().any(|&at| {
+                let choice = &option.choices[at];
+                model_rating(&choice.value, &choice.name).is_some()
+            })
+        });
+        PickerLook::models(ui, self.width, rated)
     }
     pub(super) fn pick(
         &self,
@@ -52,7 +48,7 @@ impl ModelMenu<'_> {
                 for &at in &catalog.main {
                     let choice = &option.choices[at];
                     let row = Self::model_row(ui, look, mark, choice, Some(at) == current);
-                    if row.chosen {
+                    if row.row.clicked() {
                         picked = Some(at);
                     }
                     if row.lit {
@@ -128,7 +124,7 @@ impl ModelMenu<'_> {
             let value = match composer_style::switch_parts(option) {
                 Some((off, on)) => {
                     let mut value = None;
-                    ui.column().w_fill().p(4).children(|ui| {
+                    ui.column().w_fill().py(4).children(|ui| {
                         value = switch_row(ui, look, option, "zap", off, on);
                     });
                     value

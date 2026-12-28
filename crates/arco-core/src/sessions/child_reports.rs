@@ -245,20 +245,21 @@ impl Asks {
     }
 }
 
+fn begins_turn(item: &Item) -> bool {
+    matches!(
+        item.kind,
+        ItemKind::UserMessage { .. }
+            | ItemKind::AgentMessage { .. }
+            | ItemKind::Reasoning { .. }
+            | ItemKind::ToolCall(_)
+    )
+}
+
 /// Whether the user began a turn of a child, or its parent did. `None` if nobody asked for it: the
 /// agent went on by itself, or a message of Arco set it to work. A message that joined it later
 /// does not count.
 fn begun_by(turn: &[Item]) -> Option<bool> {
-    let begins = |item: &&Item| {
-        matches!(
-            item.kind,
-            ItemKind::UserMessage { .. }
-                | ItemKind::AgentMessage { .. }
-                | ItemKind::Reasoning { .. }
-                | ItemKind::ToolCall(_)
-        )
-    };
-    match &turn.iter().find(begins)?.kind {
+    match &turn.iter().find(|item| begins_turn(item))?.kind {
         ItemKind::UserMessage { from: None, .. } => Some(true),
         ItemKind::UserMessage {
             from: Some(MessageSource::Parent { .. }),
@@ -305,35 +306,27 @@ impl Timeline {
     }
 
     /// The turns of this conversation, the oldest first.
-    pub(super) fn turns(&self) -> Vec<Turn> {
-        let mut turns = Vec::new();
+    fn turn_ranges(&self) -> impl Iterator<Item = Turn> + '_ {
         let mut start = 0;
-        for (at, item) in self.items.iter().enumerate() {
-            if let ItemKind::TurnEnd { stop_reason, .. } = &item.kind {
-                turns.push(Turn {
-                    items: start..at,
-                    end: Some(*stop_reason),
-                });
-                start = at + 1;
-            }
-        }
-        // A notice alone is no turn.
-        let begun = |kind: &ItemKind| {
-            matches!(
-                kind,
-                ItemKind::UserMessage { .. }
-                    | ItemKind::AgentMessage { .. }
-                    | ItemKind::Reasoning { .. }
-                    | ItemKind::ToolCall(_)
-            )
-        };
-        if self.items[start..].iter().any(|item| begun(&item.kind)) {
-            turns.push(Turn {
-                items: start..self.items.len(),
-                end: None,
-            });
-        }
-        turns
+        self.items
+            .split_inclusive(|item| matches!(item.kind, ItemKind::TurnEnd { .. }))
+            .filter_map(move |items| {
+                let from = start;
+                start += items.len();
+                let end = match &items.last()?.kind {
+                    ItemKind::TurnEnd { stop_reason, .. } => Some(*stop_reason),
+                    _ if items.iter().any(begins_turn) => None,
+                    _ => return None, // A notice alone is no turn.
+                };
+                Some(Turn {
+                    items: from..start - usize::from(end.is_some()),
+                    end,
+                })
+            })
+    }
+
+    pub(super) fn turns(&self) -> Vec<Turn> {
+        self.turn_ranges().collect()
     }
 
     /// Counts the turns that are over once the history is known. What ends from here on is looked
@@ -347,7 +340,11 @@ impl Timeline {
 
     /// How many turns are over.
     pub(super) fn ended_turns(&self) -> u32 {
-        self.ended_in(&self.turns())
+        let active = self.active();
+        let ended = self
+            .turn_ranges()
+            .filter(|turn| !active || turn.end.is_some());
+        u32::try_from(ended.count()).unwrap_or(u32::MAX)
     }
 
     pub(super) fn ended_in(&self, turns: &[Turn]) -> u32 {
@@ -357,13 +354,18 @@ impl Timeline {
 
     /// The unread turns, so that they are known again in another reading of the history.
     pub(super) fn unread_turns(&self) -> Vec<UnreadTurn> {
+        let turns = if self.asks.stored.is_none() && !self.asks.unread.is_empty() {
+            self.turns()
+        } else {
+            Vec::new()
+        };
+        self.unread_in(&turns)
+    }
+
+    pub(super) fn unread_in(&self, turns: &[Turn]) -> Vec<UnreadTurn> {
         if let Some(stored) = &self.asks.stored {
             return stored.clone();
         }
-        if self.asks.unread.is_empty() {
-            return Vec::new();
-        }
-        let turns = self.turns();
         let unread = self.asks.unread.iter().map(|turn| UnreadTurn {
             turn: *turn,
             reply: (turns.get(*turn as usize - 1)).and_then(|turn| self.reply_digest(turn)),
@@ -377,16 +379,23 @@ impl Timeline {
 
     /// Looks up the unread turns in a history that was read again.
     pub(super) fn recount(&mut self) {
+        let Some(stored) = &self.asks.stored else {
+            return;
+        };
+        let turns = if self.paged_history || stored.is_empty() {
+            Vec::new()
+        } else {
+            self.turns()
+        };
+        self.recount_in(&turns);
+    }
+
+    pub(super) fn recount_in(&mut self, turns: &[Turn]) {
         if self.paged_history {
             return;
         }
         let Some(stored) = self.asks.stored.take() else {
             return;
-        };
-        let turns = if stored.is_empty() {
-            Vec::new()
-        } else {
-            self.turns()
         };
         for UnreadTurn { turn, reply } in stored {
             let same = |n: &usize| self.reply_digest(&turns[*n]) == reply;
@@ -666,16 +675,16 @@ impl Thread {
 
     /// Looks whether a turn of this child has answered its parent.
     pub(super) fn settle_asks(self: &Arc<Self>, look: Look) {
-        let (news, own, changed, look_again, seen) = {
+        let (news, own, look_again, seen) = {
             let mut state = self.state.lock().unwrap();
             state.asks.changed.notify_waiters();
             // Nothing is over while the agent works, and a look goes through the whole timeline.
             if state.family.parent.is_none() || state.active() {
                 return;
             }
-            state.recount();
-            let before = (state.asks.on_its_way(), state.asks.unread.len());
             let mut turns = state.turns();
+            state.recount_in(&turns);
+            let before = (state.asks.on_its_way(), state.asks.unread.len());
             let ended = turns.len();
             let news = state.settle(look, &mut turns);
             let own = state.settle_own_turns(look, &turns);
@@ -684,11 +693,13 @@ impl Thread {
                 before != (open, state.asks.unread.len()) || state.has_uncounted_turns(ended);
             let open = open.is_some();
             let look_again = open && !std::mem::replace(&mut state.asks.timer, open);
-            (news, own, changed, look_again, state.items.len())
+            let seen = state.items.len();
+            if changed {
+                // An answer before the first item has a turn for reporting only.
+                self.save_family_from(state, &turns[..ended]);
+            }
+            (news, own, look_again, seen)
         };
-        if changed {
-            self.save_family();
-        }
         self.tell_parent(news, false);
         for (news, behind) in own {
             self.tell_parent([news], behind);
@@ -726,7 +737,7 @@ impl Thread {
         let Some(core) = self.core.upgrade() else {
             return;
         };
-        let (id, parent, unread) = {
+        let (id, parent) = {
             let mut state = self.state.lock().unwrap();
             state.asks.last_read = Some(turn);
             // A stop also delays counting autonomous turns that follow it.
@@ -736,18 +747,19 @@ impl Thread {
                 stops.entry(turn).or_default().quiet = true;
             }
             // A child that broke off before it showed anything has no turn to count.
-            let latest = state.ended_turns() <= turn;
+            let turns = state.turns();
+            let latest = state.ended_in(&turns) <= turn;
             let users = (state.summary.last_turn.as_ref()).is_some_and(|turn| turn.for_user);
             if latest && !users && state.summary.unseen_failure_id.take().is_some() {
                 state.changed_without_bump(&core);
             }
-            let unread = state.asks.unread.remove(&turn);
+            let id = state.summary.id.clone();
             let parent = state.family.parent.clone();
-            (state.summary.id.clone(), parent, unread)
+            if state.asks.unread.remove(&turn) {
+                self.save_family_from(state, &turns);
+            }
+            (id, parent)
         };
-        if unread {
-            self.save_family();
-        }
         if let Some(parent) = parent {
             core.turn_was_read(&parent, &id, turn, named);
         }

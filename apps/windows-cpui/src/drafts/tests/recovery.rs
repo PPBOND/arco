@@ -88,7 +88,7 @@ fn child_drafts_keep_their_parent_across_navigation_and_restart() {
         let mut draft = snapshot(&mut app, &commands, &owner);
         let mut receipt = attempt("", parent);
         receipt.params["parentId"] = serde_json::json!(parent);
-        draft.attempt = Some(receipt);
+        draft.attempt = Some(receipt.into());
         saved.insert(owner, draft);
     }
     saved.insert(

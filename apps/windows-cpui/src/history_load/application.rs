@@ -9,43 +9,15 @@ enum LaneStep {
 impl Conversation {
     pub(crate) fn cancel_main_history(&mut self) {
         // A gap or a discarded update can affect rows beyond the next snapshot's page.
-        if self.history.main_resync
-            || self.history.main_pending_bytes != 0
+        if self.pending.resync
+            || !self.pending.is_empty()
             || self.history.earlier(Lane::Main).ahead(self.seq)
         {
             self.timeline.provisional = self.timeline.has_history();
         }
         self.history.cancel(Lane::Main);
         self.pending.clear();
-        self.history.main_pending_bytes = 0;
-        self.history.main_resync = false;
         self.history.failed = None;
-    }
-
-    pub(crate) fn buffer_history_event(&mut self, seq: u64, event: ThreadEvent) {
-        if self.history.main_resync || seq <= self.seq {
-            return;
-        }
-        let replay = self.history.lanes[Lane::Main.index()]
-            .as_ref()
-            .map_or(0, |batch| batch.replay.len() + batch.replaying.len());
-        let bytes = event_bytes(&event);
-        if self.pending.len() + replay >= PENDING_EVENTS
-            || bytes.is_none_or(|bytes| {
-                self.history.main_pending_bytes.saturating_add(bytes) > PENDING_BYTES
-            })
-        {
-            self.pending.clear();
-            self.history.main_resync = true;
-            return;
-        }
-        let bytes = bytes.unwrap();
-        self.history.main_pending_bytes += bytes;
-        self.pending.push((seq, event, bytes));
-    }
-
-    pub(crate) fn history_event_buffering(&self) -> bool {
-        self.opening && !self.history.replaying(Lane::Main)
     }
 
     #[cfg(test)]
@@ -53,48 +25,20 @@ impl Conversation {
         self.install_open(generation, Opening::new(open, None));
     }
 
-    fn take_open_replay(&mut self, page: &Opening) -> VecDeque<(u64, ThreadEvent, usize)> {
-        let current = page.snapshot.seq;
-        if self.pending.first().is_none_or(|(seq, ..)| *seq > current) {
-            return VecDeque::new();
-        }
-        let mut events = VecDeque::from(std::mem::take(&mut self.pending));
-        let prefix = page
-            .before
-            .filter(|first| self.timeline.oldest.is_some_and(|at| at < *first));
-        while let Some((_, event, bytes)) = events.pop_front_if(|(seq, ..)| *seq <= current) {
-            self.history.main_pending_bytes -= bytes;
-            // The snapshot supersedes the event, but cannot refresh an edit outside its page.
-            if let Some(first) = prefix
-                && !self.timeline.provisional
-            {
-                let id = match &event {
-                    ThreadEvent::ItemAdded { item } | ThreadEvent::ItemUpdated { item } => &item.id,
-                    ThreadEvent::TextDelta { item_id, .. } => item_id,
-                    _ => continue,
-                };
-                self.timeline.provisional = self.timeline.ordinal(id).is_some_and(|at| at < first);
-            }
-        }
-        if events.is_empty() {
-            // Reuse the buffer for events that arrive during preparation.
-            self.pending = events.into();
-            VecDeque::new()
-        } else {
-            events
-        }
-    }
-
     pub(crate) fn install_open(&mut self, generation: u64, page: Opening) {
         if generation != self.generation {
             return;
         }
-        if self.history.main_resync {
+        if self.pending.resync {
             self.reopen();
             return;
         }
         let loaded = self.timeline.oldest;
-        let replay = self.take_open_replay(&page);
+        let prefix = page
+            .before
+            .filter(|first| loaded.is_some_and(|at| at < *first));
+        self.pending
+            .cover(Lane::Main, page.snapshot.seq, prefix, &mut self.timeline);
         let joins = page.joins(&self.timeline);
         let known = (self.timeline.newest_ordinal(), self.timeline.live_revision);
         let cursor = (page.before, page.snapshot.has_more);
@@ -121,7 +65,6 @@ impl Conversation {
         let batch = self
             .history
             .install(Lane::Main, generation, Kind::Open, work);
-        batch.replay = replay;
         if self.timeline.has_history() {
             if !joins || cursor.0 <= self.history_before.or(loaded) {
                 batch.cursor = Some(cursor);
@@ -205,7 +148,7 @@ impl Conversation {
             self.history.cancel(Lane::Child);
             return None;
         }
-        if self.history.main_resync {
+        if self.pending.resync {
             self.reopen();
         }
         if !self.history.lanes.iter().any(Option::is_some) {
@@ -334,7 +277,7 @@ impl Conversation {
         if lane == Lane::Main
             && let Some((_, bytes)) = replayed
         {
-            self.history.main_pending_bytes = self.history.main_pending_bytes.saturating_sub(bytes);
+            self.pending.release(1, bytes);
         }
         match lane {
             Lane::Main => self.apply_main_history(replay_seq, prepared),
@@ -456,27 +399,25 @@ impl Conversation {
     fn next_replay(&mut self, lane: Lane, current: u64) -> Option<u64> {
         loop {
             let batch = self.history.lanes[lane.index()].as_mut()?;
-            let mut covered = 0;
-            while let Some((_, _, bytes)) = batch.replay.pop_front_if(|(seq, ..)| *seq <= current) {
-                covered += bytes;
+            while let Some(entry) = batch.replay.pop_front_if(|entry| entry.last() <= current) {
+                if lane == Lane::Main {
+                    self.pending.release(entry.count(), entry.bytes);
+                }
             }
-            let next = batch.replay.front().map(|(seq, ..)| *seq);
-            if lane == Lane::Main {
-                self.history.main_pending_bytes =
-                    self.history.main_pending_bytes.saturating_sub(covered);
+            if let Some(entry) = batch.replay.front() {
+                // A repeated delivery can start in the previous run and extend beyond it.
+                return Some(entry.first.max(current + 1));
             }
-            if next.is_some() {
-                return next;
-            }
-            let pending = match lane {
-                Lane::Main => std::mem::take(&mut self.pending),
-                Lane::Child => self.take_child_history_events(),
+            // The main pane stays charged through preparation and application. The
+            // drawer starts a fresh budget once it hands off its pending queue.
+            let events = match lane {
+                Lane::Main => std::mem::take(&mut self.pending.events),
+                Lane::Child => self.take_child_history_events().events,
             };
-            if pending.is_empty() {
+            if events.is_empty() {
                 return None;
             }
-            // Take over the allocation, including the original byte charge.
-            self.history.lanes[lane.index()].as_mut()?.replay = pending.into();
+            self.history.lanes[lane.index()].as_mut()?.replay = events;
         }
     }
 
@@ -486,19 +427,20 @@ impl Conversation {
         let batch = self.history.lanes[lane.index()].as_mut().unwrap();
         let mut items = Vec::new();
         while items.len() < REPLAY_ITEMS {
-            let expected = first + items.len() as u64;
-            let next = batch.replay.pop_front_if(|(seq, event, _)| {
-                *seq == expected
+            let expected = first.checked_add(items.len() as u64);
+            let next = batch.replay.pop_front_if(|entry| {
+                Some(entry.first) == expected
                     && matches!(
-                        event,
+                        entry.event,
                         ThreadEvent::ItemAdded { .. } | ThreadEvent::ItemUpdated { .. }
                     )
             });
-            let Some((
-                seq,
-                ThreadEvent::ItemAdded { item } | ThreadEvent::ItemUpdated { item },
+            let Some(Buffered {
+                first: seq,
+                event: ThreadEvent::ItemAdded { item } | ThreadEvent::ItemUpdated { item },
                 bytes,
-            )) = next
+                ..
+            }) = next
             else {
                 break;
             };
@@ -517,17 +459,18 @@ impl Conversation {
             batch.ready = None;
             return;
         }
-        let Some((seq, event, bytes)) = batch.replay.pop_front() else {
+        let Some(mut entry) = batch.replay.pop_front() else {
             return;
         };
         if lane == Lane::Main {
-            self.history.main_pending_bytes = self.history.main_pending_bytes.saturating_sub(bytes);
+            self.pending.release(entry.count(), entry.bytes);
         }
-        self.history.replaying = Some(lane);
+        // An earlier run in this queue may have delivered part of this one.
+        entry.trim(first - 1);
+        let last = entry.last();
         match lane {
-            Lane::Main => self.event(seq, event),
-            Lane::Child => self.replay_child_history_event(seq, event),
+            Lane::Main => self.replay_main_history_event(last, entry.event),
+            Lane::Child => self.replay_child_history_event(last, entry.event),
         }
-        self.history.replaying = None;
     }
 }

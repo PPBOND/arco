@@ -485,28 +485,51 @@ export function isThreadRemoved(id: string) {
   return summaryRemovedAt.has(id);
 }
 
+// The open subscription and the catalogue can deliver the same summary independently.
+function sameSummary(a: ThreadSummary | undefined, b: ThreadSummary) {
+  if (!a || a === b) return a === b;
+  if (a.updatedAt !== b.updatedAt || a.status !== b.status) return false;
+  const keys = Object.keys(b) as (keyof ThreadSummary)[];
+  return keys.length === Object.keys(a).length && keys.every((key) =>
+    a[key] === b[key] || (typeof b[key] === "object" && JSON.stringify(a[key]) === JSON.stringify(b[key])),
+  );
+}
+
 function mergeSummaries(threads: ThreadSummary[], stale?: string[]) {
   threads = threads.filter((thread) => !isExcludedCodexThread(thread));
   if (threads.length === 0 && !stale?.length) return;
   noticeTransitions(threads);
   const version = ++summaryVersion;
-  const next = { ...get().threads };
-  if (stale) for (const id of stale) delete next[id];
-  const unreadCompleted = { ...get().unreadCompleted };
-  let unreadChanged = false;
+  const state = get();
+  let next = state.threads;
+  let open = state.open;
+  let unreadCompleted = state.unreadCompleted;
+  if (stale?.length) {
+    next = { ...next };
+    for (const id of stale) delete next[id];
+  }
   for (const thread of threads) {
-    next[thread.id] = thread;
+    // Even a duplicate protects this row from an older in-flight catalogue read.
     summaryUpdatedAt.set(thread.id, version);
     summaryRemovedAt.delete(thread.id);
+    const previous = next[thread.id];
+    if (!sameSummary(previous, thread)) {
+      if (next === state.threads) next = { ...next };
+      next[thread.id] = thread;
+    }
+    const view = open[thread.id];
+    if (view && view.summary !== next[thread.id]) {
+      if (open === state.open) open = { ...open };
+      open[thread.id] = { ...view, summary: next[thread.id]! };
+    }
     if (thread.archived && unreadCompleted[thread.id]) {
+      if (unreadCompleted === state.unreadCompleted) unreadCompleted = { ...unreadCompleted };
       delete unreadCompleted[thread.id];
-      unreadChanged = true;
     }
   }
-  const open = { ...get().open };
-  for (const thread of threads) if (open[thread.id]) open[thread.id] = { ...open[thread.id]!, summary: thread };
-  set(unreadChanged ? { threads: next, open, unreadCompleted } : { threads: next, open });
-  if (unreadChanged) saveUnreadCompleted(unreadCompleted);
+  if (next === state.threads && open === state.open && unreadCompleted === state.unreadCompleted) return;
+  set({ threads: next, open, unreadCompleted });
+  if (unreadCompleted !== state.unreadCompleted) saveUnreadCompleted(unreadCompleted);
 }
 
 function applyThreadEvent(threadId: string, stream: NonNullable<ReturnType<typeof threadEvents.get>>, event: ThreadEvent) {
@@ -1099,6 +1122,7 @@ export function startSync() {
           if (session !== null) return;
           if (get().app?.remoteClient) {
             draftStorageKey = null;
+            legacyDrafts.clear();
             sendAttempts.clear();
             set({ authLost: true, drafts: {}, unconfirmedDrafts: {}, sideDrafts: {}, questionDrafts: {} });
           } else {
@@ -1327,14 +1351,33 @@ function trimRecentThreads() {
 }
 const sendAttempts = new Map<string, SendAttempt>();
 let draftStorageKey: string | null = null;
+// Older tabs stored a single object. Move each entry only when its draft changes.
+const legacyDrafts = new Map<string, StoredDraft>();
 
 function restorePairedDrafts() {
+  legacyDrafts.clear();
   draftStorageKey = pairedDraftStorageKey(getSession());
   if (!draftStorageKey) return undefined;
   const drafts = new Map(Object.entries(get().drafts));
   try {
-    const stored = JSON.parse(sessionStorage.getItem(draftStorageKey) ?? "{}") as Record<string, StoredDraft>;
-    for (const [key, draft] of Object.entries(stored)) {
+    const legacy = sessionStorage.getItem(draftStorageKey);
+    if (legacy) {
+      try {
+        for (const [key, draft] of Object.entries(JSON.parse(legacy) as Record<string, StoredDraft>)) {
+          legacyDrafts.set(key, draft);
+        }
+      } catch { /* An invalid legacy blob must not hide newer drafts. */ }
+    }
+    const stored = new Map(legacyDrafts);
+    const prefix = draftStorageKey + ":";
+    for (let i = 0; i < sessionStorage.length; i++) {
+      const name = sessionStorage.key(i);
+      if (!name?.startsWith(prefix)) continue;
+      try {
+        stored.set(name.slice(prefix.length), JSON.parse(sessionStorage.getItem(name) ?? "null"));
+      } catch { /* Keep other drafts readable. */ }
+    }
+    for (const [key, draft] of stored) {
       if (!draft || typeof draft.text !== "string" || drafts.has(key)) continue;
       const reviews = Array.isArray(draft.reviews) ? draft.reviews.filter((note) =>
         note && typeof note.id === "string" && typeof note.path === "string" && typeof note.text === "string" &&
@@ -1356,18 +1399,22 @@ function restorePairedDrafts() {
   return Object.fromEntries(drafts);
 }
 
-function persistPairedDrafts() {
+function persistPairedDraft(key: string) {
   if (!draftStorageKey) return;
-  const stored = Object.entries(get().drafts).filter(([, draft]) => draft.text || draft.reviews.length || draft.replies.length).map(([key, draft]) => [
-    key,
-    { text: draft.text, mentioned: draft.mentioned, reviews: draft.reviews, replies: draft.replies, pending: sendAttempts.get(key) },
-  ]);
+  const name = draftStorageKey + ":" + key;
+  const draft = get().drafts[key];
   try {
-    if (stored.length) sessionStorage.setItem(draftStorageKey, JSON.stringify(Object.fromEntries(stored)));
-    else sessionStorage.removeItem(draftStorageKey);
+    if (legacyDrafts.delete(key)) {
+      if (legacyDrafts.size) sessionStorage.setItem(draftStorageKey, JSON.stringify(Object.fromEntries(legacyDrafts)));
+      else sessionStorage.removeItem(draftStorageKey);
+    }
+    if (draft && (draft.text || draft.reviews.length || draft.replies.length)) {
+      const { text, mentioned, reviews, replies } = draft;
+      sessionStorage.setItem(name, JSON.stringify({ text, mentioned, reviews, replies, pending: sendAttempts.get(key) }));
+    } else sessionStorage.removeItem(name);
   } catch {
     try {
-      sessionStorage.removeItem(draftStorageKey);
+      sessionStorage.removeItem(name);
     } catch {
       return;
     }
@@ -1383,7 +1430,7 @@ async function submitDraft<T>(
   const recoverOnly = previous && (previous.restored || previous.target === target);
   const attempt = recoverOnly ? previous : { id: randomId(), target };
   sendAttempts.set(key, attempt);
-  persistPairedDrafts();
+  persistPairedDraft(key);
   let uncertain = false;
   let deliveryUnknown = false;
   try {
@@ -1413,7 +1460,7 @@ async function submitDraft<T>(
     }
     if (!uncertain && sendAttempts.get(key) === attempt) {
       sendAttempts.delete(key);
-      persistPairedDrafts();
+      persistPairedDraft(key);
     }
   }
 }
@@ -2145,24 +2192,23 @@ export const actions = {
   },
 
   updateDraft(key: string, update: (draft: Draft) => Draft) {
-    const drafts = { ...get().drafts };
-    const previous = drafts[key] ?? emptyDraft;
+    const previous = get().drafts[key] ?? emptyDraft;
     const draft = update(previous);
     const changed = draft.text !== previous.text || draft.attachments !== previous.attachments || draft.mentioned !== previous.mentioned ||
       draft.reviews !== previous.reviews || draft.replies !== previous.replies;
-    if (changed) {
-      sendAttempts.delete(key);
-    }
+    if (!changed) return;
+    sendAttempts.delete(key);
+    const drafts = { ...get().drafts };
     if (draft.text || draft.attachments.length || draft.mentioned.length || draft.reviews.length || draft.replies.length) drafts[key] = draft;
     else delete drafts[key];
-    if (changed && get().unconfirmedDrafts[key]) {
+    if (get().unconfirmedDrafts[key]) {
       const unconfirmedDrafts = { ...get().unconfirmedDrafts };
       delete unconfirmedDrafts[key];
       set({ drafts, unconfirmedDrafts });
     } else {
       set({ drafts });
     }
-    persistPairedDrafts();
+    persistPairedDraft(key);
   },
   stageReview(key: string, note: DraftReview) {
     actions.updateDraft(key, (draft) => {
@@ -2198,7 +2244,7 @@ export const actions = {
 
   confirmVerbatimResend(key: string) {
     sendAttempts.delete(key);
-    persistPairedDrafts();
+    persistPairedDraft(key);
     if (get().unconfirmedDrafts[key]) {
       const unconfirmedDrafts = { ...get().unconfirmedDrafts };
       delete unconfirmedDrafts[key];

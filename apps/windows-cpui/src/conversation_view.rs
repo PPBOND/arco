@@ -139,6 +139,20 @@ impl Conversation {
         // Keep the timeline's initial row measurements independent of composer
         // geometry. Its scroll anchors include the estimated offscreen prefix.
         let inset = self.column_margin(width);
+        if let Some(first) = &self.product.composer.starting {
+            let starting =
+                self.selected.is_empty() && self.product.pending_sends.contains(self.draft_owner());
+            if first.generation == self.generation && (starting || self.opening) {
+                let zh = assets::language(&self.product.prefs).starts_with("zh");
+                ui.column().fill().overflow_hidden().children(|ui| {
+                    let shown = (first.preview.as_str(), first.attachments, false);
+                    crate::user_message::outgoing(ui, inset, shown, true, false, zh);
+                });
+                self.composer(ui, inset);
+                return;
+            }
+            self.product.composer.starting = None;
+        }
         if self.selected.is_empty() {
             self.new_view(ui);
             return;

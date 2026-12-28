@@ -1,5 +1,5 @@
 //! What a conversation and its child sessions show of each other.
-use super::at_work::{HERE, Scene, click, draw, put, said, several, step};
+use super::at_work::{HERE, Scene, click, draw, put, rows, said, several, step};
 use super::*;
 use serde_json::Value;
 
@@ -205,6 +205,68 @@ fn a_child_says_who_wrote_to_it_and_where_it_works() {
     shared.0.product.thread.as_mut().unwrap().cwd = Some(HERE.into());
     let scene = draw(shared, 1180., 860., "child-in-the-folder-of-its-parent");
     assert!(places(&scene, &badge).is_empty());
+}
+
+#[test]
+fn a_child_opens_with_its_parents_task_above_folded_commands() {
+    let task = "检查导入中断后能否继续。\n列出失败的批次和原因。";
+    let prompt = json!({"id":"task","ordinal":0,"turnId":"one","type":"user_message",
+        "from":{"type":"parent","threadId":"codex:fixture"},"content":[{"type":"text","text":task}]});
+    let mut items = vec![prompt];
+    for n in 1..=6 {
+        let status = if n == 3 { "failed" } else { "completed" };
+        let mut command = step("execute", &format!("check-batch {n}"), status, json!([]));
+        command["id"] = json!(format!("command-{n}"));
+        command["ordinal"] = json!(n);
+        command["turnId"] = json!("one");
+        items.push(command);
+    }
+    // The drawer keeps the last step separate until the turn ends.
+    for (drawer, status, shot) in [
+        (false, "running", "child-task-sidebar"),
+        (true, "idle", "child-task-drawer"),
+    ] {
+        let mut app = several("light");
+        let parent = app.0.product.thread.as_ref().unwrap().title.clone();
+        let own = child("batches", "codex", "批次核对", status, 1);
+        app.0.upsert(vec![own.clone()]);
+        let sidebar = &mut app.0.product.sidebar;
+        sidebar.children_open.insert("codex:fixture".into());
+        let mut scene = draw(app, 1440., 860., &format!("{shot}-before"));
+        let page = json!({"thread":own,"seq":7,"items":items,"hasMore":false,
+            "options":[],"commands":[],"queue":[],"usage":arco_proto::ThreadUsage::default()});
+        if drawer {
+            let app = &mut scene.app.0;
+            app.open_child(own.id, None);
+            app.receive_reply(app.product.next, page);
+        } else {
+            let at = rows(&scene, &own.title)[0];
+            click(&mut scene, at);
+            let app = &mut scene.app.0;
+            assert_eq!(app.selected, own.id);
+            let open = serde_json::from_value(page).unwrap();
+            app.update_model(Update::opened(app.generation, open));
+        }
+        scene.app.0.finish_history_for_test();
+        scene.frames(4);
+        save(&scene.target, shot);
+        let nodes = scene.context.accessibility().nodes;
+        let source = nodes.iter().find(|(_, node)| {
+            node.label() == Some(parent.as_str())
+                && node.description() == Some(assets::t("thread.openParent"))
+        });
+        let body = nodes.iter().find(|(_, node)| node.value() == Some(task));
+        let group = nodes.iter().find(|(_, node)| {
+            node.label()
+                .is_some_and(|s| s.contains("失败 1 次") && s.contains("运行 6 条命令"))
+        });
+        let source = source.expect("parent label").1.bounds().unwrap();
+        let body = body.expect("complete task").1.bounds().unwrap();
+        let group = &group.expect("six commands with one failure").1;
+        assert_eq!(group.is_expanded(), Some(false));
+        let summary = group.bounds().unwrap();
+        assert!(source.y1 <= body.y0 && body.y1 <= summary.y0, "{shot}");
+    }
 }
 
 /// The panel beside the conversation starts there.

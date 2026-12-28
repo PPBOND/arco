@@ -34,9 +34,7 @@ pub(crate) struct State {
     page_cursor: Option<(Option<u64>, bool)>,
     replacement: Option<Box<Timeline>>,
     clear_selection: bool,
-    pending: Vec<(u64, ThreadEvent, usize)>,
-    pending_bytes: usize,
-    resync: bool,
+    pending: crate::history_load::PendingEvents,
     directory: Directory,
     directory_started: u64,
     cursor: Option<String>,
@@ -73,8 +71,6 @@ impl State {
         self.opening = false;
         self.loading = false;
         self.pending.clear();
-        self.pending_bytes = 0;
-        self.resync = false;
     }
 
     pub(crate) fn new_pictures(&mut self) -> &mut Vec<String> {
@@ -101,24 +97,12 @@ impl State {
         // Only the page sets the cursor. Pending requests can be much older.
         let before = open.items.first().map(|item| item.ordinal);
         open.merge_pending_requests();
-        self.pending.retain(|(seq, event, bytes)| {
-            if *seq > open.seq {
-                return true;
-            }
-            self.pending_bytes -= bytes;
-            // An edit covered by the snapshot may be outside the page it returned.
-            let id = match event {
-                ThreadEvent::ItemAdded { item } | ThreadEvent::ItemUpdated { item } => &item.id,
-                ThreadEvent::TextDelta { item_id, .. } => item_id,
-                _ => return false,
-            };
-            if let Some(first) = before
-                && self.timeline.ordinal(id).is_some_and(|at| at < first)
-            {
-                self.timeline.provisional = true;
-            }
-            false
-        });
+        self.pending.cover(
+            crate::history_load::Lane::Child,
+            open.seq,
+            before,
+            &mut self.timeline,
+        );
         let joins = self.history_before.is_some()
             && before.is_some_and(|first| {
                 self.timeline
@@ -156,24 +140,6 @@ impl State {
 
     pub fn visible(&self) -> bool {
         !self.id.is_empty() || self.list.is_some()
-    }
-    fn buffer_event(&mut self, seq: u64, event: ThreadEvent) {
-        use crate::history_load::{PENDING_BYTES, PENDING_EVENTS, event_bytes};
-        if self.resync {
-            return;
-        }
-        let bytes = event_bytes(&event);
-        if self.pending.len() >= PENDING_EVENTS
-            || bytes.is_none_or(|n| self.pending_bytes.saturating_add(n) > PENDING_BYTES)
-        {
-            self.pending.clear();
-            self.pending_bytes = 0;
-            self.resync = true;
-            return;
-        }
-        let bytes = bytes.unwrap();
-        self.pending_bytes += bytes;
-        self.pending.push((seq, event, bytes));
     }
 }
 

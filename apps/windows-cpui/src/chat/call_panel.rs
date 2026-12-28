@@ -150,7 +150,7 @@ impl CallPanel<'_> {
                 let about = about_model(model);
                 let entry = PickerEntry::Model(&about);
                 let row = field_row(ui, look, mark, model, entry, (here, checked));
-                if row.chosen {
+                if row.row.clicked() {
                     *action = Some(CallAction::Model(model.value.clone()));
                 }
                 if row.lit && !here {
@@ -176,7 +176,7 @@ impl CallPanel<'_> {
             // As high as the efforts, so that the models above keep their place.
             Known::Loading => {
                 ui.separator();
-                let column = ui.column().w_fill().px(12).pt(8).pb(10).gap(8);
+                let column = ui.column().w_fill().px(8).pt(8).pb(10).gap(8);
                 column.children(|ui| {
                     ui.text(assets::t("composer.effort"))
                         .text_size(13.)
