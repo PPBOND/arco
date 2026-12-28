@@ -36,6 +36,12 @@ fn modes(harness: &str) -> Option<Modes> {
         "goose" => [&["chat"], &["approve", "smart_approve"], &[], &["auto"]],
         // Pi cannot be kept from changes altogether. It can ask about each one.
         "pi" => [&[], &["ask"], &["accept-edits"], &["never"]],
+        "magpie" => [
+            &["read-only"],
+            &["auto"],
+            &["accept-edits"],
+            &["full-access"],
+        ],
         _ => return None,
     })
 }
@@ -180,7 +186,11 @@ impl Access {
         };
         let has = |mode: &&str| offers(key, mode);
         // See `at_most`.
-        let loose = |mode: &&&str| **mode == "auto" && self != Self::Everything;
+        let loose = |mode: &&&str| {
+            **mode == "auto"
+                && modes[Self::Edits as usize].contains(*mode)
+                && self != Self::Everything
+        };
         let below = modes[..=self as usize]
             .iter()
             .rev()
@@ -313,6 +323,17 @@ mod tests {
             ),
             ("pi", vec![], Some(Access::Everything)),
             ("pi", vec![("access", "ask")], Some(Access::Ask)),
+            ("magpie", vec![("mode", "auto")], Some(Access::Ask)),
+            (
+                "magpie",
+                vec![("mode", "accept-edits")],
+                Some(Access::Edits),
+            ),
+            (
+                "magpie",
+                vec![("mode", "full-access")],
+                Some(Access::Everything),
+            ),
             ("opencode", vec![("mode", "build")], None),
         ] {
             assert_eq!(Access::of(agent, &options(&values)), expected, "{agent}");
@@ -321,6 +342,24 @@ mod tests {
         assert!(Access::Edits.options("opencode", &[]).is_none());
         assert!(!Access::Edits.covers("opencode", &options(&[("mode", "build")])));
         assert!(Access::Everything.covers("opencode", &options(&[("mode", "build")])));
+    }
+
+    #[test]
+    fn magpie_carries_access_to_current_and_older_harnesses() {
+        for (access, mode) in [
+            (Access::Read, "read-only"),
+            (Access::Ask, "auto"),
+            (Access::Edits, "accept-edits"),
+            (Access::Everything, "full-access"),
+        ] {
+            assert_eq!(access.options("magpie", &[]).unwrap()["mode"], mode);
+        }
+        let older = options(&[("mode", "auto")]);
+        assert_eq!(
+            Access::Edits.options("magpie", &older).unwrap()["mode"],
+            "auto"
+        );
+        assert!(!Access::Ask.covers("magpie", &options(&[("mode", "full-access")])));
     }
 
     /// Without a sandbox, or with an agent that decides for itself, more can happen than edits. That
