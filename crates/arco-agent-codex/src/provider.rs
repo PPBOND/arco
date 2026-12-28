@@ -329,12 +329,9 @@ impl Agent for CodexAgent {
         }
         app.resume(native_id, false).await?;
         let result = async {
-            let transcript = app.transcript(native_id).await?;
-            let latest = transcript
-                .items
-                .iter()
-                .rfind(|item| matches!(item.kind, ItemKind::UserMessage { .. }));
-            if !latest.is_some_and(|item| item.id == last_seen_user_message_id) {
+            if app.latest_user_message(native_id).await?.as_deref()
+                != Some(last_seen_user_message_id)
+            {
                 return Err(bad_request(
                     "The conversation changed. Reopen the message and try again",
                 ));

@@ -308,7 +308,9 @@ impl State {
                 && next.as_ref().and_then(agent) == self.trigger.as_ref().and_then(agent);
             self.panel.turn(call, same);
             self.trigger = next;
-            self.dismissed = None;
+            if self.dismissed != self.trigger {
+                self.dismissed = None;
+            }
             self.pasted = false;
             self.file_error.clear();
             self.active = 0;

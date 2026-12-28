@@ -75,6 +75,15 @@ pub(crate) struct AcpBuiltin {
 
 #[cfg(feature = "acp")]
 pub(crate) const ACP_BUILTINS: &[AcpBuiltin] = &[
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    AcpBuiltin {
+        id: "magpie",
+        name: "Magpie",
+        commands: &["arco-magpie"],
+        default_args: &["acp"],
+        default_env: &[],
+        quota: Some(arco_agent_acp::QuotaCommand::MAGPIE),
+    },
     AcpBuiltin {
         id: "antigravity",
         name: "Antigravity",

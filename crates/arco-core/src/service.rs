@@ -526,6 +526,8 @@ impl Core {
                 finder.expire();
             }
             self.sessions.maintenance(idle, &self).await;
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            self.check_magpie_when_idle();
             self.registry()
                 .release_idle(|id| self.sessions.has_live(id), idle)
                 .await;

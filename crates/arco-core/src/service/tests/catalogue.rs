@@ -3,6 +3,58 @@ use crate::service::option_cache::OptionKey;
 use arco_proto::conversation::{ModelTarget, Target};
 
 #[tokio::test]
+async fn scratch_switches_list_and_validate_the_prepared_account_only() {
+    let root = tempfile::tempdir().unwrap();
+    let home = Home::open(root.path().join("arco"), root.path().into()).unwrap();
+    let scratch = home.scratch_root().unwrap();
+    let nested = scratch.join("draft-a");
+    std::fs::create_dir_all(&nested).unwrap();
+    let cwd = nested.to_str().unwrap();
+    let core = Core::new(home, Registry::default());
+    for id in [
+        "codex",
+        "codex-0123456789abcdef",
+        "antigravity",
+        "magpie",
+        "dario",
+    ] {
+        let mut info = crate::registry::disabled_info(id);
+        info.installed = true;
+        info.auth.account = Some(id.to_owned());
+        let version = options_version(info.version.as_deref());
+        core.detection
+            .write()
+            .unwrap()
+            .ready
+            .insert(id.to_owned(), info);
+        let scope = core.option_cache_cwd(id, Some(&nested)).unwrap();
+        let key = option_key(id, version.as_deref(), Some(&scope), &BTreeMap::new()).unwrap();
+        core.home.change_state(|state|{
+            state.options.insert(key,serde_json::from_value(json!({"commands":[],"needsSession":false,
+                "options":[{"id":"model","name":"Model","category":"model","currentValue":"m","choices":[{"name":"M","value":"m"}]}]
+            })).unwrap());
+        }).unwrap();
+    }
+    let rows = core.targets(cwd);
+    assert_eq!(rows.len(), 5);
+    for row in rows {
+        assert!(core.valid_target(cwd, &row.target));
+        assert!(!core.valid_target(root.path().to_str().unwrap(), &row.target));
+        assert_eq!(
+            core.valid_target(scratch.join("draft-b").to_str().unwrap(), &row.target),
+            row.target.agent_id != "dario"
+        );
+        let mut wrong = row.target;
+        wrong.account = Some("other".into());
+        assert!(!core.valid_target(cwd, &wrong));
+    }
+    assert!(
+        core.targets(root.path().join("arco/scratch-other").to_str().unwrap())
+            .is_empty()
+    );
+}
+
+#[tokio::test]
 async fn dario_finished_probe_exposes_its_own_workspace_before_other_probes_finish() {
     let root = tempfile::tempdir().unwrap();
     let home = Home::open(root.path().join("arco"), root.path().into()).unwrap();

@@ -888,6 +888,10 @@ export class MockTransport implements Transport {
         this.emit({ event: "harnesses.updated", data: { harnesses: structuredClone(this.harnesses) } });
       };
       show({ task: { action, output: null, error: null } });
+      if (action === "remove" || action === "restore" || action === "uninstall") {
+        show({task:null,installed:action==="restore",removed:action==="remove",outdated:false});
+        return {};
+      }
       setTimeout(() => { if (harness.task) show({ task: { action, output: "added 214 packages in 31s", error: null } }); }, 1500);
       setTimeout(() => {
         if (!harness.task) return;

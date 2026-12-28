@@ -256,6 +256,10 @@ fn the_pointer_chooses_behind_a_name_and_the_keyboard_stays_with_the_message() {
     d.click(Role::RadioButton, "Low");
     settle(&mut d);
     assert_eq!(draft(&d), "@Codex · Work (GPT-6.2-Sol, Low) ");
+    assert!(rows(&d, &MODELS).is_empty());
+    save(&mut d, "mention-picked");
+    d.click(Role::Button, "@Codex · Work (GPT-6.2-Sol, Low)");
+    answer(&mut d, &mut rx);
     uses(&d, "GPT-6.2-Sol", "Low");
     // Another model starts from what the user takes with it.
     d.click(Role::Button, "GPT-6.3-Astra");
@@ -265,6 +269,7 @@ fn the_pointer_chooses_behind_a_name_and_the_keyboard_stays_with_the_message() {
     // One that is in use already changes nothing, and the next key still goes to the message.
     d.click(Role::RadioButton, "High");
     settle(&mut d);
+    assert!(rows(&d, &MODELS).is_empty());
     d.type_text("补");
     settle(&mut d);
     assert_eq!(draft(&d), "@Codex · Work (GPT-6.3-Astra) 补");
@@ -282,42 +287,23 @@ fn tags(d: &Driver<Page>) -> Vec<(String, bool)> {
 }
 
 #[test]
-fn a_tag_calls_its_agent_and_then_leads_to_its_model() {
+fn completed_model_shows_just_its_chip_and_preserves_the_address_on_send() {
     let (mut d, mut rx) = window(true);
-    settle(&mut d);
-    let names: Vec<_> = tags(&d).into_iter().collect();
-    let [work, claude] = ["@Codex · Work", "@Claude Code"];
-    for name in [work, claude] {
-        assert!(names.contains(&(name.to_owned(), false)), "{names:?}");
-    }
-    // The agent of the conversation itself comes last.
-    assert_eq!(names.last().unwrap().0, "@Codex");
-    save(&mut d, "mention-tags");
-    d.type_text("Review");
-    d.click(Role::Button, claude);
+    assert!(tags(&d).is_empty());
+    let route = "@Codex · Work (GPT-6.1 Terra, High)";
+    d.type_text(&format!("{route} "));
     answer(&mut d, &mut rx);
-    assert_eq!(draft(&d), "Review @Claude Code ");
-    assert!(tags(&d).contains(&(claude.to_owned(), true)));
-    assert_eq!(rows(&d, &MODELS), MODELS, "it leads on to the models");
-    d.type_text("登录，再让@");
+    d.key(Key::Escape);
     settle(&mut d);
-    // It takes the place of the name that the user began to type.
-    d.click(Role::Button, work);
-    answer(&mut d, &mut rx);
-    d.type_text("补测试");
+    assert!(has(&d, Role::Button, route));
+    assert!(tags(&d).is_empty());
+    save(&mut d, "mention-terra");
+    d.type_text("审查改动");
     settle(&mut d);
-    let text = "Review @Claude Code 登录，再让@Codex · Work 补测试";
-    assert_eq!(draft(&d), text);
-    assert!(rows(&d, &MODELS).is_empty());
-    save(&mut d, "mention-tags-called");
-    d.click(Role::Button, claude);
-    answer(&mut d, &mut rx);
-    assert_eq!(draft(&d), text, "a second click does not call it again");
-    d.click(Role::RadioButton, "Low");
+    assert_eq!(draft(&d), format!("{route} 审查改动"));
+    d.key(Key::Enter);
     settle(&mut d);
-    let chosen = "Review @Claude Code (GPT-6.3-Astra, Low) 登录，再让@Codex · Work 补测试";
-    assert_eq!(draft(&d), chosen);
-    save(&mut d, "mention-tags-model");
+    assert_eq!(sent(&mut rx), Some(format!("{route} 审查改动")));
 }
 
 /// The first message of a conversation can call agents as well, with and without a project.
@@ -332,7 +318,7 @@ fn a_new_conversation_calls_agents_with_its_first_message() {
         settle(&mut d);
         // What the agent of the new conversation offers is here already.
         rpcs(&mut rx);
-        d.click(Role::Button, "@Claude Code");
+        d.type_text("@Claude Code ");
         answer(&mut d, &mut rx);
         assert_eq!(d.app.0.drafts[""], "@Claude Code ");
         assert_eq!(rows(&d, &MODELS), MODELS);
@@ -341,10 +327,10 @@ fn a_new_conversation_calls_agents_with_its_first_message() {
 }
 
 #[test]
-fn a_message_shows_its_calls_and_a_narrow_window_keeps_some_tags() {
+fn a_message_keeps_its_calls_without_persistent_shortcuts() {
     let (wide, _rx) = window(true);
     let mut app = wide.app.0;
-    let text = "@Claude Code (Opus, High) 改登录接口，@Codex · Work 补测试。`@Codex` 只是写法。";
+    let text = "@Codex · Work (GPT-6.2-Astra, Xhigh) 改登录接口，@Claude Code (Opus, High) 补测试。`@Codex` 只是写法。";
     app.timeline.set(
         serde_json::from_value(json!({"id":"called","ordinal":90,"ts":null,"turnId":null,
             "type":"user_message","content":[{"type":"text","text":text}]}))
@@ -353,16 +339,19 @@ fn a_message_shows_its_calls_and_a_narrow_window_keeps_some_tags() {
     let mut d = driver(app, 408., 760.);
     settle(&mut d);
     save(&mut d, "mention-message-408");
-    let shown = tags(&d);
-    assert!(!shown.is_empty() && shown.len() < 5, "{shown:?}");
-    for (name, _) in &shown {
-        assert!(d.node(Role::Button, name).bounds().unwrap().x1 < 408.);
-    }
+    assert!(tags(&d).is_empty());
     let read = |(_, node): &(_, cpui::accesskit::Node)| {
-        node.value()
-            .is_some_and(|value| value.contains("@Claude Code (Opus, High) 改登录接口"))
+        node.value().is_some_and(|value| {
+            value.contains("Astra 6.2 改登录接口")
+                && value.contains("Opus 补测试")
+                && !value.contains("Work")
+        })
     };
-    assert!(d.nodes().iter().any(read), "the text stays whole");
+    assert!(
+        d.nodes().iter().any(read),
+        "only the model names appear in the bubble"
+    );
+    assert_eq!(crate::user_message::copy_text(text), text);
 }
 
 #[test]
@@ -582,8 +571,7 @@ fn a_draft_that_calls_an_agent_says_that_child_sessions_are_off() {
             .any(|(_, method, _)| *method == "threads.setOption")
     );
     assert!(!has(&d, Role::Button, allow));
-    let called = ("@Claude Code".to_owned(), true);
-    assert!(tags(&d).contains(&called), "{:?}", tags(&d));
+    assert!(tags(&d).is_empty());
     assert_eq!(draft(&d), "让@Claude Code 改登录接口");
 }
 

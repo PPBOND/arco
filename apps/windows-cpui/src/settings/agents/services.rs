@@ -3,6 +3,8 @@
 use super::{account::Action, *};
 use arco_proto::ServiceInfo;
 
+mod magpie;
+
 const DIALOG: &str = "model-service";
 /// Interfaces by the names that services and the wire use.
 const INTERFACES: [(&str, &str); 3] = [
@@ -161,6 +163,11 @@ impl Accounts {
             && draft.sent.as_ref() == Some(params)
         {
             draft.done = true;
+            if draft.agent == "magpie" {
+                draft.sent = None;
+                draft.key.clear();
+                draft.connected = true;
+            }
         }
         self.gave_up_on(params)
     }
@@ -239,6 +246,12 @@ impl Conversation {
         let Some(mut draft) = self.product.accounts.service.take() else {
             return;
         };
+        if draft.agent == "magpie" {
+            if self.product.settings_page.as_deref() == Some("agents/magpie") {
+                self.product.accounts.service = Some(draft);
+            }
+            return;
+        }
         if draft.done {
             ui.close_dialog(DIALOG);
             return;

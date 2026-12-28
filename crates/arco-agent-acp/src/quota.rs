@@ -26,6 +26,12 @@ pub struct QuotaCommand {
 }
 
 impl QuotaCommand {
+    pub const MAGPIE: Self = Self {
+        args: &["--quota"],
+        parse: magpie_usage,
+        #[cfg(windows)]
+        windows_env: &[],
+    };
     /// `agy usage --json`, available since Antigravity CLI 1.5.22.
     pub const ANTIGRAVITY: Self = Self {
         args: &["usage", "--json"],
@@ -145,11 +151,35 @@ fn antigravity_usage(value: &Value) -> Vec<RateLimit> {
         .collect()
 }
 
+fn magpie_usage(value: &Value) -> Vec<RateLimit> {
+    array(value)
+        .filter_map(|window| {
+            Some(RateLimit {
+                label: window["label"].as_str()?.to_owned(),
+                used_percent: window["usedPercent"].as_f64()?.clamp(0., 100.),
+                resets_at: timestamp(&window["resetsAt"]).filter(|t| *t > 0),
+                detail: None,
+            })
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn magpie_windows_are_percentages_and_use_real_reset_times() {
+        let values = magpie_usage(
+            &json!([{"label":"claude · 5h","usedPercent":7,"resetsAt":"2026-12-28T12:10:00Z"},{"label":"claude · 7d","usedPercent":1},{}]),
+        );
+        assert_eq!(values.len(), 2);
+        assert_eq!(values[0].used_percent, 7.);
+        assert!(values[0].resets_at.is_some());
+        assert_eq!(values[1].resets_at, None);
+    }
 
     #[test]
     fn reads_antigravity_usage_groups_and_windows() {

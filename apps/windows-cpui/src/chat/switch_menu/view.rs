@@ -237,7 +237,9 @@ impl MenuView<'_> {
             let row = &targets[entry.at];
             let model = &row.target;
             let detail = row.description.as_deref().unwrap_or_else(|| {
-                if model.model.eq_ignore_ascii_case(&model.label) {
+                if model.model.eq_ignore_ascii_case(&model.label)
+                    || (model.agent_id == "magpie" && model.model.starts_with("claude/claude-"))
+                {
                     ""
                 } else {
                     &model.model

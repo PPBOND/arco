@@ -203,7 +203,49 @@ impl Notices {
     }
 }
 
+// Windows gives the title one line. Keep paths, account suffixes and transcript content out.
+fn toast_line(value: &str, limit: usize) -> String {
+    use unicode_segmentation::UnicodeSegmentation;
+    let clean = value.split_whitespace().collect::<Vec<_>>().join(" ");
+    if let Some((end, _)) = clean.grapheme_indices(true).nth(limit) {
+        format!("{}…", clean[..end].trim_end())
+    } else {
+        clean
+    }
+}
+
 impl crate::Conversation {
+    fn notification_text(&self, thread: &ThreadSummary, kind: Kind) -> (String, String) {
+        let state = crate::assets::text(&self.product.prefs, kind.key());
+        let title = &self.title_owner(thread).title;
+        if kind != Kind::Complete {
+            return (title.clone(), state);
+        }
+        let folder = self.folder_name(thread.cwd.as_deref().unwrap_or(""));
+        let project = toast_line(folder, 22);
+        let name = self
+            .product
+            .agents
+            .iter()
+            .find(|a| a.id == thread.agent_id)
+            .map(|a| a.name.as_str())
+            .unwrap_or_else(|| arco_proto::harness_of(&thread.agent_id));
+        let agent = toast_line(name.split(" · ").next().unwrap_or(name), 16);
+        let header = if project.is_empty() {
+            format!("✓  {state}")
+        } else {
+            format!("✓  {state}  ·  {project}")
+        };
+        let topic = toast_line(title, 64);
+        let body = if agent.is_empty() || topic == agent {
+            topic
+        } else if topic.is_empty() {
+            agent
+        } else {
+            format!("{agent}  ·  {topic}")
+        };
+        (header, body)
+    }
     pub(crate) fn test_alert(&mut self, ui: &mut cpui::Ui<'_>) {
         if self.product.notices.settings.mode == NotificationMode::Off {
             ui.toast(crate::assets::text(
@@ -232,6 +274,7 @@ impl crate::Conversation {
         #[cfg(not(windows))]
         let shown = true;
         let reading = self.product.host.visible
+            && !self.product.usage_board.open
             && shown
             && self.product.notices.focused
             && self.product.settings_page.is_none();
@@ -268,15 +311,16 @@ impl crate::Conversation {
         }
         if self.product.notices.popup() {
             // A paired computer's own core would show it on that computer. This PC shows it.
+            let (title, body) = self.notification_text(thread, kind);
             #[cfg(windows)]
-            if self.computer_alert(
-                &thread.title,
-                &crate::assets::text(&self.product.prefs, kind.key()),
-                &thread.id,
-            ) {
+            if self.computer_alert(&title, &body, &thread.id) {
                 return;
             }
-            self.fetch("app.notify",serde_json::json!({"title":thread.title,"body":crate::assets::text(&self.product.prefs,kind.key()),"threadId":thread.id}),"ignore");
+            self.fetch(
+                "app.notify",
+                serde_json::json!({"title":title,"body":body,"threadId":thread.id}),
+                "ignore",
+            );
         }
     }
     pub(crate) fn notice_transition(&mut self, thread: &ThreadSummary) {
@@ -475,6 +519,20 @@ mod tests {
     use serde_json::json;
     fn thread(id: &str, status: &str) -> ThreadSummary {
         serde_json::from_value(json!({"id":id,"agentId":"fixture","nativeId":id,"title":id,"source":"cli","status":status,"updatedAt":0,"live":false,"resumable":true,"childCount":0,"archived":false})).unwrap()
+    }
+    #[test]
+    fn completion_toast_names_the_project_and_session_without_the_transcript() {
+        let mut app = crate::Conversation::default();
+        app.product.prefs = json!({"language":"zh"});
+        let mut t = thread("task", "idle");
+        t.cwd = Some("D:/work/wqs-lmcache".into());
+        t.agent_id = "codex".into();
+        t.title = "核对副本池\n 与 EC 对比恢复结果".into();
+        t.preview = Some("sensitive output".into());
+        let (title, body) = app.notification_text(&t, Kind::Complete);
+        assert_eq!(title, "✓  已完成  ·  wqs-lmcache");
+        assert_eq!(body, "codex  ·  核对副本池 与 EC 对比恢复结果");
+        assert_eq!(toast_line("开发 👩‍💻 计划", 4), "开发 👩‍💻…");
     }
     #[test]
     fn legacy_notification_off_and_explicit_settings_have_the_original_defaults() {

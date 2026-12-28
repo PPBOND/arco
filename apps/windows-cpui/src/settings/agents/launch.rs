@@ -103,6 +103,10 @@ fn own_variable(id: &str, variable: &str) -> bool {
         ("codex", true) => variable.eq_ignore_ascii_case("CODEX_HOME"),
         ("antigravity", true) => variable.eq_ignore_ascii_case("ANTIGRAVITY_GEMINI_DIR"),
         ("codex", false) => variable == "ARCO_CODEX_MODELS",
+        ("magpie", false) => matches!(
+            variable.to_ascii_uppercase().as_str(),
+            "MAGPIE_API_KEY" | "MAGPIE_BASE_URL" | "MAGPIE_PROTOCOL" | "MAGPIE_KEY_FILE"
+        ),
         _ => false,
     }
 }

@@ -148,6 +148,7 @@ impl Conversation {
         self.sync_subscriptions();
     }
     pub(crate) fn new_thread(&mut self, cwd: Option<String>) {
+        self.product.usage_board.open = false;
         self.open_composer(cwd, String::new());
         self.load_options(false);
     }

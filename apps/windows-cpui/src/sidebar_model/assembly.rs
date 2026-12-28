@@ -65,6 +65,96 @@ struct Groups<'a> {
     expiry: Option<i64>,
 }
 
+impl Conversation {
+    pub(crate) fn sidebar_target(&self) -> &str {
+        if self.child.id.is_empty() {
+            &self.selected
+        } else {
+            &self.child.id
+        }
+    }
+
+    pub(crate) fn locate_session(&mut self, id: &str) {
+        if id.is_empty() {
+            return;
+        }
+        if self.product.prefs["sidebarCollapsed"] == true {
+            self.pref("sidebarCollapsed", false.into());
+        }
+        self.product.sidebar.reveal = Some(id.to_owned());
+        self.product.sidebar.dirty = true;
+    }
+
+    // A card can open before the child or its ancestors arrive in the catalogue.
+    pub(crate) fn prepare_session_location(&mut self) {
+        let Some(id) = self.product.sidebar.reveal.as_deref() else {
+            return;
+        };
+        if self.sidebar_target() != id && !self.has_open(id) {
+            self.product.sidebar.reveal = None;
+            return;
+        }
+        let routes = &self.product.continuity.logical;
+        let dest = routes.active(id);
+        let ids = &self.product.catalogue.ids;
+        let Some(thread) = ids
+            .get(dest)
+            .or_else(|| ids.get(id))
+            .and_then(|i| self.catalog.get(*i))
+        else {
+            return;
+        };
+        let mut root = thread;
+        let mut parents = Vec::new();
+        for (parent, summary) in ancestors(self, thread) {
+            parents.push(parent.to_owned());
+            if let Some(summary) = summary {
+                root = summary;
+            }
+        }
+        let key = path_key(root.cwd.as_deref().unwrap_or(""));
+        let project = self
+            .grouped_projects()
+            .find(|(_, member, _)| *member == key)
+            .map(|(main, _, _)| main)
+            .unwrap_or(&key);
+        let path = self.project_by_key(project).map(|p| p.path.clone());
+        let section = if root.archived {
+            Some("archived".to_owned())
+        } else if root.internal {
+            path.as_ref().map(|p| format!("auto:{p}"))
+        } else if path.is_none() {
+            Some("missing".to_owned())
+        } else {
+            None
+        };
+        self.product.sidebar.lifted.remove(routes.root(id));
+        self.product.sidebar.children_open.extend(parents);
+        if let Some(path) = path {
+            let open = &self.product.prefs["projectExpanded"];
+            if open[&path]
+                .as_bool()
+                .or_else(|| open[path_key(&path)].as_bool())
+                == Some(false)
+            {
+                let mut map = open.as_object().cloned().unwrap_or_default();
+                map.insert(path, true.into());
+                self.pref("projectExpanded", Value::Object(map));
+            }
+        }
+        if let Some(section) = section
+            && self.product.prefs["sidebarGroupsOpen"][&section] != true
+        {
+            let mut map = self.product.prefs["sidebarGroupsOpen"]
+                .as_object()
+                .cloned()
+                .unwrap_or_default();
+            map.insert(section, true.into());
+            self.pref("sidebarGroupsOpen", Value::Object(map));
+        }
+    }
+}
+
 pub(crate) fn build_sidebar(app: &Conversation, now: i64) -> Built {
     let mut catalog = Catalog::new(app);
     let mut groups = catalog.partition();
@@ -177,7 +267,8 @@ impl<'a> Catalog<'a> {
         let mut selected = Vec::new();
         let mut selected_parents = Vec::new();
         let mut open = Vec::new();
-        for (session, thread) in app.open_sessions() {
+        let preview = (!app.child.id.is_empty()).then_some((app.child.id.as_str(), None));
+        for (session, thread) in app.open_sessions().chain(preview) {
             let listed = app.product.catalogue.ids.get(session);
             let thread = thread.or_else(|| app.catalog.get(*listed?));
             let mut root = thread;

@@ -31,6 +31,7 @@ impl Conversation {
                 return;
             }
         }
+        self.prepare_session_location();
         let built = model::build_sidebar(self, now);
         self.product.sidebar.peers = built.peers;
         self.product.sidebar.rows = built.rows;
@@ -86,6 +87,7 @@ impl Conversation {
                     ui.spacer();
                 } else {
                     self.sidebar_search(ui, hover);
+                    self.usage_navigation(ui, hover);
                     self.workflow_sidebar(ui, hover);
                     #[cfg(windows)]
                     self.computer_actions(ui);
@@ -132,6 +134,7 @@ impl Conversation {
                 if row {
                     open(self);
                 }
+                self.quota_button(ui);
                 #[cfg(windows)]
                 self.browser_button(ui);
             });
@@ -305,6 +308,15 @@ impl Conversation {
                     Row::LoadOlder => self.catalogue_history(ui),
                 }
             });
+        if !folded && let Some(target) = self.product.sidebar.reveal.as_deref() {
+            let routes = &self.product.continuity.logical;
+            if let Some(index) = rows.iter().position(
+                |row| matches!(row,Row::Thread(t,..) if routes.root(&t.id)==routes.root(target)),
+            ) {
+                ui.scroll_to_row(&list, first + index);
+                self.product.sidebar.reveal = None;
+            }
+        }
         self.product.sidebar.marks.end(list.rect());
         self.product.sidebar.rows = rows;
     }

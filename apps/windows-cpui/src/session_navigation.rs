@@ -33,6 +33,7 @@ impl Conversation {
             return;
         }
         if !refresh {
+            self.product.usage_board.open = false;
             self.product.workflows.page = None;
             self.product.settings_page = None;
             self.restoring_thread = false;

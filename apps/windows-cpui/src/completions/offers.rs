@@ -341,6 +341,17 @@ impl Conversation {
         let used = state.panel.model_in_use(call);
         let used = used.map(|model| model.value.clone());
         let efforts = state.panel.efforts(call, &trigger.query);
+        if state.panel.picked.is_some()
+            && call.model.is_some()
+            && !state.panel.entered
+            && efforts_known == Known::All
+            && efforts.is_none()
+            && error.is_empty()
+        {
+            state.dismissed = Some(trigger);
+            ui.focus(input);
+            return;
+        }
         let base = state.panel.offer(&call.agent, None);
         let meters = base.is_some_and(|offer| offer.meters);
         let mut agents = self.product.agents.iter();
@@ -404,6 +415,8 @@ impl Conversation {
         if action.is_some() || clicked || left {
             ui.focus(input);
         }
+        let confirm = matches!(action, Some(CallAction::Effort(_)))
+            && !matches!(step, Some(Step::Effort { .. }));
         let text = match action {
             None => return,
             Some(CallAction::Back) => "@".to_owned(),
@@ -420,6 +433,10 @@ impl Conversation {
                 return;
             }
             Some(CallAction::Model(model)) => {
+                if call.model.is_some() && used.as_ref() == Some(&model) && call.typing.is_none() {
+                    state.dismissed = Some(trigger);
+                    return;
+                }
                 let text = state.panel.text(call, &model, None);
                 state.panel.search.clear();
                 state.panel.picked = Some(model);
@@ -434,6 +451,16 @@ impl Conversation {
             }
         };
         state.panel.by_key = by_key;
+        if confirm {
+            // replace_text rebuilds the input with a new trigger in the same frame.
+            let name = (call.agent.as_str(), call.name.as_str());
+            state.dismissed =
+                agents::call(&text, text.len(), std::iter::once(name)).map(|mut next| {
+                    next.start += trigger.start;
+                    next.end += trigger.start;
+                    next
+                });
+        }
         ui.replace_text(input, trigger.start..trigger.end, &text);
         self.mark_draft(&owner.thread);
     }

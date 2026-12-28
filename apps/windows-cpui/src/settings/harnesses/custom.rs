@@ -152,6 +152,7 @@ impl Conversation {
             .map_or("", String::as_str);
         let mut edit = None;
         let mut remove = None;
+        let mut toggle = None;
         group(ui, |ui| {
             if list.is_empty() && !editing {
                 ui.column().w_fill().px(16).py(12).children(|ui| {
@@ -175,6 +176,35 @@ impl Conversation {
                         Self::custom_details(ui, agent);
                         let open = editing && agent["id"].as_str() == Some(editing_id);
                         ui.row().disabled(disabled).children(|ui| {
+                            if let Some(id) = agent["id"].as_str() {
+                                let removed = self
+                                    .product
+                                    .harnesses
+                                    .list
+                                    .iter()
+                                    .any(|h| h.id == id && h.removed);
+                                let key = if removed {
+                                    "settings.enabled"
+                                } else {
+                                    "sidebar.remove"
+                                };
+                                if ui
+                                    .button(assets::t(key))
+                                    .small()
+                                    .ghost()
+                                    .disabled(editing)
+                                    .clicked()
+                                {
+                                    toggle = Some((
+                                        id.to_owned(),
+                                        if removed {
+                                            HarnessAction::Restore
+                                        } else {
+                                            HarnessAction::Remove
+                                        },
+                                    ));
+                                }
+                            }
                             if ui.row().disabled(editing).children(|ui| {
                                 assets::button(ui, "pencil", assets::t("thread.rename"))
                             }) {
@@ -191,6 +221,9 @@ impl Conversation {
         });
         if let Some(agent) = edit {
             self.begin_custom_agent(Some(&agent));
+        }
+        if let Some((id, action)) = toggle {
+            self.run_harness(&id, action);
         }
         if let Some(index) = remove {
             let mut next = self.custom_entries().to_vec();

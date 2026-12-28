@@ -123,6 +123,20 @@ fn a_single_summary_refreshes_failure_placement_and_parent_title() {
 }
 
 #[test]
+fn a_notification_unfolds_the_entire_target_branch() {
+    let mut middle = child("middle", WORKTREE, 98, Some("call"));
+    middle.child_count = 1;
+    let mut leaf = child("leaf", WORKTREE, 99, Some("sub"));
+    leaf.parent.as_mut().unwrap().thread_id = "middle".into();
+    let mut app = family(vec![middle, leaf]);
+    app.product.sidebar.children_open.clear();
+    app.product.prefs["projectExpanded"]["C:/work"] = json!(false);
+    app.open("leaf".into());
+    app.locate_session("leaf");
+    assert_eq!(rows(&mut app), ["parent", "-middle", "--leaf"]);
+}
+
+#[test]
 fn a_child_in_another_folder_marks_and_opens_its_parents_project() {
     let mut apart = child("apart", WORKTREE, 99, Some("call"));
     apart.status = ThreadStatus::Running;

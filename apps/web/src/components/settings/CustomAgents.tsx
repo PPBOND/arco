@@ -29,6 +29,7 @@ export const BUILTIN_AGENT_IDS = [
   "deepseek",
   "codebuddy",
   "pi",
+  "magpie",
 ];
 
 const EMPTY: CustomAcpAgent = { id: "", name: "", command: "", args: [], env: {} };
@@ -117,6 +118,10 @@ export function CustomAgents({
               </div>
               {readOnly ? null : (
                 <>
+                  <Button size="sm" variant="ghost" onClick={() => void onSave({agents:{[agent.id]:{
+                    enabled:settings?.agents[agent.id]?.enabled ?? true,
+                    removed:!settings?.agents[agent.id]?.removed,
+                  }}})}>{t(settings?.agents[agent.id]?.removed ? "settings.enabled" : "sidebar.remove")}</Button>
                   <Button
                     size="icon-sm"
                     variant="ghost"

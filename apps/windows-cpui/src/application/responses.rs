@@ -90,6 +90,10 @@ impl Conversation {
             }
             Pending::SideQuestion { chat, entry } => self.side_reply(chat, entry, Ok(value)),
             Pending::History { epoch, dry_run } => self.history_receipt(epoch, dry_run, Ok(value)),
+            Pending::UsageBoard(epoch) => self.product.usage_board.received(
+                epoch,
+                serde_json::from_value(value).map_err(|e| e.to_string()),
+            ),
             Pending::EditedMessage { epoch } => self.edited_message(epoch, Some(value.into())),
             Pending::Child { epoch, read } => self.child_reply(epoch, read, value),
             Pending::Option(change) => self.reply_confirm_option(change, id, value),

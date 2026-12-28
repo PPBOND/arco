@@ -17,6 +17,8 @@ pub(crate) struct Harnesses(std::sync::Mutex<State>);
 
 #[derive(Default)]
 struct State {
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    auto_check: Option<std::time::Instant>,
     latest: BTreeMap<String, (Option<String>, i64)>,
     tasks: BTreeMap<String, Task>,
     // Only one command runs at a time, but a cancelled one can still be renewing agents.
@@ -79,9 +81,10 @@ impl Core {
     }
 
     fn describe_harnesses(&self, agents: &[AgentInfo]) -> Vec<HarnessInfo> {
-        let custom = self.home.settings_snapshot().custom_acp_agents.clone();
+        let settings = self.home.settings_snapshot();
+        let custom = &settings.custom_acp_agents;
         let state = self.harnesses.0.lock().unwrap();
-        agents
+        let mut list: Vec<_> = agents
             .iter()
             .filter(|agent| !is_added_agent(&agent.id))
             .map(|agent| {
@@ -95,15 +98,38 @@ impl Core {
                     HarnessAction::Install
                 };
                 let command = harness::command(maker, source.as_ref().zip(program), action);
+                let manual = settings
+                    .agents
+                    .get(&agent.id)
+                    .is_some_and(|cfg| cfg.binary_path.is_some())
+                    || custom.iter().any(|c| c.id == agent.id);
+                let uninstall_command = if manual {
+                    None
+                } else {
+                    harness::command(
+                        maker,
+                        source.as_ref().zip(program),
+                        HarnessAction::Uninstall,
+                    )
+                    .map(|c| c.shown)
+                };
                 let version = agent
                     .version
                     .as_deref()
                     .map(|version| harness::number(version).to_owned())
                     .or_else(|| harness::npm_version(maker, source.as_ref()?))
                     .filter(|_| agent.installed);
+                #[cfg(all(windows, target_arch = "x86_64"))]
+                let version = if agent.id == "magpie" {
+                    program.and_then(harness::magpie_version).or(version)
+                } else {
+                    version
+                };
                 let (latest, checked_at) = state.latest.get(&agent.id).cloned().unzip();
                 let latest = latest.flatten();
                 HarnessInfo {
+                    uninstall_command,
+                    removed: false,
                     id: agent.id.clone(),
                     name: custom
                         .iter()
@@ -132,7 +158,27 @@ impl Core {
                     task: state.tasks.get(&agent.id).map(|task| task.shown.clone()),
                 }
             })
-            .collect()
+            .collect();
+        for (id, config) in &settings.agents {
+            if !config.removed || is_added_agent(id) {
+                continue;
+            }
+            let entry = custom.iter().find(|c| c.id == *id);
+            if entry.is_none() && harness::maker(id).is_none() {
+                continue;
+            }
+            let name = entry
+                .map(|c| c.name.clone())
+                .unwrap_or_else(|| crate::registry::disabled_info(id).name);
+            list.push(HarnessInfo {
+                id: id.clone(),
+                name,
+                removed: true,
+                custom: entry.is_some(),
+                ..Default::default()
+            });
+        }
+        list
     }
 
     pub(crate) async fn publish_harnesses(self: &Arc<Self>) {
@@ -177,10 +223,56 @@ impl Core {
             harness: id,
             action,
         } = params;
+        if is_added_agent(&id) {
+            return Err(bad_request("Choose a harness, not an account"));
+        }
+        if matches!(action, HarnessAction::Remove | HarnessAction::Restore) {
+            let removed = action == HarnessAction::Remove;
+            let settings = self.home.settings_snapshot();
+            let current = settings.agents.get(&id);
+            if current.is_some_and(|cfg| cfg.removed) == removed
+                || (removed && self.registry().get(&id).is_err())
+            {
+                return Err(bad_request("The harness list changed"));
+            }
+            if self
+                .harnesses
+                .0
+                .lock()
+                .unwrap()
+                .tasks
+                .get(&id)
+                .is_some_and(|t| t.stop.is_some())
+            {
+                return Err(bad_request("Wait for installation to finish"));
+            }
+            let patch = serde_json::json!({"agents":{(id.clone()):{"removed":removed,"enabled":current.is_none_or(|c|c.enabled)}}});
+            self.update_settings(SettingsUpdateParams { patch }).await?;
+            self.harnesses.0.lock().unwrap().tasks.remove(&id);
+            self.publish_harnesses().await;
+            return Ok(());
+        }
         let agents = self.agents(false).await;
         let agent = agents.iter().find(|agent| agent.id == id);
         let agent = agent.ok_or_else(|| not_found("Unknown harness"))?;
         let maker = harness::maker(&id);
+        if action == HarnessAction::Uninstall {
+            let settings = self.home.settings_snapshot();
+            if !agent.installed
+                || settings
+                    .agents
+                    .get(&id)
+                    .is_some_and(|cfg| cfg.binary_path.is_some())
+                || settings.custom_acp_agents.iter().any(|c| c.id == id)
+            {
+                return Err(bad_request(
+                    "This program was selected manually. Remove it from Arco instead.",
+                ));
+            }
+        }
+        if action == HarnessAction::Install && agent.installed {
+            return Err(bad_request("This harness is already installed"));
+        }
         let program = agent.path.as_deref().map(Path::new);
         let source = program.map(|program| harness::source(maker, program));
         let command = harness::command(maker, source.as_ref().zip(program), action)
@@ -194,7 +286,8 @@ impl Core {
         let leases = match action {
             // Nothing runs on a program that is not here.
             HarnessAction::Install => Ok(Vec::new()),
-            HarnessAction::Update => self.release_agents(&users).await,
+            HarnessAction::Update | HarnessAction::Uninstall => self.release_agents(&users).await,
+            HarnessAction::Remove | HarnessAction::Restore => unreachable!(),
         };
         let leases = match leases {
             Ok(leases) => leases,
@@ -227,6 +320,72 @@ impl Core {
             drop(task);
             self.publish_harnesses().await;
         }
+    }
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    pub(super) fn check_magpie_when_idle(self: &Arc<Self>) {
+        let settings = self.home.settings_snapshot();
+        if settings
+            .agents
+            .get("magpie")
+            .is_some_and(|s| !s.enabled || s.removed || s.binary_path.is_some())
+            || settings.custom_acp_agents.iter().any(|c| c.id == "magpie")
+        {
+            return;
+        }
+        {
+            let mut state = self.harnesses.0.lock().unwrap();
+            if state
+                .auto_check
+                .is_some_and(|at| at.elapsed() < Duration::from_secs(6 * 3600))
+                || state.tasks.contains_key("magpie")
+            {
+                return;
+            }
+            state.auto_check = Some(std::time::Instant::now());
+        }
+        let core = self.clone();
+        tokio::spawn(async move {
+            let Some(root) = std::env::var_os("LOCALAPPDATA") else {
+                return;
+            };
+            let program = PathBuf::from(root).join("Programs/ArcoMagpie/arco-magpie.exe");
+            let Ok(Some(current)) =
+                tokio::task::spawn_blocking(move || harness::magpie_version(&program)).await
+            else {
+                return;
+            };
+            let Some(maker) = harness::maker("magpie") else {
+                return;
+            };
+            let Ok(Some(version)) = harness::latest(maker).await else {
+                return;
+            };
+            let newer = harness::newer(&version, &current);
+            core.harnesses
+                .0
+                .lock()
+                .unwrap()
+                .latest
+                .insert("magpie".into(), (Some(version), now()));
+            if !newer {
+                return;
+            }
+            if core.sessions.agent_busy("magpie")
+                || core.sessions.has_live("magpie")
+                || core
+                    .run_harness(HarnessRunParams {
+                        harness: "magpie".into(),
+                        action: HarnessAction::Update,
+                    })
+                    .await
+                    .is_err()
+            {
+                // Keep an active session intact. Retry on an idle maintenance tick.
+                core.harnesses.0.lock().unwrap().auto_check =
+                    std::time::Instant::now().checked_sub(Duration::from_secs(6 * 3600 - 120));
+            }
+        });
     }
 
     /// Ends idle conversations of these agents and keeps new ones from starting, because a file

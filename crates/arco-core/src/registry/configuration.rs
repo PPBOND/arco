@@ -1,5 +1,12 @@
 use super::*;
 
+fn removed(settings: &Settings, id: &str) -> bool {
+    settings
+        .agents
+        .get(arco_proto::harness_of(id))
+        .is_some_and(|cfg| cfg.removed)
+}
+
 pub(super) fn built_ins(
     settings: &Settings,
     folders: &Folders,
@@ -10,17 +17,25 @@ pub(super) fn built_ins(
         Vec::with_capacity(folders.0.len() + usize::from(cfg!(feature = "pi")));
     #[cfg(feature = "claude")]
     for (id, folders) in folders.of("claude") {
+        if removed(settings, id) {
+            continue;
+        }
         agents.push(claude_agent(settings, id, folders, data));
     }
     #[cfg(feature = "codex")]
     for (id, folders) in folders.of("codex") {
+        if removed(settings, id) {
+            continue;
+        }
         agents.push(codex_agent(settings, id, folders, data));
     }
     #[cfg(feature = "pi")]
-    agents.push(pi_agent(settings, data));
+    if !removed(settings, "pi") {
+        agents.push(pi_agent(settings, data));
+    }
     #[cfg(feature = "acp")]
     {
-        add_builtin_acp(&mut agents, settings, folders);
+        add_builtin_acp(&mut agents, settings, folders, data);
         add_custom_acp(&mut agents, settings);
     }
     #[cfg(not(any(feature = "claude", feature = "codex", feature = "pi", feature = "acp")))]
@@ -339,8 +354,12 @@ fn add_builtin_acp(
     agents: &mut Vec<Arc<dyn Agent>>,
     settings: &Settings,
     #[cfg_attr(not(feature = "antigravity-store"), expect(unused_variables))] folders: &Folders,
+    _data: &std::path::Path,
 ) {
     for builtin in ACP_BUILTINS {
+        if removed(settings, builtin.id) {
+            continue;
+        }
         #[cfg(feature = "antigravity-store")]
         if builtin.id == "antigravity" {
             for (id, folders) in folders.of(builtin.id) {
@@ -350,12 +369,45 @@ fn add_builtin_acp(
             }
             continue;
         }
-        let mut agent = builtin_agent(
-            builtin,
-            builtin.id,
-            builtin.name.into(),
-            builtin_spec(settings, builtin, builtin.id),
-        );
+        let mut spec = builtin_spec(settings, builtin, builtin.id);
+        if builtin.id == "magpie" {
+            spec.env.insert(
+                "ARCO_MAGPIE_USAGE_DIR".into(),
+                _data.join("magpie-usage").into_os_string(),
+            );
+        }
+        #[cfg(feature = "pi")]
+        if builtin.id == "magpie"
+            && let Some(service) = settings
+                .agents
+                .get("magpie")
+                .and_then(|c| c.services.first())
+        {
+            let keys = crate::service_keys::ServiceKeys::in_folder(_data);
+            let slot = crate::service::model_services::magpie_key(service);
+            let key = keys.get("magpie", &slot).unwrap_or_default();
+            let api = service
+                .api
+                .map(|api| serde_json::json!(api))
+                .unwrap_or_default();
+            spec.env.retain(|k, _| {
+                !matches!(
+                    k.to_string_lossy().to_ascii_uppercase().as_str(),
+                    "MAGPIE_BASE_URL" | "MAGPIE_API_KEY" | "MAGPIE_KEY_FILE" | "MAGPIE_PROTOCOL"
+                )
+            });
+            spec.env
+                .insert("MAGPIE_BASE_URL".into(), service.base_url.as_str().into());
+            spec.env.insert("MAGPIE_API_KEY".into(), key.into());
+            spec.env.insert(
+                "MAGPIE_PROTOCOL".into(),
+                api.as_str().unwrap_or("auto").into(),
+            );
+            if std::env::var_os("MAGPIE_KEY_FILE").is_some() {
+                spec.env.insert("MAGPIE_KEY_FILE".into(), "".into());
+            }
+        }
+        let mut agent = builtin_agent(builtin, builtin.id, builtin.name.into(), spec);
         // Amp's adapter is an npm package of its own. A path the user picked is reported as it is.
         if builtin.id == "amp"
             && chosen_program(settings, builtin.id).is_none()
@@ -398,9 +450,24 @@ fn builtin_spec(
         apply_config(&mut spec, config);
         return spec;
     }
+    // Keep the destination even before installation so a refresh can resolve the new file.
+    let installed = || {
+        let found = builtin.commands.iter().find_map(|cmd| detection::acp(cmd));
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        if builtin.id == "magpie" {
+            if let Some(root) = std::env::var_os("LOCALAPPDATA")
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute())
+            {
+                let path = root.join("Programs/ArcoMagpie/arco-magpie.exe");
+                return Some(found.filter(|_| !path.is_file()).unwrap_or(path));
+            }
+        }
+        found
+    };
     let binary = program
         .map(resolve_binary)
-        .or_else(|| builtin.commands.iter().find_map(|cmd| detection::acp(cmd)))
+        .or_else(installed)
         .unwrap_or_else(|| PathBuf::from(builtin.commands[0]));
     let mut spec = launch_spec(binary, config);
     acp_defaults(builtin, &mut spec);
@@ -474,7 +541,9 @@ fn add_custom_acp(agents: &mut Vec<Arc<dyn Agent>>, settings: &Settings) {
     use arco_agent_acp::{AcpAgent, SpawnSpec};
     let built_in_count = agents.len();
     for custom in &settings.custom_acp_agents {
-        if arco_proto::is_added_agent(&custom.id)
+        if removed(settings, &custom.id)
+            || ACP_BUILTINS.iter().any(|b| b.id == custom.id)
+            || arco_proto::is_added_agent(&custom.id)
             || agents[..built_in_count]
                 .iter()
                 .any(|agent| agent.id() == custom.id)

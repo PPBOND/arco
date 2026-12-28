@@ -2,6 +2,10 @@ use super::*;
 
 impl Conversation {
     pub(crate) fn close_child(&mut self) {
+        if !self.child.id.is_empty() {
+            self.product.sidebar.dirty = true;
+            self.product.sidebar.reveal = None;
+        }
         self.reset_child();
         self.sync_subscriptions();
     }
@@ -29,6 +33,7 @@ impl Conversation {
         self.recent
             .mark_dirty(&id, crate::hot_sessions::DirtyReason::Resync);
         self.workspace.open = false;
+        self.locate_session(&id);
         self.child.id = id;
         self.child.from_parent = from_parent;
         self.reload_child();

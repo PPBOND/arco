@@ -1100,7 +1100,7 @@ fn the_keyboard_opens_the_raw_log_of_the_other_conversation() {
 
 #[test]
 fn the_keyboard_edits_a_message_of_the_other_conversation() {
-    let (mut d, _commands) = open_two((1700., 1000.));
+    let (mut d, mut commands) = open_two((1700., 1000.));
     let edit = &mut d.app.0.product.agents[0].capabilities.history_edit;
     edit.rollback_conversation = true;
     in_pane(&mut d.app.0, A, |view| {
@@ -1113,8 +1113,12 @@ fn the_keyboard_edits_a_message_of_the_other_conversation() {
     settle(&mut d);
     press_on_the_left(&mut d, assets::t("history.rollback"));
     assert_eq!(d.app.0.selected, A);
-    let title = assets::t("history.rollbackTitle");
-    assert_eq!(dialog(&d).as_deref(), Some(title));
+    assert!(dialog(&d).is_none());
+    let mut sent = std::iter::from_fn(|| commands.try_recv().ok());
+    assert!(
+        sent.any(|cmd| matches!(cmd,Command::Rpc(_, "threads.rollback",p)
+        if p["threadId"]==A && p["force"]==false))
+    );
     // A conversation that is opened now keeps the focus.
     d.app.0.go_to_open(B);
     settle(&mut d);

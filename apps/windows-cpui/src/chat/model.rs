@@ -201,7 +201,12 @@ impl Conversation {
         } else {
             ui.theme().foreground.alpha(0.8)
         };
-        let icon = assets::icon_color_at(ui, &chip.agent, true, muted, 14.);
+        let icon_id = if chip.agent == "magpie" && chip.model.starts_with("claude/") {
+            "claude"
+        } else {
+            &chip.agent
+        };
+        let icon = assets::icon_color_at(ui, icon_id, true, muted, 14.);
         let chevron = assets::icon_color_at(ui, "chevron-down", false, muted.alpha(0.7), 12.);
         let label = chip.label();
         let mut trigger = None;

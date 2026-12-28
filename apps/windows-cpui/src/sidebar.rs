@@ -256,11 +256,26 @@ fn project_button(
     running: bool,
     hover: cpui::Color,
 ) -> cpui::Response {
-    use grid::{ICON, PAD as GAP};
-    const INSET: f32 = 4.;
-    const NAME_MAX: f32 = 152.;
+    // Grow the folder around the agent icon's center without moving the text column.
+    const ICON: f32 = 21.;
+    const EXTRA: f32 = (ICON - grid::ICON) / 2.;
+    const INSET: f32 = 4. - EXTRA;
+    const GAP: f32 = grid::PAD - EXTRA;
+    const NAME_MAX: f32 = 168.;
     let theme = ui.theme();
+    let mut clipped = false;
     let response = ui.action_row(name, None, |ui, response| {
+        let room = (response.rect().w - 2. * INSET - ICON - GAP).min(NAME_MAX);
+        let fits = |size| {
+            let font = cpui::Font::ui(size).weight(cpui::FontWeight::SEMIBOLD);
+            ui.font_system().measure(font, name) <= room + 0.5
+        };
+        // Keep names readable when the quick actions take the count's place.
+        let mut size = theme.font_size + 1.5;
+        if room > 0. && !fits(size) {
+            size = theme.font_size;
+            clipped = !fits(size);
+        }
         let hover = if response.hovered() {
             hover
         } else {
@@ -277,7 +292,11 @@ fn project_button(
             .children(|ui| {
                 assets::project_folder(ui, ICON);
                 ui.row().w_fill().max_w(NAME_MAX).children(|ui| {
-                    ui.text(name).font_semibold().w_fill().truncate();
+                    ui.text(name)
+                        .text_size(size)
+                        .font_semibold()
+                        .w_fill()
+                        .truncate();
                 });
             });
     });
@@ -294,9 +313,7 @@ fn project_button(
         (None, true) => ui.aria_description(&response, mark_label(model::Mark::Running)),
         _ => {}
     }
-    let room = (response.rect().w - 2. * INSET - ICON - GAP).min(NAME_MAX);
-    let font = cpui::Font::ui(theme.font_size).weight(cpui::FontWeight::SEMIBOLD);
-    if ui.font_system().measure(font, name) > room + 0.5 {
+    if clipped {
         ui.tooltip(&response, name);
     }
     response

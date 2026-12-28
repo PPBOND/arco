@@ -25,6 +25,16 @@ pub(crate) fn validate(agent: &str, services: &[ModelService]) -> Result<()> {
     if services.is_empty() {
         return Ok(());
     }
+    if agent == "magpie" {
+        let [service] = services else {
+            return Err(bad_request("Magpie takes one gateway"));
+        };
+        check_id(&service.id)?;
+        if magpie_endpoint(&service.base_url)?.0 != service.base_url {
+            return Err(bad_request("Expected the Magpie gateway origin"));
+        }
+        return Ok(());
+    }
     if agent != AGENT {
         return Err(bad_request("Only Pi takes model services"));
     }
@@ -295,6 +305,41 @@ fn origin(address: &str) -> Option<String> {
     Some(Url::parse(address).ok()?.origin().ascii_serialization())
 }
 
+fn magpie_endpoint(address: &str) -> Result<(String, Option<ModelApi>)> {
+    let address = address.trim().trim_end_matches('/');
+    let url = Url::parse(&checked_address(address)?).map_err(|_| bad_request("Invalid gateway"))?;
+    if address.contains('#')
+        || (url.scheme() == "http" && !matches!(url.host_str(), Some("127.0.0.1" | "[::1]")))
+    {
+        return Err(bad_request("Use HTTPS for Magpie, except on loopback"));
+    }
+    let full = if address.contains("://") {
+        address.to_owned()
+    } else {
+        format!("https://{address}")
+    };
+    let api = match Url::parse(&full)
+        .map_err(|_| bad_request("Invalid gateway"))?
+        .path()
+    {
+        "/" | "/v1" => None,
+        "/v1/messages" => Some(ModelApi::AnthropicMessages),
+        "/v1/chat/completions" => Some(ModelApi::OpenaiCompletions),
+        "/v1/responses" => Some(ModelApi::OpenaiResponses),
+        _ => {
+            return Err(bad_request(
+                "Use the gateway address or a supported /v1 endpoint",
+            ));
+        }
+    };
+    Ok((url.origin().ascii_serialization(), api))
+}
+
+// Bind each encrypted key to its gateway. Editing the address in settings must not redirect it.
+pub(crate) fn magpie_key(service: &ModelService) -> String {
+    format!("{}@{}", service.id, service.base_url)
+}
+
 impl Core {
     fn model_services(&self) -> Vec<ModelService> {
         let settings = self.home.settings_snapshot();
@@ -320,6 +365,9 @@ impl Core {
         self: &Arc<Self>,
         params: ConnectServiceParams,
     ) -> Result<ConnectServiceResult> {
+        if params.agent_id == "magpie" {
+            return self.save_magpie(params).await;
+        }
         if params.agent_id != AGENT {
             return Err(bad_request("Only Pi takes model services"));
         }
@@ -387,6 +435,54 @@ impl Core {
             return Err(error);
         }
         Ok(ConnectServiceResult { id, models: count })
+    }
+
+    async fn save_magpie(&self, params: ConnectServiceParams) -> Result<ConnectServiceResult> {
+        let (base_url, inferred) = magpie_endpoint(&params.base_url)?;
+        let settings = self.home.settings_snapshot();
+        let current = settings.agents.get("magpie");
+        let old = current.and_then(|cfg| cfg.services.first());
+        let key = checked_key(params.key.as_deref().unwrap_or(""))?;
+        if key.as_ref().is_some_and(|key| !key.is_ascii()) {
+            return Err(bad_request("Invalid Magpie API key"));
+        }
+        let previous = old.map(magpie_key);
+        let mut nonce = [0u8; 16];
+        getrandom::fill(&mut nonce).map_err(internal)?;
+        let id = format!("gateway-{:032x}", u128::from_le_bytes(nonce));
+        let service = ModelService {
+            id: id.clone(),
+            name: "Magpie".into(),
+            base_url,
+            api: params.api.or(inferred),
+            ..Default::default()
+        };
+        let keep = old.is_some_and(|old| old.base_url == service.base_url);
+        let entry = magpie_key(&service);
+        let target = entry.clone();
+        let prior = previous.clone();
+        self.change_keys(move |keys| {
+            let key = key
+                .or_else(|| {
+                    prior
+                        .as_ref()
+                        .filter(|_| keep)
+                        .and_then(|old| keys.get("magpie", old))
+                })
+                .ok_or_else(|| bad_request("Enter the Magpie API key for this gateway"))?;
+            keys.set("magpie", &target, Some(&key))
+        })
+        .await?;
+        // A new ID also refreshes the launch environment on a key-only change.
+        let patch = json!({"agents":{"magpie":{"enabled":current.is_none_or(|c| c.enabled),"services":[service]}}});
+        let saved = self.update_settings(SettingsUpdateParams { patch }).await;
+        let obsolete = if saved.is_ok() { previous } else { Some(entry) };
+        if let Some(old) = obsolete {
+            self.change_keys(move |keys| keys.set("magpie", &old, None))
+                .await?;
+        }
+        saved?;
+        Ok(ConnectServiceResult { id, models: 0 })
     }
 
     pub(crate) async fn disconnect_service(&self, params: DisconnectServiceParams) -> Result<()> {

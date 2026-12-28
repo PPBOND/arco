@@ -45,6 +45,15 @@ const fn npm(
 }
 
 const MAKERS: &[Maker] = &[
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    Maker {
+        id: "magpie",
+        vendor: "PPBOND",
+        website: "https://github.com/PPBOND/magpie-harness",
+        release: Release::Github("PPBOND/magpie-harness"),
+        scripts: (None, None),
+        updater: &[],
+    },
     Maker {
         id: "claude",
         vendor: "Anthropic",
@@ -367,8 +376,99 @@ fn plain(program: &str, args: &[&str]) -> Option<Command> {
     })
 }
 
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(crate) fn managed_magpie(program: &Path) -> bool {
+    std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .is_some_and(|p| {
+            crate::files::display_path(program.to_owned())
+                == p.join("Programs/ArcoMagpie/arco-magpie.exe")
+        })
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(crate) fn magpie_version(program: &Path) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    if !managed_magpie(program) {
+        return None;
+    }
+    let meta = std::fs::metadata(program).ok()?;
+    if meta.len() > 128 * 1024 * 1024 {
+        return None;
+    }
+    let stamp = (meta.modified().ok()?, meta.len());
+    type Cached = ((std::time::SystemTime, u64), Option<String>);
+    static CACHE: std::sync::Mutex<Option<Cached>> = std::sync::Mutex::new(None);
+    let mut cache = CACHE.lock().unwrap();
+    if let Some((seen, v)) = cache.as_ref()
+        && *seen == stamp
+    {
+        return v.clone();
+    }
+    let mut digest = Sha256::new();
+    let mut file = std::fs::File::open(program).ok()?;
+    let mut buf = [0u8; 65536];
+    loop {
+        let n = std::io::Read::read(&mut file, &mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        digest.update(&buf[..n]);
+    }
+    let hash = faster_hex::hex_string(&digest.finalize());
+    let version = match hash.as_str() {
+        "abe0c72bc8a3248542215de061c65223a4e7598c2206aa6d8cd5fd4563154b16" => {
+            Some("0.1.1".to_owned())
+        }
+        "6976bacbeac08e59b1c6d8b887bcc0c2ab380cf9ca769097f9c6d4dceb8c8920" => {
+            Some("0.2.0".to_owned())
+        }
+        "199404d710c8942e8d288abff6b2bcfd6a94766b57529deaf5a2bdd6595e1d8b" => {
+            Some("0.3.0".to_owned())
+        }
+        "748fc8d4a521a834830e7dd954cd3dac58451e5b5a26195b550cad0a2a2fc151" => {
+            Some("0.4.0".to_owned())
+        }
+        "d94537c2e705608f466ec8b1911c90bad6527a3daeba5b3d4e8fe79360ff778e" => {
+            Some("0.5.0".to_owned())
+        }
+        "1f9a15dfd5047a270aa0882d4cf96f24fe89effc28b8159e2daf9a71efb30447" => {
+            Some("0.5.1".to_owned())
+        }
+        _ => {
+            let data = std::fs::read(program.with_file_name("release.json")).ok()?;
+            let record: serde_json::Value = serde_json::from_slice(&data).ok()?;
+            let v = record["version"].as_str()?;
+            (record["digest"] == hash && parts(v).is_some()).then(|| v.to_owned())
+        }
+    };
+    *cache = Some((stamp, version.clone()));
+    version
+}
+
 /// How to install a harness that is not here. `None` leaves it to the maker's website.
 pub(crate) fn install(maker: &Maker) -> Option<Command> {
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    if maker.id == "magpie" {
+        let mut spec = SpawnSpec::new(on_path("pwsh")?);
+        spec.env
+            .insert("ARCO_MAGPIE_ACTION".into(), "install".into());
+        spec.args.extend(
+            [
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                include_str!("harness/magpie.ps1"),
+            ]
+            .map(Into::into),
+        );
+        return Some(Command {
+            shown: "GitHub · PPBOND/magpie-harness · Windows x64".into(),
+            spec,
+            asks: false,
+        });
+    }
     let script = if cfg!(windows) {
         maker.scripts.0
     } else {
@@ -408,6 +508,15 @@ pub(crate) fn install(maker: &Maker) -> Option<Command> {
 
 /// How to update this copy the way it was installed. `None` when Arco does not know.
 pub(crate) fn update(maker: &Maker, source: &Source, program: &Path) -> Option<Command> {
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    if maker.id == "magpie" {
+        magpie_version(program)?;
+        let mut cmd = install(maker)?;
+        cmd.spec
+            .env
+            .insert("ARCO_MAGPIE_ACTION".into(), "update".into());
+        return Some(cmd);
+    }
     match source {
         Source::Npm { prefix, .. } => {
             let Release::Npm(package) = maker.release else {
@@ -463,6 +572,56 @@ pub(crate) fn update(maker: &Maker, source: &Source, program: &Path) -> Option<C
     }
 }
 
+pub(crate) fn uninstall(maker: &Maker, source: &Source, program: &Path) -> Option<Command> {
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    if maker.id == "magpie" {
+        magpie_version(program)?;
+        let mut cmd = install(maker)?;
+        cmd.spec
+            .env
+            .insert("ARCO_MAGPIE_ACTION".into(), "uninstall".into());
+        cmd.shown = format!("Uninstall {}", program.display());
+        return Some(cmd);
+    }
+    let _ = program;
+    match source {
+        Source::Npm { prefix, .. } => {
+            let Release::Npm(package) = maker.release else {
+                return None;
+            };
+            let bin = if cfg!(windows) {
+                prefix.clone()
+            } else {
+                prefix.join("bin")
+            };
+            let mut spec = npm_program(Some(&bin))?;
+            spec.args.extend(
+                ["uninstall", "-g", package, "--ignore-scripts", "--prefix"].map(Into::into),
+            );
+            spec.args.push(prefix.into());
+            Some(Command {
+                shown: format!(
+                    "npm uninstall -g {package} --ignore-scripts --prefix {}",
+                    prefix.display()
+                ),
+                spec,
+                asks: false,
+            })
+        }
+        Source::Winget { id } if !id.starts_with('-') => {
+            plain("winget", &["uninstall", "--id", id, "--exact", "--silent"])
+        }
+        Source::Brew { name, cask } if !name.starts_with('-') => {
+            if *cask {
+                plain("brew", &["uninstall", "--cask", name])
+            } else {
+                plain("brew", &["uninstall", name])
+            }
+        }
+        _ => None,
+    }
+}
+
 pub(crate) fn command(
     maker: Option<&Maker>,
     program: Option<(&Source, &Path)>,
@@ -471,7 +630,8 @@ pub(crate) fn command(
     match (action, program) {
         (HarnessAction::Install, _) => install(maker?),
         (HarnessAction::Update, Some((source, program))) => update(maker?, source, program),
-        (HarnessAction::Update, None) => None,
+        (HarnessAction::Uninstall, Some((source, program))) => uninstall(maker?, source, program),
+        _ => None,
     }
 }
 

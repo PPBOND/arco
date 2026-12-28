@@ -18,6 +18,7 @@ InstallDirRegKey HKCU "${APPKEY}" ""
 !define MUI_ICON "..\..\desktop\icons\icon.ico"
 !define MUI_UNICON "${MUI_ICON}"
 !define SHORTCUT_ICON "Arco-${ICON_ID}.ico"
+!define TOASTKEY "Software\Classes\AppUserModelId\arco-desktop"
 VIProductVersion "${VERSION}.0"
 VIAddVersionKey "ProductName" "Arco"
 VIAddVersionKey "FileDescription" "Arco Setup"
@@ -147,6 +148,9 @@ Section "Arco"
   WriteRegDWORD HKCU "${UNINSTKEY}" "NoModify" 1
   WriteRegDWORD HKCU "${UNINSTKEY}" "NoRepair" 1
   WriteRegDWORD HKCU "${UNINSTKEY}" "EstimatedSize" ${SIZE_KIB}
+  File "/oname=Arco-notification.png" "..\..\desktop\icons\128x128.png"
+  WriteRegStr HKCU "${TOASTKEY}" "DisplayName" "Arco"
+  WriteRegStr HKCU "${TOASTKEY}" "IconUri" "$INSTDIR\Arco-notification.png"
   ${If} $NoShortcuts != 1
     SetOutPath "$LOCALAPPDATA\Arco\Icons"
     File "/oname=${SHORTCUT_ICON}" "${MUI_ICON}"
@@ -186,6 +190,13 @@ Section "Uninstall"
   Delete "$INSTDIR\arco-desktop.exe"
   IfErrors 0 +2
     Abort "Arco is still in use."
+  ReadRegStr $1 HKCU "${TOASTKEY}" "IconUri"
+  ${If} $1 == "$INSTDIR\Arco-notification.png"
+    DeleteRegValue HKCU "${TOASTKEY}" "IconUri"
+    DeleteRegValue HKCU "${TOASTKEY}" "DisplayName"
+    DeleteRegKey /ifempty HKCU "${TOASTKEY}"
+  ${EndIf}
+  Delete "$INSTDIR\Arco-notification.png"
 ; The browser loader ships beside the executable.
   Delete "$INSTDIR\WebView2Loader.dll"
   Delete "$INSTDIR\licenses\cpui\LICENSE"

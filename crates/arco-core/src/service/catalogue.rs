@@ -199,6 +199,22 @@ impl Core {
         result
     }
 
+    /// Public menu reads must use the same scope as prepared writes without
+    /// probing the filesystem while the conversation state is locked.
+    pub(crate) fn option_scope<'a>(agent: &str, cwd: &'a Path, scratch: &'a Path) -> &'a Path {
+        if agent != "dario"
+            && cwd.strip_prefix(scratch).is_ok_and(|tail| {
+                !tail
+                    .components()
+                    .any(|part| part == std::path::Component::ParentDir)
+            })
+        {
+            scratch
+        } else {
+            cwd
+        }
+    }
+
     pub(super) fn option_cache_cwd(
         &self,
         agent: &str,
@@ -211,9 +227,7 @@ impl Core {
         }
         if let Ok(scratch) = self.home.scratch_root() {
             let scratch = files::normalize(&scratch);
-            if normalized == scratch || normalized.starts_with(&scratch) {
-                return Some(scratch);
-            }
+            return Some(Self::option_scope(agent, &normalized, &scratch).to_owned());
         }
         Some(normalized)
     }
@@ -228,7 +242,11 @@ impl Core {
         let Some(version) = self.detected_options_version(&params.agent_id) else {
             return empty();
         };
-        let cwd = params.cwd.as_deref().map(Path::new);
+        let scratch = self.home.root().join("scratch");
+        let cwd = params
+            .cwd
+            .as_deref()
+            .map(|dir| Self::option_scope(&params.agent_id, Path::new(dir), &scratch));
         let selected = params.selected.clone().unwrap_or_default();
         self.home.read_state(|state| {
             for options in [&selected, &BTreeMap::new()] {

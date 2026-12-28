@@ -174,6 +174,16 @@ fn picker_line(
         .meters
         .then(|| model_rating(&choice.value, &choice.name))
         .flatten();
+    let provider = match choice.value.split_once('/').map(|(id, _)| id) {
+        Some("claude" | "anthropic") => Some("claude"),
+        Some("codex" | "openai") => Some("codex"),
+        Some("gemini" | "google") => Some("gemini"),
+        _ => None,
+    };
+    let icon = provider
+        .filter(|_| matches!(entry, PickerEntry::Model(_)))
+        .map(|id| assets::icon_color_at(ui, id, true, look.strong, 16.));
+    let mark = icon.as_ref().unwrap_or(mark);
     let background = match (lit, checked) {
         (true, _) => look.fill,
         (false, true) => look.fill.alpha(0.6),

@@ -483,6 +483,69 @@ fn each_provider_of_pi_signs_in_and_out_on_its_own() {
 }
 
 #[test]
+fn magpie_gateway_is_configured_inline_without_putting_the_key_in_settings() {
+    for (dark, size) in [(false, (1080., 860.)), (true, (520., 850.))] {
+        let mut scene = Scene::new("agents", dark, size);
+        let mut info = agent(
+            "magpie",
+            "Magpie",
+            "arco-magpie 0.3.0",
+            json!({"state":"unknown","methods":[]}),
+            json!([]),
+        );
+        info["error"] = json!("Set MAGPIE_BASE_URL");
+        info["folder"] = Value::Null;
+        scene
+            .app()
+            .product
+            .agents
+            .push(serde_json::from_value(info).unwrap());
+        scene.app().product.settings_page = Some("agents/magpie".into());
+        scene.settle();
+        assert!(!scene.has("Set MAGPIE_BASE_URL"));
+        scene.fill(
+            Role::TextInput,
+            "网关地址",
+            "https://gate.example/v1/responses",
+        );
+        scene.fill(KEY, "API 密钥", "fixture-only");
+        scene.save("magpie");
+        let bounds = |role, label| scene.driver.node(role, label).bounds().unwrap();
+        let url = bounds(Role::TextInput, "网关地址");
+        let key = bounds(KEY, "API 密钥");
+        let name = bounds(Role::TextInput, "名称");
+        assert!(
+            (url.x0 - name.x0).abs() < 1. && (url.x1 - name.x1).abs() < 1.,
+            "{url:?} {name:?}"
+        );
+        // PasswordInput is the edit area inside the shared frame with the reveal button.
+        assert!(
+            key.x0 >= url.x0
+                && key.x0 - url.x0 <= 12.
+                && key.x1 <= url.x1
+                && url.x1 <= size.0 as f64,
+            "{url:?} {key:?}"
+        );
+        scene.click(Role::Button, "保存");
+        let sent = scene.requests();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].0, CONNECT);
+        assert_eq!(sent[0].1["key"], "fixture-only");
+        assert_eq!(sent[0].1["agentId"], "magpie");
+        scene.answer(CONNECT, Ok(json!({"id":"gateway","models":0})));
+        assert!(
+            !scene
+                .app()
+                .product
+                .settings
+                .to_string()
+                .contains("fixture-only")
+        );
+        scene.save("magpie-saved");
+    }
+}
+
+#[test]
 fn a_gateway_takes_an_address_and_a_key_instead_of_a_sign_in() {
     let mut scene = Scene::open("agents/pi");
     scene.without_models();

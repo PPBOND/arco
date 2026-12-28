@@ -198,6 +198,8 @@ pub(crate) struct Catalogue {
 }
 
 pub(crate) struct Sidebar {
+    /// Pending until the destination appears in the virtual list.
+    pub reveal: Option<String>,
     pub expanded: HashSet<String>,
     pub children_open: HashSet<String>,
     pub dirty: bool,
@@ -214,6 +216,7 @@ pub(crate) struct Sidebar {
 impl Default for Sidebar {
     fn default() -> Self {
         Self {
+            reveal: None,
             expanded: HashSet::new(),
             children_open: HashSet::new(),
             dirty: true,

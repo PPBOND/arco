@@ -299,6 +299,10 @@ pub struct McpSignInParams {
 #[ts(export)]
 pub struct AgentSettings {
     pub enabled: bool,
+    /// Ignore this harness and all its accounts until the user restores it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    #[ts(as = "Option<bool>", optional)]
+    pub removed: bool,
     /// What the user calls this agent, instead of its harness's name.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
@@ -312,7 +316,7 @@ pub struct AgentSettings {
     pub mcp_servers: Option<Vec<McpServer>>,
     /// Extra environment variables for the agent process.
     pub env: BTreeMap<String, String>,
-    /// Model services the agent is connected to. Only Pi takes them.
+    /// Model services the agent is connected to.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     #[ts(optional = nullable)]
     pub services: Vec<ModelService>,

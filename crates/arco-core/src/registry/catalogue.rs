@@ -58,6 +58,12 @@ impl Registry {
         if let Some(path) = agent_path(settings, "deepseek", "DSH_HOME", ".dsh") {
             registry.history_paths.insert("deepseek".into(), vec![path]);
         }
+        registry.history_paths.retain(|id, _| {
+            !settings
+                .agents
+                .get(arco_proto::harness_of(id))
+                .is_some_and(|cfg| cfg.removed)
+        });
         Ok(registry)
     }
 

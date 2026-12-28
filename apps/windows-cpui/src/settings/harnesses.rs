@@ -68,6 +68,7 @@ fn failed_title(action: HarnessAction) -> &'static str {
     assets::t(match action {
         HarnessAction::Install => "harness.installFailed",
         HarnessAction::Update => "harness.updateFailed",
+        HarnessAction::Uninstall | HarnessAction::Remove | HarnessAction::Restore => "status.error",
     })
 }
 
@@ -75,6 +76,9 @@ fn running_text(action: HarnessAction) -> &'static str {
     assets::t(match action {
         HarnessAction::Install => "harness.installing",
         HarnessAction::Update => "harness.updating",
+        HarnessAction::Uninstall | HarnessAction::Remove | HarnessAction::Restore => {
+            "common.loading"
+        }
     })
 }
 
@@ -106,7 +110,7 @@ impl Conversation {
         }
     }
 
-    fn run_harness(&mut self, harness: &str, action: HarnessAction) {
+    pub(super) fn run_harness(&mut self, harness: &str, action: HarnessAction) {
         self.action(
             "harnesses.run",
             json!({"harness": harness, "action": action}),
@@ -236,10 +240,89 @@ impl Conversation {
             self.program_group(ui, harness, read_only);
         }
         self.harness_agents(ui, harness);
+        if !read_only && harness.installed && harness.task.is_none() {
+            self.uninstall_group(ui, harness);
+        }
+    }
+
+    fn uninstall_group(&mut self, ui: &mut Ui<'_>, harness: &HarnessInfo) {
+        let physical = harness.uninstall_command.is_some();
+        let zh = assets::current_language().starts_with("zh");
+        let label = assets::t(if physical {
+            "voice.uninstall"
+        } else {
+            "sidebar.remove"
+        });
+        let hint = match (physical, zh) {
+            (true, true) => "卸载此程序，保留 Arco 中的会话和配置。",
+            (false, true) => "停止自动检测，保留程序和会话。可在可用列表中重新启用。",
+            (true, false) => "Uninstall this program and keep Arco history and settings.",
+            _ => "Stop detection and keep the program. Enable it again under Available.",
+        };
+        let title = format!("{label} {}", harness.name);
+        let dialog = "uninstall-harness";
+        group(ui, |ui| {
+            row_with(
+                ui,
+                |ui| {
+                    ui.text(&title).font_medium().w_fill();
+                },
+                Some(hint),
+                |ui| {
+                    if ui.button(label).small().outline().clicked() {
+                        ui.open_dialog(dialog);
+                    }
+                },
+            );
+        });
+        ui.dialog(dialog)
+            .title(&title)
+            .w(DIALOG_WIDTH)
+            .children(|ui| {
+                ui.text(hint).w_fill();
+                if let Some(command) = &harness.uninstall_command {
+                    ui.text(command).text_size(12.).muted().w_fill();
+                }
+                let (cancel, confirm) = dialog_footer(ui, |ui| {
+                    (
+                        ui.button(assets::t("common.cancel")).ghost().clicked(),
+                        ui.button(label).danger().clicked(),
+                    )
+                });
+                if cancel || confirm {
+                    ui.close_dialog(dialog);
+                }
+                if confirm {
+                    self.run_harness(
+                        &harness.id,
+                        if physical {
+                            HarnessAction::Uninstall
+                        } else {
+                            HarnessAction::Remove
+                        },
+                    );
+                }
+            });
     }
 
     fn version_group(&mut self, ui: &mut Ui<'_>, harness: &HarnessInfo, read_only: bool) {
         sub_title(ui, assets::t("settings.version"), true);
+        if harness.removed {
+            group(ui, |ui| {
+                row(ui, "harness.detect", None, |ui| {
+                    if ui
+                        .button(assets::t("settings.enabled"))
+                        .small()
+                        .primary()
+                        .disabled(read_only)
+                        .clicked()
+                    {
+                        self.run_harness(&harness.id, HarnessAction::Restore);
+                    }
+                })
+            });
+            return;
+        }
         // Codex keeps several versions side by side and has its own way to move between them.
         let codex = self.product.agents.iter().find(|agent| agent.id == "codex");
         if harness.id == "codex"
@@ -280,12 +363,15 @@ impl Conversation {
                 (Some(latest), true) => {
                     Some(assets::t("harness.newer").replace("{version}", latest))
                 }
-                (Some(_), false) if harness.installed => {
+                (Some(_), false) if harness.installed && harness.version.is_some() => {
                     Some(assets::t("harness.current").to_owned())
                 }
                 _ => None,
             };
-            let wanted = !harness.installed || harness.outdated || harness.latest.is_none();
+            let wanted = !harness.installed
+                || harness.outdated
+                || harness.latest.is_none()
+                || harness.version.is_none();
             row_layout(
                 ui,
                 true,
@@ -306,6 +392,7 @@ impl Conversation {
                     let button = ui.button(assets::t(match action {
                         HarnessAction::Install => "harness.install",
                         HarnessAction::Update => "harness.update",
+                        _ => unreachable!(),
                     }));
                     let button = if harness.outdated || !harness.installed {
                         button.primary()
@@ -567,13 +654,15 @@ fn harness_row(
         line.extend(harness.vendor.clone());
     }
     let action = match (harness.installed, harness.outdated) {
+        _ if harness.removed => Some((HarnessAction::Restore, "settings.enabled")),
         (false, _) => Some((HarnessAction::Install, "harness.install")),
         // Codex moves between versions on its own page.
         (true, true) if harness.id != "codex" => Some((HarnessAction::Update, "harness.update")),
         _ => None,
     };
-    let action =
-        action.filter(|_| harness.command.is_some() && harness.task.is_none() && !read_only);
+    let action = action.filter(|_| {
+        (harness.removed || harness.command.is_some()) && harness.task.is_none() && !read_only
+    });
     let row = item::Row {
         mark: item::Mark::Agent(&harness.id),
         name: &harness.name,
@@ -592,7 +681,7 @@ fn harness_row(
                 let latest = harness.latest.as_deref().unwrap_or_default();
                 ui.badge(assets::t("harness.newer").replace("{version}", latest))
                     .warning();
-            } else if harness.installed && harness.latest.is_some() {
+            } else if harness.installed && harness.latest.is_some() && harness.version.is_some() {
                 ui.text(assets::t("harness.current")).text_size(12.).muted();
             }
         });
@@ -601,7 +690,15 @@ fn harness_row(
             let theme = control_theme(ui);
             ui.with_theme(theme, |ui| {
                 let label = format!("{} {}", assets::t(key), harness.name);
+                let download = (harness.id == "magpie" && !harness.installed).then(|| {
+                    assets::icon_color_at(ui, "download", false, ui.theme().foreground, 14.)
+                });
                 let button = ui.button(assets::t(key)).outline().small();
+                let button = if let Some(icon) = &download {
+                    button.icon(icon).icon_size(14.)
+                } else {
+                    button
+                };
                 if button.aria_label(label).clicked() {
                     wanted = Some(action);
                 }

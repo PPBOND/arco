@@ -87,6 +87,9 @@ impl Conversation {
             }
             "agents.connectService" => {
                 self.fetch("settings.get", json!({}), "settings");
+                if params["agentId"] == "magpie" {
+                    self.fetch("agents.list", json!({}), "agents");
+                }
                 if self.product.accounts.service_connected(&params) {
                     let params = json!({"agentId": params["agentId"], "id": value["id"]});
                     self.action("agents.disconnectService", params);

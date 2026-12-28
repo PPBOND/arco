@@ -94,10 +94,15 @@ impl Conversation {
                 let (enter, alternate) = self.editor_enter(ui, &frame.draft);
                 let mut pasted = None;
                 let calls = self.draft_calls(&frame.draft);
+                let offset = self.call_chip(ui, &frame.draft, &calls);
+                // All editor APIs, including IME, voice and completion, use the same suffix.
+                let address = (offset > 0).then(|| frame.draft.drain(..offset).collect::<String>());
                 let wash = crate::completions::wash(&ui.theme());
                 let mut input = ui.text_input(&mut frame.draft);
                 for (range, _) in &calls {
-                    input = input.highlight(range.clone(), wash);
+                    if range.start >= offset {
+                        input = input.highlight(range.start - offset..range.end - offset, wash);
+                    }
                 }
                 let response = input
                     .image_paste(&mut pasted)
@@ -123,6 +128,10 @@ impl Conversation {
                 }
                 #[cfg(windows)]
                 self.voice_insert(ui, &response, &frame.draft);
+                self.completion_ui(ui, &response, &frame.draft);
+                if let Some(address) = address {
+                    frame.draft.insert_str(0, &address);
+                }
                 let text = frame.draft.trim_start();
                 let has_text = !text.is_empty();
                 let side_command = has_text && crate::side_questions::command_tail(text).is_some();
@@ -137,22 +146,9 @@ impl Conversation {
                         .to_owned(),
                     );
                 }
-                if !frame.switching && self.has_call_tags() {
-                    // Tag clicks slice the edited draft. Highlights used its pre-edit offsets.
-                    let calls = if response.changed() {
-                        self.draft_calls(&frame.draft)
-                    } else {
-                        calls
-                    };
-                    ui.spacer();
-                    ui.column().w_fill().pt(4).children(|ui| {
-                        self.call_tags(ui, &response, &frame.draft, &calls);
-                    });
-                }
                 if self.calls_in_vain(&frame.draft) {
                     self.calls_off(ui, &response);
                 }
-                self.completion_ui(ui, &response, &frame.draft);
                 frame.composer_input = Some(response);
                 (has_text, side_command)
             })

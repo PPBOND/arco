@@ -447,7 +447,8 @@ impl Conversation {
         if full {
             let id = self.child.id.clone();
             self.close_child();
-            self.open(id);
+            self.open(id.clone());
+            self.locate_session(&id);
             return;
         }
         if back && let Some(parent) = self.child.from_parent.clone() {
@@ -456,7 +457,10 @@ impl Conversation {
         }
         if let Some(child) = child {
             match child {
-                Action::Open(id) => self.open(id),
+                Action::Open(id) => {
+                    self.open(id.clone());
+                    self.locate_session(&id);
+                }
                 Action::Preview(id) => self.preview_from_drawer(id),
                 Action::Stop(id) => self.stop_child(&id),
                 Action::Archive(id, away) => self.archive_child(&id, away),

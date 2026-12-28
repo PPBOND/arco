@@ -166,6 +166,76 @@ async fn a_service_says_how_it_takes_the_key() {
 }
 
 #[tokio::test]
+async fn magpie_saves_a_gateway_without_exposing_or_redirecting_its_key() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = Home::open(temp.path().join(".arco"), temp.path().to_owned()).unwrap();
+    let missing = temp.path().join("missing.exe");
+    home.update_settings(
+        json!({"agents":{"magpie":{"enabled":true,"binaryPath":missing}}}),
+        |_, _| Ok(()),
+    )
+    .unwrap();
+    let registry = Registry::from_settings(&home.settings(), home.root()).unwrap();
+    let known = registry
+        .all()
+        .filter_map(|agent| agent.snapshot())
+        .collect();
+    let core = Core::new(home, registry);
+    core.detection.write().unwrap().agents = Some(known);
+    let params = |url: &str, key: Option<&str>| ConnectServiceParams {
+        agent_id: "magpie".into(),
+        id: None,
+        name: "Magpie".into(),
+        base_url: url.into(),
+        api: None,
+        key: key.map(Into::into),
+        models: None,
+    };
+    let url = "https://example.org:9443/v1/responses";
+    assert!(core.connect_service(params(url, None)).await.is_err());
+    core.connect_service(params(url, Some("fake-gateway-key")))
+        .await
+        .unwrap();
+    let current = || core.home.settings().agents["magpie"].services[0].clone();
+    let service = current();
+    assert_eq!(service.base_url, "https://example.org:9443");
+    assert_eq!(service.api, Some(ModelApi::OpenaiResponses));
+    let keys = ServiceKeys::in_folder(core.home.root());
+    assert_eq!(
+        keys.get("magpie", &magpie_key(&service)).as_deref(),
+        Some("fake-gateway-key")
+    );
+    assert!(
+        !serde_json::to_string(&core.home.settings())
+            .unwrap()
+            .contains("fake-gateway-key")
+    );
+    assert!(
+        core.connect_service(params("https://another.example", None))
+            .await
+            .is_err()
+    );
+    assert_eq!(service, current());
+    core.connect_service(params("https://example.org:9443/v1/chat/completions", None))
+        .await
+        .unwrap();
+    assert_eq!(current().api, Some(ModelApi::OpenaiCompletions));
+    assert_eq!(keys.get("magpie", &magpie_key(&service)), None);
+    assert_eq!(
+        keys.get("magpie", &magpie_key(&current())).as_deref(),
+        Some("fake-gateway-key")
+    );
+    for bad in [
+        "http://10.0.0.1",
+        "https://example.org/?key=x",
+        "https://name@example.org",
+        "https://example.org/unsupported",
+    ] {
+        assert!(magpie_endpoint(bad).is_err());
+    }
+}
+
+#[tokio::test]
 async fn a_connected_service_is_saved_without_its_key() {
     let temp = tempfile::tempdir().unwrap();
     let home = Home::open(temp.path().join(".arco"), temp.path().to_owned()).unwrap();

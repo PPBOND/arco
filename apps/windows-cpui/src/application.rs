@@ -21,6 +21,7 @@ pub enum PreviewStep {
 }
 
 pub enum Pending {
+    UsageBoard(u64),
     Download,
     Workspace(WorkspaceRequest),
     Workflow(crate::workflows::Request),
@@ -240,6 +241,7 @@ pub struct Product {
     pub(crate) tools: state::ToolViews,
     pub(crate) catalogue: state::Catalogue,
     pub(crate) sidebar: state::Sidebar,
+    pub(crate) usage_board: crate::usage_board::Board,
     pub(crate) worktrees: state::WorktreeState,
     pub(crate) dialogs: state::Dialogs,
     pub(crate) theme: state::ThemeEditor,
@@ -299,6 +301,7 @@ impl Default for Product {
             tools: Default::default(),
             catalogue: Default::default(),
             sidebar: Default::default(),
+            usage_board: Default::default(),
             worktrees: Default::default(),
             dialogs: Default::default(),
             theme: Default::default(),

@@ -28,7 +28,7 @@ Start with the [product rules](../AGENTS.md) and inspect the surrounding surface
 
 ## Composer and approvals
 
-Show the agents that a message can call as quiet tags below its text, in one line. Those without room are behind a number that opens the `@` menu. A click writes the name into the message. A called agent has the accent color in the tag, in the draft and in the sent message, and a click on its tag leads back to its model and effort. Those are chosen in a panel that looks like the menu that switches the model. Its keys belong to the message until the user steps in with ↓ or Tab, so that typing on and Enter keep their meaning. Leave the tags out where no agent can be called. Where the user has switched child sessions off, a draft that calls an agent says so and offers to allow them.
+Keep available agents in the `@` menu. Show a completed leading call as the agent icon and short model name. Its tooltip and accessible name identify the full account, model and effort. A click reopens the choice. Preserve the full call in drafts and sent messages. After the final choice, dismiss the panel and return focus to the message. Arrow keys can still browse efforts before Enter confirms. Where the user has switched child sessions off, a draft that calls an agent says so and offers to allow them.
 
 Use the agent's advertised capabilities and confirmed values. Keep access controls together, model choices near their reasoning and speed options, and send or stop easy to reach. Reserve space for essential actions before measuring variable labels. At narrow widths, shorten labels or move secondary actions into a menu. Keep their accessible names and current values available.
 

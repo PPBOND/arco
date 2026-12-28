@@ -523,6 +523,7 @@ impl Conversation {
             self.product.settings_page = None;
             guest.product.settings_page = None;
             guest.open(thread.to_owned());
+            guest.locate_session(thread);
         }
         true
     }

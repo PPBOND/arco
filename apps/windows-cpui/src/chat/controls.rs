@@ -10,6 +10,7 @@ pub(super) fn effort_control(
     ui: &mut Ui<'_>,
     look: &PickerLook,
     option: &arco_proto::ConfigOption,
+    confirm_current: bool,
 ) -> Option<String> {
     let mut selection = None;
     let names: Vec<String> = option
@@ -37,13 +38,13 @@ pub(super) fn effort_control(
                     let checked = choice.value == option.current_value;
                     let description = choice.description.as_deref();
                     if flyout_row(ui, look, name, description, checked, look.row) {
-                        selection = (!checked).then(|| choice.value.clone());
+                        selection = (confirm_current || !checked).then(|| choice.value.clone());
                     }
                 }
                 return;
             }
             let theme = effort_theme(ui, look);
-            selection = effort_segments(ui, theme, option, &names);
+            selection = effort_segments(ui, theme, option, &names, confirm_current);
         });
     selection
 }
@@ -53,8 +54,10 @@ fn effort_segments(
     theme: cpui::Theme,
     option: &arco_proto::ConfigOption,
     names: &[String],
+    confirm_current: bool,
 ) -> Option<String> {
     let mut value = option.current_value.clone();
+    let mut clicked = false;
     let changed = ui.with_theme(theme, |ui| {
         ui.segmented(&mut value)
             .small()
@@ -64,17 +67,20 @@ fn effort_segments(
             .children(|group| {
                 for (choice, name) in option.choices.iter().zip(names) {
                     let item = group.item(choice.value.clone(), name);
-                    if let Some(description) = choice
+                    let item = if let Some(description) = choice
                         .description
                         .as_deref()
                         .filter(|description| !description.is_empty())
                     {
-                        item.tooltip(description);
-                    }
+                        item.tooltip(description)
+                    } else {
+                        item
+                    };
+                    clicked |= item.response().clicked();
                 }
             })
     });
-    changed.then_some(value)
+    (changed || (confirm_current && clicked)).then_some(value)
 }
 
 fn effort_fits(ui: &Ui<'_>, room: f32, names: &[String]) -> bool {

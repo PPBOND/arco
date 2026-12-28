@@ -110,7 +110,7 @@ impl ModelMenu<'_> {
                 ui.separator();
             }
             let option = &options[index];
-            if let Some(value) = effort_control(ui, look, option) {
+            if let Some(value) = effort_control(ui, look, option, false) {
                 changed = Some((option.id.clone(), value));
             }
         }
@@ -129,7 +129,7 @@ impl ModelMenu<'_> {
                     });
                     value
                 }
-                None => effort_control(ui, look, option),
+                None => effort_control(ui, look, option, false),
             };
             if let Some(value) = value {
                 changed = Some((option.id.clone(), value));

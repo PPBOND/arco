@@ -142,16 +142,69 @@ impl App {
             .and_then(Weak::upgrade)
     }
 
+    /// Without a turnId Codex pages across the conversation. Stop as soon as the
+    /// last user item is found, even when the last turn only contains tool output.
+    pub(super) async fn latest_user_message(&self, thread_id: &str) -> Result<Option<String>> {
+        let mut params =
+            json!({"threadId":thread_id,"sortDirection":"desc","limit":32,"deferImages":true});
+        let mut seen = std::collections::HashSet::new();
+        loop {
+            let page = match self.call("thread/items/list", params.clone()).await {
+                Ok(page) => page,
+                Err(error)
+                    if matches!(error.code, ErrorCode::BadRequest | ErrorCode::NotResumable) =>
+                {
+                    // Older servers require a turn ID. Never relax the freshness check.
+                    return Ok(self
+                        .transcript(thread_id)
+                        .await?
+                        .items
+                        .into_iter()
+                        .rev()
+                        .find(|item| matches!(item.kind, ItemKind::UserMessage { .. }))
+                        .map(|item| item.id));
+                }
+                Err(error) => return Err(error),
+            };
+            if let Some(id) = newest_user_on_page(&page)? {
+                return Ok(Some(id.to_owned()));
+            }
+            let Some(cursor) = page["nextCursor"].as_str() else {
+                return Ok(None);
+            };
+            if cursor.is_empty() || !seen.insert(cursor.to_owned()) {
+                return Err(unavailable("Codex repeated its history cursor"));
+            }
+            params["cursor"] = json!(cursor);
+        }
+    }
+
     pub(super) async fn transcript(&self, thread_id: &str) -> Result<Transcript> {
         let turns = catalog::pages(self, "thread/turns/list", json!({
             "threadId": thread_id, "itemsView": "notLoaded", "sortDirection": "asc", "limit": 64,
         })).await?;
         let mut transcript = Transcript::default();
+        // A single stream of pages preserves the recorded times while avoiding
+        // one RPC per turn. Keep the original per-turn path for older servers.
+        let mut grouped = if turns.len() > 1 {
+            match self.thread_items(thread_id, &turns).await {
+                Ok(items) => Some(items),
+                Err(e) if e.code == ErrorCode::BadRequest => None,
+                Err(e) => return Err(e),
+            }
+        } else {
+            None
+        };
         for turn in turns {
             let Some(turn_id) = turn["id"].as_str() else {
                 continue;
             };
-            let entries = catalog::pages(
+            if let Some(by_turn) = &mut grouped {
+                if let Some(items) = by_turn.remove(turn_id) {
+                    transcript.items.extend(items);
+                }
+            } else {
+                let entries = catalog::pages(
                 self,
                 "thread/items/list",
                 json!({
@@ -159,13 +212,10 @@ impl App {
                 }),
             )
             .await?;
-            for entry in entries {
-                if let Some(mut item) = mapping::item(&entry["item"], Some(turn_id), false) {
-                    item.ts = entry["startedAtMs"]
-                        .as_i64()
-                        .or_else(|| entry["completedAtMs"].as_i64())
-                        .or(item.ts);
-                    transcript.items.push(item);
+                for entry in entries {
+                    if let Some(item) = listed_item(&entry, turn_id) {
+                        transcript.items.push(item);
+                    }
                 }
             }
             if let Some(end) = mapping::turn_end(&turn, None) {
@@ -173,6 +223,44 @@ impl App {
             }
         }
         Ok(transcript)
+    }
+
+    async fn thread_items(
+        &self,
+        thread_id: &str,
+        turns: &[Value],
+    ) -> Result<HashMap<String, Vec<arco_agent_api::ItemDraft>>> {
+        let mut items: HashMap<_, Vec<_>> = turns
+            .iter()
+            .filter_map(|t| t["id"].as_str())
+            .map(|id| (id.to_owned(), Vec::new()))
+            .collect();
+        let mut params = json!({"threadId":thread_id,"sortDirection":"asc","limit":100});
+        let mut seen = std::collections::HashSet::new();
+        loop {
+            let page = self.call("thread/items/list", params.clone()).await?;
+            for entry in page["data"]
+                .as_array()
+                .ok_or_else(|| unavailable("Missing Codex history items"))?
+            {
+                let id = entry["turnId"]
+                    .as_str()
+                    .ok_or_else(|| bad_request("Missing turn ID"))?;
+                let turn = items
+                    .get_mut(id)
+                    .ok_or_else(|| bad_request("History changed while loading items"))?;
+                if let Some(item) = listed_item(entry, id) {
+                    turn.push(item);
+                }
+            }
+            let Some(cursor) = page["nextCursor"].as_str() else {
+                return Ok(items);
+            };
+            if cursor.is_empty() || !seen.insert(cursor.to_owned()) {
+                return Err(unavailable("Codex repeated its history cursor"));
+            }
+            params["cursor"] = json!(cursor);
+        }
     }
 
     pub(super) async fn requirements(&self) -> Value {
@@ -404,6 +492,58 @@ impl App {
         Self::publish_limits(state, &mapping::rate_limits(&state.limits));
         false
     }
+}
+
+fn listed_item(entry: &Value, turn_id: &str) -> Option<arco_agent_api::ItemDraft> {
+    let mut item = mapping::item(&entry["item"], Some(turn_id), false)?;
+    item.ts = entry["startedAtMs"]
+        .as_i64()
+        .or_else(|| entry["completedAtMs"].as_i64())
+        .or(item.ts);
+    Some(item)
+}
+
+fn newest_user_on_page(page: &Value) -> Result<Option<&str>> {
+    for entry in page["data"]
+        .as_array()
+        .ok_or_else(|| unavailable("Missing Codex history page"))?
+    {
+        let item = &entry["item"];
+        let kind = item["type"]
+            .as_str()
+            .ok_or_else(|| unavailable("Missing Codex item type"))?;
+        if kind == "userMessage" {
+            let id = item["id"]
+                .as_str()
+                .filter(|id| !id.is_empty())
+                .ok_or_else(|| unavailable("Missing Codex user message ID"))?;
+            return Ok(Some(id));
+        }
+    }
+    Ok(None)
+}
+
+#[test]
+fn rollback_stops_at_the_newest_user_and_rejects_incomplete_pages() {
+    let tool = json!({"turnId":"t","item":{"type":"commandExecution","id":"tool"}});
+    let user = json!({"turnId":"t","item":{"type":"userMessage","id":"new","content":[]}});
+    let older = json!({"item":{"type":"userMessage","id":"old"}});
+    assert_eq!(
+        newest_user_on_page(&json!({"data":[tool],"nextCursor":"more"})).unwrap(),
+        None
+    );
+    assert_eq!(
+        newest_user_on_page(&json!({"data":[tool,user,older]})).unwrap(),
+        Some("new")
+    );
+    assert!(newest_user_on_page(&json!({"data":[{"item":{"type":"userMessage"}},older]})).is_err());
+    assert!(newest_user_on_page(&json!({})).is_err());
+    let entry = json!({"item":user["item"],"completedAtMs":7});
+    let item = listed_item(&entry, "t").unwrap();
+    assert_eq!(
+        (item.id.as_str(), item.ts, item.turn_id.as_deref()),
+        ("new", Some(7), Some("t"))
+    );
 }
 
 pub(super) async fn call(peer: &Peer, method: &str, params: Value) -> Result<Value> {

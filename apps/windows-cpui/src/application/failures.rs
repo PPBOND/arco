@@ -26,6 +26,10 @@ impl Conversation {
             return;
         }
         let pending = match pending {
+            Pending::UsageBoard(epoch) => {
+                self.product.usage_board.received(epoch, Err(message));
+                return;
+            }
             Pending::Asked(reply) => {
                 let _ = reply.send(Err(super::asked::Refusal { code, message }));
                 return;

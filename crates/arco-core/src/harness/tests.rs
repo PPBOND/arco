@@ -145,6 +145,33 @@ fn a_copy_from_the_makers_script_updates_itself() {
 }
 
 #[test]
+fn uninstall_never_guesses_for_an_unknown_copy() {
+    let path = Path::new("custom-program.exe");
+    for source in [Source::Native, Source::Other] {
+        assert!(uninstall(maker("pi").unwrap(), &source, path).is_none());
+    }
+    assert!(command(None, Some((&Source::Other, path)), HarnessAction::Uninstall).is_none());
+}
+
+#[cfg(feature = "acp")]
+#[test]
+fn removed_harness_is_not_probed_and_can_be_restored() {
+    use crate::registry::Registry;
+    let mut settings = arco_proto::rpc::Settings::default();
+    let folder = tempfile::tempdir().unwrap();
+    settings.agents.entry("gemini".into()).or_default().removed = true;
+    let hidden = Registry::from_settings(&settings, folder.path()).unwrap();
+    assert!(hidden.get("gemini").is_err());
+    settings.agents.get_mut("gemini").unwrap().removed = false;
+    assert!(
+        Registry::from_settings(&settings, folder.path())
+            .unwrap()
+            .get("gemini")
+            .is_ok()
+    );
+}
+
+#[test]
 fn every_harness_of_the_registry_has_a_maker() {
     let registry =
         crate::registry::Registry::from_settings(&Default::default(), std::path::Path::new(""))
@@ -157,4 +184,27 @@ fn every_harness_of_the_registry_has_a_maker() {
     ids.sort_unstable();
     ids.dedup();
     assert_eq!(ids.len(), MAKERS.len());
+}
+
+#[cfg(all(windows, target_arch = "x86_64", feature = "acp"))]
+#[test]
+fn magpie_is_optional_and_uses_the_verified_release() {
+    let magpie = maker("magpie").unwrap();
+    assert!(matches!(
+        magpie.release,
+        Release::Github("PPBOND/magpie-harness")
+    ));
+    let agent = crate::registry::ACP_BUILTINS
+        .iter()
+        .find(|b| b.id == "magpie")
+        .unwrap();
+    assert_eq!(agent.commands, ["arco-magpie"]);
+    assert_eq!(agent.default_args, ["acp"]);
+    if on_path("pwsh").is_some() {
+        let command = install(magpie).unwrap();
+        assert!(!command.asks);
+        let script = command.spec.args.last().unwrap().to_string_lossy();
+        assert!(script.contains(&format!("{}/releases/download/", magpie.website)));
+        assert!(script.contains("Get-FileHash"));
+    }
 }

@@ -366,7 +366,7 @@ use offers::Panel;
 mod keyboard;
 #[path = "completions/tags.rs"]
 mod tags;
-pub(crate) use tags::{ink, wash};
+pub(crate) use tags::{call_label, ink, wash};
 #[path = "completions/routes.rs"]
 mod routes;
 #[path = "completions/suggestions.rs"]

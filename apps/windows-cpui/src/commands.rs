@@ -192,6 +192,10 @@ impl Conversation {
     }
 
     fn desktop_panels(&mut self, ui: &mut Ui<'_>, width: f32) {
+        if self.product.usage_board.open && self.product.settings_page.is_none() {
+            self.usage_dashboard(ui, width);
+            return;
+        }
         #[cfg(windows)]
         if self.product.settings_page.is_none() && self.computer_pending() {
             self.ssh.focused = false;

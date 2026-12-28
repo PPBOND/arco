@@ -261,8 +261,9 @@ impl Conversation {
 
     pub(crate) fn drafts_send_blocked(&self, thread: &str) -> bool {
         let state = &self.product.composer.drafts;
-        (!state.loaded
-            && (state.read_started || state.worker.is_some() || self.core.upgrade().is_some()))
+        self.product.history_edit.rolling_back(thread)
+            || (!state.loaded
+                && (state.read_started || state.worker.is_some() || self.core.upgrade().is_some()))
             || state.is_protected(thread)
     }
 

@@ -207,8 +207,8 @@ fn text_agent() -> arco_proto::AgentInfo {
 
 #[cfg(windows)]
 #[test]
-fn call_tags_follow_the_edited_draft_in_the_same_frame() {
-    use cpui::{App, accesskit::Role, accesskit::Toggled};
+fn editing_a_call_does_not_add_shortcuts_below_the_input() {
+    use cpui::{App, accesskit::Role};
     struct Page(Conversation);
     impl App for Page {
         fn ui(&mut self, ui: &mut Ui<'_>) {
@@ -223,15 +223,14 @@ fn call_tags_follow_the_edited_draft_in_the_same_frame() {
     let mut d = crate::test_driver::Driver::with_size(Page(app), 840., 540.);
     d.frame();
     d.type_text("@Text only");
-    assert_eq!(
-        d.node(Role::Button, "@Text only").toggled(),
-        Some(Toggled::True)
-    );
+    let no_shortcut = |d: &crate::test_driver::Driver<Page>| {
+        !d.nodes()
+            .iter()
+            .any(|(_, node)| node.role() == Role::Button && node.label() == Some("@Text only"))
+    };
+    assert!(no_shortcut(&d));
     d.key(Key::Backspace);
-    assert_eq!(
-        d.node(Role::Button, "@Text only").toggled(),
-        Some(Toggled::False)
-    );
+    assert!(no_shortcut(&d));
 }
 
 #[test]

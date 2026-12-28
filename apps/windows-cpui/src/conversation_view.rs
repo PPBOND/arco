@@ -333,7 +333,8 @@ impl Conversation {
         if let Some(child) = child_action {
             match child {
                 crate::child::Action::Open(id) => {
-                    self.open_from(ui, id);
+                    self.open_from(ui, id.clone());
+                    self.locate_session(&id);
                     return;
                 }
                 crate::child::Action::Preview(id) => self.open_child(id, None),

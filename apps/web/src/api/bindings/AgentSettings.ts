@@ -7,6 +7,10 @@ import type { ModelService } from "./ModelService";
  */
 export type AgentSettings = { enabled: boolean, 
 /**
+ * Ignore this harness and all its accounts until the user restores it.
+ */
+removed?: boolean, 
+/**
  * What the user calls this agent, instead of its harness's name.
  */
 name?: string, 
@@ -23,6 +27,6 @@ extraArgs: Array<string>, mcpServers?: Array<McpServer>,
  */
 env: { [key in string]: string }, 
 /**
- * Model services the agent is connected to. Only Pi takes them.
+ * Model services the agent is connected to.
  */
 services?: Array<ModelService>, };

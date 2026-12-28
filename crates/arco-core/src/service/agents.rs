@@ -30,12 +30,15 @@ impl Core {
     }
 
     pub(crate) fn check_agent_enabled(&self, id: &str) -> Result<()> {
-        if self
-            .home
-            .settings_snapshot()
+        let settings = self.home.settings_snapshot();
+        if settings
             .agents
             .get(id)
             .is_some_and(|config| !config.enabled)
+            || settings
+                .agents
+                .get(arco_proto::harness_of(id))
+                .is_some_and(|config| config.removed)
         {
             return Err(AgentError::new(
                 ErrorCode::AgentUnavailable,

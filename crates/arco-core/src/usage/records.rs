@@ -32,7 +32,10 @@ const COPY_GAP_MS: i64 = 1000;
 
 /// Whether Arco can count what this agent uses.
 pub(super) fn counts(agent: &str) -> bool {
-    matches!(arco_proto::harness_of(agent), "codex" | "claude" | "pi")
+    matches!(
+        arco_proto::harness_of(agent),
+        "codex" | "claude" | "pi" | "magpie"
+    )
 }
 
 /// A session file.
@@ -182,6 +185,7 @@ pub(super) fn read(record: &Record, known: Option<Position>) -> Result<Reading> 
     let row = match arco_proto::harness_of(&record.agent) {
         "codex" => codex,
         "claude" => claude,
+        "magpie" => magpie,
         _ => pi,
     };
     let (mut line, mut counts) = (Vec::new(), Vec::new());
@@ -376,6 +380,27 @@ fn claude(line: &[u8], at: &mut Position, counts: &mut Vec<Count>) {
             used,
         ));
     }
+}
+
+fn magpie(line: &[u8], at: &mut Position, counts: &mut Vec<Count>) {
+    let Ok(row) = serde_json::from_slice::<Value>(line) else {
+        return;
+    };
+    let Ok(tokens) = serde_json::from_value::<UsageTokens>(row.clone()) else {
+        return;
+    };
+    at.cwd = text(&row, "cwd");
+    counts.extend(count_at(&row, text(&row, "model"), None, tokens));
+}
+
+#[test]
+fn magpie_usage_records_keep_the_model_and_cache_split() {
+    let mut position = Position::default();
+    let mut counts = Vec::new();
+    magpie(br#"{"timestamp":"2026-12-01T01:11:00Z","model":"claude/claude-opus-5-6","cwd":"C:/demo","input":100,"cachedInput":80,"output":30,"turns":1,"requests":1,"reasoning":0}"#,&mut position,&mut counts);
+    assert_eq!(position.cwd.as_deref(), Some("C:/demo"));
+    assert_eq!(counts[0].tokens.cached_input, 80);
+    assert_eq!(counts[0].model.as_deref(), Some("claude/claude-opus-5-6"));
 }
 
 fn pi(line: &[u8], at: &mut Position, counts: &mut Vec<Count>) {

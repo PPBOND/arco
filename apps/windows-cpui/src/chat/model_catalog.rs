@@ -220,10 +220,14 @@ impl ModelFocus {
                     });
             }
             MoreRow::Model(at) => {
+                let claude = list.option.choices[at]
+                    .value
+                    .starts_with("claude/")
+                    .then(|| assets::icon_color_at(ui, "claude", true, look.strong, 16.));
                 let (row, highlighted) = more_row(
                     ui,
                     look,
-                    list.mark,
+                    claude.as_ref().unwrap_or(list.mark),
                     &list.option.choices[at].name,
                     false,
                     list.width,

@@ -197,9 +197,9 @@ fn the_project_chevron_toggles_without_navigating() {
         .node(cpui::accesskit::Role::Link, "Parity fixture")
         .bounds()
         .unwrap();
-    // The session's icon stands below the folder's: 8 px into its row, 4 px into the button.
+    // Compare centers: the 16 px agent icon has 8 px of padding, the 21 px folder has 1.5 px.
     assert!(
-        session.y0 >= folder.y1 && (session.x0 + 8. - (folder.x0 + 4.)).abs() < 1.,
+        session.y0 >= folder.y1 && (session.x0 + 16. - (folder.x0 + 12.)).abs() < 1.,
         "{folder:?} {session:?}"
     );
     assert!((session.height() - 32.).abs() < 1., "{session:?}");

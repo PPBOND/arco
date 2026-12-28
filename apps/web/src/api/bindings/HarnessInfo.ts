@@ -28,4 +28,8 @@ agents: Array<string>,
 /**
  * The user described it: any command that speaks the Agent Client Protocol.
  */
-custom: boolean, task: HarnessTask | null, };
+custom: boolean, 
+/**
+ * Present only when Arco knows how to uninstall this exact copy.
+ */
+uninstallCommand?: string, removed?: boolean, task: HarnessTask | null, };

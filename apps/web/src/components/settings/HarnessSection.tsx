@@ -122,13 +122,14 @@ function HarnessRow({ harness, readOnly }: { harness: HarnessInfo; readOnly: boo
   const t = useT();
   const { task } = harness;
   const running = !!task && !task.error;
-  const action: HarnessAction | null = !harness.installed ? "install" : harness.outdated ? "update" : null;
+  const action: HarnessAction | null = harness.removed ? "restore" : !harness.installed ? "install" : harness.outdated ? "update" : null;
   const line = task
     ? [t(task.error ? failedTitle(task.action) : runningText(task.action)), task.error ? undefined : task.output]
     : harness.installed
       ? [harness.version, sourceText(harness, t), harness.agents.length > 1 ? t("harness.agentCount", { n: harness.agents.length }) : undefined]
       : [harness.vendor];
-  const button = action && harness.command && !task && !readOnly;
+  const button = action && (harness.command || harness.removed) && !task && !readOnly;
+  const label = t(harness.removed ? "settings.enabled" : action === "install" ? "harness.install" : "harness.update");
   const newer = harness.outdated ? t("harness.newer", { version: harness.latest ?? "" }) : null;
   return (
     <ItemRow
@@ -139,10 +140,10 @@ function HarnessRow({ harness, readOnly }: { harness: HarnessInfo; readOnly: boo
       failed={!!task?.error}
       end={running ? <Spinner className="size-3.5" />
         : newer ? <Badge variant="warning" className={button ? "hidden sm:inline-flex" : undefined}>{newer}</Badge>
-          : harness.installed && harness.latest ? <span className="shrink-0 text-xs text-muted-foreground">{t("harness.current")}</span> : undefined}
+          : harness.installed && harness.latest && harness.version ? <span className="shrink-0 text-xs text-muted-foreground">{t("harness.current")}</span> : undefined}
       button={button ? (
-        <Button size="sm" variant="outline" aria-label={`${t(action === "install" ? "harness.install" : "harness.update")} ${harness.name}`} onClick={() => run(harness.id, action)}>
-          {t(action === "install" ? "harness.install" : "harness.update")}
+        <Button size="sm" variant="outline" aria-label={`${label} ${harness.name}`} onClick={() => run(harness.id, action)}>
+          {label}
         </Button>
       ) : undefined}
       onOpen={() => openHarness(harness.id)}
@@ -176,7 +177,7 @@ function HarnessPage({ harness, readOnly }: { harness: HarnessInfo; readOnly: bo
   const { task } = harness;
   const users = agents.filter((agent) => harnessOf(agent.id) === harness.id && (harness.installed || agent.id !== harness.id));
   const action: HarnessAction = harness.installed ? "update" : "install";
-  const wanted = !harness.installed || harness.outdated || !harness.latest;
+  const wanted = !harness.installed || harness.outdated || !harness.latest || !harness.version;
   return (
     <section>
       <ItemHeader
@@ -200,9 +201,9 @@ function HarnessPage({ harness, readOnly }: { harness: HarnessInfo; readOnly: bo
           <div className="flex items-center gap-4 px-4 py-3">
             <div className="min-w-0 flex-1">
               <div className="truncate text-sm font-medium tabular-nums">{harness.installed ? harness.version ?? t("harness.unknown") : t("harness.notInstalled")}</div>
-              {harness.installed && harness.latest ? <div className="text-xs text-muted-foreground">{harness.outdated ? t("harness.newer", { version: harness.latest }) : t("harness.current")}</div> : null}
+              {harness.installed && harness.latest && harness.version ? <div className="text-xs text-muted-foreground">{harness.outdated ? t("harness.newer", { version: harness.latest }) : t("harness.current")}</div> : null}
             </div>
-            {harness.command && wanted && !readOnly ? (
+            {harness.removed && !readOnly ? <Button size="sm" onClick={() => run(harness.id, "restore")}>{t("settings.enabled")}</Button> : harness.command && wanted && !readOnly ? (
               <Button size="sm" variant={harness.outdated || !harness.installed ? "default" : "outline"} onClick={() => run(harness.id, action)}>
                 {t(action === "install" ? "harness.install" : "harness.update")}
               </Button>
@@ -221,6 +222,14 @@ function HarnessPage({ harness, readOnly }: { harness: HarnessInfo; readOnly: bo
           <Group>
             <CopyRow path text={harness.path} hint={t("harness.programHint")} />
             {readOnly ? null : <ProgramForm harness={harness} />}
+            {readOnly || task ? null : <div className="flex justify-end p-3">
+              <Button size="sm" variant="outline" onClick={() => {
+                const title = t(harness.uninstallCommand ? "voice.uninstall" : "sidebar.remove");
+                if (window.confirm(`${title} ${harness.name}?\n${harness.uninstallCommand ?? harness.path}`)) {
+                  run(harness.id, harness.uninstallCommand ? "uninstall" : "remove");
+                }
+              }}>{t(harness.uninstallCommand ? "voice.uninstall" : "sidebar.remove")}</Button>
+            </div>}
           </Group>
         </>
       ) : null}

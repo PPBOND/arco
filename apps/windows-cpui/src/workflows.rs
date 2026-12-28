@@ -99,6 +99,7 @@ enum Act {
 
 impl Conversation {
     pub(crate) fn open_workflows(&mut self, page: Page) {
+        self.product.usage_board.open = false;
         self.panel_picker = false;
         #[cfg(windows)]
         {

@@ -105,6 +105,7 @@ mod tool_panel;
 mod tool_terminal;
 mod typography;
 mod ui_updates;
+mod usage_board;
 mod user_message;
 #[cfg(windows)]
 mod voice;

@@ -514,6 +514,13 @@ pub struct HarnessInfo {
     pub agents: Vec<String>,
     /// The user described it: any command that speaks the Agent Client Protocol.
     pub custom: bool,
+    /// Present only when Arco knows how to uninstall this exact copy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub uninstall_command: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(as = "Option<bool>", optional)]
+    pub removed: bool,
     pub task: Option<HarnessTask>,
 }
 
@@ -523,6 +530,9 @@ pub struct HarnessInfo {
 pub enum HarnessAction {
     Install,
     Update,
+    Uninstall,
+    Remove,
+    Restore,
 }
 
 /// An installation or update that is running, or that failed (`error`).

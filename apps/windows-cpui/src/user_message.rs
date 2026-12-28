@@ -263,10 +263,10 @@ impl Folds {
 pub(crate) struct Span {
     range: std::ops::Range<usize>,
     link: Option<String>,
-    /// Only Markdown with a different display label needs its own text.
+    /// Markdown and compact model labels can differ from their source.
     body: Option<String>,
-    /// It calls an agent with @.
-    call: bool,
+    /// Agent ID in the name/ID pairs for this revision of CALLEES.
+    call: Option<usize>,
 }
 
 impl Span {
@@ -310,7 +310,7 @@ fn with_calls(text: &str, spans: Vec<Span>, names: &[String]) -> Vec<Span> {
         spans.len()
     });
     let mut spans = spans.into_iter().peekable();
-    for (range, _) in calls {
+    for (range, index) in calls {
         while let Some(span) = spans.next_if(|span| span.range.end <= range.start) {
             merged.push(span);
         }
@@ -319,10 +319,10 @@ fn with_calls(text: &str, spans: Vec<Span>, names: &[String]) -> Vec<Span> {
             .is_none_or(|span| range.end <= span.range.start)
         {
             merged.push(Span {
-                body: None,
+                body: crate::completions::call_label(&text[range.clone()]),
                 range,
                 link: None,
-                call: true,
+                call: Some(index | 1),
             });
         }
     }
@@ -346,7 +346,7 @@ pub(crate) fn spans(text: &str) -> Vec<Span> {
                         range: start..start + url.len(),
                         link: Some(url.into()),
                         body: None,
-                        call: false,
+                        call: None,
                     });
                 });
                 continue;
@@ -378,7 +378,7 @@ pub(crate) fn spans(text: &str) -> Vec<Span> {
             range,
             link,
             body: (!body.is_empty()).then_some(body),
-            call: false,
+            call: None,
         });
     }
     spans
@@ -428,21 +428,21 @@ fn calls_follow_agent_changes_without_overriding_links_or_code() {
     assert_eq!(
         styled
             .iter()
-            .map(|s| (s.text(text), s.call))
+            .map(|s| (s.text(text), s.call.is_some()))
             .collect::<Vec<_>>(),
         [
             ("@Pi", true),
             ("see @Pi", false),
             ("@Pi", false),
-            ("@Pi (M, High)", true),
+            ("M", true),
             ("@Pi", true),
         ]
     );
-    assert!(fold.message_spans("再问@Pi")[0].call);
+    assert!(fold.message_spans("再问@Pi")[0].call.is_some());
     assert_eq!(fold.message_spans(text).len(), 5);
     let mut past = PastBubbles::default();
     let label = past.with_spans(0, text, |s| {
-        assert_eq!(s.iter().filter(|span| span.call).count(), 3);
+        assert_eq!(s.iter().filter(|span| span.call.is_some()).count(), 3);
         s[1].text(text).as_ptr()
     });
     past.with_spans(0, text, |s| assert_eq!(s[1].text(text).as_ptr(), label));
@@ -747,7 +747,8 @@ impl Fold {
                 return;
             }
             if self.callees.is_some() {
-                styled.retain(|span| !span.call);
+                styled.retain(|span| span.call.is_none());
+                self.tall = None;
             }
             *styled = with_calls(text, std::mem::take(styled), callees);
             self.callees = Some(*revision);
@@ -779,13 +780,25 @@ fn rich_bubble(
         .iter()
         .any(|span| span.link.as_deref().is_some_and(crate::rich_text::is_web))
         .then(|| crate::rich_text::web_mark(ui, size));
+    let side = size * theme.text_scale;
+    let icons = CALLEES.with_borrow(|(_, names)| {
+        styled
+            .iter()
+            .filter_map(|span| {
+                let id = names.get(span.call?)?;
+                span.body.as_ref()?;
+                Some(assets::icon_color_at(ui, id, true, theme.foreground, side))
+            })
+            .collect::<Vec<_>>()
+    });
+    let mut icons = icons.iter();
     ui.column()
         .w_fill()
         .gap(0)
         .children_with_response(|ui| {
             let mut preview = None;
-            *clicked = crate::web_links::target(
-                ui.rich_text::<&str>(|rich| {
+            let (key, hit) = ui
+                .rich_text::<&str>(|rich| {
                     let mut start = 0;
                     for span in styled.iter() {
                         if span.range.start > start {
@@ -804,7 +817,13 @@ fn rich_bubble(
                                 rich.link(raw, href)
                                     .text_color(crate::work_header::token("infoForeground"));
                             }
-                        } else if span.call {
+                        } else if span.call.is_some() && span.body.is_some() {
+                            if let Some(icon) = icons.next() {
+                                rich.inline_image("\u{2060}", icon, side, side, side * 0.84);
+                                rich.text("\u{a0}");
+                            }
+                            rich.text(raw).font_weight(cpui::FontWeight::MEDIUM);
+                        } else if span.call.is_some() {
                             rich.text(raw)
                                 .font_weight(cpui::FontWeight::MEDIUM)
                                 .text_color(crate::completions::ink(&theme));
@@ -824,10 +843,19 @@ fn rich_bubble(
                 .line_height(line)
                 .w_fill()
                 .selectable()
-                .pointer_key(),
-            );
+                .pointer_key();
+            *clicked = crate::web_links::target((key, hit));
             if let Some((hit, url)) = preview {
                 crate::rich_text::address_hint(ui, &hit, url);
+            } else if hit.hovered() {
+                let names: Vec<_> = styled
+                    .iter()
+                    .filter(|s| s.call.is_some() && s.body.is_some())
+                    .map(|s| &text[s.range.clone()])
+                    .collect();
+                if !names.is_empty() {
+                    ui.tooltip(&hit, names.join("\n"));
+                }
             }
         })
         .1

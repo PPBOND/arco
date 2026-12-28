@@ -99,7 +99,11 @@ pub(super) fn model_description(suffix: &str, description: Option<&str>) -> Stri
 pub(super) fn about_model(choice: &arco_proto::ConfigChoice) -> String {
     let (_, suffix) = name_parts(&choice.name);
     let said = choice.description.as_deref();
-    let id = || (!choice.name.eq_ignore_ascii_case(&choice.value)).then_some(&*choice.value);
+    let id = || {
+        (!choice.name.eq_ignore_ascii_case(&choice.value)
+            && !(choice.name.starts_with("claude/") && choice.value.starts_with("claude/claude-")))
+        .then_some(&*choice.value)
+    };
     let about = said.filter(|said| !said.trim().is_empty()).or_else(id);
     let provider = choice.group.as_deref().unwrap_or_default();
     model_description(provider, Some(&model_description(suffix, about)))

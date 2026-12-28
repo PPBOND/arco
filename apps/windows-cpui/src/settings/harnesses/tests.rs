@@ -1,6 +1,47 @@
 use super::custom::slug;
 use super::*;
 
+#[cfg(all(windows, target_arch = "x86_64"))]
+#[test]
+fn magpie_download_only_starts_on_an_explicit_click() {
+    use crate::backend::{Backend, Command};
+    use cpui::{App, accesskit::Role};
+    struct Page(Conversation);
+    impl App for Page {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            self.0.harnesses_page(ui);
+        }
+    }
+    let (backend, mut commands) = Backend::recording();
+    let mut app = Conversation::default();
+    app.backend = Some(backend);
+    app.product.connected = true;
+    let item = json!({"id":"magpie","name":"Magpie","vendor":"PPBOND","custom":false,
+        "agents":[],"installed":false,"outdated":false,"command":"GitHub release"});
+    app.product
+        .harnesses
+        .answered(vec![serde_json::from_value(item).unwrap()], true);
+    let mut d = crate::test_driver::Driver::with_size(Page(app), 700., 640.);
+    d.frame();
+    let run = |command| match command {
+        Command::Rpc(_, "harnesses.run", params) => Some(params),
+        _ => None,
+    };
+    assert!(
+        std::iter::from_fn(|| commands.try_recv().ok())
+            .find_map(run)
+            .is_none()
+    );
+    d.click(
+        Role::Button,
+        &format!("{} Magpie", assets::t("harness.install")),
+    );
+    let sent: Vec<_> = std::iter::from_fn(|| commands.try_recv().ok())
+        .filter_map(run)
+        .collect();
+    assert_eq!(sent, [json!({"harness":"magpie","action":"install"})]);
+}
+
 #[test]
 fn an_id_is_made_of_the_plain_letters_of_a_name() {
     assert_eq!(slug("  My Agent / 2  "), "my-agent-2");

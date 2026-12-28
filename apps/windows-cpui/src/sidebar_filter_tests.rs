@@ -113,6 +113,42 @@ fn a_running_row_that_saves_a_change_still_shows_one_mark() {
 }
 
 #[test]
+fn opening_a_child_reveals_the_correct_row_once_even_after_a_late_summary() {
+    let mut app = sidebar_fixture("zh", false);
+    let path = "C:/fixture/workspace";
+    app.product.prefs["projectExpanded"][path] = json!(false);
+    app.product.sidebar.expanded.insert(path.to_owned());
+    let mut parent = app.catalog[app.product.catalogue.ids["codex:row160"]].clone();
+    parent.child_count = 1;
+    parent.title = "核对项目配置".into();
+    let mut child = parent.clone();
+    child.id = "codex:child".into();
+    child.title = "核对副本池与 EC 对比恢复结果".into();
+    child.parent = Some(arco_proto::ThreadParent::delegated(parent.id.clone()));
+    child.child_count = 0;
+    app.upsert(vec![parent.clone()]);
+    let mut d = Driver::with_size(Paging(app, false), 300., 520.);
+    for _ in 0..3 {
+        d.frame();
+    }
+    d.app.0.open_child(child.id.clone(), None);
+    d.frame();
+    d.app.0.upsert(vec![child.clone()]);
+    for _ in 0..7 {
+        d.frame();
+    }
+    let node = d.node(Role::Link, &child.title);
+    let bounds = node.bounds().unwrap();
+    assert!(bounds.y0 >= 0. && bounds.y1 <= 520., "{bounds:?}");
+    assert_eq!(d.app.0.sidebar_target(), child.id);
+    assert!(d.app.0.product.sidebar.children_open.contains(&parent.id));
+    assert!(d.app.0.product.sidebar.reveal.is_none());
+    crate::render_tests::save(&d.r, "sidebar-child-location");
+    d.app.0.close_child();
+    assert_eq!(d.app.0.sidebar_target(), d.app.0.selected);
+}
+
+#[test]
 fn a_moved_rows_disclosure_ignores_the_incoming_click() {
     let mut app = sidebar_fixture("en", false);
     let mut parent = app.catalog[1].clone();

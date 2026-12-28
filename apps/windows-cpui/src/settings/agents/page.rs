@@ -30,6 +30,10 @@ impl Conversation {
         if switched {
             self.save_agent_config(id, json!({"enabled": enabled}));
         }
+        if id == "magpie" && agent.installed && !read_only {
+            self.magpie_settings(ui, agent, enabled);
+            return;
+        }
         if let Some(error) = agent.error.as_ref().filter(|_| enabled) {
             group(ui, |ui| {
                 ui.column().w_fill().px(16).py(12).children(|ui| {

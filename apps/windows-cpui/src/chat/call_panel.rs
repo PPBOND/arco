@@ -168,8 +168,12 @@ impl CallPanel<'_> {
             Known::All => {
                 if let Some(option) = self.efforts {
                     ui.separator();
-                    if let Some(value) = effort_control(ui, look, option) {
-                        *action = Some(CallAction::Effort(value));
+                    if let Some(value) = effort_control(ui, look, option, true) {
+                        *action = Some(if value == option.current_value && self.chosen.is_some() {
+                            CallAction::Close
+                        } else {
+                            CallAction::Effort(value)
+                        });
                     }
                 }
             }

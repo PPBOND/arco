@@ -80,7 +80,14 @@ impl Core {
             .collect();
         let sources = agents
             .iter()
-            .filter_map(|id| Some((id.clone(), registry.history_paths.get(id)?.clone())))
+            .filter_map(|id| {
+                let roots = if id == "magpie" {
+                    vec![self.home.root().join("magpie-usage")]
+                } else {
+                    registry.history_paths.get(id)?.clone()
+                };
+                Some((id.clone(), roots))
+            })
             .collect();
         self.read_usage(sources);
         let mut state = self.usage.reading.subscribe();

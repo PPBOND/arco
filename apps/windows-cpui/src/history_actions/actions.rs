@@ -289,6 +289,9 @@ impl Conversation {
         self.product.history_edit.epoch += 1;
         let epoch = self.product.history_edit.epoch;
         let loading = !rewind && left_out_images(&item);
+        // Editing the last message discards no later prompts. The core still
+        // rejects a stale target or background work before detaching anything.
+        let direct = !rewind && !loading && !last.is_empty() && item.id == last;
         let ordinal = item.ordinal;
         self.product.history_edit.target = Some(Target {
             epoch,
@@ -309,7 +312,9 @@ impl Conversation {
             result: None,
             error: String::new(),
         });
-        if loading {
+        if direct {
+            self.history_submit(false);
+        } else if loading {
             self.rpc(
                 "threads.items",
                 json!({"threadId":self.selected,"before":ordinal+1,"limit":1,"snapshotSeq":self.snapshot_seq}),
@@ -337,6 +342,7 @@ impl Conversation {
             return;
         };
         target.loading = false;
+        target.shown = false;
         let whole = page.and_then(|page| page.items().ok()).and_then(|page| {
             page.items.into_iter().find(|item| {
                 item.id == target.item.id
@@ -347,7 +353,13 @@ impl Conversation {
             })
         });
         match whole {
-            Some(item) => target.item = item,
+            Some(item) => {
+                let latest = item.id == target.last && !target.last.is_empty();
+                target.item = item;
+                if latest {
+                    self.history_submit(false);
+                }
+            }
             None => target.error = assets::t("history.imagesNotRestored").to_owned(),
         }
     }
@@ -374,6 +386,7 @@ impl Conversation {
             return;
         }
         target.pending = true;
+        target.shown = false;
         target.error.clear();
         let (method, params) = if target.rewind {
             (
@@ -411,6 +424,9 @@ impl Conversation {
             return;
         };
         target.pending = false;
+        if !target.rewind {
+            target.shown = false;
+        }
         // A failed apply may already have changed files. Its preview is no longer current.
         target.result = None;
         match result {
@@ -542,6 +558,15 @@ impl Conversation {
             ui.close_dialog("history-edit");
             if !target.pending {
                 self.product.history_edit.target = None;
+            }
+            return;
+        }
+        if (target.pending || target.loading && target.item.id == target.last) && !target.rewind {
+            ui.close_dialog("history-edit");
+            if !target.shown {
+                self.product.history_edit.target.as_mut().unwrap().shown = true;
+                ui.toast(assets::t("common.loading"))
+                    .key("rollback-pending");
             }
             return;
         }

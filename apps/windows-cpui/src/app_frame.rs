@@ -144,7 +144,8 @@ impl Conversation {
             if thread != "arco" && !self.open_computer_alert(&thread) {
                 self.return_local();
                 self.product.settings_page = None;
-                self.open(thread);
+                self.open(thread.clone());
+                self.locate_session(&thread);
             }
         }
         if actions.hide {

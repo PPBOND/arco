@@ -397,6 +397,11 @@ pub(crate) struct Edit {
     pub target: Option<Target>,
 }
 impl Edit {
+    pub(crate) fn rolling_back(&self, thread: &str) -> bool {
+        self.target
+            .as_ref()
+            .is_some_and(|edit| edit.pending && !edit.rewind && edit.thread == thread)
+    }
     /// Starts to count at `first`, so that no answer for another conversation fits.
     pub(crate) fn count_from(&mut self, first: u64) {
         self.epoch = first;

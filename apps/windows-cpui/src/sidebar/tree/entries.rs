@@ -224,7 +224,7 @@ impl Conversation {
         let stable = self.product.continuity.logical.root(&thread.id);
         let root = (stable != thread.id).then(|| stable.to_owned());
         let stable = root.as_deref().unwrap_or(&thread.id);
-        let active = stable == self.product.continuity.logical.root(&self.selected);
+        let active = stable == self.product.continuity.logical.root(self.sidebar_target());
         #[cfg(windows)]
         let active = active && !self.remote_active();
         let standing = match active {
@@ -234,7 +234,7 @@ impl Conversation {
         };
         ui.key(stable, |ui| {
             let icon = assets::sidebar_agent_icon(ui, &thread.agent_id);
-            let current = self.selected.as_str();
+            let current = self.sidebar_target();
             #[cfg(windows)]
             let current = if self.remote_active() { "" } else { current };
             let mut selected = current;
@@ -257,10 +257,11 @@ impl Conversation {
                 (&icon, theme, indent),
                 &mut selected,
             );
+            let changed = selected != current || response.clicked() && thread.id == self.child.id;
             let moved = self.product.sidebar.places.slid(&response);
             // Enter opens the row that has the focus, wherever it is.
             let slid = moved && ui.input().released;
-            let chose = selected != current && !slid;
+            let chose = changed && !slid;
             if toggle && !slid {
                 self.toggle_children(&thread.id);
             }
@@ -271,6 +272,9 @@ impl Conversation {
                 self.product.workflows.page = None;
             }
             if chose {
+                if !self.child.id.is_empty() {
+                    self.close_child();
+                }
                 let target = self
                     .product
                     .continuity

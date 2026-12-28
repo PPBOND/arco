@@ -403,6 +403,43 @@ fn a_replaced_message_cannot_overwrite_the_draft_source_during_image_loading() {
 }
 
 #[test]
+fn latest_edit_submits_once_and_waits_for_explicit_background_consent() {
+    use crate::backend::{Backend, Command};
+    let mut app = crate::render_tests::conversation_fixture();
+    let (backend, mut calls) = Backend::recording();
+    app.backend = Some(backend);
+    app.product.connected = true;
+    app.snapshot_ready = true;
+    app.opening = false;
+    let t = app.product.thread.as_mut().unwrap();
+    t.resumable = true;
+    t.status = arco_proto::ThreadStatus::Idle;
+    app.product.agents=vec![serde_json::from_value(json!({
+        "id": t.agent_id,"name":"Agent","kind":"codex","installed":true,"auth":{"state":"ok","methods":[]},
+        "capabilities":{"imageInput":true,"midTurnInput":true,"resume":true,"listSessions":true}
+    })).unwrap()];
+    app.product.agents[0]
+        .capabilities
+        .history_edit
+        .rollback_conversation = true;
+    app.timeline.set(user(2, "last"));
+    app.history_action(Action::Edit(user(1, "first")));
+    assert!(calls.try_recv().is_err());
+    app.history_action(Action::Edit(user(2, "last")));
+    let Command::Rpc(id, "threads.rollback", args) = calls.try_recv().unwrap() else {
+        panic!()
+    };
+    assert_eq!(args["force"], false);
+    assert!(app.product.history_edit.rolling_back(&app.selected));
+    app.history_action(Action::Edit(user(2, "last")));
+    assert!(calls.try_recv().is_err());
+    app.reject_reply(id, "background_work".into(), "busy".into());
+    assert!(!app.product.history_edit.rolling_back(&app.selected));
+    assert!(app.product.history_edit.target.as_ref().unwrap().leftover);
+    assert!(calls.try_recv().is_err());
+}
+
+#[test]
 fn an_unconfirmed_rollback_recovers_the_draft_and_rereads_only_its_owner() {
     for (selected, receipt) in [
         (false, Ok(Value::Null)),
