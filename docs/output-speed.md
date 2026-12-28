@@ -14,6 +14,8 @@ There are two explicit measurement bases:
   is subtracted. Duplicate counts and a delayed `message_stop` do not extend
   that window. This is a counter-delivery rate, not an engine decode benchmark
   or a measurement starting at the first visible character.
+  Magpie Messages uses the same window inside `arco-magpie` and sends the sample
+  through ACP.
   Codex uses the known pre-turn counter and request time when available.
   A fresh thread starts at zero. Without a baseline, such as after resuming,
   the first report starts the window and only later increases count.
@@ -25,12 +27,18 @@ There are two explicit measurement bases:
   receipt can correct the count while the completion timestamp stays fixed.
   Unknown baselines prevent a whole-turn average. Counter resets and interrupted
   or failed turns clear both measurements.
+  When Magpie lacks a counter window, it uses the sum of native output counts
+  from every request in the successful turn and the time spent on that turn,
+  including tools. A missing request count leaves that average unavailable.
 
 When reopening Codex history, Arco can recover a turn average from a matching
 recorded start and completion, cumulative output delta and native duration.
 Missing or inconsistent measurements leave the rate unavailable.
 
 Both bases are approximate. Live observations use client monotonic time.
+Magpie sends `tokens`, `elapsedMicros` and `basis` under
+`usage_update._meta["arco.dev/outputSpeed"]`. Older clients still receive context
+usage from `used` and `size`.
 Restored averages use the recorded duration in milliseconds. Time and count belong to the same message/turn.
 Completed native identities reject replay. Foreign receipts cannot overwrite a
 new turn's baseline; if they make its baseline uncertain, its rate is hidden.

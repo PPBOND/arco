@@ -443,7 +443,12 @@ async fn authenticated_session() {
         seen.iter()
             .any(|event| matches!(event, SessionEvent::TextDelta { delta, .. } if delta == "K"))
     );
-    assert!(seen.iter().any(|event| matches!(event, SessionEvent::Usage(usage) if usage.last_turn.as_ref().unwrap().context_used == Some(4))));
+    assert!(
+        seen.iter()
+            .any(|event| matches!(event, SessionEvent::Usage(usage)
+        if usage.last_turn.as_ref().unwrap().context_used == Some(4)
+            && usage.output_speed.and_then(|sample| sample.per_second()) == Some(50.)))
+    );
     assert!(
         seen.iter()
             .any(|event| matches!(event, SessionEvent::Title(title) if title == "New title"))

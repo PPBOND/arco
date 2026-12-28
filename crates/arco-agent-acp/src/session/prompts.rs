@@ -213,7 +213,9 @@ impl AcpSession {
             state.end_message();
             state.interactions.clear();
             state.clear_steering();
-            state.turn.take();
+            if state.turn.take().is_some() {
+                state.clear_output_speed();
+            }
             state.closed = true;
             state.emit(SessionEvent::Closed { error });
             state.sink = None;

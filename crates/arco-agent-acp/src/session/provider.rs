@@ -404,6 +404,7 @@ impl AcpSession {
     fn queue_user_turn(state: &mut State, content: Vec<ContentBlock>) {
         state.flush_user();
         state.end_message();
+        state.clear_output_speed();
         if let Some(turn) = state.turn.as_mut() {
             turn.pending += 1;
             turn.user = Some(content);

@@ -476,7 +476,27 @@ impl State {
         if let Some(turn) = &mut self.turn {
             turn.usage = Some(usage.clone());
             self.usage.last_turn = Some(usage);
+            if !turn.autonomous && !turn.stopping {
+                let sample = &value["_meta"]["arco.dev/outputSpeed"];
+                self.usage.output_speed = (|| {
+                    let tokens = sample["tokens"].as_u64().filter(|n| *n > 0)?;
+                    let micros = sample["elapsedMicros"].as_u64().filter(|n| *n > 0)?;
+                    Some(arco_proto::OutputSpeed {
+                        tokens,
+                        ms: (micros / 1000).max(1),
+                        approximate: true,
+                        basis: Some(serde_json::from_value(sample["basis"].clone()).ok()?),
+                        elapsed_micros: Some(micros),
+                    })
+                })();
+            }
         }
         self.emit(SessionEvent::Usage(self.usage.clone()));
+    }
+
+    pub(super) fn clear_output_speed(&mut self) {
+        if self.usage.output_speed.take().is_some() {
+            self.emit(SessionEvent::Usage(self.usage.clone()));
+        }
     }
 }

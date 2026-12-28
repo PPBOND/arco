@@ -18,6 +18,37 @@ fn autonomous_state() -> (State, mpsc::UnboundedReceiver<SessionEvent>) {
 }
 
 #[test]
+fn acp_speed_requires_an_active_turn_and_valid_native_counts() {
+    let (mut state, _) = autonomous_state();
+    let sample = json!({"used":10,"size":100,"_meta":{"arco.dev/outputSpeed":{
+        "tokens":25,"elapsedMicros":500_000,"basis":"turnAverage"
+    }}});
+    state.update_usage(&sample);
+    assert!(state.usage.output_speed.is_none());
+
+    state.start_autonomous_turn();
+    state.turn.as_mut().unwrap().autonomous = false;
+    state.update_usage(&sample);
+    let speed = state.usage.output_speed.unwrap();
+    assert_eq!(speed.basis, Some(arco_proto::OutputSpeedBasis::TurnAverage));
+    assert_eq!(speed.per_second(), Some(50.));
+    state.update_usage(&json!({"used":11,"size":100}));
+    assert!(state.usage.output_speed.is_none());
+    assert_eq!(
+        state.usage.last_turn.as_ref().unwrap().context_used,
+        Some(11)
+    );
+
+    let mut invalid = sample.clone();
+    invalid["_meta"]["arco.dev/outputSpeed"]["elapsedMicros"] = json!(0);
+    state.update_usage(&invalid);
+    assert!(state.usage.output_speed.is_none());
+    state.update_usage(&sample);
+    AcpSession::finish_prompt(&mut state, StopReason::Cancelled);
+    assert!(state.usage.output_speed.is_none());
+}
+
+#[test]
 fn autonomous_settle_tracks_tools_and_usage_updates() {
     let (mut state, mut events) = autonomous_state();
     state.update_usage(&json!({ "used": 10, "size": 100 }));

@@ -140,7 +140,9 @@ impl Runtime<'_> {
         );
         update(
             session,
-            json!({"sessionUpdate":"usage_update","used":4,"size":128}),
+            json!({"sessionUpdate":"usage_update","used":4,"size":128,"_meta":{
+                "arco.dev/outputSpeed":{"tokens":100,"elapsedMicros":2_000_000,"basis":"counterWindow"}
+            }}),
         );
         update(
             session,

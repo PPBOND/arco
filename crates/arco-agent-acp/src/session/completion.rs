@@ -109,6 +109,9 @@ impl AcpSession {
         state.flush_user();
         state.end_message();
         state.clear_steering();
+        if matches!(reason, StopReason::Error | StopReason::Cancelled) {
+            state.clear_output_speed();
+        }
         let turn = state.turn.as_ref().unwrap();
         let autonomous = turn.autonomous && reason == StopReason::EndTurn;
         let advances = turn.observed || reason == StopReason::EndTurn || turn.autonomous;
