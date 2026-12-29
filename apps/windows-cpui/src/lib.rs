@@ -181,6 +181,8 @@ struct Conversation {
     #[cfg(windows)]
     browser: Option<Box<browser::Browser>>,
     #[cfg(windows)]
+    browser_wake: Option<(Instant, tokio::task::JoinHandle<()>)>,
+    #[cfg(windows)]
     detached_windows: browser::DetachedWindows,
     #[cfg(windows)]
     web_comment: Option<Box<browser::comments::Editor>>,

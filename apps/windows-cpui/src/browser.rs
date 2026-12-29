@@ -105,6 +105,8 @@ struct Tab {
     updates: Rc<RefCell<Option<String>>>,
     bounds: Option<(i32, i32, u32, u32)>,
     hidden: Option<background::Hidden>,
+    /// Deadline and document generation for this uninterrupted background interval.
+    release_at: Option<(std::time::Instant, u64)>,
     tray_audio_token: Option<i64>,
     clean: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     waiting_for_slot: bool,

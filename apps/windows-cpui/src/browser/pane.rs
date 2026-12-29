@@ -188,7 +188,7 @@ impl Conversation {
         if let Some(b) = self.browser.as_mut() {
             b.sync_target(ui, false);
             b.put_away();
-            b.idle(ui);
+            b.idle(ui, false);
         }
     }
 
@@ -218,7 +218,7 @@ impl Conversation {
         };
         let area = b.viewport.take().filter(|r| r.w > 1. && r.h > 1.);
         b.sync_target(ui, true);
-        b.idle(ui);
+        b.idle(ui, true);
         let Some(tab) = b.tabs.get_mut(b.active) else {
             return;
         };

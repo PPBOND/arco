@@ -285,6 +285,8 @@ impl App for Conversation {
         self.poll_ssh();
         #[cfg(windows)]
         self.update_computers(app.waker());
+        #[cfg(windows)]
+        self.poll_hidden_browsers(app.waker());
         self.sync_notices();
         self.update_window_settings(app);
         #[cfg(windows)]

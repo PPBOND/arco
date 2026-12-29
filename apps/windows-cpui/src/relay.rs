@@ -408,7 +408,7 @@ impl Conversation {
                 if Some(id) != shown.as_ref()
                     && let Some(browser) = &mut guest.browser
                 {
-                    browser.idle(ui);
+                    browser.idle(ui, false);
                 }
             }
         }

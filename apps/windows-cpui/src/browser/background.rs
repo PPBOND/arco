@@ -1,4 +1,4 @@
-//! Keep the document alive. Only tabs put away by the user can go to sleep.
+//! Only tabs put away by the user can go to sleep or release their controller.
 use super::{Tab, WebViewExtWindows, allowed, preview};
 use std::sync::{
     Arc,
@@ -13,6 +13,7 @@ use windows::core::{BOOL, Interface};
 use wry::MemoryUsageLevel;
 
 const GRACE: Duration = Duration::from_secs(5);
+const RELEASE_AFTER: Duration = Duration::from_secs(60);
 
 thread_local! {
     // WebView2 callbacks and App::update run on the same UI thread, even without a paint.
@@ -74,7 +75,9 @@ impl Tab {
             && (self.grant.is_none() || self.external.is_some())
             && matches!(self.hidden, Some(Hidden::Overlay))
         {
-            self.hidden = Some(Hidden::Waiting(Instant::now() + GRACE));
+            let now = Instant::now();
+            self.hidden = Some(Hidden::Waiting(now + GRACE));
+            self.release_at = Some((now + RELEASE_AFTER, self.navigated.load(Ordering::Acquire)));
             // One probe per transition. Late replies belong only to this hidden interval.
             let clean = Arc::new(AtomicBool::new(false));
             self.clean = Some(clean.clone());
@@ -106,6 +109,8 @@ impl Tab {
     }
 
     pub(super) fn close_view(&mut self, previews: &mut preview::Previews) {
+        self.stop_watching_audio();
+        self.release_at = None;
         self.stop_pairing();
         self.picking = None;
         self.freeze = Default::default();
@@ -170,6 +175,9 @@ impl Tab {
         if playing(&page)? {
             let retry = Duration::from_secs(30);
             self.hidden = Some(Hidden::Waiting(now + retry));
+            if let Some((at, _)) = &mut self.release_at {
+                *at = now + RELEASE_AFTER;
+            }
             return Some(retry);
         }
         self.stop_watching_audio();
@@ -185,6 +193,22 @@ impl Tab {
         None
     }
 
+    pub(super) fn idle_url(&self) -> Option<String> {
+        let (_, epoch) = self.release_at?;
+        if !matches!(self.hidden, Some(Hidden::Reduced))
+            || self.navigated.load(Ordering::Acquire) != epoch
+        {
+            return None;
+        }
+        // TrySuspend is asynchronous and can be refused. A live page could
+        // still be changing since the edit probe, so fail closed.
+        let page = self.audio_page()?;
+        let mut suspended = BOOL::default();
+        // SAFETY: queried on the owning UI thread while the controller is alive.
+        unsafe { page.IsSuspended(&mut suspended).ok()? };
+        suspended.as_bool().then(|| self.discard_url())?
+    }
+
     pub(super) fn restore_visibility(&mut self) -> Result<(), String> {
         if let Some(state) = self.hidden
             && let Some(view) = &self.view
@@ -195,6 +219,7 @@ impl Tab {
             view.set_visible(true).map_err(|e| e.to_string())?;
             self.stop_watching_audio();
             self.hidden = None;
+            self.release_at = None;
             self.clean = None;
         }
         Ok(())

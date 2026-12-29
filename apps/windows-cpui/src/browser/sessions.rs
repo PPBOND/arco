@@ -1,6 +1,11 @@
 //! Only the selected conversation is drawn. Controllers stay on the window's UI thread.
 use super::{Browser, Conversation, Tab, Ui, background::Hidden};
-use std::{collections::HashSet, mem, rc::Rc, time::Instant};
+use std::{
+    collections::HashSet,
+    mem,
+    rc::Rc,
+    time::{Duration, Instant},
+};
 
 const MAX_LIVE: usize = 8;
 
@@ -235,7 +240,12 @@ impl Browser {
     pub(super) fn background(&mut self, index: usize) {
         let tab = &mut self.tabs[index];
         tab.hide(true);
-        if let Some(Hidden::Waiting(at)) = tab.hidden {
+        let next = match tab.hidden {
+            Some(Hidden::Waiting(at)) => Some(at),
+            Some(Hidden::Reduced) => tab.release_at.map(|(at, _)| at),
+            _ => None,
+        };
+        if let Some(at) = next {
             self.idle_at = Some(self.idle_at.map_or(at, |t| t.min(at)));
         }
     }
@@ -281,23 +291,62 @@ impl Browser {
         &mut tabs[slot.index]
     }
 
-    pub(crate) fn idle(&mut self, ui: &mut Ui<'_>) {
+    pub(crate) fn idle(&mut self, ui: &mut Ui<'_>, showing: bool) {
         if self.collect_finished_windows() {
             ui.request_repaint();
         }
-        let Some(at) = self.idle_at else { return };
         let now = Instant::now();
-        if now < at {
-            ui.request_repaint_after(at - now);
+        self.maintain(now, showing, Tab::idle_url);
+        if let Some(at) = self.idle_at {
+            ui.request_repaint_after(at.saturating_duration_since(now));
+        }
+    }
+
+    fn maintain(&mut self, now: Instant, showing: bool, probe: impl Fn(&Tab) -> Option<String>) {
+        if self.idle_at.is_none_or(|at| at > now) {
             return;
         }
-        // At most eight controllers across all computers. Cold tabs never take part.
-        let delay = (0..self.live.len())
-            .filter_map(|i| self.live_tab(i).reduce_if_idle())
-            .min();
-        self.idle_at = delay.map(|delay| now + delay);
-        if let Some(delay) = delay {
-            ui.request_repaint_after(delay);
+        self.idle_at = None;
+        // discard uses swap_remove. Visit the replacement first, and never
+        // evict the tab about to return before sync has restored visibility.
+        for i in (0..self.live.len()).rev() {
+            let slot = &self.live[i];
+            if showing && self.owner.as_ref() == Some(&slot.owner) && self.active == slot.index {
+                continue;
+            }
+            let tab = self.live_tab(i);
+            let next = if let Some(wait) = tab.reduce_if_idle() {
+                now + wait
+            } else if let Some((at, epoch)) = tab.release_at {
+                if now < at {
+                    at
+                } else {
+                    let id = tab.id;
+                    if let Some(url) = probe(tab) {
+                        if !self.previews.has_pending(id) {
+                            self.discard(i, url);
+                            continue;
+                        }
+                    } else if tab
+                        .clean
+                        .as_ref()
+                        .is_none_or(|clean| !clean.load(std::sync::atomic::Ordering::Acquire))
+                        || tab.navigated.load(std::sync::atomic::Ordering::Acquire) != epoch
+                        || tab.editing
+                    {
+                        // An edited or replaced document needs another visit
+                        // and a fresh probe, not a polling loop.
+                        tab.release_at = None;
+                        continue;
+                    }
+                    let retry = now + Duration::from_secs(30);
+                    self.live_tab(i).release_at = Some((retry, epoch));
+                    retry
+                }
+            } else {
+                continue;
+            };
+            self.idle_at = Some(self.idle_at.map_or(next, |at| at.min(next)));
         }
     }
 
@@ -587,6 +636,46 @@ impl Conversation {
                 browser.live_tab(i).reduce_for_tray(wake.as_ref());
             }
         }
+    }
+
+    /// A hidden window gets no paint timers. Wake the owning
+    /// thread once at the nearest deadline. Never move a controller to Tokio.
+    pub(crate) fn poll_hidden_browsers(&mut self, wake: cpui::Waker) {
+        if self.product.host.visible {
+            if let Some((_, task)) = self.browser_wake.take() {
+                task.abort();
+            }
+            return;
+        }
+        let now = Instant::now();
+        let due = self
+            .browsers()
+            .filter_map(|b| {
+                if b.idle_at.is_some_and(|at| at <= now) {
+                    b.collect_finished_windows();
+                    b.maintain(now, false, Tab::idle_url);
+                }
+                b.idle_at
+            })
+            .min();
+        let (Some(due), Some(runtime)) = (due, self.core_runtime.as_ref()) else {
+            return;
+        };
+        if self
+            .browser_wake
+            .as_ref()
+            .is_some_and(|(at, task)| *at <= due && *at > now && !task.is_finished())
+        {
+            return;
+        }
+        if let Some((_, task)) = self.browser_wake.take() {
+            task.abort();
+        }
+        let task = runtime.spawn(async move {
+            tokio::time::sleep_until(due.into()).await;
+            wake.wake();
+        });
+        self.browser_wake = Some((due, task));
     }
 
     fn browsers(&mut self) -> impl Iterator<Item = &mut Browser> {
@@ -1321,6 +1410,92 @@ mod tests {
         browser.remove_active();
         assert_eq!(browser.target, None);
         assert!(app.reserve_webview());
+    }
+
+    #[test]
+    fn idle_release_only_drops_due_background_tabs_and_keeps_their_addresses() {
+        let mut browser = Browser::new(false);
+        let now = Instant::now();
+        browser.select_session("first", 1);
+        for n in 0..4 {
+            browser.add(None);
+            browser.used();
+            let tab = &mut browser.tabs[n];
+            tab.address = format!("https://example.test/{n}");
+            tab.release_at = Some((now, 0));
+        }
+        browser.idle_at = Some(now);
+        let probe = |tab: &Tab| Some(tab.address.clone());
+        browser.maintain(now - Duration::from_secs(1), true, probe);
+        assert_eq!(browser.live.len(), 4);
+        browser.maintain(now, true, probe);
+        assert_eq!(browser.live.len(), 1);
+        assert_eq!(browser.live[0].index, 3);
+        for n in 0..3 {
+            let tab = &browser.tabs[n];
+            assert!(tab.restoring);
+            assert_eq!(tab.pending.as_ref(), Some(&tab.address));
+        }
+        browser.select_session("second", 2);
+        browser.idle_at = Some(now);
+        browser.maintain(now, true, probe);
+        assert!(browser.live.is_empty());
+        browser.select_session("first", 3);
+        assert_eq!(
+            browser.tabs[3].take_pending(),
+            Some(("https://example.test/3".into(), false))
+        );
+    }
+
+    #[test]
+    #[ignore = "requires Windows WebView2"]
+    fn a_real_quiet_tab_releases_the_last_controller_after_the_idle_deadline() {
+        use crate::browser::{
+            background::TRACK_EDITS,
+            test_view::{pump, with_configured_view},
+        };
+        use std::sync::atomic::Ordering;
+        let (tx, rx) = std::sync::mpsc::channel();
+        with_configured_view(
+            |builder| {
+                builder
+                    .with_initialization_script(TRACK_EDITS)
+                    .with_custom_protocol("idle".into(), |_, _| {
+                        wry::http::Response::builder()
+                            .header("Content-Type", "text/html")
+                            .body(std::borrow::Cow::Borrowed(
+                                b"<title>Quiet</title>".as_slice(),
+                            ))
+                            .unwrap()
+                    })
+                    .with_document_title_changed_handler(move |title| {
+                        let _ = tx.send(title);
+                    })
+            },
+            |view, _| {
+                let url = "http://idle.localhost/";
+                view.load_url(url).unwrap();
+                pump(|| rx.try_iter().any(|title| title == "Quiet"));
+                let mut b = Browser::new(false);
+                b.select_session("one", 1);
+                b.add(None);
+                b.tabs[0].view = Some(view);
+                b.used();
+                b.put_away();
+                let clean = b.tabs[0].clean.clone().unwrap();
+                pump(|| clean.load(Ordering::Acquire));
+                let (deadline, _) = b.tabs[0].release_at.unwrap();
+                b.tabs[0].hidden = Some(Hidden::Waiting(Instant::now()));
+                b.idle_at = Some(Instant::now());
+                b.maintain(Instant::now(), false, Tab::idle_url);
+                pump(|| b.tabs[0].idle_url().is_some());
+                b.maintain(deadline - Duration::from_millis(1), false, Tab::idle_url);
+                assert!(b.tabs[0].view.is_some());
+                b.maintain(deadline, false, Tab::idle_url);
+                assert!(b.tabs[0].view.is_none() && b.live.is_empty() && b.context.is_none());
+                assert_eq!(b.tabs[0].take_pending(), Some((url.into(), false)));
+            },
+        );
     }
 
     #[test]
