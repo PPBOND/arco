@@ -13,6 +13,16 @@ $version = $program.VersionInfo.ProductVersion
 if ($version -notmatch '^\d+\.\d+\.\d+$' -or $program.VersionInfo.ProductName -ne 'Arco') {
     throw 'Expected an Arco executable with a release version.'
 }
+$stream = [IO.File]::OpenRead($program.FullName)
+try {
+    $reader = [System.Reflection.PortableExecutable.PEReader]::new($stream)
+    if ($reader.PEHeaders.PEHeader.Subsystem -ne [System.Reflection.PortableExecutable.Subsystem]::WindowsGui) {
+        throw 'Expected a Windows GUI executable. A console build opens a terminal at startup.'
+    }
+} finally {
+    if ($reader) { $reader.Dispose() }
+    $stream.Dispose()
+}
 $compiler = (Get-Command $MakeNsis -CommandType Application -ErrorAction Stop).Source
 $dir = [IO.Directory]::CreateDirectory($OutputDirectory).FullName
 $standalone = Join-Path $dir "Arco-$version-windows-x64.exe"
