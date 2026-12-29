@@ -214,13 +214,25 @@ fn toast_line(value: &str, limit: usize) -> String {
     }
 }
 
+// A generated title can end with an unquoted file mention. Its name may contain
+// spaces, so cutting just the first path token would still expose part of it.
+fn toast_topic(title: &str) -> String {
+    let prefix = title.split_whitespace().take_while(|word| {
+        let bare = word.trim_start_matches(['@', '"', '\'', '`', '(', '[', '“']);
+        !bare.starts_with(['/', '\\'])
+            && !bare.starts_with("~/")
+            && !bare.contains('\\')
+            && !bare.contains(":/")
+            && !bare.contains("@/")
+    });
+    let topic = prefix.collect::<Vec<_>>().join(" ");
+    toast_line(topic.trim_end_matches('@'), 36)
+}
+
 impl crate::Conversation {
     fn notification_text(&self, thread: &ThreadSummary, kind: Kind) -> (String, String) {
         let state = crate::assets::text(&self.product.prefs, kind.key());
-        let title = &self.title_owner(thread).title;
-        if kind != Kind::Complete {
-            return (title.clone(), state);
-        }
+        let topic = toast_topic(&self.title_owner(thread).title);
         let folder = self.folder_name(thread.cwd.as_deref().unwrap_or(""));
         let project = toast_line(folder, 22);
         let name = self
@@ -232,17 +244,14 @@ impl crate::Conversation {
             .unwrap_or_else(|| arco_proto::harness_of(&thread.agent_id));
         let agent = toast_line(name.split(" · ").next().unwrap_or(name), 16);
         let header = if project.is_empty() {
-            format!("✓  {state}")
+            state
         } else {
-            format!("✓  {state}  ·  {project}")
+            format!("{project} · {state}")
         };
-        let topic = toast_line(title, 64);
-        let body = if agent.is_empty() || topic == agent {
-            topic
-        } else if topic.is_empty() {
+        let body = if topic.is_empty() || topic == project {
             agent
         } else {
-            format!("{agent}  ·  {topic}")
+            topic
         };
         (header, body)
     }
@@ -530,9 +539,33 @@ mod tests {
         t.title = "核对副本池\n 与 EC 对比恢复结果".into();
         t.preview = Some("sensitive output".into());
         let (title, body) = app.notification_text(&t, Kind::Complete);
-        assert_eq!(title, "✓  已完成  ·  wqs-lmcache");
-        assert_eq!(body, "codex  ·  核对副本池 与 EC 对比恢复结果");
+        assert_eq!(title, "wqs-lmcache · 已完成");
+        assert_eq!(body, "核对副本池 与 EC 对比恢复结果");
         assert_eq!(toast_line("开发 👩‍💻 计划", 4), "开发 👩‍💻…");
+    }
+
+    #[test]
+    fn notifications_omit_file_mentions_even_with_spaces() {
+        let mut app = crate::Conversation::default();
+        app.product.prefs = json!({"language":"zh"});
+        let mut t = thread("task", "idle");
+        t.cwd = Some("D:/work/demo".into());
+        t.agent_id = "magpie".into();
+        t.title = r"仔细调研下 @C:\Users\example\Downloads\My private file.pdf".into();
+        for kind in [Kind::Complete, Kind::Input, Kind::Error] {
+            let (title, body) = app.notification_text(&t, kind);
+            assert!(title.starts_with("demo · "));
+            assert_eq!(body, "仔细调研下");
+        }
+        for title in [
+            r"@\\server\share\name",
+            "“/home/user/My file”",
+            "@C:/work/file",
+            "~/Documents/file",
+        ] {
+            t.title = title.into();
+            assert_eq!(app.notification_text(&t, Kind::Complete).1, "magpie");
+        }
     }
     #[test]
     fn legacy_notification_off_and_explicit_settings_have_the_original_defaults() {
