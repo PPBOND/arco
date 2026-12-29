@@ -13,6 +13,7 @@ pub(super) async fn suites() {
     kiro_native_history_metadata().await;
     kiro_native_options_and_steering().await;
     antigravity_turbo_mode().await;
+    magpie_live_permissions().await;
     native_quota_command().await;
     cancel_without_reply().await;
 
@@ -36,6 +37,90 @@ pub(super) async fn suites() {
     ignore_startup_banner().await;
 
     println!("ACP fake-agent suites passed");
+}
+
+pub(super) const PNG: &str =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
+
+async fn magpie_live_permissions() {
+    let mut spec = SpawnSpec::new(env::current_exe().unwrap());
+    spec.args = vec!["--agent".into(), "magpie".into()];
+    let agent = AcpAgent::new("magpie", "Magpie", spec);
+    assert!(agent.info().await.capabilities.image_input);
+    let catalogue = agent.options_without_session(None).await.unwrap();
+    let model = catalogue.options.iter().find(|o| o.id == "model").unwrap();
+    assert_eq!(model.choices.len(), 4);
+    assert_eq!(model.current_value, "opus");
+    for resume in [false, true] {
+        let (sink, mut events) = mpsc::unbounded_channel();
+        let input = vec![
+            text("live mode"),
+            ContentBlock::Image {
+                mime_type: "image/png".into(),
+                data: Some(PNG.into()),
+                uri: None,
+            },
+        ];
+        let session = if resume {
+            let cwd = env::current_dir().unwrap();
+            let session = agent.attach("stored", Some(&cwd), sink).await.unwrap();
+            session.send(input).await.unwrap();
+            session
+        } else {
+            agent.start(request(input), sink).await.unwrap()
+        };
+        let pending = loop {
+            if let SessionEvent::Item(item) = events.recv().await.unwrap()
+                && let ItemKind::Request(request) = &item.kind
+            {
+                assert!(request.resolution.is_none());
+                break request.request_id.clone();
+            }
+        };
+        let options = session.set_option("mode", "full-access").await.unwrap();
+        assert!(
+            options
+                .iter()
+                .any(|o| o.id == "mode" && o.current_value == "full-access")
+        );
+        let (reason, seen) = until_end(&mut events).await;
+        assert_eq!(reason, StopReason::EndTurn);
+        let mut resolved = 0;
+        let mut image = false;
+        for event in seen {
+            let SessionEvent::Item(item) = event else {
+                continue;
+            };
+            match &item.kind {
+                ItemKind::Request(request) => {
+                    assert_eq!(request.request_id, pending);
+                    assert_eq!(
+                        request.resolution,
+                        Some(RequestResolution::Selected {
+                            option_id: "allow".into()
+                        })
+                    );
+                    resolved += 1;
+                }
+                ItemKind::ToolCall(tool) => {
+                    image |= matches!(&tool.content[..], [arco_proto::ToolContent::Image { data, .. }] if data==PNG);
+                }
+                _ => {}
+            }
+        }
+        assert!(image);
+        assert_eq!(resolved, 1);
+        assert_eq!(
+            session
+                .respond(&pending, RequestResolution::Cancelled)
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::NotFound
+        );
+        session.detach().await;
+    }
+    agent.shutdown().await;
 }
 
 async fn antigravity_steering() {

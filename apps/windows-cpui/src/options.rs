@@ -538,7 +538,7 @@ impl Draft {
                     .get(&option.id)
                     .is_some_and(|value| value != &option.current_value)
         }) {
-            self.stage = if agent == "dario" {
+            self.stage = if matches!(agent, "dario" | "magpie") {
                 Stage::LookupModel
             } else {
                 Stage::Model

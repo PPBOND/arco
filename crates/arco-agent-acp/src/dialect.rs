@@ -9,6 +9,7 @@ pub(crate) enum Dialect {
     Devin,
     Goose,
     Kiro,
+    Magpie,
 }
 
 impl Dialect {
@@ -19,6 +20,7 @@ impl Dialect {
             "devin" => Self::Devin,
             "goose" => Self::Goose,
             "kiro" => Self::Kiro,
+            "magpie" => Self::Magpie,
             _ => Self::Standard,
         }
     }
@@ -60,7 +62,7 @@ impl Dialect {
 
     /// Lists its options without a session.
     pub fn lists_options(self) -> bool {
-        self == Self::Dario
+        matches!(self, Self::Dario | Self::Magpie)
     }
 
     /// The command that a sign-in method only tells the user to run.

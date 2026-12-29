@@ -29,6 +29,20 @@ impl Runtime<'_> {
         let session = &params["sessionId"];
         self.expected_session = session.clone();
         match params["prompt"][0]["text"].as_str().unwrap() {
+            "live mode" if self.scenario == "magpie" => {
+                self.prompt_id = id.clone();
+                assert_eq!(params["prompt"][1]["data"], PNG);
+                let call = json!({"toolCallId":"interaction_42","title":"edit_file","kind":"edit","status":"pending"});
+                let mut event = call.clone();
+                event["sessionUpdate"] = json!("tool_call");
+                update(session, event);
+                output(
+                    json!({"id":"wire-42","method":"session/request_permission","params":{
+                    "sessionId":session,"toolCall":call,"options":[
+                    {"optionId":"allow","kind":"allow_once","name":"Allow once"}]}}),
+                );
+                return;
+            }
             "hold first" if self.scenario == "handshake-version" => {
                 self.prompt_id = id.clone();
                 chunk(session, "agent_thought_chunk", "Thinking");

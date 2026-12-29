@@ -18,6 +18,94 @@ fn autonomous_state() -> (State, mpsc::UnboundedReceiver<SessionEvent>) {
 }
 
 #[test]
+fn agent_permission_receipt_resolves_only_the_matching_card() {
+    let (mut state, mut events) = autonomous_state();
+    for id in ["interaction_42", "two"] {
+        let (protocol, request) = Interaction::parse(
+            "session/request_permission",
+            &json!({"toolCall":{"toolCallId":id,"title":"edit_file"},"options":[
+                {"optionId":"always","name":"Allow always","kind":"allow_always"},
+                {"optionId":"once","name":"Allow once","kind":"allow_once"}
+            ]}),
+            id.into(),
+            Dialect::Standard,
+        )
+        .unwrap();
+        if id == "interaction_42" {
+            assert_eq!(auto_approve_permission_option(&request), None);
+        }
+        let draft = state.draft(id.into(), ItemKind::Request(request));
+        state.interactions.insert(
+            id.into(),
+            PendingInteraction {
+                wire_id: Id::String(format!("wire-{id}")),
+                protocol,
+                draft,
+            },
+        );
+    }
+    let approved = json!({"requestId":"wire-interaction_42","approved":true});
+    state.permission_resolution(&approved);
+    state.permission_resolution(&approved);
+    assert!(state.interactions.contains_key("two"));
+    assert!(!state.interactions.contains_key("interaction_42"));
+    let resolutions = |events: &mut mpsc::UnboundedReceiver<SessionEvent>| {
+        std::iter::from_fn(|| events.try_recv().ok())
+            .filter_map(|event| {
+                if let SessionEvent::Item(item) = event
+                    && let ItemKind::Request(request) = &item.kind
+                {
+                    return request.resolution.clone();
+                }
+                None
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        resolutions(&mut events),
+        [RequestResolution::Selected {
+            option_id: "once".into()
+        }]
+    );
+    state.permission_resolution(&json!({"requestId":"wire-two","approved":false}));
+    assert!(state.interactions.is_empty());
+    assert_eq!(resolutions(&mut events), [RequestResolution::Cancelled]);
+}
+
+#[test]
+fn permission_receipts_never_grant_persistent_access_or_answer_forms() {
+    let (mut state, mut events) = autonomous_state();
+    for (method, params) in [
+        (
+            "session/request_permission",
+            json!({"options":[
+                {"optionId":"always","name":"Allow always","kind":"allow_always"}
+            ]}),
+        ),
+        (
+            "elicitation/create",
+            json!({"requestedSchema":{"type":"object","properties":{"q":{"type":"string"}}}}),
+        ),
+    ] {
+        let (protocol, request) =
+            Interaction::parse(method, &params, method.into(), Dialect::Standard).unwrap();
+        let draft = state.draft(method.into(), ItemKind::Request(request));
+        state.interactions.insert(
+            method.into(),
+            PendingInteraction {
+                wire_id: Id::String(method.into()),
+                protocol,
+                draft,
+            },
+        );
+        state.permission_resolution(&json!({"requestId":method,"approved":true}));
+    }
+    state.permission_resolution(&json!({"requestId":"elicitation/create","approved":false}));
+    assert_eq!(state.interactions.len(), 2);
+    assert!(events.try_recv().is_err());
+}
+
+#[test]
 fn acp_speed_requires_an_active_turn_and_valid_native_counts() {
     let (mut state, _) = autonomous_state();
     let sample = json!({"used":10,"size":100,"_meta":{"arco.dev/outputSpeed":{

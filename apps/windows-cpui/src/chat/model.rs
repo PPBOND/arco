@@ -211,9 +211,11 @@ impl Conversation {
         let label = chip.label();
         let mut trigger = None;
         let width = if chip.loading {
-            // The chip beside it says what loads.
-            ui.row().h(28).items_center().children(|ui| {
-                crate::activity::loading_as(ui, 14., "");
+            // Keep the trigger's identity when the spinner disappears with the reply.
+            ui.key("model-spinner", |ui| {
+                ui.row().h(28).items_center().children(|ui| {
+                    crate::activity::loading_as(ui, 14., "");
+                });
             });
             width - 20.
         } else {
@@ -413,6 +415,14 @@ impl Conversation {
         });
     }
     fn model_recovery(&mut self, ui: &mut Ui<'_>, chip: &ModelChip) {
+        if chip.new && chip.agent == "magpie" && chip.loading {
+            if self.product.options.is_empty() {
+                ui.column().p(8).children(|ui| {
+                    ui.text(assets::t("common.loading")).text_sm().muted();
+                });
+            }
+            return;
+        }
         if !chip.new
             && self.product.options.is_empty()
             && ui

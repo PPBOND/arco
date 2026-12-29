@@ -32,6 +32,43 @@ pub(super) fn picker_options(app: &mut Conversation) {
 }
 
 #[test]
+fn magpie_first_open_lists_the_gateway_models_without_a_load_action() {
+    let (mut app, mut commands) = fixture(false, "zh");
+    let mut magpie = app.product.agents[0].clone();
+    magpie.id = "magpie".into();
+    magpie.name = "Magpie".into();
+    magpie.kind = arco_proto::AgentKind::Acp;
+    app.product.agents.push(magpie);
+    app.select_new_agent("magpie".into());
+    let (request, _, params) = rpcs(&mut commands)
+        .into_iter()
+        .find(|(_, method, _)| *method == "agents.options")
+        .unwrap();
+    assert_eq!(params["agentId"], "magpie");
+    assert_eq!(params["prepare"], false);
+    let mut d = driver(app, 1152., 720.);
+    d.click(Role::Button, "Magpie");
+    settle(&mut d);
+    assert!(!has(&d, Role::MenuItem, t("composer.loadOptions")));
+    save(&mut d, "magpie-loading");
+    let names = ["Opus 5.6", "Sonnet 5.6", "Fable 5.2", "Opus 5.5"];
+    let choices: Vec<_> = names
+        .iter()
+        .map(|name| json!({"name":name,"value":name}))
+        .collect();
+    d.app.0.receive_reply(request, json!({
+        "options":[{"id":"model","name":"Model","category":"model","currentValue":names[0],"choices":choices}],
+        "commands":[], "needsSession":false
+    }));
+    settle(&mut d);
+    save(&mut d, "magpie-first-open");
+    assert_eq!(d.app.0.product.options[0].choices.len(), names.len());
+    for name in names {
+        assert!(has(&d, Role::ListBoxOption, name), "{name}");
+    }
+}
+
+#[test]
 fn the_model_picker_lists_four_models_then_more_and_the_effort_as_segments() {
     for dark in [false, true] {
         let theme = if dark { "dark" } else { "light" };

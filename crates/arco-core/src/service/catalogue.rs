@@ -450,7 +450,7 @@ impl Core {
             &selected,
         )?;
 
-        let dario = agent.id() == "dario";
+        let direct_catalogue = matches!(agent.id(), "dario" | "magpie");
         let prepare = params.prepare == Some(true);
         let cached = || {
             self.home.read_state(|state| {
@@ -461,7 +461,7 @@ impl Core {
                     .cloned()
             })
         };
-        if dario && !prepare {
+        if direct_catalogue && !prepare {
             // A menu shows the cache at once, even while a refresh of it is running.
             if let Some(cached) = cached() {
                 return Ok(cached);
@@ -476,8 +476,8 @@ impl Core {
             }
         }
         // A foreground menu can open while the same workspace is preloading.
-        let load = (dario && selected.is_empty()).then(|| {
-            let mut pending = self.dario_catalogues.lock().unwrap();
+        let load = (direct_catalogue && selected.is_empty()).then(|| {
+            let mut pending = self.catalogue_loads.lock().unwrap();
             pending.retain(|_, load| load.strong_count() != 0);
             let load = pending
                 .get(&key)
@@ -500,7 +500,7 @@ impl Core {
             }
             None => None,
         };
-        if !dario && !prepare {
+        if !direct_catalogue && !prepare {
             let lookup = OptionLookup {
                 agent: agent.id(),
                 key: &key,
@@ -523,7 +523,7 @@ impl Core {
         }
         let options = self
             .user_agent_call_on(&registry, agent.id(), || async {
-                if dario && !prepare {
+                if direct_catalogue && !prepare {
                     agent.options_without_session(cwd.as_deref()).await
                 } else if agent.options_need_session() {
                     agent.prepare_options(cwd.as_deref(), &selected).await
@@ -538,7 +538,7 @@ impl Core {
             needs_session: false,
         };
         normalize_agent_options(agent.id(), &mut result.options);
-        if dario && result.options.is_empty() {
+        if direct_catalogue && result.options.is_empty() {
             result.needs_session = true;
             return Ok(result);
         }
@@ -546,7 +546,8 @@ impl Core {
             // A cold read can finish after a prepared refresh of the same catalogue.
             if !prepare
                 && let Some(ready) = state.options.get(&key)
-                && ((!dario && !agent.prepare_options_on_cache_miss()) || !ready.options.is_empty())
+                && ((!direct_catalogue && !agent.prepare_options_on_cache_miss())
+                    || !ready.options.is_empty())
             {
                 return ready.clone();
             }

@@ -221,13 +221,7 @@ impl AcpSession {
         self.connection.respond(wire_id, Ok(reply)).await?;
         let schedule = {
             let mut state = self.state.lock().unwrap();
-            if let Some(mut pending) = state.interactions.remove(id) {
-                if let ItemKind::Request(request) = &mut pending.draft.kind {
-                    request.resolution = Some(resolution);
-                }
-                state.upsert(pending.draft.clone());
-                state.status_after_input(false);
-            }
+            state.resolve_interaction(id, resolution);
             if state.interactions.is_empty() {
                 state.schedule_autonomous_settle(Some("tool_call_update"))
             } else {
@@ -262,6 +256,18 @@ impl AcpSession {
             let _ = session
                 .respond_pending(&id, RequestResolution::Selected { option_id })
                 .await;
+        }
+    }
+}
+
+impl State {
+    pub(super) fn resolve_interaction(&mut self, id: &str, resolution: RequestResolution) {
+        if let Some(mut pending) = self.interactions.remove(id) {
+            if let ItemKind::Request(request) = &mut pending.draft.kind {
+                request.resolution = Some(resolution);
+            }
+            self.upsert(pending.draft);
+            self.status_after_input(false);
         }
     }
 }

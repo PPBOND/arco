@@ -117,6 +117,7 @@ impl AcpSession {
         state.upsert(draft);
     }
     fn session_info(&self, state: &mut State, value: &Value) {
+        state.permission_resolution(&value["_meta"]["arco.dev/permissionResolution"]);
         if self.kiro_steering {
             let update = &value["_meta"]["kiro"];
             match update["kind"].as_str() {
@@ -228,5 +229,44 @@ impl AcpSession {
             .turn
             .as_ref()
             .is_some_and(|turn| turn.id == turn_id)
+    }
+}
+
+impl State {
+    pub(super) fn permission_resolution(&mut self, receipt: &Value) {
+        let (Some(request_id), Some(approved)) =
+            (receipt["requestId"].as_str(), receipt["approved"].as_bool())
+        else {
+            return;
+        };
+        let pending = self.interactions.iter().find_map(|(id, pending)| {
+            if !matches!(&pending.wire_id, Id::String(wire) if wire == request_id)
+                || !matches!(&pending.protocol, Interaction::Permission(_))
+            {
+                return None;
+            }
+            let ItemKind::Request(request) = &pending.draft.kind else {
+                return None;
+            };
+            let resolution = if approved {
+                // This records an agent decision, without granting future calls or sending a reply.
+                let RequestBody::Permission { options } = &request.body else {
+                    return None;
+                };
+                RequestResolution::Selected {
+                    option_id: options
+                        .iter()
+                        .find(|option| option.kind == PermissionOptionKind::AllowOnce)?
+                        .id
+                        .clone(),
+                }
+            } else {
+                RequestResolution::Cancelled
+            };
+            Some((id.clone(), resolution))
+        });
+        if let Some((id, resolution)) = pending {
+            self.resolve_interaction(&id, resolution);
+        }
     }
 }

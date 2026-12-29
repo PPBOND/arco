@@ -311,6 +311,7 @@ async fn a_target_is_checked_like_the_menu_lists_it_without_making_rows() {
 
 /// Reports the next scripted model once the test releases the read.
 struct CatalogueAgent {
+    id: &'static str,
     replies: std::sync::Mutex<std::collections::VecDeque<Option<&'static str>>>,
     entered: tokio::sync::Semaphore,
     release: tokio::sync::Semaphore,
@@ -338,7 +339,10 @@ fn model_option(model: &str) -> ConfigOption {
 #[arco_agent_api::async_trait]
 impl arco_agent_api::Agent for CatalogueAgent {
     fn id(&self) -> &str {
-        "dario"
+        self.id
+    }
+    fn options_need_session(&self) -> bool {
+        true
     }
     async fn info(&self) -> AgentInfo {
         unreachable!()
@@ -396,6 +400,7 @@ impl arco_agent_api::Agent for CatalogueAgent {
 async fn refreshing_mentions_at_capacity_keeps_other_workspaces() {
     let root = tempfile::tempdir().unwrap();
     let agent = Arc::new(CatalogueAgent {
+        id: "dario",
         replies: Default::default(),
         entered: tokio::sync::Semaphore::new(0),
         release: tokio::sync::Semaphore::new(0),
@@ -429,9 +434,16 @@ async fn refreshing_mentions_at_capacity_keeps_other_workspaces() {
 }
 
 #[tokio::test]
-async fn dario_refreshes_share_a_success_but_never_hide_a_failure() {
+async fn sessionless_catalogues_load_on_first_selection_and_share_refreshes() {
+    for id in ["dario", "magpie"] {
+        check_catalogue_load(id).await;
+    }
+}
+
+async fn check_catalogue_load(id: &'static str) {
     let root = tempfile::tempdir().unwrap();
     let agent = Arc::new(CatalogueAgent {
+        id,
         replies: std::sync::Mutex::new([Some("one"), Some("two"), None, Some("three")].into()),
         entered: tokio::sync::Semaphore::new(0),
         release: tokio::sync::Semaphore::new(1),
@@ -440,29 +452,45 @@ async fn dario_refreshes_share_a_success_but_never_hide_a_failure() {
         Home::open(root.path().join("arco"), root.path().into()).unwrap(),
         Registry::new([agent.clone() as Arc<dyn arco_agent_api::Agent>]).unwrap(),
     );
-    let mut info = crate::registry::disabled_info("dario");
+    let mut info = crate::registry::disabled_info(id);
     info.installed = true;
     core.detection
         .write()
         .unwrap()
         .ready
-        .insert("dario".into(), info);
+        .insert(id.into(), info);
     let load = |prepare: bool| {
         let params = AgentOptionsParams {
-            agent_id: "dario".into(),
+            agent_id: id.into(),
             cwd: Some(root.path().to_string_lossy().into_owned()),
             selected: None,
             prepare: Some(prepare),
             thread_id: None,
         };
         async {
-            core.agent_options(params)
-                .await
-                .map(|result| result.options[0].current_value.clone())
+            core.agent_options(params).await.map(|result| {
+                assert!(
+                    !result.needs_session,
+                    "{id} should offer models immediately"
+                );
+                result.options[0].current_value.clone()
+            })
         }
     };
     assert_eq!(load(false).await.unwrap(), "one");
     agent.entered.acquire().await.unwrap().forget();
+    let dependent = core
+        .agent_options(AgentOptionsParams {
+            agent_id: id.into(),
+            cwd: Some(root.path().to_string_lossy().into_owned()),
+            selected: Some(BTreeMap::from([("model".into(), "two".into())])),
+            prepare: Some(false),
+            thread_id: None,
+        })
+        .await
+        .unwrap();
+    assert!(dependent.needs_session && dependent.options.is_empty());
+    assert_eq!(agent.entered.available_permits(), 0);
 
     // A menu does not wait for the running refresh. A second refresh shares its result.
     let (first, second, ()) = tokio::join!(load(true), load(true), async {

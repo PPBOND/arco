@@ -41,6 +41,11 @@ pub(super) fn fake(scenario: &str) {
         agy_model: "cheap".to_owned(),
         agy_mode: "auto".to_owned(),
     };
+    if scenario == "magpie" {
+        runtime.config = json!([{"id":"mode","category":"mode","type":"select","name":"Permissions",
+            "currentValue":"auto","options":[{"value":"auto","name":"Ask every time"},
+            {"value":"full-access","name":"Full Access"}]}]);
+    }
     for line in io::stdin().lock().lines() {
         let message: Value = serde_json::from_str(&line.unwrap()).unwrap();
         runtime.dispatch(&message);
@@ -108,6 +113,16 @@ impl Runtime<'_> {
         }
         let result = match message["method"].as_str() {
             Some("initialize") => self.initialize(params),
+            Some("session/options") if self.scenario == "magpie" => {
+                assert!(params["cwd"].is_string());
+                assert_eq!(self.session_count, 0);
+                let models: Vec<_> = ["opus", "sonnet", "fable", "other"]
+                    .into_iter()
+                    .map(|name| json!({"value":name,"name":name}))
+                    .collect();
+                json!({"configOptions":[{"id":"model","name":"Model","category":"model",
+                    "type":"select","currentValue":"opus","options":models}]})
+            }
             Some("session/options") if self.scenario == "dario-options" => {
                 assert!(params["cwd"].is_string());
                 assert_eq!(self.session_count, 0);
@@ -165,7 +180,7 @@ impl Runtime<'_> {
             "test"
         };
         let mut result = json!({ "protocolVersion":1, "agentCapabilities":{"loadSession":true, "sessionCapabilities":{"list":{},"close":{},"delete":{},"resume":{}}, "promptCapabilities":{"image":true}}, "authMethods":[{"id":method,"name":"Test"}], "_meta":{"ignored":true} });
-        if self.scenario == "dario-options" {
+        if matches!(self.scenario, "dario-options" | "magpie") {
             result["agentCapabilities"]["sessionCapabilities"]["options"] = json!({});
         }
         if self.scenario == "child-tools" {
@@ -340,6 +355,34 @@ impl Runtime<'_> {
         }}));
     }
     fn set_option(&mut self, params: &Value) -> Value {
+        if self.scenario == "magpie" {
+            assert_eq!(params["configId"], "mode");
+            assert_eq!(params["value"], "full-access");
+            let session = &params["sessionId"];
+            update(
+                session,
+                json!({"sessionUpdate":"session_info_update","_meta":{
+                "arco.dev/permissionResolution":{"requestId":"wire-42","approved":true}}}),
+            );
+            update(
+                session,
+                json!({"sessionUpdate":"tool_call_update","toolCallId":"interaction_42","status":"completed"}),
+            );
+            update(
+                session,
+                json!({"sessionUpdate":"tool_call","toolCallId":"picture","title":"read_file","kind":"read","status":"pending"}),
+            );
+            update(
+                session,
+                json!({"sessionUpdate":"tool_call_update","toolCallId":"picture",
+                "status":"completed","content":[{"type":"content","content":{"type":"image",
+                "mimeType":"image/png","data":PNG}}]}),
+            );
+            output(json!({"id":self.prompt_id,"result":{"stopReason":"end_turn"}}));
+            let mut config = self.config.clone();
+            config[0]["currentValue"] = params["value"].clone();
+            return json!({"configOptions":config});
+        }
         if self.scenario == "antigravity-turbo" {
             match params["configId"].as_str() {
                 Some("model") => self.agy_model = params["value"].as_str().unwrap().to_owned(),

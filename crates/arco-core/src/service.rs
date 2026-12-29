@@ -83,7 +83,7 @@ pub struct Core {
     #[cfg(all(feature = "claude", feature = "codex"))]
     mcp_sign_ins: mcp::McpSignIns,
     harnesses: harnesses::Harnesses,
-    dario_catalogues: std::sync::Mutex<BTreeMap<String, std::sync::Weak<CatalogueLoad>>>,
+    catalogue_loads: std::sync::Mutex<BTreeMap<String, std::sync::Weak<CatalogueLoad>>>,
     pub(crate) history_requested: Notify,
     pub(crate) index_requested: Notify,
     /// Bumped when the user asks for fresh history; watchers then also ask the agents themselves.
@@ -247,7 +247,7 @@ impl Core {
             #[cfg(all(feature = "claude", feature = "codex"))]
             mcp_sign_ins: Default::default(),
             harnesses: Default::default(),
-            dario_catalogues: Default::default(),
+            catalogue_loads: Default::default(),
             history_requested: Notify::new(),
             index_requested: Notify::new(),
             history_epoch: AtomicU64::new(0),
