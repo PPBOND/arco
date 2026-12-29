@@ -170,11 +170,10 @@ async fn send_frame(
     transport: &str,
     session: &mut SocketSession<'_>,
 ) -> bool {
-    let seconds = if matches!(socket, Socket::Relay(_)) {
-        120
-    } else {
-        10
-    };
+    const LIMIT: Duration = Duration::from_secs(10);
+    // A large answer takes minutes on a weak mobile network. The relay connection gives up by
+    // itself once nothing moves any more.
+    let limited = !matches!(socket, Socket::Relay(_));
     let send = async {
         if let Socket::Relay(relay) = socket {
             let label = session.trace.map(|_| relay_trace::label(&frame));
@@ -197,11 +196,15 @@ async fn send_frame(
             socket.send(frame).await
         }
     };
-    let sent = tokio::time::timeout(Duration::from_secs(seconds), send).await;
+    let sent = if limited {
+        tokio::time::timeout(LIMIT, send).await
+    } else {
+        Ok(send.await)
+    };
     let failure = match sent {
         Ok(Ok(())) => return true,
         Ok(Err(error)) => format!("send failed: {}", diagnostic(&error)),
-        Err(_) => format!("send timed out after {seconds} s"),
+        Err(_) => format!("send timed out after {} s", LIMIT.as_secs()),
     };
     state
         .core

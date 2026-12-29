@@ -44,5 +44,5 @@ webpki-roots = "1"
 arco-relay.workspace = true
 tempfile = "3"
 tokio-util = "0.7"
-tokio = { version="1", features=["test-util"] }
+tokio = { version="1", features=["io-util", "test-util"] }
 sha2 = "0.11"
