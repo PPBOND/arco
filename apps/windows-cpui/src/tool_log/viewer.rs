@@ -202,7 +202,8 @@ impl Tool {
         result
     }
 
-    fn show_raw(&mut self, ui: &mut Ui<'_>, group: &impl std::hash::Hash) {
+    pub(crate) fn show_raw(&mut self, ui: &mut Ui<'_>, group: &impl std::hash::Hash) {
+        self.prepare();
         let view = self.view.as_mut().unwrap();
         if view.raw.is_none() {
             if view.raw_pending.is_none() && small_raw(&self.call) {
@@ -219,12 +220,14 @@ impl Tool {
         }
         if let Some((input, output)) = &view.raw {
             if let Some(input) = input {
-                ui.text(assets::t("item.input")).text_sm().muted();
-                ui.key("input", |ui| input.show(ui, (group, "input", view.id)));
+                ui.key("input", |ui| {
+                    input.show_section(ui, assets::t("item.input"), (group, "input", view.id))
+                });
             }
             if let Some(output) = output {
-                ui.text(assets::t("item.output")).text_sm().muted();
-                ui.key("output", |ui| output.show(ui, (group, "output", view.id)));
+                ui.key("output", |ui| {
+                    output.show_section(ui, assets::t("item.output"), (group, "output", view.id))
+                });
             }
         }
     }

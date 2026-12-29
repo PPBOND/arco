@@ -241,6 +241,10 @@ impl Lines {
                 ui.copy_text(text);
             }
         });
+        self.show_rows(ui, text, group);
+    }
+
+    fn show_rows(&self, ui: &mut Ui<'_>, text: &str, group: impl std::hash::Hash) {
         ui.list(self.rows.len())
             .estimated_row_height(22)
             .h((self.rows.len() as f32 * 22.).min(320.))
@@ -270,8 +274,30 @@ impl Text {
             text,
         }
     }
+    #[cfg(test)]
     pub(crate) fn show(&self, ui: &mut Ui<'_>, group: impl std::hash::Hash) {
         self.lines.show(ui, &self.text, group);
+    }
+
+    pub(crate) fn show_section(&self, ui: &mut Ui<'_>, label: &str, group: impl std::hash::Hash) {
+        let theme = ui.theme();
+        ui.column()
+            .w_fill()
+            .rounded(7)
+            .border(1, theme.border)
+            .bg(theme.background.mix(theme.muted, 0.45))
+            .children(|ui| {
+                ui.row().w_fill().px(8).items_center().children(|ui| {
+                    ui.text(label).text_sm().muted().w_fill();
+                    if assets::button(ui, "copy", assets::t("common.copy")) {
+                        ui.copy_text(&self.text);
+                    }
+                });
+                ui.separator();
+                ui.column().w_fill().px(8).py(4).children(|ui| {
+                    self.lines.show_rows(ui, &self.text, group);
+                });
+            });
     }
 }
 

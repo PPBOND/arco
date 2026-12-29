@@ -201,13 +201,13 @@ fn output_only_tools_are_inspectable_and_raw_json_is_explicit() {
         |(_, n)| n.label().is_some_and(|s| s.contains("output only"))
             || n.value().is_some_and(|s| s.contains("output only"))
     ));
-    d.click(Role::Button, "原始数据 (shell)");
+    d.click(Role::Button, "原始数据");
     d.frame();
     assert!(d.nodes().iter().any(
         |(_, n)| n.label().is_some_and(|s| s.contains("output only"))
             || n.value().is_some_and(|s| s.contains("output only"))
     ));
-    d.click(Role::Button, "原始数据 (shell)");
+    d.click(Role::Button, "原始数据");
     d.frame();
     assert!(!d.nodes().iter().any(
         |(_, n)| n.label().is_some_and(|s| s.contains("output only"))
@@ -215,14 +215,53 @@ fn output_only_tools_are_inspectable_and_raw_json_is_explicit() {
     ));
 }
 #[test]
-fn unnamed_raw_toggle_uses_the_protocol_kind_instead_of_an_icon_identifier() {
+fn mcp_completion_only_renders_as_status_and_raw_stays_available() {
+    let mut tool = call();
+    tool.kind = ToolKind::Mcp;
+    tool.name = Some("github.fetch_file".into());
+    tool.title = "github.fetch_file".into();
+    tool.status = ToolStatus::Completed;
+    tool.content = vec![ToolContent::Text {
+        text: "Action completed.".into(),
+    }];
+    tool.input = Some(json!({"path":"demo.md"}));
+    let mut d = crate::test_driver::Driver::with_size(fixture(tool), 600., 720.);
+    d.click(Role::Button, "github.fetch_file");
+    d.frame();
+    let labels = d
+        .nodes()
+        .iter()
+        .filter_map(|(_, n)| n.label().map(str::to_owned))
+        .collect::<Vec<_>>();
+    assert!(
+        d.node(Role::Button, "github.fetch_file")
+            .description()
+            .is_some_and(|text| text.contains("已完成"))
+    );
+    assert!(
+        !labels
+            .iter()
+            .any(|s| s.contains("Action completed.") || s.contains("原始数据 ("))
+    );
+    crate::render_tests::save(&d.r, "tool-details-collapsed-raw");
+    d.click(Role::Button, "原始数据");
+    assert!(
+        d.nodes()
+            .iter()
+            .any(|(_, node)| node.value().is_some_and(|s| s.contains("demo.md")))
+    );
+    crate::render_tests::save(&d.r, "tool-details-expanded-raw");
+}
+
+#[test]
+fn unnamed_tool_can_expand_raw_data() {
     let mut c = call();
     c.name = None;
     c.content.clear();
     c.output = Some(json!({"proof":"output"}));
     let mut d = crate::test_driver::Driver::with_size(fixture(c), 1000., 720.);
     d.click(Role::Button, "run fixture");
-    d.click(Role::Button, "原始数据 (execute)");
+    d.click(Role::Button, "原始数据");
     assert!(
         d.nodes()
             .iter()

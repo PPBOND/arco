@@ -6,6 +6,7 @@ import {
   CircleDashedIcon,
   CircleDotIcon,
   CopyIcon,
+  CodeIcon,
   ExternalLinkIcon,
   EyeIcon,
   FileIcon,
@@ -379,6 +380,13 @@ function toolSummary(item: ItemOf<"tool_call">) {
   );
 }
 
+/** Some tools answer only that they are done. The row says so, and the text adds nothing to it. */
+function completionPlaceholder(item: ItemOf<"tool_call">) {
+  const [block] = item.content;
+  return item.status === "completed" && (item.kind === "mcp" || item.kind === "fetch")
+    && item.content.length === 1 && block?.type === "text" && block.text.trim() === "Action completed.";
+}
+
 /** What an opened step holds. A page leaves out long results, which are read here. `after` gets the whole item. */
 function ToolCallContent({ item, threadId, running, after }: {
   item: ItemOf<"tool_call">; threadId: string; running: boolean; after: (item: ItemOf<"tool_call">) => ReactNode;
@@ -407,7 +415,8 @@ function ToolCallContent({ item, threadId, running, after }: {
     return () => { cancelled = true; };
   }, [deferred, item, threadId, attempt]);
   const loaded = result?.item === item && result.attempt === attempt ? result : undefined;
-  const content = loaded?.full?.content ?? item.content;
+  const whole = loaded?.full ?? item;
+  const content = completionPlaceholder(whole) ? [] : whole.content;
   return (
     <>
       {content.map((block, index) => {
@@ -428,7 +437,7 @@ function ToolCallContent({ item, threadId, running, after }: {
           {t("common.retry")}
         </button>
       ) : null}
-      {after(loaded?.full ?? item)}
+      {after(whole)}
     </>
   );
 }
@@ -443,6 +452,7 @@ export const ToolCallRow = memo(function ToolCallRow({ item, threadId }: { item:
   const unobservedBefore = useUnobservedBefore();
   const running = item.status === "in_progress" && item.ordinal > unobservedBefore;
   const failed = item.status === "failed";
+  const justCompleted = completionPlaceholder(item);
   const exitCode = failed ? exitCodeOf(item) : null;
   const outcome = (
     <>
@@ -450,11 +460,12 @@ export const ToolCallRow = memo(function ToolCallRow({ item, threadId }: { item:
       {item.status === "cancelled" ? <span className="shrink-0 text-xs text-muted-foreground">{t("item.stop.cancelled")}</span> : null}
       {exitCode !== null ? <span className="shrink-0 text-xs tabular-nums text-error-foreground">{t("item.exitCode", { code: exitCode })}</span> : null}
       {failed ? <XIcon className="size-3 shrink-0 text-error" aria-label={t("item.failed")} /> : null}
+      {justCompleted ? <span className="shrink-0 text-xs text-muted-foreground">{t("notify.finished")}</span> : null}
       <Timestamp ts={item.ts} />
     </>
   );
   if (isImageStep(item)) return <ImageStep item={item} running={running} trailing={outcome} />;
-  const expandable = item.content.length > 0 || item.input !== null || item.output !== null;
+  const expandable = (item.content.length > 0 && !justCompleted) || item.input !== null || item.output !== null;
   const title = toolTitle(item, t);
   // An icon says what kind of step it is. Without one the words do.
   const words = running ? nowWords(item, title, t) : step ? title : doneWords(item, title, t) ?? title;
@@ -480,17 +491,17 @@ export const ToolCallRow = memo(function ToolCallRow({ item, threadId }: { item:
         }
       >
         {open ? (
-          <WorkLogDetails>
+          <WorkLogDetails className="gap-1.5">
             <ToolCallContent item={item} threadId={threadId} running={running} after={(whole) =>
-              whole.input === null && whole.output === null ? null : showRaw ? (
+              whole.input === null && whole.output === null ? null : (
                 <>
-                  {whole.input !== null ? <JsonBlock label={`${t("item.input")}${item.name ? ` · ${item.name}` : ""}`} value={whole.input} /> : null}
-                  {whole.output !== null ? <JsonBlock label={t("item.output")} value={whole.output} /> : null}
+                  <button type="button" aria-expanded={showRaw} onClick={() => setShowRaw(!showRaw)} className="flex min-h-6 items-center gap-1.5 self-start rounded px-1.5 text-xs text-muted-foreground hover:bg-muted hover:text-foreground">
+                    <CodeIcon className="size-3" aria-hidden="true" />
+                    {t("item.raw")}
+                  </button>
+                  {showRaw && whole.input !== null ? <JsonBlock label={t("item.input")} value={whole.input} /> : null}
+                  {showRaw && whole.output !== null ? <JsonBlock label={t("item.output")} value={whole.output} /> : null}
                 </>
-              ) : (
-                <button type="button" onClick={() => setShowRaw(true)} className="self-start text-xs text-muted-foreground hover:text-foreground hover:underline">
-                  {t("item.raw")} ({item.name ?? item.kind})
-                </button>
               )}
             />
           </WorkLogDetails>

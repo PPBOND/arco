@@ -7,13 +7,13 @@ pub(super) fn toggle(
     ordinal: u64,
     (running, step): (bool, bool),
     state: &mut Disclosure,
-) -> Option<(&'static str, bool)> {
+) -> Option<bool> {
     let command = tool.call.kind == ToolKind::Execute;
-    let expandable = !tool.call.content.is_empty()
+    let expandable = !tool.call.content.is_empty() && !completion_placeholder(&tool.call)
         || tool.call.input.is_some()
         || tool.call.output.is_some()
         || (command && !tool.call.title.is_empty());
-    let (response, kind) = render(
+    let response = render(
         ui,
         tool,
         projection,
@@ -24,21 +24,21 @@ pub(super) fn toggle(
     if response.clicked() && expandable {
         state.expanded = !state.expanded;
     }
-    (state.expanded && expandable).then_some((kind, command))
+    (state.expanded && expandable).then_some(command)
 }
-fn identity(kind: ToolKind) -> (&'static str, &'static str) {
+fn identity(kind: ToolKind) -> &'static str {
     match kind {
-        ToolKind::Read => ("file-text", "read"),
-        ToolKind::Edit => ("file-pen", "edit"),
-        ToolKind::Delete => ("trash-2", "delete"),
-        ToolKind::Move => ("folder-input", "move"),
-        ToolKind::Search => ("search", "search"),
-        ToolKind::Execute => ("terminal", "execute"),
-        ToolKind::Think => ("lightbulb", "think"),
-        ToolKind::Fetch => ("globe", "fetch"),
-        ToolKind::Agent => ("bot", "agent"),
-        ToolKind::Mcp => ("plug", "mcp"),
-        ToolKind::Other => ("wrench", "other"),
+        ToolKind::Read => "file-text",
+        ToolKind::Edit => "file-pen",
+        ToolKind::Delete => "trash-2",
+        ToolKind::Move => "folder-input",
+        ToolKind::Search => "search",
+        ToolKind::Execute => "terminal",
+        ToolKind::Think => "lightbulb",
+        ToolKind::Fetch => "globe",
+        ToolKind::Agent => "bot",
+        ToolKind::Mcp => "plug",
+        ToolKind::Other => "wrench",
     }
 }
 fn render(
@@ -48,8 +48,8 @@ fn render(
     ordinal: u64,
     (running, step): (bool, bool),
     expanded: Option<bool>,
-) -> (cpui::Response, &'static str) {
-    let (icon, kind) = identity(tool.call.kind);
+) -> cpui::Response {
+    let icon = identity(tool.call.kind);
     let failed = tool.call.status == ToolStatus::Failed;
     let command = tool.call.kind == ToolKind::Execute;
     let summary = tool.summary();
@@ -131,10 +131,16 @@ fn render(
         },
         |ui| {
             change_counts(ui, summary);
-            status(ui, tool.call.status, tool.duration.as_deref());
+            if completion_placeholder(&tool.call) {
+                ui.text(assets::t("notify.finished"))
+                    .text_size(11.5)
+                    .muted();
+            } else {
+                status(ui, tool.call.status, tool.duration.as_deref());
+            }
         },
     );
-    (response, kind)
+    response
 }
 /// The icon says how the step went. It only moves beside the composer.
 pub(super) fn icon_ink(ui: &Ui<'_>, status: ToolStatus, running: bool) -> cpui::Color {
@@ -148,7 +154,9 @@ pub(super) fn icon_ink(ui: &Ui<'_>, status: ToolStatus, running: bool) -> cpui::
 /// The room [`status`] needs at the end of a long row.
 pub(super) fn status_room(tool: &Tool) -> f32 {
     match tool.call.status {
-        ToolStatus::Completed if tool.duration.is_none() => 0.,
+        ToolStatus::Completed if tool.duration.is_none() && !completion_placeholder(&tool.call) => {
+            0.
+        }
         ToolStatus::InProgress => 0.,
         _ => 78.,
     }
@@ -264,7 +272,7 @@ pub(super) fn details(
     group: impl std::hash::Hash,
     load: Option<&ToolLoad>,
     options: crate::tool_log::Options<'_>,
-    (state, kind, command): (&mut Disclosure, &str, bool),
+    (state, command): (&mut Disclosure, bool),
 ) -> BodyResult {
     use crate::work_header::{STEP_INSET, TEXT};
     let inset = TEXT * ui.theme().text_scale;
@@ -273,12 +281,12 @@ pub(super) fn details(
         .pl(inset + STEP_INSET)
         .pr(STEP_INSET)
         .pt(2)
-        .pb(8)
-        .gap(8)
+        .pb(5)
+        .gap(4)
         .children(|ui| {
             command_preview(ui, tool, command);
-            let result = body(ui, tool, group, load, options, state.raw);
-            raw_toggle(ui, tool, kind, state);
+            let result = body(ui, tool, &group, load, options, false);
+            raw_toggle(ui, tool, state, &group);
             result
         })
 }
@@ -290,17 +298,21 @@ fn command_preview(ui: &mut Ui<'_>, tool: &Tool, command: bool) {
                         ui.text(&tool.call.title).mono().text_size(13.).line_height(21.).w_fill().selectable();
                     }
 }
-fn raw_toggle(ui: &mut Ui<'_>, tool: &Tool, kind: &str, state: &mut Disclosure) {
+fn raw_toggle(
+    ui: &mut Ui<'_>,
+    tool: &mut Tool,
+    state: &mut Disclosure,
+    group: &impl std::hash::Hash,
+) {
     if tool.call.input.is_none() && tool.call.output.is_none() {
         return;
     }
     // The way to the raw data stays behind the result it belongs to.
     let mut theme = ui.theme();
     theme.font_size_sm = 12.;
-    theme.control_height_sm = 24.;
+    theme.control_height_sm = 22.;
     theme.foreground = theme.muted_foreground;
-    let name = tool.call.name.as_deref().unwrap_or(kind);
-    let label = format!("{} ({name})", assets::t("item.raw"));
+    let label = assets::t("item.raw");
     let icon = assets::icon_color_at(ui, "code", false, theme.muted_foreground, 13.);
     let clicked = ui.with_theme(theme, |ui| {
         ui.button(label)
@@ -314,5 +326,8 @@ fn raw_toggle(ui: &mut Ui<'_>, tool: &Tool, kind: &str, state: &mut Disclosure) 
     if clicked {
         state.raw = !state.raw;
         ui.request_repaint_after(std::time::Duration::ZERO);
+    }
+    if state.raw {
+        tool.show_raw(ui, group);
     }
 }

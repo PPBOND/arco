@@ -19,6 +19,12 @@ pub(crate) struct BodyResult {
     pub load: bool,
 }
 
+fn completion_placeholder(call: &arco_proto::ToolCall) -> bool {
+    call.status == ToolStatus::Completed
+        && matches!(call.kind, ToolKind::Mcp | ToolKind::Fetch)
+        && matches!(call.content.as_slice(), [ToolContent::Text { text }] if text.trim() == "Action completed.")
+}
+
 pub(crate) fn body(
     ui: &mut Ui<'_>,
     tool: &mut Tool,
@@ -68,8 +74,10 @@ pub(crate) fn body(
     }
     let shown = if raw {
         tool.show(ui, group, options)
-    } else {
+    } else if !completion_placeholder(&tool.call) {
         tool.show_content(ui, group, false, options)
+    } else {
+        return result;
     };
     result.picture = shown.picture;
     result.open_file = shown.open_file;
@@ -148,7 +156,7 @@ impl Tools<'_> {
             tool_header::toggle(ui, tool, projection, ordinal, (running, step), state)
         };
         let mut picture = None;
-        if let Some((kind, command)) = details {
+        if let Some(command) = details {
             let result = tool_header::details(
                 ui,
                 tool,
@@ -161,7 +169,7 @@ impl Tools<'_> {
                     running,
                     surface: crate::tool_log::Surface::Inline,
                 },
-                (state, kind, command),
+                (state, command),
             );
             if result.load {
                 self.loads.insert(id.clone(), ToolLoad::Loading);

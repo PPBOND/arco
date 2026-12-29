@@ -678,6 +678,7 @@ function mainThread(): MockThread {
       title: "linear · get_issue VET-42",
       input: { id: "VET-42" },
       output: { id: "VET-42", title: "Raw log panel", state: "In Progress" },
+      content: [{ type: "text", text: "Action completed." }],
     })
     .tool({
       kind: "mcp",
