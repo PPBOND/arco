@@ -633,11 +633,25 @@ fn turns(params: &Value, remaining: usize) -> Value {
 }
 fn items(params: &Value, remaining: usize) -> Value {
     assert_eq!(params["threadId"], NATIVE_ID);
-    let turn_id = params["turnId"].as_str().unwrap();
-    let index: usize = turn_id.strip_prefix("turn-").unwrap().parse().unwrap();
-    assert!(index <= remaining);
-    json!({"data": [{"item": {"type":"userMessage", "id": format!("user-{index}"),
-                    "content": [{"type":"text", "text": format!("Message {index}")}]}}]})
+    let entry = |index: usize| {
+        json!({"turnId": format!("turn-{index}"), "item": {
+            "type":"userMessage", "id": format!("user-{index}"),
+            "content": [{"type":"text", "text": format!("Message {index}")}]
+        }})
+    };
+    let mut data = match params["turnId"].as_str() {
+        Some(turn_id) => {
+            let index: usize = turn_id.strip_prefix("turn-").unwrap().parse().unwrap();
+            assert!(index <= remaining);
+            vec![entry(index)]
+        }
+        // Without a turn, Codex pages across the conversation.
+        None => (1..=remaining).map(entry).collect::<Vec<_>>(),
+    };
+    if params["sortDirection"] == "desc" {
+        data.reverse();
+    }
+    json!({"data": data})
 }
 
 fn ask(send: &mut impl FnMut(Value), turn: &str, id: &str) {
