@@ -1,6 +1,90 @@
 use super::*;
 
 #[test]
+fn archive_follows_the_indexed_family_even_through_an_archived_child() {
+    let root = tempfile::tempdir().unwrap();
+    let home = Home::open(root.path().join(".arco"), root.path().into()).unwrap();
+    let core = Core::new(home, Registry::default());
+    let add = |name: &str, parent: Option<&str>, delegated: bool, updated_at| {
+        let mut thread: ThreadSummary = serde_json::from_value(json!({
+            "id":format!("codex:{name}"), "nativeId":name, "agentId":"codex",
+            "title":name,"source":"cli","cwd":root.path(),"status":"idle",
+            "updatedAt":updated_at,"archived":false,"live":false,"resumable":true,"childCount":0
+        }))
+        .unwrap();
+        if delegated {
+            thread.parent = Some(arco_proto::ThreadParent::delegated(parent.unwrap().into()));
+        }
+        core.store.mark(&thread, parent, name, name).unwrap();
+    };
+    add("parent", None, false, 10);
+    add("middle", Some("codex:parent"), true, 20);
+    add("unrelated", None, false, 30);
+    let archive = |name: &str, archived| {
+        core.update_thread(ThreadUpdateParams {
+            thread_id: format!("codex:{name}"),
+            title: None,
+            pinned: None,
+            archived: Some(archived),
+        })
+        .unwrap()
+    };
+    let archived = |name: &str| {
+        core.overlay(core.store.get(&format!("codex:{name}")).unwrap().unwrap())
+            .archived
+    };
+    archive("middle", true);
+    add("leaf", Some("codex:middle"), false, 45);
+    add("sibling", Some("codex:parent"), false, 2);
+    let mut events = core.events.subscribe();
+    assert!(archive("parent", true).archived);
+    for name in ["parent", "middle", "leaf", "sibling"] {
+        assert!(archived(name), "{name}");
+    }
+    let mut announced = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        if let ServerEvent::ThreadsUpserted { threads } = &*event {
+            announced.extend(
+                threads
+                    .iter()
+                    .filter(|s| s.archived)
+                    .map(|s| s.native_id.clone()),
+            );
+        }
+    }
+    announced.sort();
+    assert_eq!(announced, ["leaf", "parent", "sibling"]);
+    assert!(!archived("unrelated"));
+    archive("parent", false);
+    assert!(archived("middle") && archived("leaf"));
+    add("leaf", Some("codex:middle"), false, 46);
+    assert!(!archived("leaf"));
+    assert!(archived("sibling"));
+
+    // Project undo must not restore children that were archived beforehand.
+    add("pinned", Some("codex:parent"), true, 48);
+    core.update_thread(ThreadUpdateParams {
+        thread_id: "codex:pinned".into(),
+        pinned: Some(true),
+        title: None,
+        archived: None,
+    })
+    .unwrap();
+    let mut result = core
+        .archive_project_threads(ProjectAddParams {
+            path: root.path().to_string_lossy().into_owned(),
+            create: None,
+        })
+        .unwrap();
+    result.archived_thread_ids.sort();
+    assert_eq!(
+        result.archived_thread_ids,
+        ["codex:leaf", "codex:parent", "codex:unrelated"]
+    );
+    assert!(!archived("pinned"));
+}
+
+#[test]
 fn project_archive_only_changes_inactive_unpinned_roots_in_that_project() {
     let root = tempfile::tempdir().unwrap();
     let project = root.path().join("project");

@@ -437,6 +437,21 @@ async fn a_child_that_somebody_needs_is_not_put_away() {
 }
 
 #[tokio::test]
+async fn archiving_the_parent_keeps_a_running_child_alive() {
+    let family = Family::new("bypassPermissions").await;
+    let child = family.child("Check the README").await;
+    let before = session(&child);
+    family.put_away(&family.parent.id, true);
+    assert!(family.is_archived(&child));
+    assert_eq!(session(&child), before);
+    assert_eq!(
+        child.state.lock().unwrap().summary.status,
+        ThreadStatus::Running
+    );
+    family.end(&child, "Done").await;
+}
+
+#[tokio::test]
 async fn an_archived_child_still_opens_and_comes_back_with_a_message() {
     let family = Family::new("bypassPermissions").await;
     let child = family.child("Check the README").await;

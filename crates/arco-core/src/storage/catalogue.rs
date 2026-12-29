@@ -45,6 +45,29 @@ impl Index {
         collect(&mut stmt, [json(&ids)?], row_summary)
     }
 
+    /// Follow the same links as the sidebar, including collapsed and archived
+    /// branches. UNION visits a thread once even if roots overlap or links cycle.
+    pub(crate) fn descendants(&self, roots: &[&str], overlays: &str) -> Result<Vec<ThreadSummary>> {
+        let visible = self.visible_history();
+        let conn = self.0.lock().unwrap();
+        let mut stmt = conn
+            .prepare_cached(&format!(
+                "WITH RECURSIVE roots(id) AS (SELECT value FROM json_each(?1)),
+             family(id) AS (
+                SELECT id FROM roots
+                UNION
+                SELECT t.id FROM family f JOIN links edge ON edge.parent=f.id
+                 JOIN threads t ON t.id=edge.child
+                 WHERE {visible} AND t.id NOT IN
+                    (SELECT key FROM json_each(?2) WHERE value->>'deleted')
+             )
+             SELECT {SUMMARY} FROM {JOIN}
+             WHERE t.id IN (SELECT id FROM family EXCEPT SELECT id FROM roots)"
+            ))
+            .map_err(internal)?;
+        collect(&mut stmt, params![json(&roots)?, overlays], row_summary)
+    }
+
     pub(crate) fn forget_cli_options(&self, agent: &str) -> Result<()> {
         // A profile's thread IDs are prefixed by its exact agent ID and a colon.
         self.0

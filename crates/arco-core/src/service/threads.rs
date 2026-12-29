@@ -189,9 +189,11 @@ impl Core {
             return Err(not_found("Unknown thread"));
         }
         let archive_changed = params.archived.is_some();
-        if params.archived == Some(true) {
-            self.put_child_away(&params.thread_id);
-        }
+        let mut descendants = if params.archived == Some(true) {
+            self.archive_descendants(&[&params.thread_id], None)?
+        } else {
+            Vec::new()
+        };
         let title_changed = params.title.is_some();
         let current_updated_at = match (&existing, &actor) {
             (Some(thread), Some(live)) => thread.updated_at.max(live.updated_at()),
@@ -211,8 +213,22 @@ impl Core {
             if params.pinned.is_some() {
                 overlay.pinned = params.pinned;
             }
+            descendants.retain(|child| {
+                let overlay = state.threads.entry(child.id.clone()).or_default();
+                if overlay.deleted {
+                    return false;
+                }
+                overlay.archived = Some(true);
+                overlay.archived_at = Some(child.updated_at);
+                true
+            });
         })?;
-        if archive_changed {
+        if params.archived == Some(true) {
+            self.put_child_away(&params.thread_id);
+        }
+        if !descendants.is_empty() {
+            self.archive_candidates(descendants)?;
+        } else if archive_changed {
             self.request_project_refresh();
         }
         if let Some(existing) = existing.as_ref().filter(|_| title_changed) {
@@ -274,7 +290,7 @@ impl Core {
             usize::try_from(i64::MAX).unwrap_or(usize::MAX),
             &self.overlay_json()?,
         )?;
-        let candidates: Vec<_> = indexed
+        let mut candidates: Vec<_> = indexed
             .into_iter()
             .map(|thread| self.overlay_with_live(thread))
             .filter(|thread| {
@@ -284,7 +300,46 @@ impl Core {
                     && !thread.pinned
             })
             .collect();
+        let roots: Vec<_> = candidates.iter().map(|thread| thread.id.as_str()).collect();
+        let children = self.archive_descendants(&roots, Some(&cwd))?;
+        candidates.extend(children);
         self.archive_threads(candidates)
+    }
+
+    /// User archive actions include the whole indexed tree. The agent's
+    /// archive tool stays scoped to the children it was allowed to select.
+    fn archive_descendants(
+        &self,
+        roots: &[&str],
+        project: Option<&str>,
+    ) -> Result<Vec<ThreadSummary>> {
+        if roots.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut children = Vec::new();
+        for child in self.store.descendants(roots, &self.overlay_json()?)? {
+            let mut child = self.overlay_with_live(child);
+            if child.archived
+                || project.is_some_and(|cwd| {
+                    child.cwd.as_deref() != Some(cwd)
+                        || child.pinned
+                        || child.live
+                        || !matches!(child.status, ThreadStatus::Idle | ThreadStatus::Error)
+                })
+            {
+                continue;
+            }
+            if child.parent.as_ref().is_some_and(|p| p.delegated)
+                && let Some(failure_id) = child.unseen_failure_id.take()
+            {
+                self.acknowledge_failure(ThreadAcknowledgeFailureParams {
+                    thread_id: child.id.clone(),
+                    failure_id,
+                })?;
+            }
+            children.push(child);
+        }
+        Ok(children)
     }
 
     /// Archives those of these threads that are neither pinned nor archived by now.
