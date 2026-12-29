@@ -52,6 +52,7 @@ impl Conversation {
         self.product.sidebar.dirty |= self.product.thread.as_ref().is_none_or(|t| {
             t.id != open.thread.id || t.cwd != open.thread.cwd || t.parent != open.thread.parent
         });
+        self.observe_turn(&open.thread);
         self.product.thread = Some(open.thread);
         self.report_options(open.options);
         self.product.commands = open.commands;

@@ -89,7 +89,6 @@ pane! {
     follow_sent: Option<u64>,
     seen_latest: (u64, u64),
     arrivals: crate::fade::Arrivals,
-    working_since: Option<(String, Option<u64>, Option<i64>, Instant)>,
     // What stands beside it.
     panel_picker: bool,
     workspace: crate::workspace::Workspace,

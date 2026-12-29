@@ -177,6 +177,8 @@ pub(crate) struct ToolViews {
 
 #[derive(Default)]
 pub(crate) struct Catalogue {
+    /// Running turns survive pane changes and eviction of their history.
+    pub turn_clocks: HashMap<String, crate::conversation_header::TurnClock>,
     /// The child sessions that Arco runs, by the ID of the conversation that has them.
     pub delegated: HashMap<String, Vec<String>>,
     pub projects: Vec<Project>,

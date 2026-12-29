@@ -30,6 +30,7 @@ impl Conversation {
         }
         let single = threads.len() == 1;
         for thread in threads {
+            self.observe_turn(&thread);
             #[cfg(windows)]
             self.product.continuity.logical.removed.remove(&thread.id);
             if let Some(link) = thread.parent.as_ref().filter(|p| p.delegated) {
@@ -101,6 +102,7 @@ impl Conversation {
     pub(crate) fn prune_threads(&mut self, ids: Vec<String>) {
         self.product.catalogue.clock += 1;
         for id in &ids {
+            self.product.catalogue.turn_clocks.remove(id);
             self.recent.remove(id);
             self.clear_unread(id);
             self.product.notices.remove(id);

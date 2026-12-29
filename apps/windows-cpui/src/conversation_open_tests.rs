@@ -528,6 +528,83 @@ fn texts(driver: &Driver<Page>) -> Vec<String> {
 }
 
 #[test]
+fn running_clocks_survive_switches_missing_timestamps_and_short_pages() {
+    use arco_proto::ThreadStatus;
+    let mut d = fixture(false, 900.);
+    let app = &mut d.app.conversation;
+    let mut a = app.product.thread.clone().unwrap();
+    a.status = ThreadStatus::Running;
+    a.live = true;
+    let mut b = a.clone();
+    b.agent_id = "magpie".into();
+    b.id = "magpie:second".into();
+    app.upsert(vec![a.clone(), b.clone()]);
+    let mut page = opened(app, &a.id);
+    let mut sent = live_item("user", 3, arco_proto::ItemKind::user(vec![]));
+    sent.ts = Some(crate::wall_time::now_ms() - 42_000);
+    page.items.push(sent);
+    let generation = app.generation;
+    pump(&mut d, [Update::opened(generation, page)]);
+    let app = &mut d.app.conversation;
+    let first = app.working_since().unwrap();
+    assert!(first.elapsed().as_secs() >= 41);
+    app.open(b.id.clone());
+    let mut page = opened(app, &b.id);
+    page.items.push(live_item(
+        "unstamped",
+        1,
+        arco_proto::ItemKind::user(vec![]),
+    ));
+    let generation = app.generation;
+    pump(&mut d, [Update::opened(generation, page)]);
+    let app = &mut d.app.conversation;
+    let second = app.working_since().unwrap();
+    assert!(second > first);
+    app.open(a.id.clone());
+    assert_eq!(app.working_since(), Some(first));
+    app.reopen();
+    let mut page = opened(app, &a.id);
+    page.has_more = true;
+    let mut step = live_item(
+        "later",
+        54,
+        arco_proto::ItemKind::Reasoning {
+            text: "checking".into(),
+            streaming: true,
+        },
+    );
+    step.ts = Some(crate::wall_time::now_ms());
+    page.items.push(step);
+    let generation = app.generation;
+    pump(&mut d, [Update::opened(generation, page)]);
+    assert_eq!(d.app.conversation.working_since(), Some(first));
+    assert!(texts(&d).iter().any(|s| {
+        s.rsplit_once("·  ")
+            .map(|(_, time)| time)
+            .and_then(|t| t.strip_suffix('s'))
+            .and_then(|n| n.parse::<u64>().ok())
+            .is_some_and(|secs| secs >= 41)
+    }));
+    crate::render_tests::save(&d.r, "turn-after-switch");
+    let app = &mut d.app.conversation;
+    app.open(b.id.clone());
+    assert_eq!(app.working_since(), Some(second));
+    app.product.connected = false;
+    assert_eq!(app.working_since(), None);
+    app.product.connected = true;
+    assert_eq!(app.working_since(), Some(second));
+    a.status = ThreadStatus::Idle;
+    app.upsert(vec![a.clone()]);
+    assert!(!app.product.catalogue.turn_clocks.contains_key(&a.id));
+    a.status = ThreadStatus::Running;
+    app.upsert(vec![a.clone()]);
+    app.open(a.id);
+    assert!(app.working_since().unwrap() > second);
+    app.remove_threads(vec![b.id.clone()]);
+    assert!(!app.product.catalogue.turn_clocks.contains_key(&b.id));
+}
+
+#[test]
 fn a_running_turn_shows_progress_and_streams_its_thinking() {
     let mut driver = fixture(false, 900.);
     let mut thread = driver.app.conversation.product.thread.clone().unwrap();

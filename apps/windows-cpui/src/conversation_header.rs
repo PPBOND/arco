@@ -1,6 +1,62 @@
 use super::*;
 
+pub(crate) struct TurnClock {
+    since: Instant,
+    earliest: Option<i64>,
+    through: Option<u64>,
+}
+
+impl Default for TurnClock {
+    fn default() -> Self {
+        Self {
+            since: Instant::now(),
+            earliest: None,
+            through: None,
+        }
+    }
+}
+
+impl TurnClock {
+    fn reconcile(&mut self, timeline: &Timeline, led: bool) {
+        // A previous turn end can disappear from a short page and reappear on
+        // paging back. Only an end beyond the observed tail starts a new clock.
+        if let (Some(end), Some(through)) = (timeline.last_end, self.through)
+            && end > through
+        {
+            *self = Self::default();
+        }
+        self.through = self
+            .through
+            .max(timeline.newest_ordinal())
+            .max(timeline.last_end);
+        // An unstamped prompt may be followed by a timestamped tool much later.
+        // History can move the start earlier, never shorten an observed turn.
+        if let Some(sent) = timeline.turn_began(led)
+            && sent > 0
+            && self.earliest.is_none_or(|old| sent < old)
+        {
+            self.earliest = Some(sent);
+            let ago = crate::wall_time::now_ms() - sent;
+            if ago > 0
+                && let Some(start) =
+                    Instant::now().checked_sub(std::time::Duration::from_millis(ago as u64))
+            {
+                self.since = self.since.min(start);
+            }
+        }
+    }
+}
+
 impl Conversation {
+    pub(crate) fn observe_turn(&mut self, thread: &ThreadSummary) {
+        let clocks = &mut self.product.catalogue.turn_clocks;
+        if !work_projection::running(Some(thread)) {
+            clocks.remove(&thread.id);
+        } else if !clocks.contains_key(&thread.id) {
+            clocks.insert(thread.id.clone(), TurnClock::default());
+        }
+    }
+
     /// The open thread's agent, project label and folder for the header breadcrumb: the
     /// project's own name when the folder is one, else the folder's last segment.
     pub(super) fn header_place(&self) -> Option<(String, Option<String>)> {
@@ -33,29 +89,18 @@ impl Conversation {
             || self.read_only_thread().is_some()
             || !self.main_turn_running()
         {
-            self.working_since = None;
             return None;
         }
-        let end = self.timeline.last_end;
         let led = self.product.thread.as_ref().is_some_and(|t| t.parent_led);
-        let sent = self.timeline.turn_began(led);
-        if let Some((thread, last_end, start, since)) = &self.working_since
-            && *thread == self.selected
-            && *last_end == end
-            && (*start == sent || sent.is_none())
-        {
-            return Some(*since);
+        let clocks = &mut self.product.catalogue.turn_clocks;
+        let clock = match clocks.get_mut(&self.selected) {
+            Some(clock) => clock,
+            None => clocks.entry(self.selected.clone()).or_default(),
+        };
+        if !self.opening && !self.timeline.provisional {
+            clock.reconcile(&self.timeline, led);
         }
-        // Keep the original elapsed time even when a long turn is reopened.
-        let now = Instant::now();
-        let wall = crate::wall_time::now_ms();
-        let since = sent
-            .and_then(|sent| wall.checked_sub(sent))
-            .filter(|ago| *ago >= 0 && *ago < wall)
-            .and_then(|ago| now.checked_sub(std::time::Duration::from_millis(ago as u64)))
-            .unwrap_or(now);
-        self.working_since = Some((self.selected.clone(), end, sent, since));
-        Some(since)
+        Some(clock.since)
     }
 
     /// Opens the step under way at the end of the conversation, with its output so far.
