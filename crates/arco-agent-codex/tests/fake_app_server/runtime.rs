@@ -344,7 +344,7 @@ impl<F: FnMut(Value)> Server<F> {
                     );
                     assert_eq!(
                         tools[0]["inputSchema"]["required"],
-                        json!(["title", "prompt", "wait"])
+                        json!(["title", "prompt"])
                     );
                 } else {
                     assert_eq!(params["model"], "alternative");
@@ -396,7 +396,7 @@ impl<F: FnMut(Value)> Server<F> {
                     (self.send)(
                         json!({"id":"tool-request","method":"item/tool/call","params":{
                         "threadId":"host-1","turnId":"turn-1","callId":"task","tool":"arco_start_child","arguments":{
-                            "title":"Verify worker startup","prompt":"Child task","model":"alternative","effort":"high"}}}),
+                            "title":"Verify worker startup","prompt":"Child task","model":"alternative","effort":"high","wait":false}}}),
                     );
                 }
                 return true;
@@ -415,10 +415,7 @@ impl<F: FnMut(Value)> Server<F> {
             "" if message["id"] == "tool-request" => {
                 assert_eq!(message["result"]["success"], true);
                 for (id, arguments) in [
-                    (
-                        "bad-read",
-                        json!({"id":"codex:host-2","wait":true,"prompt":"No"}),
-                    ),
+                    ("bad-read", json!({"id":"codex:host-2","wait":"true"})),
                     ("read-request", json!({"id":"codex:host-2","wait":true})),
                 ] {
                     (self.send)(json!({"id":id,"method":"item/tool/call","params":{
@@ -429,6 +426,12 @@ impl<F: FnMut(Value)> Server<F> {
             }
             "" if message["id"] == "bad-read" => {
                 assert_eq!(message["result"]["success"], false);
+                assert!(
+                    message["result"]["contentItems"][0]["text"]
+                        .as_str()
+                        .unwrap()
+                        .contains("wait must be true or false")
+                );
                 return true;
             }
             "" if message["id"] == "read-request" => {

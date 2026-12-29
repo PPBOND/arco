@@ -77,7 +77,7 @@ impl Family {
     }
 
     async fn start(&self, title: &str, more: Value) -> std::result::Result<Value, String> {
-        let mut task = json!({"title": title, "prompt": title, "agent": "agy", "wait": false});
+        let mut task = json!({"title": title, "prompt": title, "agent": "agy"});
         task.as_object_mut()
             .unwrap()
             .extend(more.as_object().cloned().unwrap_or_default());
@@ -115,7 +115,7 @@ impl Family {
     }
 
     async fn read(&self, child: &Arc<Thread>) -> Value {
-        let read = json!({"id": id(child), "wait": true});
+        let read = json!({"id": id(child)});
         self.ask("arco_read_child", read).await.unwrap()
     }
 
@@ -190,7 +190,7 @@ async fn a_stop_takes_back_the_messages_of_the_parent_and_keeps_those_of_the_use
         .send(asked.clone(), queue.clone(), None)
         .await
         .unwrap();
-    let more = json!({"id": id(&child), "text": "And the changelog", "wait": false});
+    let more = json!({"id": id(&child), "text": "And the changelog"});
     let told = family.ask("arco_message_child", more).await.unwrap();
     assert_eq!(told["message"], "waiting");
     assert_eq!(queued(&child).len(), 1);
@@ -210,7 +210,7 @@ async fn a_stop_takes_back_the_messages_of_the_parent_and_keeps_those_of_the_use
     );
 
     // The parent can give it something else to do meanwhile, and that takes nothing along.
-    let other = json!({"id": id(&child), "text": "Only the title", "wait": false});
+    let other = json!({"id": id(&child), "text": "Only the title"});
     let told = family.ask("arco_message_child", other).await.unwrap();
     assert_eq!(told["message"], "started_new_turn");
     family.end(&child, "It is right").await;
@@ -306,7 +306,7 @@ async fn background_work_ends_only_when_the_parent_says_so() {
         [session(&child)]
     );
     // The child can go on. Its program starts again for that.
-    let more = json!({"id": id(&child), "text": "Go on", "wait": false});
+    let more = json!({"id": id(&child), "text": "Go on"});
     family.ask("arco_message_child", more).await.unwrap();
     assert_eq!(family.sent_to(&child), ["Go on"]);
 
@@ -406,7 +406,7 @@ async fn a_child_that_somebody_needs_is_not_put_away() {
     let free = done("Free").await;
     // The parent wrote and the child cannot take it yet. Arco soon tries again, so this comes last.
     world.refusals.lock().unwrap().push_back(ErrorCode::Busy);
-    let more = json!({"id": id(&told), "text": "More", "wait": false});
+    let more = json!({"id": id(&told), "text": "More"});
     let more = family.ask("arco_message_child", more).await.unwrap();
     assert_eq!(more["message"], "waiting");
 
@@ -459,7 +459,7 @@ async fn an_archived_child_still_opens_and_comes_back_with_a_message() {
     let opened = family.core().open_thread(&id(&child), None).await.unwrap();
     assert!(opened.thread.archived && !opened.items.is_empty());
 
-    let more = json!({"id": id(&child), "text": "Once more", "wait": false});
+    let more = json!({"id": id(&child), "text": "Once more"});
     family.ask("arco_message_child", more).await.unwrap();
     assert!(!family.is_archived(&child));
     assert_eq!(family.list().await.len(), 1);
@@ -822,10 +822,10 @@ async fn slow(family: &Family) -> (Arc<tokio::sync::Semaphore>, String) {
 async fn a_slow_start_goes_on_after_its_call_was_answered() {
     let family = Family::new("bypassPermissions").await;
     let (gate, ticket) = slow(&family).await;
-    let read = |wait| json!({"id": ticket, "wait": wait});
-    let early = family.ask("arco_read_child", read(false)).await.unwrap();
+    let read = || json!({"id": ticket});
+    let early = family.ask("arco_read_child", read()).await.unwrap();
     assert_eq!(early["status"], "starting");
-    let more = json!({"id": ticket, "text": "Hurry", "wait": false});
+    let more = json!({"id": ticket, "text": "Hurry"});
     let error = family.ask("arco_message_child", more).await.unwrap_err();
     assert!(error.contains("was not sent"), "{error}");
     assert_eq!(family.list().await[0]["status"], "starting");
@@ -846,7 +846,7 @@ async fn a_slow_start_goes_on_after_its_call_was_answered() {
     let news = family.sent_to(&parent).remove(0);
     assert!(news.contains("antigravity:s2") && news.contains("Large repository"));
     // What the parent calls it still leads there.
-    let reply = family.ask("arco_read_child", read(true)).await.unwrap();
+    let reply = family.ask("arco_read_child", read()).await.unwrap();
     assert_eq!(
         (&reply["id"], &reply["reply"]),
         (&json!("antigravity:s2"), &json!("It is large"))
@@ -891,7 +891,7 @@ async fn a_start_that_fails_late_is_told_with_its_reason_on_request() {
         !news.contains("did not start"),
         "an agent wrote that: {news}"
     );
-    let read = json!({"id": ticket, "wait": true});
+    let read = json!({"id": ticket});
     let report = family.ask("arco_read_child", read).await.unwrap();
     assert_eq!(report["status"], "failed");
     assert!(report["error"].as_str().unwrap().contains("did not start"));
@@ -907,7 +907,7 @@ async fn a_late_failure_that_the_parent_has_read_is_no_news() {
     // The parent is at work and takes no input now.
     let waits = || !parent.state.lock().unwrap().inbox.news().is_empty();
     until(waits).await;
-    let read = json!({"id": ticket, "wait": true});
+    let read = json!({"id": ticket});
     let report = family.ask("arco_read_child", read).await.unwrap();
     assert_eq!(report["status"], "failed");
     assert!(!waits());
@@ -929,7 +929,7 @@ async fn the_user_sets_how_many_children_work() {
     );
     assert!(!error.contains(&id(&second)), "it does not work: {error}");
     // A message would set another one to work.
-    let more = |child: &Arc<Thread>| json!({"id": id(child), "text": "More", "wait": false});
+    let more = |child: &Arc<Thread>| json!({"id": id(child), "text": "More"});
     let error = family.ask("arco_message_child", more(&second)).await;
     assert!(error.unwrap_err().contains("2 child sessions"));
     family
@@ -1024,7 +1024,7 @@ async fn the_user_sets_how_often_children_wake_a_conversation() {
         if !parent.state.lock().unwrap().active() {
             return;
         }
-        let more = json!({"id": id(&child), "text": "Once more", "wait": false});
+        let more = json!({"id": id(&child), "text": "Once more"});
         family.ask("arco_message_child", more).await.unwrap();
         family.answer(&parent, "I wait again.");
         until(|| !parent.state.lock().unwrap().active()).await;
@@ -1099,7 +1099,7 @@ async fn a_conversation_from_another_program_can_start_children() {
     };
     let start = async |call: &str| {
         family.setup.calls("old", call, "arco_start_child");
-        let task = json!({"title":call,"prompt":"Read it","agent":"agy","wait":false});
+        let task = json!({"title":call,"prompt":"Read it","agent":"agy"});
         family.setup.call("old", "arco_start_child", task).await
     };
     setting(false).await;
@@ -1129,7 +1129,7 @@ async fn nothing_sets_a_child_to_work_once_the_user_turned_that_off() {
     off.unwrap();
     let refused = family.start("Other", json!({})).await.unwrap_err();
     assert!(refused.contains("turned off"), "{refused}");
-    let message = json!({"id": id(&child), "text": "Go on", "wait": false});
+    let message = json!({"id": id(&child), "text": "Go on"});
     let refused = family.ask("arco_message_child", message).await.unwrap_err();
     assert!(refused.contains("turned off"), "{refused}");
     assert!(family.setup.world.sent.lock().unwrap().is_empty());

@@ -46,7 +46,7 @@ pub(in crate::sessions::tests) fn fail(setup: &Setup, session: &str, why: &str) 
 async fn child(setup: &Setup, title: &str) -> String {
     let tool = "arco_start_child";
     setup.calls("s1", title, tool);
-    let task = json!({"title": title, "prompt": title, "agent": "agy", "wait": false});
+    let task = json!({"title": title, "prompt": title, "agent": "agy"});
     let (text, failed) = setup.call("s1", tool, task).await;
     assert!(!failed, "{text}");
     report(&text)["id"].as_str().unwrap().to_owned()
@@ -310,7 +310,7 @@ async fn the_failure_of_a_child_waits_for_whoever_started_it() {
 /// Has the agent of the first conversation read a turn of its child.
 async fn read(setup: &Setup, id: &str, turn: u32) -> Value {
     setup.calls("s1", &format!("read-{turn}"), "arco_read_child");
-    let read = json!({"id": id, "turn": turn, "wait": false});
+    let read = json!({"id": id, "turn": turn});
     let (text, failed) = setup.call("s1", "arco_read_child", read).await;
     assert!(!failed, "{text}");
     report(&text)
@@ -488,7 +488,7 @@ async fn a_message_that_never_arrives_changes_nothing_about_the_last_turn() {
                 .unwrap_err();
         } else {
             setup.calls("s1", "write", "arco_message_child");
-            let text = json!({"id": id, "text": "One more thing", "wait": false});
+            let text = json!({"id": id, "text": "One more thing"});
             setup.call("s1", "arco_message_child", text).await;
         }
         until(|| listed(&setup, &id).status == ThreadStatus::Error).await;
@@ -567,7 +567,7 @@ async fn children_that_start_together_show_on_their_own_rows() {
         let setup = Setup::new();
         setup.parent("bypassPermissions").await;
         let shows = |id: &str, title: &str| {
-            let input = json!({"title":title,"prompt":title,"agent":"agy","wait":false});
+            let input = json!({"title":title,"prompt":title,"agent":"agy"});
             let call = json!({"callId":id,"kind":"other","name":"arco_start_child",
                 "title":"Tool","status":"in_progress","input":input,"content":[],"locations":[],
                 "childThreadIds":[]});
@@ -584,7 +584,7 @@ async fn children_that_start_together_show_on_their_own_rows() {
             shows("two", "Second");
         }
         for (title, row) in [("Second", "two"), ("First", "one")] {
-            let task = json!({"title":title,"prompt":title,"agent":"agy","wait":false});
+            let task = json!({"title":title,"prompt":title,"agent":"agy"});
             let start = setup.call("s1", "arco_start_child", task);
             let row_shows = async {
                 if late && title == "Second" {

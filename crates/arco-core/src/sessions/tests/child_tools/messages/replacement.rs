@@ -14,10 +14,7 @@ async fn a_replacement_withdraws_only_the_refused_message_of_the_old_turn() {
         *world.fails_to_stop.lock().unwrap() = stop_fails;
         *world.slow_to_stop.lock().unwrap() = true;
         world.refusals.lock().unwrap().push_back(ErrorCode::Busy);
-        let old = pair.call(
-            "arco_message_child",
-            json!({"id":pair.id(), "text":"Old", "wait":false}),
-        );
+        let old = pair.call("arco_message_child", json!({"id":pair.id(), "text":"Old"}));
         let replace = async {
             until(|| Arc::strong_count(&receipt) == 3).await;
             *world.receipts.lock().unwrap() = None;

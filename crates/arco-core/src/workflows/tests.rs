@@ -73,7 +73,7 @@ fn step_title(text: &str) -> String {
     text[start..end].to_owned()
 }
 
-fn child_request(wait: Option<bool>, options: &[(&str, &str)]) -> SessionEvent {
+fn child_request(options: &[(&str, &str)]) -> SessionEvent {
     child_call(ChildCall::Start {
         title: Some("Check worker startup".into()),
         call_id: "spawn-worker".into(),
@@ -82,7 +82,6 @@ fn child_request(wait: Option<bool>, options: &[(&str, &str)]) -> SessionEvent {
             .iter()
             .map(|(key, value)| ((*key).into(), (*value).into()))
             .collect(),
-        wait,
     })
 }
 
@@ -162,7 +161,7 @@ impl Agent for ScriptAgent {
             let request = script
                 .child_request
                 .take()
-                .unwrap_or_else(|| child_request(None, &[("model", "chosen")]));
+                .unwrap_or_else(|| child_request(&[("model", "chosen")]));
             session.sink.send(request).unwrap();
         }
         let gate = self.0.lock().unwrap().start_gate.take();

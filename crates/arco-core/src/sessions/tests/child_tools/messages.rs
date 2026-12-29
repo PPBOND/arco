@@ -28,7 +28,7 @@ impl Pair {
     async fn of(setup: Setup, parent: &str) -> Self {
         let parent = setup.core.sessions.get(parent).unwrap();
         setup.calls("s1", "start", "arco_start_child");
-        let task = json!({"title":"Review","prompt":"Read it","agent":"agy","wait":false});
+        let task = json!({"title":"Review","prompt":"Read it","agent":"agy"});
         let (text, failed) = setup.call("s1", "arco_start_child", task).await;
         assert!(!failed, "{text}");
         let child = report(&text)["id"].as_str().unwrap().to_owned();
@@ -119,7 +119,7 @@ impl Pair {
     }
 
     async fn message(&self, text: &str, more: Value) -> Value {
-        let mut arguments = json!({"id":self.id(),"text":text,"wait":false});
+        let mut arguments = json!({"id":self.id(),"text":text});
         for (key, value) in more.as_object().unwrap() {
             arguments[key] = value.clone();
         }
@@ -129,7 +129,7 @@ impl Pair {
     }
 
     async fn read(&self, more: Value) -> Value {
-        let mut arguments = json!({"id":self.id(),"wait":false});
+        let mut arguments = json!({"id":self.id()});
         for (key, value) in more.as_object().unwrap() {
             arguments[key] = value.clone();
         }
@@ -484,43 +484,52 @@ async fn a_message_for_a_turn_that_is_just_over_begins_the_next_one() {
         .lock()
         .unwrap()
         .push_back(ErrorCode::Busy);
-    let answer = pair.message("What about the tests?", json!({"wait":true}));
+    let answer = pair.message("What about the tests?", json!({}));
     let rest = async {
         until(|| pair.setup.world.refusals.lock().unwrap().is_empty()).await;
         pair.ends("s2", "c1", ThreadStatus::Idle);
         until(|| !pair.sent("s2").is_empty()).await;
-        pair.answers("s2", "s2-sent-1", "The second answer");
     };
     let (answer, ()) = tokio::join!(answer, rest);
     assert_eq!(pair.sent("s2"), ["What about the tests?"]);
     assert!(pair.steered("s2").is_empty());
-    assert_eq!(answer["reply"], "The second answer");
-    assert_eq!((&answer["turn"], &answer["turns"]), (&json!(2), &json!(2)));
+    assert!(answer["reply"].is_null());
+    pair.answers("s2", "s2-sent-1", "The second answer");
+    until(|| pair.unread() == [1, 2]).await;
+    let reply = pair.read(json!({"turn":2})).await;
+    assert_eq!(reply["reply"], "The second answer");
+    assert_eq!((&reply["turn"], &reply["turns"]), (&json!(2), &json!(2)));
 }
 
 #[tokio::test]
 async fn an_answer_never_comes_from_before_the_question() {
     let pair = Pair::new().await;
     pair.says("s2", "c1", "c1-reply", "The first answer");
-    let answer = pair.message("What about the tests?", json!({"wait":true}));
-    let rest = async {
-        until(|| !pair.steered("s2").is_empty()).await;
-        // Claude finishes its answer, also with a text that begins after the message came in, and
-        // takes the message up in a turn of its own.
-        pair.says("s2", "c1", "c1-more", "That was all.");
-        pair.ends("s2", "c1", ThreadStatus::Running);
-        pair.says("s2", "s2-joined-1", "c2-reply", "The second answer");
-        until(|| pair.child.state.lock().unwrap().ended_turns() == 1).await;
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        pair.ends("s2", "s2-joined-1", ThreadStatus::Idle);
+    let answer = pair.message("What about the tests?", json!({})).await;
+    assert_eq!(answer["message"], "joined_running_turn");
+    assert!(answer["reply"].is_null());
+    // The child finishes its first answer and takes up the message in the next turn.
+    pair.says("s2", "c1", "c1-more", "That was all.");
+    pair.ends("s2", "c1", ThreadStatus::Running);
+    pair.says("s2", "s2-joined-1", "c2-reply", "The second answer");
+    until(|| pair.child.state.lock().unwrap().ended_turns() == 1).await;
+    pair.ends("s2", "s2-joined-1", ThreadStatus::Idle);
+    until(|| pair.unread() == [1, 2]).await;
+    let source = MessageSource::Arco {
+        children: [1, 2]
+            .map(|turn| ChildTurn {
+                thread_id: pair.id(),
+                turn: Some(turn),
+                result: ChildTurnResult::Ended,
+            })
+            .into(),
     };
-    let (answer, ()) = tokio::join!(answer, rest);
-    assert_eq!(answer["reply"], "The second answer");
-    assert_eq!(answer["turn"], 2);
-    // The first turn has answered the task. The parent has not read it yet.
-    assert_eq!(answer["unread_turns"], json!([1]));
-    until(|| !pair.steered("s1").is_empty()).await;
-    assert_eq!(Pair::sources(&pair.parent), [pair.turn(1)]);
+    until(|| Pair::sources(&pair.parent).contains(&source)).await;
+    tokio::time::sleep(QUIET).await;
+    assert_eq!(Pair::sources(&pair.parent), [source]);
+    let reply = pair.read(json!({"turn":2})).await;
+    assert_eq!(reply["reply"], "The second answer");
+    assert_eq!(reply["unread_turns"], json!([1]));
 }
 
 #[tokio::test]
@@ -532,12 +541,15 @@ async fn a_message_that_the_child_never_took_up_is_told_with_the_turn() {
         pair.message("What about the tests?", json!({})).await;
         pair.ends("s2", "c1", ThreadStatus::Idle);
         if read_early {
-            // It takes a moment until this is certain, and a call that waits takes the time.
-            let answer = pair.read(json!({"wait":true})).await;
+            until(|| pair.unread() == [1]).await;
+            let answer = pair.read(json!({})).await;
             assert_eq!(answer["reply"], "The first answer");
+            until(|| pair.child.state.lock().unwrap().asks.passed_over(1)).await;
+            let answer = pair.read(json!({"turn":1})).await;
             let note = answer["note"].as_str().unwrap();
             assert!(note.contains("without taking up"), "{note}");
             tokio::time::sleep(QUIET).await;
+            assert!(pair.unread().is_empty());
             assert!(pair.steered("s1").is_empty());
         } else {
             until(|| !pair.steered("s1").is_empty()).await;
@@ -591,7 +603,7 @@ async fn a_child_that_the_user_gave_more_access_takes_nothing_from_its_parent() 
         raised.insert("s2".into(), mode.into());
     };
     raise("turbo");
-    let message = json!({"id":pair.id(),"text":"Delete it","wait":false});
+    let message = json!({"id":pair.id(),"text":"Delete it"});
     let (text, failed) = pair.call("arco_message_child", message).await;
     assert!(failed && text.contains("may do more"), "{text}");
     // It holds for a message that waited meanwhile as well, and the parent hears of that.
@@ -610,7 +622,7 @@ async fn a_child_that_the_user_gave_more_access_takes_nothing_from_its_parent() 
     );
     pair.answers("s2", "c1", "Fine.");
     let note = loop {
-        let result = pair.read(json!({"wait":true})).await;
+        let result = pair.read(json!({})).await;
         if result["status"] == "completed" {
             break result["note"].as_str().unwrap_or_default().to_owned();
         }
@@ -771,7 +783,7 @@ async fn two_turns_of_a_child_are_told_apart() {
     assert_eq!(pair.read(json!({})).await["reply"], "The second answer");
     let again = pair.read(json!({"turn":1})).await;
     assert_eq!(again["reply"], "The first answer");
-    let none = json!({"id":pair.id(),"wait":false,"turn":3});
+    let none = json!({"id":pair.id(),"turn":3});
     let (text, failed) = pair.call("arco_read_child", none).await;
     assert!(failed && text.contains("2 turns"), "{text}");
 }

@@ -1,6 +1,5 @@
 //! Which turns of a child its parent hears of, and that it hears of each of them once.
 use super::*;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 impl Pair {
     /// The child goes on by itself, as Claude does when a command in the background is done.
@@ -266,7 +265,7 @@ async fn an_autonomous_turn_is_news_only_if_the_stop_was_refused() {
                 idle(&pair.child).await;
                 assert!(pair.unread().is_empty());
                 if read {
-                    let answer = pair.read(json!({"turn":2,"wait":true})).await;
+                    let answer = pair.read(json!({"turn":2})).await;
                     assert_eq!(answer["reply"], "It passed.");
                 }
             }
@@ -289,7 +288,7 @@ async fn an_autonomous_turn_is_news_only_if_the_stop_was_refused() {
 
 #[tokio::test]
 async fn a_requested_turn_waits_for_the_stop_receipt_before_notifying() {
-    for (refused, waiter) in [(false, false), (true, false), (true, true)] {
+    for (refused, read) in [(false, false), (true, false), (true, true)] {
         let pair = Pair::new().await;
         until(|| pair.child.state.lock().unwrap().active()).await;
         let world = &pair.setup.world;
@@ -299,19 +298,11 @@ async fn a_requested_turn_waits_for_the_stop_receipt_before_notifying() {
         *world.slow_to_stop.lock().unwrap() = true;
         let release = async {
             until(|| world.stop_receipt.lock().unwrap().is_none()).await;
-            let end = async {
-                if waiter {
-                    until(|| Arc::strong_count(&pair.child.state.lock().unwrap().asks.changed) > 1)
-                        .await;
-                }
-                pair.answers("s2", "c1", "Done.");
-                idle(&pair.child).await;
-            };
-            if waiter {
-                let (answer, ()) = tokio::join!(pair.read(json!({"wait":true})), end);
+            pair.answers("s2", "c1", "Done.");
+            idle(&pair.child).await;
+            if read {
+                let answer = pair.read(json!({})).await;
                 assert_eq!(answer["reply"], "Done.");
-            } else {
-                end.await;
             }
             assert!(pair.parent.state.lock().unwrap().inbox.news().is_empty());
             assert!(pair.steered("s1").is_empty());
@@ -323,7 +314,7 @@ async fn a_requested_turn_waits_for_the_stop_receipt_before_notifying() {
         if !refused {
             assert_eq!(report(&text)["reply"], "Done.");
         }
-        if refused && !waiter {
+        if refused && !read {
             until(|| Pair::sources(&pair.parent) == [pair.turn(1)]).await;
             assert_eq!(pair.unread(), [1]);
         } else {
@@ -461,112 +452,28 @@ async fn news_from_the_file_goes_out_unless_the_agent_has_it() {
     }
 }
 
-/// A tool of an agent is a request to Arco's server, and its client can hang up. What was asked for
-/// goes on. Nobody has read the answer then, so the parent is told.
 #[tokio::test]
-async fn an_answer_that_nobody_takes_is_told() {
-    let pair = Pair::new().await;
-    let server = crate::server::Server::bind(pair.setup.core.clone(), None);
-    let server = server.await.unwrap();
-    let address = server.address();
-    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-    let served = tokio::spawn(server.serve(async move {
-        let _ = stopped.await;
-    }));
-    let token = pair.setup.world.servers.lock().unwrap()["s1"].token.clone();
-    let ask = async |arguments: Value| {
-        pair.setup
-            .calls("s1", &arguments.to_string(), "arco_read_child");
-        let call = json!({"jsonrpc":"2.0","id":9,"method":"tools/call",
-            "params":{"name":"arco_read_child","arguments":arguments}});
-        let body = call.to_string();
-        let head = format!(
-            "POST /api/child-tools HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {token}\r\n\
-             Content-Type: application/json\r\nContent-Length: {}\r\n\r\n",
-            body.len()
-        );
-        let mut client = tokio::net::TcpStream::connect(address).await.unwrap();
-        client.write_all(head.as_bytes()).await.unwrap();
-        client.write_all(body.as_bytes()).await.unwrap();
-        // The call waits by now.
-        let asked = || {
-            let state = pair.child.state.lock().unwrap();
-            Arc::strong_count(&state.asks.changed) > 1
-        };
-        until(asked).await;
-        client
-    };
-    let client = ask(json!({"id": pair.id(), "wait": true})).await;
-    drop(client);
-    let left = || {
-        let state = pair.child.state.lock().unwrap();
-        Arc::strong_count(&state.asks.changed) == 1
-    };
-    until(left).await;
-    pair.answers("s2", "c1", "Fine.");
-    until(|| pair.steered("s1").len() == 1).await;
-    assert_eq!(pair.unread(), [1]);
-    pair.read(json!({})).await;
-
-    // Somebody who stays gets the answer, and no message about it.
-    pair.message("Go on", json!({})).await;
-    until(|| pair.sent("s2").len() == 1).await;
-    let mut client = ask(json!({"id": pair.id(), "wait": true})).await;
-    pair.answers("s2", "s2-sent-1", "Fine again.");
-    let mut reply = String::new();
-    while !reply.contains("Fine again.") {
-        let mut part = vec![0; 4096];
-        let read = client.read(&mut part);
-        let read = tokio::time::timeout(Duration::from_secs(5), read).await;
-        let count = read.unwrap().unwrap();
-        assert!(count > 0, "{reply}");
-        reply.push_str(&String::from_utf8_lossy(&part[..count]));
-    }
-    idle(&pair.child).await;
-    tokio::time::sleep(QUIET * 2).await;
-    assert_eq!(pair.steered("s1").len(), 1);
-    drop(client);
-    // A later read has its own request for a notification if the connection closes.
-    pair.message("One more", json!({"report": false})).await;
-    until(|| pair.sent("s2").len() == 2).await;
-    let client = ask(json!({"id": pair.id(), "wait": true})).await;
-    drop(client);
-    until(left).await;
-    pair.answers("s2", "s2-sent-2", "Last answer");
-    until(|| pair.steered("s1").len() == 2).await;
-    assert_eq!(pair.unread(), [3]);
-    drop(stop);
-    let _ = tokio::time::timeout(Duration::from_secs(10), served).await;
-}
-
-#[tokio::test]
-async fn waiting_for_a_silent_turn_survives_disconnect_and_crash() {
+async fn reading_a_running_silent_turn_does_not_request_news() {
     let pair = Pair::new().await;
     pair.answers("s2", "c1", "Initial answer");
-    until(|| pair.unread() == [1]).await;
+    until(|| Pair::sources(&pair.parent).len() == 1).await;
     pair.read(json!({})).await;
-    pair.message("Keep going", json!({"report":false})).await;
-    until(|| {
-        let record = saved(&pair.setup.core).1;
-        record.from_parent.len() >= 2 && !record.asked
-    })
-    .await;
-    pair.setup.calls("s1", "watch", "arco_read_child");
-    let token = pair.setup.world.servers.lock().unwrap()["s1"].token.clone();
-    let grant = pair.setup.core.child_tools.find(&token).unwrap();
-    let call = json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":
-        {"name":"arco_read_child","arguments":{"id":pair.id(),"wait":true}}});
-    let (client, waits) = tokio::sync::watch::channel(());
-    let core = pair.setup.core.clone();
-    let reading = tokio::spawn(async move { core.answer_child_client(&grant, call, waits).await });
-    until(|| saved(&pair.setup.core).1.asked).await;
-    drop(client);
-    reading.await.unwrap();
-    let (core, _, _home) = restart(pair, false).await;
-    let (news, record) = saved(&core);
-    assert!(!record.asked);
-    assert_eq!(news.len(), 1);
-    assert_eq!(news[0].result, ChildTurnResult::Stopped);
+    let delivered = pair.message("Keep going", json!({"report":false})).await;
+    assert_eq!(delivered["message"], "started_new_turn");
+    assert!(delivered["reply"].is_null());
+
+    let running = pair.read(json!({})).await;
+    assert_eq!(running["status"], "running");
+    assert!(running["reply"].is_null());
+    assert!(running["note"].is_null());
+    assert!(!saved(&pair.setup.core).1.asked);
+
+    pair.answers("s2", "s2-sent-1", "Last answer");
+    until(|| pair.unread() == [2]).await;
+    tokio::time::sleep(QUIET).await;
+    assert_eq!(Pair::sources(&pair.parent), [pair.turn(1)]);
+    assert_eq!(pair.read(json!({})).await["reply"], "Last answer");
+    assert!(pair.unread().is_empty());
 }
 
 /// The client gives up while the child is still being started. The child starts all the same.
@@ -582,7 +489,7 @@ async fn a_child_whose_caller_hung_up_starts_and_is_told_of() {
     let grant = setup.core.child_tools.find(&token).unwrap();
     let call = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":
         {"name":"arco_start_child","arguments":
-            {"title":"Review","prompt":"Read it","agent":"agy","wait":true}}});
+            {"title":"Review","prompt":"Read it","agent":"agy"}}});
     let (client, waits) = tokio::sync::watch::channel(());
     let core = setup.core.clone();
     let answer = tokio::spawn(async move { core.answer_child_client(&grant, call, waits).await });
@@ -609,7 +516,7 @@ async fn a_child_whose_caller_hung_up_starts_and_is_told_of() {
 async fn a_turn_that_could_not_be_ended_is_still_told() {
     let pair = Pair::new().await;
     *pair.setup.world.fails_to_stop.lock().unwrap() = true;
-    let first = json!({"id": pair.id(), "text": "First this", "wait": false, "interrupt": true});
+    let first = json!({"id": pair.id(), "text": "First this", "interrupt": true});
     let (text, failed) = pair.call("arco_message_child", first).await;
     assert!(failed, "{text}");
     assert!(pair.child.state.lock().unwrap().relay.turn.is_some());
@@ -619,15 +526,17 @@ async fn a_turn_that_could_not_be_ended_is_still_told() {
     assert_eq!(Pair::sources(&pair.parent), [pair.turn(1)]);
 }
 
-/// The tool server asks for `wait`, but a model can leave it out. Only a conversation of Codex with
-/// the definition from before that waits for an answer then.
+/// Old tool definitions requested a wait. The parent still gets the normal completion notice.
 #[tokio::test]
-async fn a_call_without_wait_does_not_wait_and_is_told() {
-    for agent in ["agy", "claude"] {
+async fn starts_return_immediately_and_report_even_with_a_legacy_wait() {
+    for (agent, legacy) in [("agy", false), ("claude", true)] {
         let setup = Setup::new();
         setup.parent("bypassPermissions").await;
         setup.calls("s1", "start", "arco_start_child");
-        let task = json!({"title":"Review","prompt":"Read it","agent":agent});
+        let mut task = json!({"title":"Review","prompt":"Read it","agent":agent});
+        if legacy {
+            task["wait"] = json!(true);
+        }
         let (text, failed) = setup.call("s1", "arco_start_child", task).await;
         assert!(!failed, "{text}");
         let started = report(&text);

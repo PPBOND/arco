@@ -1034,12 +1034,10 @@ pub(super) async fn test_host_child() {
                         call_id: _,
                         prompt,
                         options,
-                        wait,
                     },
             } = events.recv().await.unwrap()
             {
                 assert_eq!(title.as_deref(), Some("Verify worker startup"));
-                assert_eq!(wait, None, "this call uses a definition without the choice");
                 break (
                     request,
                     turn,
@@ -1067,11 +1065,10 @@ pub(super) async fn test_host_child() {
             if let SessionEvent::ChildTool {
                 request,
                 turn,
-                call: ChildCall::Read { id, wait, .. },
+                call: ChildCall::Read { id, .. },
             } = events.recv().await.unwrap()
             {
                 assert_eq!((turn.as_str(), id.as_str()), ("turn-1", "codex:host-2"));
-                assert!(wait);
                 break request;
             }
         }

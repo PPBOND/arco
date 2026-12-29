@@ -499,7 +499,7 @@ async fn an_agent_starts_a_child_of_another_kind_and_hears_of_its_end() {
 
     let tool = "mcp__arco__arco_start_child";
     setup.calls("s1", "toolu_1", tool);
-    let task = json!({"title":"Check the README","prompt":"Read it","agent":"agy","wait":false});
+    let task = json!({"title":"Check the README","prompt":"Read it","agent":"agy"});
     let (text, failed) = setup.call("s1", tool, task).await;
     assert!(!failed, "{text}");
     let started = report(&text);
@@ -532,7 +532,7 @@ async fn an_agent_starts_a_child_of_another_kind_and_hears_of_its_end() {
         "{news}"
     );
     setup.calls("s1", "toolu_2", "arco_read_child");
-    let read = json!({"id":id,"wait":true});
+    let read = json!({"id":id});
     let (text, failed) = setup.call("s1", "arco_read_child", read).await;
     assert!(!failed, "{text}");
     assert_eq!(report(&text)["reply"], "The README is fine.");
@@ -543,7 +543,7 @@ async fn a_child_gets_no_more_access_than_the_conversation_that_asks() {
     let setup = Setup::new();
     setup.parent("default").await;
     let start = async |agent: &str, mode: &str| {
-        let task = json!({"title":"Task","prompt":"Do it","agent":agent,"mode":mode,"wait":false});
+        let task = json!({"title":"Task","prompt":"Do it","agent":agent,"mode":mode});
         setup.call("s1", "arco_start_child", task).await
     };
     for (agent, mode, option, value) in [
@@ -580,7 +580,7 @@ async fn a_child_gets_no_more_access_than_the_conversation_that_asks() {
     });
     let child = setup.core.sessions.get("antigravity:s2").unwrap();
     child.state.lock().unwrap().session = Some(raised);
-    let message = json!({"id":"antigravity:s2","text":"Go on","wait":false});
+    let message = json!({"id":"antigravity:s2","text":"Go on"});
     let (text, failed) = setup.call("s1", "arco_message_child", message).await;
     assert!(failed && text.contains("may do more"), "{text}");
 }
@@ -598,8 +598,7 @@ async fn a_child_asks_nothing_unless_its_parent_does() {
             ("agy", "plan", "mode", "turbo"),
             ("Claude Code", "plan", "mode", "bypassPermissions"),
         ] {
-            let task =
-                json!({"title":"Task","prompt":"Do it","agent":agent,"mode":mode,"wait":false});
+            let task = json!({"title":"Task","prompt":"Do it","agent":agent,"mode":mode});
             let (text, failed) = setup.call("s1", "arco_start_child", task).await;
             assert!(!failed, "{agent}: {text}");
             assert_eq!(text.contains("plan mode"), mode == "plan", "{text}");
@@ -675,7 +674,7 @@ async fn a_task_names_its_model_as_the_user_does() {
 
     let start = async |model: &str, effort: &str| {
         let task = json!({"title":"Task","prompt":"Do it","agent":"agy","model":model,
-            "effort":effort,"wait":false});
+            "effort":effort});
         setup.call("s1", "arco_start_child", task).await
     };
     let (text, failed) = start("neon", "Extra").await;
@@ -701,8 +700,7 @@ async fn a_task_names_its_model_as_the_user_does() {
     assert_eq!(setup.world.started.lock().unwrap().len(), count);
 
     // The user chose both behind the name, and the agent hands over all of it as the name.
-    let task = json!({"title":"Task","prompt":"Do it","agent":"@Antigravity (Gemini Neon, Extra)",
-        "wait":false});
+    let task = json!({"title":"Task","prompt":"Do it","agent":"@Antigravity (Gemini Neon, Extra)"});
     let (text, failed) = setup.call("s1", "arco_start_child", task).await;
     assert!(!failed, "{text}");
     let started = setup.world.started.lock().unwrap().last().unwrap().clone();
@@ -759,7 +757,7 @@ async fn a_name_with_an_at_sign_means_that_very_agent() {
 async fn only_the_running_turn_of_an_open_conversation_can_ask() {
     let setup = Setup::new();
     let parent = setup.parent("plan").await;
-    let task = || json!({"title":"Task","prompt":"Do it","wait":false});
+    let task = || json!({"title":"Task","prompt":"Do it"});
     let (text, failed) = setup.call("s1", "arco_start_child", task()).await;
     assert!(!failed, "{text}");
     assert_eq!(report(&text)["id"], "claude:s2");
@@ -768,11 +766,7 @@ async fn only_the_running_turn_of_an_open_conversation_can_ask() {
     assert!(!failed);
     assert_eq!(*setup.world.stopped.lock().unwrap(), ["s2"]);
     let (text, failed) = setup
-        .call(
-            "s1",
-            "arco_read_child",
-            json!({"id":"claude:s1","wait":false}),
-        )
+        .call("s1", "arco_read_child", json!({"id":"claude:s1"}))
         .await;
     assert!(failed, "a conversation is no child of its own: {text}");
     let (text, failed) = setup.call("s1", "rm", json!({})).await;
@@ -1010,7 +1004,7 @@ async fn a_prepared_session_is_the_one_that_starts() {
     // Nobody can use it before there is a conversation.
     let grant = setup.core.child_tools.find(&prepared).unwrap();
     let call = json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
-        "params":{"name":"arco_start_child","arguments":{"title":"T","prompt":"P","wait":false}}});
+        "params":{"name":"arco_start_child","arguments":{"title":"T","prompt":"P"}}});
     let (_client, waits) = tokio::sync::watch::channel(());
     let reply = setup.core.answer_child_client(&grant, call, waits);
     let reply = reply.await.unwrap();

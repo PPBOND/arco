@@ -125,7 +125,7 @@ async fn stop_withdraws_a_parent_message_refused_after_it_left_the_inbox() {
     world.refusals.lock().unwrap().push_back(ErrorCode::Busy);
     let send = pair.call(
         "arco_message_child",
-        json!({"id":pair.id(),"text":"Before stop","wait":false}),
+        json!({"id":pair.id(),"text":"Before stop"}),
     );
     let stop = async {
         until(|| Arc::strong_count(&receipts) == 3).await;

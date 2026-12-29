@@ -132,7 +132,7 @@ pub(super) fn start_choices(args: &Args<'_>) -> Result<BTreeMap<String, String>>
 
 #[cfg(test)]
 mod tests {
-    use super::super::{Wording, call, definitions};
+    use super::super::{call, definitions};
     use super::*;
 
     fn made(tool: &str, arguments: Value) -> Result<ChildCall> {
@@ -147,7 +147,7 @@ mod tests {
             background: false,
         };
         assert_eq!(stop, expected);
-        let start = json!({"title": "Check", "prompt": "Task", "wait": false});
+        let start = json!({"title": "Check", "prompt": "Task"});
         let ChildCall::Start { options, .. } = made(START_CHILD_TOOL, start).unwrap() else {
             panic!()
         };
@@ -156,13 +156,13 @@ mod tests {
 
     #[test]
     fn choices_that_say_nothing_are_no_choices() {
-        let filled = json!({"title": "Check", "prompt": "Task", "wait": false, "agent": "agy",
+        let filled = json!({"title": "Check", "prompt": "Task", "agent": "agy",
             "speed": "", "worktree": null, "replaces": []});
         let ChildCall::Start { options, .. } = made(START_CHILD_TOOL, filled).unwrap() else {
             panic!()
         };
         assert_eq!(options, BTreeMap::from([("agent".into(), "agy".into())]));
-        let chosen = json!({"title": "Check", "prompt": "Task", "wait": false, "speed": "1.5x",
+        let chosen = json!({"title": "Check", "prompt": "Task", "speed": "1.5x",
             "worktree": "changes", "replaces": ["codex:a", " codex:b "]});
         let ChildCall::Start { options, .. } = made(START_CHILD_TOOL, chosen).unwrap() else {
             panic!()
@@ -194,10 +194,7 @@ mod tests {
     /// Every conversation pays for the definitions with each request.
     #[test]
     fn the_definitions_stay_short_and_few() {
-        let tools = definitions(&Wording {
-            agents: "codex, claude",
-            longest_wait: Some(45),
-        });
+        let tools = definitions("codex, claude");
         let of = |name: &str| {
             let tool = tools.as_array().unwrap().iter();
             let mut tool = tool.filter(|tool| tool["name"] == name);

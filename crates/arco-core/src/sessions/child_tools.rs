@@ -7,7 +7,7 @@ use super::{
     Arc, ConfigOption, Core, Duration, HashMap, HashSet, ItemKind, Mutex, Result, Thread,
     ThreadSummary, ToolStatus, Weak, bad_request,
 };
-use arco_agent_api::children::{self, ToolServer, Wording};
+use arco_agent_api::children::{self, ToolServer};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, net::SocketAddr, sync::OnceLock};
 use tokio::sync::{Semaphore, watch};
@@ -15,7 +15,7 @@ use tokio::sync::{Semaphore, watch};
 /// The path of the tool server on Arco's own address.
 pub(crate) const PATH: &str = "/api/child-tools";
 /// Clients of tool servers give up on a call, many after a minute.
-const LONGEST_WAIT: Duration = Duration::from_secs(45);
+pub(super) const LONGEST_WAIT: Duration = Duration::from_secs(45);
 /// The tool call shows up in the conversation about when its request arrives.
 const ROW_WAIT: Duration = Duration::from_millis(1500);
 /// The revisions of the protocol in which these few messages are the same, the newest first.
@@ -317,11 +317,7 @@ impl Core {
                     "The agent to give the task to: {}. Leave it out for another session of your own kind.",
                     self.agent_names()
                 );
-                let wording = Wording {
-                    agents: &agents,
-                    longest_wait: Some(LONGEST_WAIT.as_secs()),
-                };
-                let mut tools = children::definitions(&wording);
+                let mut tools = children::definitions(&agents);
                 for tool in tools.as_array_mut().into_iter().flatten() {
                     // Claude Code otherwise has the model search for a tool before it can use it.
                     tool["_meta"] = json!({"anthropic/alwaysLoad": true});

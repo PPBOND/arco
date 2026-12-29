@@ -65,7 +65,7 @@ its own. Other agents get the same tools in [another way](../ARCHITECTURE.md#chi
 | Tool | What it does |
 | --- | --- |
 | `arco_start_child` | Starts a child with a task, a short `title` in the user's language and optional `agent`, `model`, `effort`, `speed` and `mode`. `worktree` (`changes` or `clean`) gives it a folder of its own. `replaces` names children to archive once it has started |
-| `arco_read_child` | Returns the oldest turn that the parent has not read, or the one that `turn` names, in parts of up to 8,000 characters, with `next_offset` when more follows |
+| `arco_read_child` | Returns the current status or the oldest unread turn. Use `turn` to select one and `next_offset` to continue a reply beyond 8,000 characters |
 | `arco_message_child` | Joins the running turn of the child or begins one. `interrupt` stops the running turn first |
 | `arco_stop_child` | Stops the child's turn, its own agents and what it has not got from the parent. `end_background` also ends the processes that it left running |
 | `arco_list_children` | Lists the children of the conversation, with `archived` also those that were put away |
@@ -92,7 +92,7 @@ lists those it offers.
 | `reply`, `earlier` | The last text of the turn, and the longer ones before it |
 | `next_offset`, `remaining_chars` | Where the rest begins, and how much it is |
 | `unread_turns` | Other turns that the parent has not read |
-| `message` | What became of `arco_message_child`: `joined_running_turn`, `started_new_turn`, `waiting` or `not_confirmed` |
+| `message` | What became of `arco_message_child`: `joined_running_turn`, `started_new_turn`, `queued`, `waiting` or `not_confirmed` |
 | `model`, `effort`, `context_used`, `context_window` | What the child runs on, and how full its context is |
 | `error`, `note` | Why the turn failed, and what the parent should know or do next |
 | `worktree` | After a start: its `path` and `commit`, how many `uncommitted_files` came along, and what was left out |
@@ -105,9 +105,13 @@ model, status, number of turns, unread turns, use of its context and worktree.
 At rest the status is that of the last turn as Arco saw it end, also after a
 restart. `idle` means that Arco has no record of that end.
 
-With `wait: true` the call returns when the turn ends. With `wait: false` it
-returns at once, and Arco tells the parent later. [Architecture](../ARCHITECTURE.md#child-sessions)
-describes when and how. The code is in
+Start and message calls return startup and delivery status. Arco tells the
+parent when the child answers, and the parent reads the reply with
+`arco_read_child`. Use `report: false` on a message to suppress its notification.
+Codex keeps the original tool definitions of an existing thread. For older threads,
+start, read and message calls accept the former boolean `wait` argument. Both values
+use the same asynchronous delivery as new calls. New definitions omit the argument.
+[Architecture](../ARCHITECTURE.md#child-sessions) describes delivery. The code is in
 [hosted_children.rs](../../crates/arco-core/src/sessions/hosted_children.rs) and
 [child_reports.rs](../../crates/arco-core/src/sessions/child_reports.rs).
 
@@ -140,11 +144,9 @@ such a child Arco counts the commands that are still open in its timeline, and
 only the user can end them.
 
 **Definitions stay.** Codex saves the tool definitions on the thread, and
-`thread/resume` cannot replace them. A conversation keeps the tools of the
-version that created it. Early ones have neither `agent` nor `wait`, and those
-before `turn` and `interrupt` read one unread turn after the other. For the early ones,
-a model that only another agent offers selects that agent, and its reply comes
-back with the call. Keep names and arguments of these tools compatible. After the
+`thread/resume` cannot replace them. A conversation keeps the definitions of the
+version that created it. Calls to start, message or read that include the old
+`wait` argument return an unknown-argument error. After the
 user has turned child sessions off, a conversation still has the tools, and Arco
 refuses `arco_start_child` and `arco_message_child` there.
 

@@ -2,7 +2,7 @@
 //! them away, stops them cleanly and gives them folders of their own.
 use super::child_access::Caller;
 use super::hosted_children::{Answer, Outcome, turned_off};
-use super::{Arc, Core, Duration, Result, Thread, ThreadStatus, ThreadSummary, Timeline, internal};
+use super::{Arc, Core, Result, Thread, ThreadStatus, ThreadSummary, Timeline, internal};
 use crate::home::ChildRecord;
 use arco_agent_api::ChildCall;
 use serde_json::{Map, Value};
@@ -41,17 +41,16 @@ impl From<String> for Called {
 }
 
 impl Called {
-    /// Answers the call. This can take a whole turn. `asked` is when the call was made.
+    /// Answers the call. A stop may still wait for the child to acknowledge it.
     pub(super) async fn answer(self, caller: &Caller, asked: Instant) -> Result<String> {
-        // Its client counts from there, whatever was done since.
-        let left = |patience: Duration| patience.saturating_sub(asked.elapsed());
-        let mut caller = caller.clone();
-        caller.patience = caller.patience.map(left);
-        let caller = &caller;
         match self {
-            Self::Done(outcome, more) => with(outcome.text(caller).await?, more),
+            Self::Done(outcome, more) => with(outcome.text(caller)?, more),
             Self::Stopping(child, stopped, background) => {
-                let report = child.answer_parent(caller, Answer::stopped()).await?;
+                let mut caller = caller.clone();
+                caller.patience = caller
+                    .patience
+                    .map(|limit| limit.saturating_sub(asked.elapsed()));
+                let report = child.answer_stop(&caller, Answer::stopped()).await?;
                 let more = child.report_stop(stopped, background).await;
                 with(report, more)
             }
@@ -142,7 +141,7 @@ impl Core {
         starting: Arc<Semaphore>,
         call: ChildCall,
     ) -> Result<Called> {
-        let call = match self.past_start(caller, &parent.id, call).await? {
+        let call = match self.past_start(&parent.id, call)? {
             Ok(call) => call,
             Err(answer) => return Ok(answer.into()),
         };

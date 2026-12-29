@@ -13,10 +13,9 @@ pub(crate) fn is_child_tool(params: &Value) -> bool {
 /// Codex stores this definition on the new thread and offers no way to change it later. So it
 /// describes choices that can grow, such as the agents, in words and leaves the check to Arco.
 pub(crate) fn child_tools() -> Value {
-    let mut tools = children::definitions(&children::Wording {
-        agents: "The agent to give the task to, by its name in Arco, such as codex, claude, pi, antigravity (or agy) or dario. Leave it out for another session of your own kind.",
-        longest_wait: None,
-    });
+    let mut tools = children::definitions(
+        "The agent to give the task to, by its name in Arco, such as codex, claude, pi, antigravity (or agy) or dario. Leave it out for another session of your own kind.",
+    );
     for tool in tools.as_array_mut().into_iter().flatten() {
         tool["type"] = json!("function");
     }

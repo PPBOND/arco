@@ -3,6 +3,7 @@
 //! the ticket like the id of the child.
 use super::super::child_access::Caller;
 use super::super::child_news::ChildNews;
+use super::super::child_tools::LONGEST_WAIT;
 use super::super::hosted_children::Outcome;
 use super::super::{
     Arc, ChildTurnResult, Core, HashSet, Mutex, Result, Thread, ThreadSummary, bad_request,
@@ -16,10 +17,7 @@ use std::{
     collections::VecDeque,
     sync::atomic::{AtomicBool, Ordering},
 };
-use tokio::{
-    sync::{Notify, Semaphore, oneshot},
-    time::Instant,
-};
+use tokio::sync::{Semaphore, oneshot};
 
 /// What a ticket begins with. No agent is called so.
 const TICKET: &str = "starting:";
@@ -43,12 +41,11 @@ pub(in crate::sessions) struct Start {
     title: Option<String>,
     /// What the parent could do when it asked. The child gets no more, whatever changes later.
     pub(in crate::sessions) access: Access,
-    /// The call comes from a client that gives up at some point. The start then goes on, also after
-    /// the turn that asked for it.
+    /// A start through the tool server can continue after the parent turn ends.
     pub(in crate::sessions) lasts: bool,
     cancelled: AtomicBool,
+    failure_read: AtomicBool,
     progress: Mutex<Progress>,
-    changed: Notify,
     /// What there is to say beside the turn of the child.
     about: Mutex<Map<String, Value>>,
 }
@@ -78,8 +75,8 @@ impl Starts {
             access: caller.access(),
             lasts: caller.patience.is_some(),
             cancelled: AtomicBool::new(false),
+            failure_read: AtomicBool::new(false),
             progress: Mutex::new(Progress::Pending),
-            changed: Notify::new(),
             about: Mutex::default(),
         });
         let mut starts = self.0.lock().unwrap();
@@ -121,6 +118,15 @@ impl Starts {
         let start = starts.iter().find(|start| start.ticket == ticket)?;
         start.title.clone()
     }
+
+    /// A failure may be queued just after the parent reads it by ticket.
+    pub(in crate::sessions) fn failure_was_read(&self, ticket: &str) -> bool {
+        self.0
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|start| start.ticket == ticket && start.failure_read.load(Ordering::Acquire))
+    }
 }
 
 impl Start {
@@ -142,7 +148,6 @@ impl Start {
 
     fn finish(&self, progress: Progress) {
         *self.progress.lock().unwrap() = progress;
-        self.changed.notify_waiters();
     }
 
     /// Adds something that the parent has to know, such as the folder of the child.
@@ -156,28 +161,32 @@ impl Start {
 
     /// How this start stands, for a parent that asks by the ticket.
     pub(super) fn report(&self) -> Value {
+        self.report_at(&self.progress.lock().unwrap())
+    }
+
+    fn report_at(&self, progress: &Progress) -> Value {
         let mut report = json!({"id": self.ticket});
         if let Some(title) = &self.title {
             report["title"] = title.as_str().into();
         }
-        match &*self.progress.lock().unwrap() {
+        match progress {
             Progress::Failed(why) => {
                 report["status"] = "failed".into();
                 report["error"] = why.as_str().into();
             }
             Progress::Pending if self.is_cancelled() => report["status"] = "stopped".into(),
-            Progress::Pending => {
+            // The real ID may be known while the start still archives its replacements.
+            Progress::Pending | Progress::Started(_) => {
                 report["status"] = "starting".into();
                 report["note"] = "It goes on without you, for example while its worktree is made. Use this id until Arco tells you the end of its turn. Do not poll.".into();
             }
-            Progress::Started(id) => report["id"] = id.as_str().into(),
         }
         report
     }
 }
 
 impl Core {
-    /// Starts a child and waits for it as long as the client of the tool does.
+    /// Waits only for startup and returns a ticket if it takes longer.
     pub(super) async fn start_child(
         self: &Arc<Self>,
         caller: &Caller,
@@ -215,35 +224,35 @@ impl Core {
             start: start.clone(),
         };
         tokio::spawn(task.run(starting, call, deliver));
-        let outcome = match caller.patience {
-            None => (&mut delivered).await.ok(),
-            Some(patience) => match tokio::time::timeout(patience, &mut delivered).await {
-                Ok(outcome) => outcome.ok(),
-                Err(_) => {
-                    delivered.close();
-                    delivered.try_recv().ok()
-                }
-            },
+        // A native tool can return a ticket while submission still requires its own parent turn.
+        let patience = caller.patience.unwrap_or(LONGEST_WAIT);
+        let outcome = match tokio::time::timeout(patience, &mut delivered).await {
+            Ok(outcome) => Some(outcome.map_err(internal)?),
+            Err(_) => {
+                delivered.close();
+                delivered.try_recv().ok()
+            }
         };
         match outcome {
             Some(started) => Ok(Called::Done(started?, start.about())),
-            None if start.lasts => Ok(start.report().to_string().into()),
-            None => Err(internal("The start of the child broke off")),
+            None => {
+                let progress = start.progress.lock().unwrap().clone();
+                Ok(self.report_start(&start, &progress).into())
+            }
         }
     }
 
     /// Puts the id of the child in the place of a ticket. The error is the answer to a call about a
     /// child that has no session, because it has yet to start or could not.
-    pub(super) async fn past_start(
+    pub(super) fn past_start(
         &self,
-        caller: &Caller,
         parent: &str,
         mut call: ChildCall,
     ) -> Result<std::result::Result<ChildCall, String>> {
-        let (id, wait, stop, write) = match &mut call {
-            ChildCall::Read { id, wait, .. } => (id, *wait, false, false),
-            ChildCall::Message { id, .. } => (id, true, false, true),
-            ChildCall::Stop { id, .. } => (id, false, true, false),
+        let (id, stop, write) = match &mut call {
+            ChildCall::Read { id, .. } => (id, false, false),
+            ChildCall::Message { id, .. } => (id, false, true),
+            ChildCall::Stop { id, .. } => (id, true, false),
             _ => return Ok(Ok(call)),
         };
         if !is_ticket(id) {
@@ -255,37 +264,25 @@ impl Core {
         if stop {
             start.cancel();
         }
-        let gives_up = caller.patience.map(|patience| Instant::now() + patience);
-        loop {
-            let changed = start.changed.notified();
-            tokio::pin!(changed);
-            changed.as_mut().enable();
-            let progress = start.progress.lock().unwrap().clone();
-            let left = gives_up.map(|at| at.saturating_duration_since(Instant::now()));
-            match progress {
-                Progress::Started(thread) => {
-                    *id = thread;
-                    return Ok(Ok(call));
-                }
-                Progress::Pending
-                    if wait && caller.waits() && left.is_none_or(|left| !left.is_zero()) =>
-                {
-                    let look = std::time::Duration::from_secs(5);
-                    let look = left.map_or(look, |left| left.min(look));
-                    let _ = tokio::time::timeout(look, changed).await;
-                }
-                Progress::Pending if write => {
-                    return Err(bad_request(
-                        "This child is still being started, so your message was not sent. Send it once it works",
-                    ));
-                }
-                _ => {
-                    // This says how things stand, so no message has to.
-                    self.withdraw_news(parent, id, None);
-                    return Ok(Err(start.report().to_string()));
-                }
+        let progress = start.progress.lock().unwrap().clone();
+        match progress {
+            Progress::Started(thread) => {
+                *id = thread;
+                Ok(Ok(call))
             }
+            Progress::Pending if write => Err(bad_request(
+                "This child is still being started, so your message was not sent",
+            )),
+            _ => Ok(Err(self.report_start(&start, &progress))),
         }
+    }
+
+    fn report_start(&self, start: &Start, progress: &Progress) -> String {
+        if matches!(progress, Progress::Failed(_)) {
+            start.failure_read.store(true, Ordering::Release);
+            self.withdraw_news(&start.parent, &start.ticket, None);
+        }
+        start.report_at(progress).to_string()
     }
 }
 
@@ -375,8 +372,10 @@ impl Task {
     /// The call was answered with the ticket, so the parent hears of the rest in a message.
     fn leave_to_news(&self, outcome: Result<Outcome>) {
         match outcome {
-            Ok(Outcome::Child(child, answer)) => answer.leave_to_news(&child),
-            Err(_) if !self.start.is_cancelled() => {
+            Err(_)
+                if !self.start.is_cancelled()
+                    && !self.start.failure_read.load(Ordering::Acquire) =>
+            {
                 let news = ChildNews {
                     child: self.start.ticket.clone(),
                     turn: None,

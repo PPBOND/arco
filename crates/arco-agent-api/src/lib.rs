@@ -203,12 +203,9 @@ pub enum ChildCall {
         call_id: String,
         prompt: String,
         options: BTreeMap<String, String>,
-        /// Answer once the child's turn ends. A tool definition from before this choice omits it.
-        wait: Option<bool>,
     },
     Read {
         id: String,
-        wait: bool,
         /// Where to go on in a long text, in characters.
         offset: usize,
         /// Counted from 1. Without one it is the oldest turn that the parent has not read, or else
@@ -219,9 +216,8 @@ pub enum ChildCall {
     Message {
         id: String,
         text: String,
-        wait: bool,
         delivery: ChildDelivery,
-        /// Notify the parent if this call returns before the reply.
+        /// Notify the parent when the child answers.
         report: bool,
     },
     Stop {

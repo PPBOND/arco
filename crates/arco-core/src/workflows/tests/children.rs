@@ -50,8 +50,11 @@ async fn codex_starts_interactive_agy_child_in_the_same_project() {
     };
     assert!(start("old", "plan").await.is_err());
     assert!(start("t1", "turbo").await.is_err());
-    let (id, _) = start("t1", "plan").await.unwrap();
-    assert_eq!(start("t1", "plan").await.unwrap().0, id);
+    let (id, _, created) = start("t1", "plan").await.unwrap();
+    assert!(created);
+    let (replayed, _, created) = start("t1", "plan").await.unwrap();
+    assert_eq!(replayed, id);
+    assert!(!created);
     assert!(start("t1", "default").await.is_err());
     let child = f.core.open_thread(&id, None).await.unwrap().thread;
     assert_eq!(child.agent_id, "antigravity");
@@ -66,11 +69,10 @@ async fn codex_starts_interactive_agy_child_in_the_same_project() {
     );
 }
 
-fn read_child(id: &str, wait: bool, offset: usize) -> SessionEvent {
+fn read_child(id: &str) -> SessionEvent {
     child_call(ChildCall::Read {
         id: id.into(),
-        wait,
-        offset,
+        offset: 0,
         turn: None,
     })
 }
@@ -114,7 +116,7 @@ async fn delegating_codex(f: &Fixture, request: SessionEvent) -> arco_proto::Thr
 }
 
 #[tokio::test]
-async fn a_waiting_parent_gets_its_childs_reply_on_the_call_that_asked() {
+async fn a_fast_child_reports_completion_without_returning_its_reply_to_start() {
     let f = fixture(&[("", &[None, Some("Polished text")])]);
     let options = [
         ("agent", "agy"),
@@ -122,13 +124,33 @@ async fn a_waiting_parent_gets_its_childs_reply_on_the_call_that_asked() {
         ("effort", "xhigh"),
         ("mode", "plan"),
     ];
-    let parent = delegating_codex(&f, child_request(Some(true), &options)).await;
+    let parent = delegating_codex(&f, child_request(&options)).await;
     let result = report(child_result(&f).await);
-    assert_eq!(result["status"], "completed");
-    assert_eq!(result["reply"], "Polished text");
+    assert!(result["reply"].is_null());
     let id = result["id"].as_str().unwrap();
     assert!(id.starts_with("antigravity:"));
     let sink = f.script.lock().unwrap().child_caller.clone().unwrap();
+    end_turn(&sink, "t1", "I delegated the edit.");
+    tokio::time::timeout(Duration::from_secs(4), async {
+        loop {
+            let news = f
+                .script
+                .lock()
+                .unwrap()
+                .sent
+                .iter()
+                .filter(|text| text.contains(id))
+                .count();
+            if news == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    sink.send(read_child(id)).unwrap();
+    assert_eq!(report(child_result(&f).await)["reply"], "Polished text");
     let call = serde_json::from_value(serde_json::json!({
         "callId":"spawn-worker","kind":"agent","name":"arco_start_child","title":"Check worker startup",
         "status":"completed","content":[],"locations":[],"childThreadIds":[]
@@ -143,9 +165,10 @@ async fn a_waiting_parent_gets_its_childs_reply_on_the_call_that_asked() {
     let row = tokio::time::timeout(Duration::from_secs(4), async {
         loop {
             let page = f.core.open_thread(&parent.id, None).await.unwrap();
-            if let Some(ItemKind::ToolCall(call)) =
-                page.items.into_iter().map(|i| i.kind).next_back()
-            {
+            if let Some(call) = page.items.into_iter().find_map(|item| match item.kind {
+                ItemKind::ToolCall(call) if call.call_id == "spawn-worker" => Some(call),
+                _ => None,
+            }) {
                 break call;
             }
             tokio::time::sleep(Duration::from_millis(2)).await;
@@ -163,7 +186,7 @@ async fn a_waiting_parent_gets_its_childs_reply_on_the_call_that_asked() {
 }
 
 #[tokio::test]
-async fn an_early_tool_definition_reaches_agy_through_its_model() {
+async fn a_model_name_can_select_an_agy_child() {
     let f = fixture(&[("", &[None, Some("Polished text")])]);
     let options = serde_json::from_value(serde_json::json!({
         "options":[{"id":"model","name":"Model","category":"model","currentValue":"gemini-4-neon",
@@ -186,17 +209,16 @@ async fn an_early_tool_definition_reaches_agy_through_its_model() {
             state.options.insert(key, options);
         })
         .unwrap();
-    // It has neither `agent` nor `wait`, and its conversation has no way to read a reply later.
-    delegating_codex(&f, child_request(None, &[("model", "gemini-4-neon-xhigh")])).await;
+    delegating_codex(&f, child_request(&[("model", "gemini-4-neon-xhigh")])).await;
     let result = report(child_result(&f).await);
     assert!(result["id"].as_str().unwrap().starts_with("antigravity:"));
-    assert_eq!(result["reply"], "Polished text");
+    assert!(result["reply"].is_null());
 }
 
 #[tokio::test]
 async fn a_parent_reads_only_the_children_it_asked_for() {
     let f = fixture(&[("", &[None, None])]);
-    let parent = delegating_codex(&f, child_request(Some(false), &[("model", "chosen")])).await;
+    let parent = delegating_codex(&f, child_request(&[("model", "chosen")])).await;
     let started = report(child_result(&f).await);
     assert_eq!(started["status"], "running");
     assert!(started["reply"].is_null());
@@ -208,11 +230,11 @@ async fn a_parent_reads_only_the_children_it_asked_for() {
             script.sinks[id.split_once(':').unwrap().1].clone(),
         )
     };
-    let read = |id: &str, wait| {
-        parent_sink.send(read_child(id, wait, 0)).unwrap();
+    let read = |id: &str| {
+        parent_sink.send(read_child(id)).unwrap();
     };
     for other in [parent.id.as_str(), "codex:unknown"] {
-        read(other, false);
+        read(other);
         let error = child_result(&f).await.unwrap_err();
         assert!(error.message.contains("did not start"), "{}", error.message);
     }
@@ -237,7 +259,7 @@ async fn a_parent_reads_only_the_children_it_asked_for() {
         .unwrap();
     let waiting = async {
         loop {
-            read(&id, false);
+            read(&id);
             if report(child_result(&f).await)["status"] == "waiting_for_user" {
                 break;
             }
@@ -247,24 +269,43 @@ async fn a_parent_reads_only_the_children_it_asked_for() {
         .await
         .unwrap();
 
-    // A waiting read ends with the turn. It is not answered while the user still decides.
-    read(&id, true);
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    assert!(f.script.lock().unwrap().child_results.is_empty());
+    read(&id);
+    assert_eq!(report(child_result(&f).await)["status"], "waiting_for_user");
     ask(serde_json::json!({"type":"selected","optionId":"allow"}));
     end_turn(&child_sink, "child-turn", "Review complete");
-    let done = report(child_result(&f).await);
+    let done = tokio::time::timeout(Duration::from_secs(4), async {
+        loop {
+            read(&id);
+            let result = report(child_result(&f).await);
+            if result["status"] == "completed" {
+                break result;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
     assert_eq!(done["status"], "completed");
     assert_eq!(done["reply"], "Review complete");
 }
 
-#[tokio::test]
-async fn a_wait_ends_when_the_parent_turn_does() {
-    let f = fixture(&[("", &[None, None])]);
-    delegating_codex(&f, child_request(Some(true), &[("model", "chosen")])).await;
+#[tokio::test(start_paused = true)]
+async fn a_slow_native_start_returns_a_ticket_and_notifies_once() {
+    let family = Family::new(&[("model", "chosen")], |_| {}).await;
+    let gate = Arc::new(tokio::sync::Notify::new());
+    family.f.script.lock().unwrap().start_gate = Some(gate.clone());
+    family
+        .parent_sink
+        .send(child_call(ChildCall::Start {
+            title: Some("Slow child".into()),
+            call_id: "slow".into(),
+            prompt: "Check the other half".into(),
+            options: BTreeMap::from([("model".into(), "chosen".into())]),
+        }))
+        .unwrap();
     let child_sink = tokio::time::timeout(Duration::from_secs(4), async {
         loop {
-            if let Some(sink) = f.script.lock().unwrap().sinks.get("session-2") {
+            if let Some(sink) = family.f.script.lock().unwrap().sinks.get("session-3") {
                 break sink.clone();
             }
             tokio::time::sleep(Duration::from_millis(2)).await;
@@ -272,23 +313,29 @@ async fn a_wait_ends_when_the_parent_turn_does() {
     })
     .await
     .unwrap();
-    f.script.lock().unwrap().parent_done = true;
-    // Any change in the child wakes the wait before its regular check.
-    let wake = async {
-        for step in 0..u32::MAX {
-            child_sink
-                .send(SessionEvent::Title(format!("Step {step}")))
-                .unwrap();
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    };
-    let result = tokio::select! {
-        result = child_result(&f) => report(result),
-        () = wake => unreachable!(),
-    };
-    assert_eq!(result["status"], "running");
-    let child = f.core.open_thread(result["id"].as_str().unwrap(), None);
-    assert_eq!(child.await.unwrap().thread.status, ThreadStatus::Running);
+    tokio::time::advance(Duration::from_secs(45)).await;
+    let started = report(child_result(&family.f).await);
+    assert_eq!(started["status"], "starting");
+    let ticket = started["id"].as_str().unwrap();
+    assert!(ticket.starts_with("starting:"));
+    family.parent_sink.send(read_child(ticket)).unwrap();
+    assert_eq!(report(child_result(&family.f).await)["status"], "starting");
+
+    family.f.script.lock().unwrap().parent_done = true;
+    end_turn(&family.parent_sink, "t1", "The other half is delegated.");
+    gate.notify_one();
+    end_turn(&child_sink, "c1", "Slow child finished.");
+    let news = family.sent_after(3).await;
+    assert_eq!(news.len(), 1);
+    assert!(news[0].contains("Slow child"));
+    assert!(!news[0].contains("Slow child finished."));
+    tokio::time::sleep(QUIET).await;
+    assert_eq!(family.sent().len(), 4);
+    family.parent_sink.send(read_child(ticket)).unwrap();
+    assert_eq!(
+        report(child_result(&family.f).await)["reply"],
+        "Slow child finished."
+    );
 }
 
 #[tokio::test]
@@ -361,7 +408,6 @@ async fn a_conversation_starts_children_unless_the_user_turned_that_off() {
                         call_id: "spawn-worker".into(),
                         prompt: "Unexpected duplicate".into(),
                         options: BTreeMap::from([("model".into(), "chosen".into())]),
-                        wait: None,
                     },
                 })
                 .unwrap();
@@ -425,9 +471,7 @@ impl Family {
         let f = fixture(&[]);
         f.script.lock().unwrap().echo = true;
         script(&mut f.script.lock().unwrap());
-        let parent = delegating_codex(&f, child_request(Some(false), options))
-            .await
-            .id;
+        let parent = delegating_codex(&f, child_request(options)).await.id;
         let started = report(child_result(&f).await);
         assert_eq!(started["status"], "running");
         assert!(started["note"].as_str().unwrap().contains("Do not poll"));
@@ -517,19 +561,27 @@ async fn a_parent_hears_once_that_a_child_ended_and_never_in_its_words() {
 async fn a_reply_that_was_read_or_a_parent_that_was_stopped_needs_no_news() {
     let family = Family::new(&[("model", "chosen")], |_| {}).await;
     end_turn(&family.child_sink, "c1", "Done");
-    let read = |wait| ChildCall::Read {
+    let read = ChildCall::Read {
         id: family.child.clone(),
-        wait,
         offset: 0,
         turn: None,
     };
     let reply = loop {
-        let reply = report(family.call(read(true)).await);
+        let reply = report(family.call(read.clone()).await);
         if reply["status"] == "completed" {
             break reply;
         }
     };
     assert_eq!(reply["reply"], "Done");
+    family
+        .parent_sink
+        .send(child_request(&[("model", "chosen")]))
+        .unwrap();
+    let replay = report(child_result(&family.f).await);
+    assert_eq!(replay["id"], family.child.as_str());
+    assert!(replay["reply"].is_null());
+    let listed = report(family.call(ChildCall::List { archived: false }).await);
+    assert!(listed["children"][0]["unread_turns"].is_null());
     tokio::time::sleep(QUIET).await;
     assert_eq!(family.sent().len(), 2);
 
@@ -551,7 +603,6 @@ async fn children_that_end_together_share_one_message_after_the_running_turn() {
                 call_id: "another".into(),
                 prompt: "The other half".into(),
                 options: BTreeMap::from([("model".into(), "chosen".into())]),
-                wait: Some(false),
             })
             .await,
     );
@@ -604,7 +655,6 @@ async fn children_wake_a_conversation_only_so_often_without_its_user() {
         let again = ChildCall::Message {
             id: family.child.clone(),
             text: "Once more".into(),
-            wait: false,
             delivery: arco_agent_api::ChildDelivery::Steer,
             report: true,
         };
@@ -624,7 +674,6 @@ async fn children_wake_a_conversation_only_so_often_without_its_user() {
     let again = ChildCall::Message {
         id: family.child.clone(),
         text: "Once more".into(),
-        wait: false,
         delivery: arco_agent_api::ChildDelivery::Steer,
         report: true,
     };
@@ -638,24 +687,41 @@ async fn children_wake_a_conversation_only_so_often_without_its_user() {
 async fn a_parent_goes_on_with_the_same_child() {
     let family = Family::new(&[("model", "chosen")], |_| {}).await;
     end_turn(&family.child_sink, "c1", "A long draft");
+    let read = ChildCall::Read {
+        id: family.child.clone(),
+        offset: 0,
+        turn: None,
+    };
+    tokio::time::timeout(Duration::from_secs(4), async {
+        while report(family.call(read.clone()).await)["reply"] != "A long draft" {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
     family.f.script.lock().unwrap().replies.insert(
         String::new(),
         VecDeque::from([Some("A short draft".into())]),
     );
-    let message = |text: &str, wait| ChildCall::Message {
+    let message = |text: &str| ChildCall::Message {
         id: family.child.clone(),
         text: text.into(),
-        wait,
         delivery: arco_agent_api::ChildDelivery::Steer,
         report: true,
     };
-    let reply = report(family.call(message("Make it shorter", true)).await);
-    assert_eq!(reply["status"], "completed");
-    assert_eq!(reply["reply"], "A short draft");
+    let delivered = report(family.call(message("Make it shorter")).await);
+    assert!(delivered["reply"].is_null());
+    tokio::time::timeout(Duration::from_secs(4), async {
+        while report(family.call(read.clone()).await)["reply"] != "A short draft" {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
     assert_eq!(family.f.script.lock().unwrap().sessions, 2);
 
     // The next one runs until it is stopped.
-    let running = report(family.call(message("Now translate it", false)).await);
+    let running = report(family.call(message("Now translate it")).await);
     assert_eq!(running["status"], "running");
     let stop = ChildCall::Stop {
         id: family.child.clone(),
@@ -695,7 +761,6 @@ async fn a_child_with_more_access_than_its_parent_answers_only_the_user() {
     let message = || ChildCall::Message {
         id: family.child.clone(),
         text: "Go on".into(),
-        wait: false,
         delivery: arco_agent_api::ChildDelivery::Steer,
         report: true,
     };
@@ -718,12 +783,27 @@ async fn a_long_reply_is_read_in_parts() {
     let family = Family::new(&[("model", "chosen")], |_| {}).await;
     let text = "长".repeat(8000) + "尾";
     end_turn(&family.child_sink, "c1", &text);
+    tokio::time::timeout(Duration::from_secs(4), async {
+        loop {
+            let page = family
+                .f
+                .core
+                .open_thread(&family.child, None)
+                .await
+                .unwrap();
+            if page.thread.last_turn.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
     let mut parts = String::new();
     let mut offset = Some(0);
     while let Some(at) = offset {
         let read = ChildCall::Read {
             id: family.child.clone(),
-            wait: true,
             offset: at,
             turn: None,
         };

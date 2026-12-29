@@ -1,5 +1,5 @@
-//! Keeps what the agent of a parent asked of a child session until one of the child's turns has
-//! answered it. A call that waits gets the answer itself. Otherwise Arco tells the parent.
+//! Tracks delivery of the parent's task and follow-ups, matches them to completed turns, and
+//! queues completion notices for the parent. Replies remain available to read separately.
 use super::child_news::ChildNews;
 use super::{
     Arc, BTreeMap, ChildTurnResult, Core, Duration, Item, ItemKind, MessageSource, StopReason,
@@ -12,8 +12,8 @@ use tokio::sync::Notify;
 /// A session can report idle shortly before the end of its turn arrives. An agent can also take up
 /// a message in a turn of its own if it came with the last word of the one before.
 pub(super) const SETTLE: Duration = Duration::from_secs(3);
-/// How many answered questions are kept for calls that still wait for them, and how many unread
-/// turns of a child that goes on by itself.
+/// How many answered questions keep their delivery status, and how many unread turns are kept for
+/// a child that goes on by itself.
 const KEPT: usize = 64;
 
 /// Why somebody looks for answers now.
@@ -40,7 +40,7 @@ pub(super) struct Asks {
     pub last_read: Option<u32>,
     /// A message that the child did not confirm. It may have it, so it is not sent again.
     pub unconfirmed: Option<u64>,
-    /// Wakes the calls that wait for an answer.
+    /// Wakes delivery and stop checks when a request or turn changes.
     pub changed: Arc<Notify>,
     /// The unread turns as they were counted before the history is read again.
     pub stored: Option<Vec<UnreadTurn>>,
@@ -72,7 +72,7 @@ pub(super) struct Ask {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Notice {
-    /// A call still waits for the answer or has yet to return the delivery status.
+    /// The message tool is still checking delivery.
     Pending,
     Notify,
     Silent,
@@ -95,7 +95,11 @@ pub(super) enum Stage {
     /// The child has it. Its message is at this position or later.
     Sent { at: usize, joined: bool },
     /// By this turn, counted from 1. The agent took the message up there, or ended without that.
-    Answered { turn: u32, took_up: bool },
+    Answered {
+        turn: u32,
+        took_up: bool,
+        joined: bool,
+    },
     /// The child never got it, for this reason.
     Lost(String),
 }
@@ -183,16 +187,6 @@ impl Asks {
             .any(|ask| ask.notice != Notice::Silent && ask.open())
     }
 
-    /// An explicit read can ask to hear about an otherwise silent turn.
-    pub fn watch_open(&mut self) -> Option<(u64, bool)> {
-        let ask = self.list.iter_mut().rev().find(|ask| ask.open())?;
-        let changed = ask.notice == Notice::Silent;
-        if changed {
-            ask.notice = Notice::Pending;
-        }
-        Some((ask.id, changed))
-    }
-
     /// The latest question that the child has and that no turn has answered yet.
     pub fn on_its_way(&self) -> Option<u64> {
         let sent = |ask: &&Ask| matches!(ask.stage, Stage::Sent { .. });
@@ -224,7 +218,7 @@ impl Asks {
 
     /// Whether this turn ended without taking up something that the parent wrote after the task.
     pub fn passed_over(&self, turn: u32) -> bool {
-        let passed = |ask: &Ask| matches!(ask.stage, Stage::Answered { turn: by, took_up: false } if by == turn);
+        let passed = |ask: &Ask| matches!(ask.stage, Stage::Answered { turn: by, took_up: false, .. } if by == turn);
         self.list.iter().any(|ask| ask.follow_up && passed(ask))
     }
 
@@ -483,24 +477,30 @@ impl Timeline {
         if self.asks.on_its_way().is_none() && self.asks.ended_by_parent.is_none() {
             return Vec::new();
         }
-        if turns.is_empty() && !self.active() && (look == Look::Settled || self.asks.answered_by(1))
+        if turns.is_empty()
+            && !self.active()
+            && (self.summary.failed() || look == Look::Settled || self.asks.answered_by(1))
         {
             // The agent broke off before it showed anything.
             turns.push(Turn {
                 items: 0..self.items.len(),
-                end: None,
+                end: self.summary.failed().then_some(StopReason::Error),
             });
         }
         let mut asks = std::mem::take(&mut self.asks.list);
         for ask in &mut asks {
-            let Stage::Sent { at, .. } = ask.stage else {
+            let Stage::Sent { at, joined } = ask.stage else {
                 continue;
             };
             let Some((n, took_up)) = self.answering(turns, at, look) else {
                 continue;
             };
             let turn = u32::try_from(n + 1).unwrap_or(u32::MAX);
-            ask.stage = Stage::Answered { turn, took_up };
+            ask.stage = Stage::Answered {
+                turn,
+                took_up,
+                joined,
+            };
             if !self.asks.quiet_turn(turn) {
                 self.asks.unread.insert(turn);
             }
@@ -572,7 +572,7 @@ impl Timeline {
         let unread = &self.asks.unread;
         let stops = self.asks.ended_by_parent.as_ref();
         for ask in &mut self.asks.list {
-            let Stage::Answered { turn, took_up } = ask.stage else {
+            let Stage::Answered { turn, took_up, .. } = ask.stage else {
                 continue;
             };
             if ask.told || !unread.contains(&turn) {
@@ -613,8 +613,7 @@ impl Timeline {
         }
     }
 
-    /// Gives up on something that the parent wrote. Returns what it has to be told if no call
-    /// waits for that.
+    /// Marks a follow-up as undelivered and returns a notice if reporting is enabled.
     pub(super) fn lose(&mut self, id: u64, why: &str) -> Option<ChildNews> {
         self.asks.set(id, Stage::Lost(why.into()));
         let told = self.asks.get(id).is_some_and(|ask| ask.tell() && !ask.told);
@@ -633,26 +632,25 @@ impl Timeline {
 }
 
 impl Thread {
-    /// Notes something that the parent asked, and returns its number.
-    pub(super) fn ask(self: &Arc<Self>, follow_up: bool, tell: bool, stage: Stage) -> u64 {
-        let notice = if tell {
-            Notice::Notify
-        } else {
-            Notice::Pending
+    /// Registers the submitted first task and requests a completion notice.
+    pub(super) fn register_initial_task(self: &Arc<Self>) -> u64 {
+        let task = Stage::Sent {
+            at: 0,
+            joined: false,
         };
         let id = self
             .state
             .lock()
             .unwrap()
             .asks
-            .add(follow_up, notice, stage);
+            .add(false, Notice::Notify, task);
         self.save_family();
         // A fast child can be done by now.
         self.settle_asks(Look::Event);
         id
     }
 
-    /// No call waits for the answer to this any more. The parent is told when there is one.
+    /// Enables reporting after the follow-up's delivery check and posts any result already known.
     pub(super) fn tell_of(self: &Arc<Self>, id: u64) {
         let news = {
             let mut state = self.state.lock().unwrap();
@@ -740,10 +738,18 @@ impl Thread {
         let (id, parent) = {
             let mut state = self.state.lock().unwrap();
             state.asks.last_read = Some(turn);
-            // A stop also delays counting autonomous turns that follow it.
-            if let Some(stops) = &mut state.asks.ended_by_parent
-                && stops.range(..=turn).next().is_some()
+            // A later delivery or stop receipt can still settle this turn.
+            if state.asks.on_its_way().is_some()
+                || state
+                    .asks
+                    .ended_by_parent
+                    .as_ref()
+                    .is_some_and(|stops| stops.range(..=turn).next().is_some())
             {
+                let stops = state
+                    .asks
+                    .ended_by_parent
+                    .get_or_insert_with(Default::default);
                 stops.entry(turn).or_default().quiet = true;
             }
             // A child that broke off before it showed anything has no turn to count.
@@ -767,10 +773,11 @@ impl Thread {
 }
 
 impl Core {
-    /// Whether a parent still has to hear of a turn. Without a number Arco cannot tell, so it does.
+    /// Whether a parent still has to hear of a turn or a failed start.
     pub(super) fn is_unread(&self, news: &ChildNews) -> bool {
         let Some(turn) = news.turn else {
-            return true;
+            return !super::child_manage::is_ticket(&news.child)
+                || !self.child_tools.starts.failure_was_read(&news.child);
         };
         if let Some(child) = self.sessions.get(&news.child) {
             return child.state.lock().unwrap().asks.waits_for_parent(turn);
