@@ -183,13 +183,18 @@ impl Core {
                 batch.agents.push(entry);
                 continue;
             }
+            let Some(guard) = registry.try_probe(agent.id()) else {
+                // Keep a busy agent visible until its installer publishes the new state.
+                if let Some(info) = previous {
+                    batch.seed_map.insert(info.id.clone(), info.clone());
+                    batch.agents.push(info);
+                }
+                continue;
+            };
             if let Some(snapshot) = previous {
                 batch.seed_map.insert(snapshot.id.clone(), snapshot);
             }
             let agent = agent.clone();
-            let Ok(guard) = registry.enter(agent.id(), true).await else {
-                continue;
-            };
             batch.tasks.spawn(async move {
                 let _guard = guard;
                 agent.info().await
@@ -436,7 +441,14 @@ impl Core {
 
     /// Puts what was just read about one agent in the place of what was known.
     pub(super) async fn replace_agent_info(&self, info: AgentInfo) {
-        let _refresh = self.detection_refresh.lock().await;
+        self.replace_agent_info_locked(info, self.detection_refresh.lock().await);
+    }
+
+    pub(super) fn replace_agent_info_locked(
+        &self,
+        info: AgentInfo,
+        _refresh: tokio::sync::MutexGuard<'_, ()>,
+    ) {
         let mut info = info;
         let mut cache = self.detection.write().unwrap();
         // Resolve and publish under the same lock as feed reloads and native reports.

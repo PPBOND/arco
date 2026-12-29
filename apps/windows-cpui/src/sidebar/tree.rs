@@ -2,11 +2,6 @@ use super::*;
 
 #[path = "tree/entries.rs"]
 mod entries;
-#[derive(Clone, Copy)]
-struct RowColors {
-    hover: cpui::Color,
-    item_hover: cpui::Color,
-}
 
 impl Conversation {
     pub(super) fn rebuild_sidebar(&mut self) {
@@ -34,6 +29,7 @@ impl Conversation {
         self.prepare_session_location();
         let built = model::build_sidebar(self, now);
         self.product.sidebar.peers = built.peers;
+        self.product.sidebar.branches = super::branches(&built.rows);
         self.product.sidebar.rows = built.rows;
         self.product.sidebar.busy_children = built.busy_children;
         self.product.sidebar.lifted = built.lifted;
@@ -74,8 +70,7 @@ impl Conversation {
                 expiry.saturating_sub(now).clamp(1, 86_400_000) as u64,
             ));
         }
-        let colors = Self::row_colors();
-        let hover = colors.hover;
+        let hover = assets::color(&assets::current_palette()["sidebarRowHover"]);
         ui.column()
             .fill()
             .bg(crate::surface::chrome())
@@ -91,7 +86,7 @@ impl Conversation {
                     self.workflow_sidebar(ui, hover);
                     #[cfg(windows)]
                     self.computer_actions(ui);
-                    self.sidebar_entries(ui, colors);
+                    self.sidebar_entries(ui, hover);
                 }
                 self.sidebar_footer(ui, collapsed, hover);
             });
@@ -140,16 +135,6 @@ impl Conversation {
             });
     }
 
-    fn row_colors() -> RowColors {
-        let p = assets::current_palette();
-        // Compute shared row colors once per frame, outside the virtual list.
-        let [base, hover] = ["sidebar", "sidebarRowHover"].map(|token| assets::color(&p[token]));
-        RowColors {
-            // CPUI sidebar items apply half the muted fill on hover.
-            item_hover: extend(base, hover, 2.),
-            hover,
-        }
-    }
     /// Folded, the sidebar is as wide as one button, and all of them stand in its middle.
     fn folded_actions(&mut self, ui: &mut Ui<'_>) {
         let column = ui.column().w_fill().gap(4).items_center();
@@ -241,8 +226,9 @@ impl Conversation {
                 }
             });
     }
-    fn sidebar_entries(&mut self, ui: &mut Ui<'_>, colors: RowColors) {
+    fn sidebar_entries(&mut self, ui: &mut Ui<'_>, hover: cpui::Color) {
         let rows = std::mem::take(&mut self.product.sidebar.rows);
+        let branches = std::mem::take(&mut self.product.sidebar.branches);
         // The device list comes first. The rows below it are the shown device's own projects.
         #[cfg(windows)]
         let (folded, remote) = self
@@ -256,6 +242,9 @@ impl Conversation {
         let first = remote.len();
         self.product.sidebar.marks.begin();
         self.product.sidebar.places.begin(ui.input());
+        // A virtual row has the width of this list. Measure once, even as
+        // new rows enter the viewport with no cached dimensions.
+        let width = ui.available_width();
         let list = ui
             .list(first + if folded { 0 } else { rows.len() })
             .estimated_row_height(34)
@@ -275,35 +264,49 @@ impl Conversation {
                     return;
                 }
                 let i = i - first;
+                let level = |nested: bool, depth: usize| entries::Level {
+                    nested,
+                    depth,
+                    width,
+                    below: branches.get(i).copied().unwrap_or(0),
+                };
                 match &rows[i] {
                     Row::Heading(title) => self.sidebar_heading(ui, title),
-                    Row::Project(..) => self.sidebar_project(ui, &rows[i], colors.hover),
-                    Row::Thread(thread, depth, _, context, nested) => {
-                        self.sidebar_thread(ui, thread, *depth, context.as_deref(), *nested, colors)
-                    }
+                    Row::Project(..) => self.sidebar_project(ui, &rows[i], hover, width),
+                    Row::Thread(thread, depth, _, context, nested) => self.sidebar_thread(
+                        ui,
+                        thread,
+                        context.as_deref(),
+                        level(*nested, *depth),
+                        hover,
+                    ),
                     Row::More(path, count, nested, extra) => {
                         self.page_actions(
                             ui,
                             Some((path, *count)),
                             extra.as_ref().map(|(s, n)| (s, *n)),
-                            *nested,
+                            column(*nested),
                         );
                     }
-                    Row::Remote(scope, count, _, nested) => {
-                        self.page_actions(ui, None, Some((scope, *count)), *nested)
+                    Row::Remote(scope, count, _, nested, depth) => {
+                        let level = level(*nested, *depth);
+                        self.page_actions(ui, None, Some((scope, *count)), level.icon());
+                        level.lines(ui, 34., false);
                     }
                     Row::Section(key, label, count, open) => {
                         self.sidebar_section(ui, key, label, *count, *open)
                     }
-                    Row::Empty(_, text, nested) => {
+                    Row::Empty(_, text, nested, depth) => {
+                        let level = level(*nested, *depth);
                         ui.row()
                             .w_fill()
-                            .pl(if *nested { grid::OPENED } else { grid::START })
+                            .pl(level.icon())
                             .h(30)
                             .items_center()
                             .children(|ui| {
                                 ui.text(text).text_sm().muted();
                             });
+                        level.lines(ui, 30., false);
                     }
                     Row::LoadOlder => self.catalogue_history(ui),
                 }
@@ -319,6 +322,7 @@ impl Conversation {
         }
         self.product.sidebar.marks.end(list.rect());
         self.product.sidebar.rows = rows;
+        self.product.sidebar.branches = branches;
     }
     fn sidebar_heading(&mut self, ui: &mut Ui<'_>, title: &str) {
         ui.row()

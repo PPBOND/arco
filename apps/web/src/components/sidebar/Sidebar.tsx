@@ -83,6 +83,27 @@ const ARCHIVED_KEY = "\u0000archived";
 const rowBase =
   "group/sidebar-row relative flex w-full cursor-pointer select-none items-center gap-2.5 overflow-hidden rounded-md text-left outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring";
 
+/** Where the icon of a conversation starts: in the first column, or below the name of its project.
+ * A child session stands 22 px further in than its parent, past the line from there. */
+const threadIndent = (nested?: boolean, child?: boolean) => (nested ? 36 : 10) + (child ? 22 : 0);
+
+/** The line from the parent's icon to a child session. It turns and ends at the last one. */
+function BranchLine({ nested, last }: { nested?: boolean; last: boolean }) {
+  return (
+    <svg
+      aria-hidden
+      width="9"
+      height={ROW_HEIGHT.thread}
+      fill="none"
+      stroke="currentColor"
+      className="pointer-events-none absolute top-0 text-sidebar-foreground/20"
+      style={{ left: threadIndent(nested) + 7 }}
+    >
+      <path d={last ? "M.5 0v14.5q0 4 4 4H9" : `M.5 0v${ROW_HEIGHT.thread}M.5 18.5H9`} />
+    </svg>
+  );
+}
+
 function UnreadDot() {
   const t = useT();
   return <span className="size-1.5 rounded-full bg-info" aria-label={t("sidebar.unread")} />;
@@ -114,18 +135,19 @@ function StatusLabel({ thread, childWorks, iconOnly }: { thread: ThreadSummary; 
   );
 }
 
-const ROW_HEIGHT = { project: 40, thread: 37, more: 29, empty: 29, loadall: 37, section: 40, heading: 32, subgroup: 30 } as const;
+const ROW_HEIGHT = { project: 34, thread: 37, more: 29, empty: 29, loadall: 37, section: 40, heading: 32, subgroup: 30 } as const;
 
 type Heading = Above | "pinned" | "quick" | "projects";
 
 type SidebarRow =
   | { kind: "project"; key: string; project: Pick<Project, "path" | "name" | "exists" | "pinned" | "hidden">; suffix?: string; count: number; archivable: number; collapsed: boolean; attention: string | null; running: boolean }
-  | { kind: "thread"; key: string; thread: ThreadSummary; context?: string; childrenOpen?: boolean; childWorks?: boolean; parentId?: string }
+  | { kind: "thread"; key: string; thread: ThreadSummary; context?: string; childrenOpen?: boolean; childWorks?: boolean; parentId?: string; nested?: boolean; below?: "more" | "last" }
   | { kind: "more"; key: string; path: string; hidden: number; remote: number; expanded: boolean; flat?: boolean }
   | { kind: "section"; key: string; group: SectionGroup; count: number; open: boolean }
   | { kind: "subgroup"; key: string; group: string; count: number; open: boolean }
   | { kind: "heading"; key: string; heading: Heading; count: number }
   | { kind: "loadall"; key: string }
+  /** Below a conversation it says whether that one stands in a project. */
   | { kind: "empty"; key: string; text: string; nested?: boolean };
 
 type SectionGroup = "older" | "missing" | "archived";
@@ -307,6 +329,8 @@ const ThreadRow = memo(function ThreadRow({
   childWorks,
   onToggleChildren,
   parentId,
+  nested,
+  child,
 }: {
   thread: ThreadSummary;
   active: boolean;
@@ -318,6 +342,10 @@ const ThreadRow = memo(function ThreadRow({
   onToggleChildren?: (threadId: string) => void;
   /** Set for a linked child: opening it shows the parent with the child in the drawer. */
   parentId?: string;
+  /** Whether it stands in a project. */
+  nested?: boolean;
+  /** Whether it stands below its parent. */
+  child?: boolean;
 }) {
   const t = useT();
   const busy = needsThreadAttention(thread) || !!childWorks;
@@ -341,15 +369,16 @@ const ThreadRow = memo(function ThreadRow({
           actions.openChildDrawer(thread.id, parentId);
         }}
         title={context ? `${thread.title} · ${parentId ? context : (thread.cwd ?? context)}` : undefined}
+        style={{ paddingInlineStart: threadIndent(nested, child) }}
         className={cn(
           rowBase,
-          parentId && !context ? "h-9 ps-4 pe-2.5" : "h-9 px-2.5",
+          "h-9 pe-2.5",
           active
             ? "bg-sidebar-row-active text-sidebar-foreground ring-1 ring-foreground/6 ring-inset light:shadow-[0_1px_5px_rgb(20_24_43/6%)]"
             : "text-sidebar-foreground hover:bg-sidebar-row-hover data-popup-open:bg-sidebar-row-hover",
         )}
       >
-        {parentId && !context ? <CornerDownRightIcon className="size-3 shrink-0 text-sidebar-muted-foreground/60" /> : null}
+        {parentId && !context && !child ? <CornerDownRightIcon className="size-3 shrink-0 text-sidebar-muted-foreground/60" /> : null}
         <span
           className={cn(
             "flex shrink-0 items-center transition-opacity",
@@ -374,17 +403,20 @@ const ThreadRow = memo(function ThreadRow({
             role="button"
             tabIndex={0}
             aria-expanded={!!childrenOpen}
-            aria-label={childrenOpen ? t("sidebar.hideChildren") : t("sidebar.showChildren")}
+            aria-label={`${t("sidebar.children", { n: thread.childCount })} · ${childrenOpen ? t("sidebar.hideChildren") : t("sidebar.showChildren")}`}
             title={`${t("sidebar.children", { n: thread.childCount })} · ${childrenOpen ? t("sidebar.hideChildren") : t("sidebar.showChildren")}`}
             onClick={toggle}
             onKeyDown={(event) => (event.key === "Enter" || event.key === " ") && toggle(event)}
             className={cn(
-              "inline-flex h-5 shrink-0 items-center gap-0.5 rounded px-1 text-[11px] tabular-nums text-sidebar-muted-foreground/80 outline-none transition-opacity hover:bg-sidebar-row-active hover:text-sidebar-foreground focus-visible:opacity-100 focus-visible:ring-1 focus-visible:ring-ring",
+              nested ? (childrenOpen ? "absolute start-[19px] w-4 justify-center" : "text-xs") : "px-1 text-[11px]",
+              "inline-flex h-5 shrink-0 items-center gap-0.5 rounded tabular-nums text-sidebar-muted-foreground/80 outline-none transition-opacity hover:bg-sidebar-row-active hover:text-sidebar-foreground focus-visible:opacity-100 focus-visible:ring-1 focus-visible:ring-ring",
               childrenOpen ? "opacity-100" : "opacity-75 group-focus-within/sidebar-row:opacity-100 group-hover/sidebar-row:opacity-100 pointer-coarse:opacity-100",
             )}
           >
-            <ChevronDownIcon className={cn("size-3 transition-transform", !childrenOpen && "-rotate-90")} />
-            {thread.childCount}
+            {nested && childrenOpen ? null : thread.childCount}
+            <span className={cn("inline-flex items-center justify-center", nested && !childrenOpen && "absolute start-[19px] h-5 w-4")}>
+              <ChevronDownIcon className={cn("size-3 transition-transform", !childrenOpen && "-rotate-90")} />
+            </span>
           </span>
         ) : thread.childCount > 0 ? (
           <span
@@ -538,7 +570,7 @@ const ProjectHeader = memo(function ProjectHeader({ row }: { row: Extract<Sideba
         else toast.error(errorMessage(error));
       });
   return (
-    <div className="group/project-folder relative pt-2">
+    <div className="group/project-folder relative pt-0.5">
       <ContextMenu disabled={!real} content={() => <ProjectMenuItems project={project} onArchive={() => setArchiveOpen(true)} onRemove={() => void remove()} />}>
         <button
           type="button"
@@ -548,7 +580,7 @@ const ProjectHeader = memo(function ProjectHeader({ row }: { row: Extract<Sideba
           className="flex h-8 w-full cursor-pointer items-center gap-2.5 rounded-(--control-radius) px-(--sidebar-row-content-inset) text-left outline-none hover:bg-sidebar-row-hover focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring data-popup-open:bg-sidebar-row-hover"
         >
           {project.exists && real ? (
-            <ProjectIcon className={cn("size-4 shrink-0", project.hidden && "opacity-55")} />
+            <ProjectIcon open={!collapsed} className={cn("-mx-px size-4.5 shrink-0", project.hidden && "opacity-55")} />
           ) : project.exists ? (
             <FolderIcon className="size-4 shrink-0 text-sidebar-muted-foreground" />
           ) : (
@@ -556,17 +588,26 @@ const ProjectHeader = memo(function ProjectHeader({ row }: { row: Extract<Sideba
           )}
           <span
             className={cn(
-              "min-w-0 flex-1 truncate text-sm font-medium text-sidebar-foreground/90",
+              "flex min-w-0 flex-1 items-center gap-1 text-sm text-sidebar-foreground/90",
               (!project.exists || project.hidden) && "text-sidebar-muted-foreground",
               real &&
                 (project.exists
-                  ? "group-hover/project-folder:pe-13 group-focus-within/project-folder:pe-13 group-has-[[data-popup-open]]/project-folder:pe-13"
-                  : "group-hover/project-folder:pe-7 group-focus-within/project-folder:pe-7 group-has-[[data-popup-open]]/project-folder:pe-7"),
+                  ? "group-hover/project-folder:pe-11 group-focus-within/project-folder:pe-11 group-has-[[data-popup-open]]/project-folder:pe-11"
+                  : "group-hover/project-folder:pe-4.5 group-focus-within/project-folder:pe-4.5 group-has-[[data-popup-open]]/project-folder:pe-4.5"),
               real && !attention && !running && "pointer-coarse:pe-8",
             )}
           >
-            {project.name}
-            {suffix ? <span className="ms-1.5 font-normal text-xs text-sidebar-muted-foreground">{suffix}</span> : null}
+            <span className="truncate">
+              {project.name}
+              {suffix ? <span className="ms-1.5 font-normal text-xs text-sidebar-muted-foreground">{suffix}</span> : null}
+            </span>
+            {/* The folder says whether the project is open. The arrow shows with the actions. */}
+            <ChevronDownIcon
+              className={cn(
+                "size-3 shrink-0 text-sidebar-muted-foreground opacity-0 transition group-hover/project-folder:opacity-100 group-focus-within/project-folder:opacity-100 group-has-[[data-popup-open]]/project-folder:opacity-100 pointer-coarse:opacity-100",
+                collapsed && "-rotate-90",
+              )}
+            />
           </span>
           {project.pinned ? (
             <PinIcon
@@ -597,11 +638,10 @@ const ProjectHeader = memo(function ProjectHeader({ row }: { row: Extract<Sideba
               {count}
             </span>
           ) : null}
-          <ChevronDownIcon className={cn("size-3 shrink-0 text-sidebar-muted-foreground transition-transform", collapsed && "-rotate-90")} />
         </button>
       </ContextMenu>
       {real ? (
-        <span className="absolute top-2 right-6 flex h-8 items-center gap-0.5 opacity-0 focus-within:opacity-100 group-hover/project-folder:opacity-100 group-has-[[data-popup-open]]/project-folder:opacity-100 pointer-coarse:opacity-100">
+        <span className="absolute top-0.5 right-1 flex h-8 items-center gap-0.5 opacity-0 focus-within:opacity-100 group-hover/project-folder:opacity-100 group-has-[[data-popup-open]]/project-folder:opacity-100 pointer-coarse:opacity-100">
           <Menu>
             <MenuTrigger
               render={
@@ -767,7 +807,7 @@ function SubgroupRow({ row, onToggle }: { row: Extract<SidebarRow, { kind: "subg
       type="button"
       aria-expanded={row.open}
       onClick={() => onToggle(row.group, !row.open)}
-      className="flex h-7 w-full cursor-pointer items-center gap-1.5 rounded-md ps-3 text-left text-xs text-sidebar-muted-foreground outline-none hover:bg-sidebar-row-hover hover:text-sidebar-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+      className="flex h-7 w-full cursor-pointer items-center gap-1.5 rounded-md ps-9 text-left text-xs text-sidebar-muted-foreground outline-none hover:bg-sidebar-row-hover hover:text-sidebar-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
     >
       <ChevronDownIcon className={cn("size-3 shrink-0 transition-transform", !row.open && "-rotate-90")} />
       <span className="min-w-0 flex-1 truncate">{t("sidebar.automated", { n: row.count })}</span>
@@ -828,7 +868,7 @@ function VirtualRows({
       <div style={{ height: offsets.at(-1), position: "relative" }}>
         <div style={{ transform: `translateY(${offsets[start]}px)` }}>
           {rows.slice(start, end).map((row) => (
-            <div key={row.key} data-row={row.key} style={{ height: rowHeight(row) }} className={row.kind === "thread" ? "pb-px" : undefined}>
+            <div key={row.key} data-row={row.key} style={{ height: rowHeight(row) }} className={row.kind === "thread" ? "relative pb-px" : undefined}>
               {row.kind === "project" ? (
                 <ProjectHeader row={row} />
               ) : row.kind === "thread" ? (
@@ -841,6 +881,8 @@ function VirtualRows({
                   childWorks={row.childWorks}
                   onToggleChildren={row.parentId ? undefined : onToggleChildren}
                   parentId={row.parentId}
+                  nested={row.nested}
+                  child={!!row.below}
                 />
               ) : row.kind === "more" ? (
                 <MoreRow row={row} onToggle={onToggleMore} />
@@ -853,8 +895,10 @@ function VirtualRows({
               ) : row.kind === "loadall" ? (
                 <LoadAllRow />
               ) : (
-                <div className={cn("flex h-full items-center text-xs text-sidebar-muted-foreground", row.nested ? "ps-10" : "ps-9")}>{row.text}</div>
+                <div className="flex h-full items-center text-xs text-sidebar-muted-foreground" style={{ paddingInlineStart: threadIndent(row.nested ?? true, row.nested !== undefined) }}>{row.text}</div>
               )}
+              {/* After the row, whose fill would cover it. */}
+              {row.kind === "thread" && row.below ? <BranchLine nested={row.nested} last={row.below === "last"} /> : null}
             </div>
           ))}
         </div>
@@ -898,7 +942,7 @@ function MoreRow({ row, onToggle }: { row: Extract<SidebarRow, { kind: "more" }>
       }}
       className={cn(
         "h-7 w-full rounded-md text-left text-xs text-sidebar-muted-foreground hover:bg-sidebar-row-hover hover:text-sidebar-foreground",
-        row.flat ? "ps-3" : "ps-9",
+        row.flat ? "ps-3" : "ps-15.5",
       )}
     >
       {showLocal
@@ -1350,16 +1394,17 @@ export function SidebarContent() {
 
     const pushThread = (thread: ThreadSummary, prefix: string, context?: string) => {
       const open = thread.childCount > 0 && !!childrenOpen[thread.id];
-      out.push({ kind: "thread", key: `${prefix}:${thread.id}`, thread, context, childrenOpen: open, childWorks: !open && busyIds.has(thread.id), parentId: parentSession(thread) });
+      const nested = prefix === "t";
+      out.push({ kind: "thread", key: `${prefix}:${thread.id}`, thread, context, childrenOpen: open, childWorks: !open && busyIds.has(thread.id), parentId: parentSession(thread), nested });
       if (!open) return;
       const children = childrenOf.get(thread.id) ?? [];
       const { listed, archived } = childrenBelow(children, above.ids, (child) => filters.showArchived || works(child) || child.id === activeId);
       if (children.length === 0 || (listed.length === 0 && archived > 0)) {
         const text = archived > 0 ? `${t("sidebar.archived")} ${archived}` : childrenLoading[thread.id] || t("drawer.noChildren");
-        out.push({ kind: "empty", key: `ce:${prefix}:${thread.id}`, text, nested: true });
+        out.push({ kind: "empty", key: `ce:${prefix}:${thread.id}`, text, nested });
       }
       for (const child of listed) {
-        out.push({ kind: "thread", key: `c:${prefix}:${thread.id}:${child.id}`, thread: child, childWorks: busyIds.has(child.id), parentId: thread.id });
+        out.push({ kind: "thread", key: `c:${prefix}:${thread.id}:${child.id}`, thread: child, childWorks: busyIds.has(child.id), parentId: thread.id, nested, below: child === listed.at(-1) ? "last" : "more" });
       }
     };
     const pushList = (list: ThreadSummary[], prefix: string, key: string, size: number, context?: (thread: ThreadSummary) => string | undefined) => {

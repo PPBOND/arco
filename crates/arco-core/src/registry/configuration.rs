@@ -454,14 +454,10 @@ fn builtin_spec(
     let installed = || {
         let found = builtin.commands.iter().find_map(|cmd| detection::acp(cmd));
         #[cfg(all(windows, target_arch = "x86_64"))]
-        if builtin.id == "magpie" {
-            if let Some(root) = std::env::var_os("LOCALAPPDATA")
-                .map(PathBuf::from)
-                .filter(|p| p.is_absolute())
-            {
-                let path = root.join("Programs/ArcoMagpie/arco-magpie.exe");
-                return Some(found.filter(|_| !path.is_file()).unwrap_or(path));
-            }
+        if builtin.id == "magpie"
+            && let Some(path) = crate::harness::magpie::program()
+        {
+            return Some(found.filter(|_| !path.is_file()).unwrap_or(path));
         }
         found
     };

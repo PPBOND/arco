@@ -215,6 +215,23 @@ impl Registry {
         if entry.retired.load(Ordering::Acquire) {
             return Err(unavailable());
         }
+        Self::mark_active(entry, user_action);
+        Ok(guard)
+    }
+
+    // Detection already holds detection_refresh. An installer holding the
+    // write lease needs that same mutex to publish its replacement.
+    pub(crate) fn try_probe(&self, id: &str) -> Option<OwnedRwLockReadGuard<()>> {
+        let entry = self.agents.get(id)?;
+        let guard = entry.access.clone().try_read_owned().ok()?;
+        if entry.retired.load(Ordering::Acquire) {
+            return None;
+        }
+        Self::mark_active(entry, true);
+        Some(guard)
+    }
+
+    fn mark_active(entry: &Entry, user_action: bool) {
         let mut activity = entry.activity.lock().unwrap();
         if user_action || (!activity.in_use && activity.last_release.is_none()) {
             activity.warm_since = Instant::now();
@@ -224,7 +241,6 @@ impl Registry {
             activity.release_requested = false;
         }
         activity.in_use = true;
-        Ok(guard)
     }
 
     pub(crate) fn request_release(&self, id: &str) {

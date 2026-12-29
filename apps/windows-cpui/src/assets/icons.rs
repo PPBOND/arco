@@ -73,11 +73,25 @@ pub(crate) fn arco_mark(ui: &mut Ui<'_>, size: f32) {
     });
 }
 
-/// A project: a folder in the accent color. No conversation has a mark like it.
+/// A project: a folder in two tones of the accent color. No conversation has a mark like it.
 pub(crate) fn project_folder(ui: &mut Ui<'_>, size: f32) {
+    folder(ui, "project-folder", size);
+}
+
+/// The folder of a project whose conversations show below it.
+pub(crate) fn open_project_folder(ui: &mut Ui<'_>, size: f32) {
+    folder(ui, "project-folder-open", size);
+}
+
+fn folder(ui: &mut Ui<'_>, name: &str, size: f32) {
     let theme = ui.theme();
-    let ink = theme.accent.mix(theme.background, 0.1);
-    let icon = icon_color_at(ui, "project-folder", false, ink, size);
+    // Its larger part is translucent, which a dark surface would swallow without more light.
+    let ink = if theme.is_dark() {
+        theme.accent.mix(theme.foreground, 0.2)
+    } else {
+        theme.accent.mix(theme.background, 0.1)
+    };
+    let icon = icon_color_at(ui, name, false, ink, size);
     ui.image(&icon).size(size, size);
 }
 
@@ -297,6 +311,8 @@ pub(super) fn raster_icon(key: &IconKey) -> Bitmap {
         )
     } else if name == "project-folder" {
         Some(include_str!("../../assets/project-folder.svg"))
+    } else if name == "project-folder-open" {
+        Some(include_str!("../../assets/project-folder-open.svg"))
     } else {
         product()["icons"][name].as_str()
     };

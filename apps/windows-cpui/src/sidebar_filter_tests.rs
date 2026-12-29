@@ -179,7 +179,7 @@ fn sidebar_paging_groups_the_project_and_keeps_global_history_separate() {
         let path = "C:/fixture/workspace";
         let fonts = assets::fonts(&app.product.prefs);
         let mut d = Driver {
-            r: Offscreen::with_fonts(width, 530., 1.25, &fonts).unwrap(),
+            r: Offscreen::with_fonts(width, 566., 1.25, &fonts).unwrap(),
             ctx: Context::new(Theme {
                 motion: 0.,
                 ..assets::theme(&app.product.prefs, dark)

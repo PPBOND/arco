@@ -11,36 +11,40 @@ impl Conversation {
         })
     }
 
-    pub(super) fn sidebar_project(&mut self, ui: &mut Ui<'_>, entry: &Row, hover: cpui::Color) {
+    pub(super) fn sidebar_project(
+        &mut self,
+        ui: &mut Ui<'_>,
+        entry: &Row,
+        hover: cpui::Color,
+        width: f32,
+    ) {
         let Row::Project(path, name, open, count, state, running) = entry else {
             return;
         };
+        // The same rhythm as the conversations: a fill of 32 px and 2 px to the next one.
+        const HEIGHT: f32 = 34.;
         ui.row()
             .w_fill()
-            .pl(grid::START + 2.)
-            .pr(grid::EDGE)
-            .h(36)
+            .px(grid::EDGE)
+            .h(HEIGHT)
             .items_center()
             .gap(0)
             .children(|ui| {
-                let icon = assets::icon_color_at(
-                    ui,
-                    if *open {
-                        "chevron-down"
-                    } else {
-                        "chevron-right"
-                    },
-                    false,
-                    ui.theme().muted_foreground,
-                    12.,
-                );
-                let arrow = ui
-                    .image(&icon)
-                    .button(format!("{}: {name}", assets::t("sidebar.projects")))
-                    .size(12, 12)
-                    .response();
+                let menu_open = ui.local("project-menu", || false);
+                // Keep the targets alive when the pointer leaves the shrinking title
+                // for a button or for the dropdown anchored to it.
+                let lit = |ui: &Ui<'_>, row: &cpui::Response| {
+                    let rect = row.rect();
+                    let over = ui.pointer().is_some_and(|(x, y)| {
+                        rect.h > 0.
+                            && (y - rect.y - rect.h / 2.).abs() < HEIGHT / 2.
+                            && (0.0..width).contains(&(x - rect.x + grid::EDGE))
+                    });
+                    over || menu_open || row.focused() || ui.input().touch
+                };
                 let alert = state.filter(|m| *m != model::Mark::Running);
-                let response = project_button(ui, name, alert, running.any, hover);
+                let state = (alert, running.any);
+                let response = project_button(ui, name, *open, state, hover, lit);
                 // The rows below an open project speak for themselves.
                 if let Some(alert) = alert.filter(|_| !*open) {
                     project_mark(ui, alert);
@@ -56,17 +60,7 @@ impl Conversation {
                 } else if runs {
                     thread_mark(ui, model::Mark::Running);
                 }
-                // Keep the targets alive when the pointer leaves the shrinking title
-                // for a button or for the dropdown anchored to it.
-                let rect = response.rect();
-                let over_row = ui.pointer().is_some_and(|(x, y)| {
-                    rect.h > 0.
-                        && (y - rect.y - rect.h / 2.).abs() < 18.
-                        && x >= arrow.rect().x - 12.
-                        && x < arrow.rect().x + ui.available_width() + 18.
-                });
-                let menu_open = ui.local("project-menu", || false);
-                if over_row || menu_open || response.focused() || ui.input().touch {
+                if lit(ui, &response) {
                     let open = self.project_quick_actions(ui, path, name);
                     if open != menu_open {
                         ui.local_mut("project-menu", || false, |v| *v = open);
@@ -79,7 +73,7 @@ impl Conversation {
                         }
                     });
                 }
-                if response.clicked() || arrow.clicked() {
+                if response.clicked() {
                     #[cfg(windows)]
                     self.return_local();
                     let mut expanded = self.product.prefs["projectExpanded"]
@@ -215,12 +209,10 @@ impl Conversation {
         &mut self,
         ui: &mut Ui<'_>,
         thread: &ThreadSummary,
-        depth: usize,
         context: Option<&str>,
-        nested: bool,
-        colors: RowColors,
+        level: Level,
+        hover: cpui::Color,
     ) {
-        let RowColors { item_hover, .. } = colors;
         let stable = self.product.continuity.logical.root(&thread.id);
         let root = (stable != thread.id).then(|| stable.to_owned());
         let stable = root.as_deref().unwrap_or(&thread.id);
@@ -239,25 +231,24 @@ impl Conversation {
             let current = if self.remote_active() { "" } else { current };
             let mut selected = current;
             let mut theme = ui.theme();
-            // Project threads use one extra indent. Recent and pinned copies stay flush.
             theme.radius_sm = ROUND;
             theme.spacing = grid::PAD;
-            // The item fills its line with this color, which is the card's for the open conversation.
+            // The whole row has the fill, also the room before the icon. The item paints its part
+            // of it once more, so it needs the same color.
             theme.muted = if active {
                 assets::color(&assets::current_palette()["sidebarRowActive"])
             } else {
-                item_hover
+                hover
             };
-            let indent = thread_indent(ui, nested, depth);
-            let (response, toggle) = self.thread_content(
+            let (response, clicked, toggle) = self.thread_content(
                 ui,
                 thread,
                 context,
                 standing,
-                (&icon, theme, indent),
+                (&icon, theme, level, hover),
                 &mut selected,
             );
-            let changed = selected != current || response.clicked() && thread.id == self.child.id;
+            let changed = selected != current || clicked && thread.id == self.child.id;
             let moved = self.product.sidebar.places.slid(&response);
             // Enter opens the row that has the focus, wherever it is.
             let slid = moved && ui.input().released;
@@ -265,7 +256,8 @@ impl Conversation {
             if toggle && !slid {
                 self.toggle_children(&thread.id);
             }
-            if response.clicked() && !slid {
+            if clicked && !slid {
+                self.product.usage_board.open = false;
                 #[cfg(windows)]
                 self.return_local();
                 self.product.settings_page = None;
@@ -296,16 +288,18 @@ impl Conversation {
         thread: &'a ThreadSummary,
         context: Option<&str>,
         standing: Standing,
-        (icon, theme, indent): (&cpui::Bitmap, cpui::Theme, f32),
+        (icon, theme, level, hover): (&cpui::Bitmap, cpui::Theme, Level, cpui::Color),
         selected: &mut &'a str,
-    ) -> (cpui::Response, bool) {
-        let mut toggle = false;
+    ) -> (cpui::Response, bool, bool) {
+        const GAP: f32 = 2.;
+        let (mut toggle, mut lead) = (false, false);
+        // The arrow stands before the icon where a project leaves room for it, and else at the end.
+        let leads = thread.child_count > 0 && level.nested && level.depth == 0;
         let response = ui
             .row()
             .w_fill()
-            .h(34)
-            .pl(indent)
-            .pr(grid::EDGE)
+            .h(THREAD_ROW)
+            .px(grid::EDGE)
             .items_center()
             .children(|ui| {
                 let mut state = model::mark(thread, &self.product.prefs);
@@ -319,27 +313,24 @@ impl Conversation {
                     state = Some(model::Mark::Running);
                 }
                 let saving = self.sidebar_pending("threadId", &thread.id);
-                // A button at the end has its own room around the icon.
-                let button_last = thread.child_count > 0 && state.is_none() && !saving;
+                let ends = thread.child_count > 0 && !leads;
                 // The title needs the room where the row has more to show than its time.
-                let aged =
-                    thread.child_count == 0 && state.is_none() && !saving && context.is_none();
-                let end = if button_last {
-                    0.
-                } else {
-                    grid::END - grid::EDGE
-                };
-                let row = ui.row().w_fill().h(32).pr(end).rounded(ROUND);
-                let mut row = row.items_center().gap(2);
+                let aged = state.is_none() && !saving && context.is_none();
+                // An arrow that stands last has its own room around it.
+                let last = ends && state.is_none() && !saving && !aged;
+                let end = if last { 2. } else { grid::END - grid::EDGE };
+                let indent = level.icon() - grid::PAD - grid::EDGE;
+                let row = ui.row().w_fill().h(32).pl(indent).pr(end).rounded(ROUND);
+                let mut row = row.items_center().gap(GAP);
                 row = match standing {
                     Standing::Focused => open_row(row, &theme),
                     Standing::Beside => {
                         let card = assets::color(&assets::current_palette()["sidebarRowActive"]);
                         row.bg(card.alpha(card.a * 0.5))
                     }
-                    Standing::Closed => row,
+                    Standing::Closed => row.hover(|style| style.bg(hover)),
                 };
-                row.children(|ui| {
+                let (response, fill) = row.children_with_response(|ui| {
                     ui.with_theme(theme, |ui| {
                         let title = &self.title_owner(thread).title;
                         let item = ui
@@ -355,7 +346,14 @@ impl Conversation {
                                 ui.text(context).text_size(12.).muted().truncate();
                             });
                         }
-                        toggle = self.child_toggle(ui, thread);
+                        if ends {
+                            toggle = self.child_toggle(ui, thread);
+                        } else if leads && !sidebar.children_open.contains(&thread.id) {
+                            ui.row().pr(4).children(|ui| {
+                                let count = ui.text(thread.child_count).text_size(12.);
+                                count.tabular_nums(true).muted();
+                            });
+                        }
                         let running = state == Some(model::Mark::Running);
                         let own = (saving || thread.status == arco_proto::ThreadStatus::Running)
                             .then_some(&thread.id);
@@ -373,9 +371,36 @@ impl Conversation {
                         }
                         response
                     })
-                })
+                });
+                // The fill already receives pointer events. Reuse its left padding
+                // instead of laying out a separate hit target on every row.
+                if indent > 0.
+                    && ui
+                        .pointer()
+                        .is_some_and(|(x, _)| x < fill.rect().x + indent)
+                {
+                    if fill.hovered() {
+                        ui.set_cursor(cpui::CursorIcon::Pointer);
+                    }
+                    if fill.clicked() {
+                        lead = true;
+                        *selected = thread.id.as_str();
+                    }
+                }
+                // Above the fill, which reaches below them.
+                if leads {
+                    let left = level.icon() - 1. - LEAD;
+                    let place = ui.row().absolute().left(left).top((THREAD_ROW - LEAD) / 2.);
+                    place.children(|ui| toggle = self.child_arrow(ui, thread));
+                }
+                level.lines(ui, THREAD_ROW, true);
+                response
             });
-        (response, toggle)
+        let clicked = lead
+            || response.clicked()
+            || ui.key_pressed_on(&response, cpui::Key::Enter)
+            || ui.key_pressed_on(&response, cpui::Key::Space);
+        (response, clicked, toggle)
     }
 
     fn thread_context(&mut self, ui: &mut Ui<'_>, thread: &ThreadSummary) {
@@ -520,24 +545,65 @@ impl Conversation {
         ui.copy_text(id.split_once(':').map_or(id, |(_, native)| native));
         ui.toast(assets::t("common.copied")).success();
     }
+    /// What unfolds the child sessions of a conversation is called, and whether they show.
+    fn children_label(&self, thread: &ThreadSummary) -> (String, bool) {
+        let label = assets::text(&self.product.prefs, "sidebar.children")
+            .replace("{n}", &thread.child_count.to_string());
+        let open = self.product.sidebar.children_open.contains(&thread.id);
+        (label, open)
+    }
+
+    /// The arrow before the icon of a conversation that has child sessions.
+    fn child_arrow(&self, ui: &mut Ui<'_>, thread: &ThreadSummary) -> bool {
+        let (label, open) = self.children_label(thread);
+        let icon = assets::icon(ui, chevron(open), false);
+        let mut theme = ui.theme();
+        theme.control_height_sm = LEAD;
+        theme.radius = 4.;
+        ui.with_theme(theme, |ui| {
+            ui.button(&label)
+                .icon(&icon)
+                .icon_only()
+                .icon_size(grid::ARROW)
+                .ghost()
+                .small()
+                .expanded(open)
+                .tooltip(&label)
+                .clicked()
+        })
+    }
+
+    /// The same at the end of a row that has no room there, with the number of child sessions.
     fn child_toggle(&self, ui: &mut Ui<'_>, thread: &ThreadSummary) -> bool {
-        if thread.child_count > 0 {
-            let open = self.product.sidebar.children_open.contains(&thread.id);
-            let label = assets::text(&self.product.prefs, "sidebar.children")
-                .replace("{n}", &thread.child_count.to_string());
-            if assets::button(
-                ui,
-                if open {
-                    "chevron-down"
-                } else {
-                    "chevron-right"
-                },
-                &label,
-            ) {
-                return true;
-            }
-        }
-        false
+        const ARROW: f32 = 11.;
+        let (label, open) = self.children_label(thread);
+        let count = thread.child_count.to_string();
+        let icon = assets::icon(ui, chevron(open), false);
+        let words = ui.font_system().measure(cpui::Font::ui(11.5), &count);
+        let place = ui.row().w(words.ceil() + ARROW + 11.);
+        let response = place.children(|ui| {
+            ui.disclosure_row(&label, Some(open), |ui, row| {
+                let theme = ui.theme();
+                let lit = if row.hovered() { 0.07 } else { 0. };
+                let fill = theme.foreground.alpha(lit);
+                let line = ui.row().w_fill().h(20).px(4).gap(2).rounded(4).bg(fill);
+                line.items_center().children(|ui| {
+                    ui.text(&count).text_size(11.5).tabular_nums(true).muted();
+                    ui.spacer();
+                    ui.image(&icon).size(ARROW, ARROW);
+                });
+            })
+        });
+        ui.tooltip(&response, &label);
+        response.clicked()
+    }
+}
+
+fn chevron(open: bool) -> &'static str {
+    if open {
+        "chevron-down"
+    } else {
+        "chevron-right"
     }
 }
 
@@ -550,10 +616,83 @@ enum Standing {
     Closed,
 }
 
-fn thread_indent(ui: &mut Ui<'_>, nested: bool, depth: usize) -> f32 {
-    let left = if nested { grid::OPENED } else { grid::START } - grid::PAD;
-    if depth == 0 {
-        return left;
+const THREAD_ROW: f32 = 34.;
+/// The side of the arrow's button before an icon.
+const LEAD: f32 = 16.;
+
+/// Where the row of a conversation stands: in a project or not, how far below another
+/// conversation, and at which of these levels more rows follow.
+#[derive(Clone, Copy)]
+pub(super) struct Level {
+    pub width: f32,
+    pub nested: bool,
+    pub depth: usize,
+    pub below: u8,
+}
+
+impl Level {
+    /// Where the icon starts in a sidebar of this width.
+    fn visible_depth(self) -> usize {
+        let room = (self.width - 120. - column(self.nested)).max(0.);
+        self.depth
+            .min(MOST_LEVELS)
+            .min((room / grid::CHILD) as usize)
     }
-    (left + depth.min(6) as f32 * 16.).min((ui.available_width() - 128.).max(left))
+
+    pub(super) fn icon(self) -> f32 {
+        let left = column(self.nested);
+        if self.depth == 0 {
+            return left;
+        }
+        left + self.visible_depth() as f32 * grid::CHILD
+    }
+
+    /// The lines that lead here from the conversations above, over the whole height of the row.
+    pub(super) fn lines(self, ui: &mut Ui<'_>, height: f32, thread: bool) {
+        // They hang from the middle of the parent's icon and end short of the child's.
+        const FROM: f32 = 7.;
+        const TO: f32 = 16.;
+        const TURN: f32 = 4.;
+        if self.depth == 0 || (!thread && self.below == 0) {
+            return;
+        }
+        let last = self.visible_depth();
+        if last == 0 {
+            return;
+        }
+        let ink = ui.theme().foreground.alpha(0.2);
+        let place = ui.row().absolute().left(0).top(0);
+        place.children(|ui| {
+            let lines = ui.canvas(self.icon(), height);
+            lines.pointer_events_none().paint(|p| {
+                let middle = THREAD_ROW / 2.;
+                for depth in 1..=last {
+                    let parent = Self {
+                        depth: depth - 1,
+                        ..self
+                    };
+                    let icon = parent.icon();
+                    let (x, end) = (icon + FROM, icon + TO);
+                    let more = self.below & (1 << depth) != 0;
+                    if more {
+                        p.rect(cpui::Rect::new(x, 0., 1., height), ink);
+                    }
+                    if depth < last || !thread || self.depth > last {
+                        continue;
+                    }
+                    if more {
+                        p.rect(cpui::Rect::new(x + 1., middle, end - x - 1., 1.), ink);
+                    } else {
+                        let (x, y) = (x + 0.5, middle + 0.5);
+                        let mut path = cpui::Path::new();
+                        path.move_to(x, 0.)
+                            .line_to(x, y - TURN)
+                            .quad_to(x, y, x + TURN, y)
+                            .line_to(end, y);
+                        p.stroke_path(&path, cpui::StrokeStyle::new(1.), ink);
+                    }
+                }
+            });
+        });
+    }
 }

@@ -243,7 +243,7 @@ checksum = "33ca55ee147b1926dbea904f50fe4902494e97bc742205abbbf10c709e43815f"
 
 [[package]]
 name = "arco-agent-acp"
-version = "1.1.17"
+version = "1.1.18"
 dependencies = [
  "arco-agent-api",
  "arco-proto",
@@ -258,7 +258,7 @@ dependencies = [
 
 [[package]]
 name = "arco-agent-api"
-version = "1.1.17"
+version = "1.1.18"
 dependencies = [
  "arco-proto",
  "async-trait",
@@ -274,7 +274,7 @@ dependencies = [
 
 [[package]]
 name = "arco-agent-claude"
-version = "1.1.17"
+version = "1.1.18"
 dependencies = [
  "arco-agent-api",
  "arco-proto",
@@ -287,7 +287,7 @@ dependencies = [
 
 [[package]]
 name = "arco-agent-codex"
-version = "1.1.17"
+version = "1.1.18"
 dependencies = [
  "arco-agent-api",
  "arco-proto",
@@ -300,7 +300,7 @@ dependencies = [
 
 [[package]]
 name = "arco-agent-pi"
-version = "1.1.17"
+version = "1.1.18"
 dependencies = [
  "arco-agent-api",
  "arco-proto",
@@ -313,7 +313,7 @@ dependencies = [
 
 [[package]]
 name = "arco-core"
-version = "1.1.17"
+version = "1.1.18"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -363,7 +363,7 @@ dependencies = [
 
 [[package]]
 name = "arco-mobile"
-version = "1.1.17"
+version = "1.1.18"
 dependencies = [
  "arco-proto",
  "arco-relay-client",
@@ -377,7 +377,7 @@ dependencies = [
 
 [[package]]
 name = "arco-proto"
-version = "1.1.17"
+version = "1.1.18"
 dependencies = [
  "serde",
  "serde_json",
@@ -386,7 +386,7 @@ dependencies = [
 
 [[package]]
 name = "arco-relay-channel"
-version = "1.1.17"
+version = "1.1.18"
 dependencies = [
  "anyhow",
  "arco-proto",
@@ -403,7 +403,7 @@ dependencies = [
 
 [[package]]
 name = "arco-relay-client"
-version = "1.1.17"
+version = "1.1.18"
 dependencies = [
  "anyhow",
  "arco-relay-channel",
@@ -429,7 +429,7 @@ dependencies = [
 
 [[package]]
 name = "arco-ssh-terminal"
-version = "1.1.17"
+version = "1.1.18"
 dependencies = [
  "alacritty_terminal",
  "serde",
@@ -439,7 +439,7 @@ dependencies = [
 
 [[package]]
 name = "arco-store-antigravity"
-version = "1.1.17"
+version = "1.1.18"
 dependencies = [
  "arco-agent-api",
  "arco-proto",
@@ -450,14 +450,14 @@ dependencies = [
 
 [[package]]
 name = "arco-store-sqlite"
-version = "1.1.17"
+version = "1.1.18"
 dependencies = [
  "rusqlite",
 ]
 
 [[package]]
 name = "arco-windows-cpui"
-version = "1.1.17"
+version = "1.1.18"
 dependencies = [
  "anyhow",
  "arco-agent-api",

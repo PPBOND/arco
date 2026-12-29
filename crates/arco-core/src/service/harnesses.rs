@@ -1,7 +1,7 @@
 //! The programs behind the agents: what is installed, what is newer, and running the command that
 //! installs or updates one when the user asks for it.
 use super::*;
-use crate::harness::{self, Command};
+use crate::harness::{self, Plan};
 use arco_agent_api::{WireLog, process::Process, terminal};
 use tokio::sync::{OwnedRwLockWriteGuard, oneshot};
 
@@ -70,10 +70,39 @@ impl State {
 
 type Leases = Vec<OwnedRwLockWriteGuard<()>>;
 
+fn manual_program(settings: &Settings, id: &str) -> bool {
+    settings
+        .agents
+        .get(id)
+        .is_some_and(|cfg| cfg.binary_path.is_some())
+        || settings
+            .custom_acp_agents
+            .iter()
+            .any(|agent| agent.id == id)
+}
+
 impl Core {
+    async fn agents_for_harnesses(&self) -> Vec<AgentInfo> {
+        let agents = self.agents(false).await;
+        // Magpie can appear or disappear outside Arco. Its snapshot checks
+        // the resolved file without starting a process or probing other agents.
+        #[cfg(all(windows, target_arch = "x86_64", feature = "acp"))]
+        if let Some(known) = agents.iter().find(|a| a.id == "magpie")
+            && let Ok(refresh) = self.detection_refresh.try_lock()
+            && let Ok(agent) = self.registry().get("magpie")
+            && let Ok(Some(now)) = tokio::task::spawn_blocking(move || agent.snapshot()).await
+            && (known.installed != now.installed || known.path != now.path)
+        {
+            self.forget_agent_options(&["magpie"]);
+            self.replace_agent_info_locked(now, refresh);
+            return self.agents(false).await;
+        }
+        agents
+    }
+
     /// Every harness that an agent runs on or could run on.
     pub(crate) async fn harnesses(self: &Arc<Self>) -> Vec<HarnessInfo> {
-        let agents = self.agents(false).await;
+        let agents = self.agents_for_harnesses().await;
         let core = self.clone();
         tokio::task::spawn_blocking(move || core.describe_harnesses(&agents))
             .await
@@ -97,12 +126,12 @@ impl Core {
                 } else {
                     HarnessAction::Install
                 };
-                let command = harness::command(maker, source.as_ref().zip(program), action);
-                let manual = settings
-                    .agents
-                    .get(&agent.id)
-                    .is_some_and(|cfg| cfg.binary_path.is_some())
-                    || custom.iter().any(|c| c.id == agent.id);
+                let manual = manual_program(&settings, &agent.id);
+                let command = if manual && agent.id == "magpie" {
+                    None
+                } else {
+                    harness::command(maker, source.as_ref().zip(program), action)
+                };
                 let uninstall_command = if manual {
                     None
                 } else {
@@ -111,7 +140,7 @@ impl Core {
                         source.as_ref().zip(program),
                         HarnessAction::Uninstall,
                     )
-                    .map(|c| c.shown)
+                    .map(Plan::shown)
                 };
                 let version = agent
                     .version
@@ -148,7 +177,7 @@ impl Core {
                     source: source.and_then(|source| Some(source.name()?.into())),
                     latest,
                     checked_at,
-                    command: command.map(|command| command.shown),
+                    command: command.map(Plan::shown),
                     agents: agents
                         .iter()
                         .filter(|other| harness_of(&other.id) == agent.id)
@@ -252,21 +281,17 @@ impl Core {
             self.publish_harnesses().await;
             return Ok(());
         }
-        let agents = self.agents(false).await;
+        let agents = self.agents_for_harnesses().await;
         let agent = agents.iter().find(|agent| agent.id == id);
         let agent = agent.ok_or_else(|| not_found("Unknown harness"))?;
         let maker = harness::maker(&id);
-        if action == HarnessAction::Uninstall {
+        if action == HarnessAction::Uninstall || id == "magpie" {
             let settings = self.home.settings_snapshot();
-            if !agent.installed
-                || settings
-                    .agents
-                    .get(&id)
-                    .is_some_and(|cfg| cfg.binary_path.is_some())
-                || settings.custom_acp_agents.iter().any(|c| c.id == id)
+            if (action == HarnessAction::Uninstall && !agent.installed)
+                || manual_program(&settings, &id)
             {
                 return Err(bad_request(
-                    "This program was selected manually. Remove it from Arco instead.",
+                    "This program is not managed by Arco. Check the selected program in Settings.",
                 ));
             }
         }
@@ -277,7 +302,17 @@ impl Core {
         let source = program.map(|program| harness::source(maker, program));
         let command = harness::command(maker, source.as_ref().zip(program), action)
             .ok_or_else(|| bad_request("Arco does not know how to do this for this harness"))?;
-        let (serial, stopped) = self.harnesses.0.lock().unwrap().start(&id, action)?;
+        let (serial, stopped) = {
+            let mut state = self.harnesses.0.lock().unwrap();
+            let started = state.start(&id, action)?;
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            if let Plan::Magpie(op) = &command
+                && let Some(task) = state.tasks.get_mut(&id)
+            {
+                task.shown.output = Some(Plan::Magpie(*op).shown());
+            }
+            started
+        };
         let users: Vec<_> = agents
             .iter()
             .filter(|agent| harness_of(&agent.id) == id)
@@ -300,6 +335,7 @@ impl Core {
         let (core, name) = (self.clone(), agent.name.clone());
         tokio::spawn(async move {
             let ended = tokio::select! {
+                biased;
                 _ = stopped => None,
                 ended = core.run_command(&id, serial, &name, command) => Some(ended),
             };
@@ -328,8 +364,8 @@ impl Core {
         if settings
             .agents
             .get("magpie")
-            .is_some_and(|s| !s.enabled || s.removed || s.binary_path.is_some())
-            || settings.custom_acp_agents.iter().any(|c| c.id == "magpie")
+            .is_some_and(|s| !s.enabled || s.removed)
+            || manual_program(&settings, "magpie")
         {
             return;
         }
@@ -346,10 +382,9 @@ impl Core {
         }
         let core = self.clone();
         tokio::spawn(async move {
-            let Some(root) = std::env::var_os("LOCALAPPDATA") else {
+            let Some(program) = harness::magpie::program() else {
                 return;
             };
-            let program = PathBuf::from(root).join("Programs/ArcoMagpie/arco-magpie.exe");
             let Ok(Some(current)) =
                 tokio::task::spawn_blocking(move || harness::magpie_version(&program)).await
             else {
@@ -420,6 +455,17 @@ impl Core {
     /// Looks at the program again. Agents remember what they learned about the old one.
     async fn renew_agents(self: &Arc<Self>, ids: &[String], leases: Leases) {
         if leases.is_empty() {
+            // The managed path is known even before the first download. Do
+            // not start unrelated agents just to pick up a new Magpie binary.
+            #[cfg(all(windows, target_arch = "x86_64", feature = "acp"))]
+            if matches!(ids, [id] if id=="magpie") {
+                let _refresh = self.detection_refresh.lock().await;
+                let mut kept = self.agents_known();
+                kept.retain(|info| info.id != "magpie");
+                self.forget_agent_options(&["magpie"]);
+                self.redetect_changed(kept).await;
+                return;
+            }
             self.agents(true).await;
             return;
         }
@@ -452,8 +498,17 @@ impl Core {
         id: &str,
         serial: u64,
         name: &str,
-        command: Command,
+        plan: Plan,
     ) -> std::result::Result<(), String> {
+        let command = match plan {
+            Plan::Program(command) => command,
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            Plan::Magpie(action) => {
+                return harness::magpie::run(action)
+                    .await
+                    .map_err(|e| e.to_string());
+            }
+        };
         if command.asks {
             return match terminal::run(command.spec, name).await {
                 Ok(true) => Ok(()),
@@ -532,4 +587,165 @@ fn late_completion_keeps_restarted_installation() {
     assert!(state.tasks["codex"].stop.is_some());
     state.finish("codex", new, None);
     assert!(state.tasks.is_empty());
+}
+
+#[cfg(all(test, feature = "acp"))]
+#[tokio::test]
+async fn magpie_refresh_does_not_wait_for_the_installer_it_blocks() {
+    let root = tempfile::tempdir().unwrap();
+    let home = Home::open(root.path().join("arco"), root.path().into()).unwrap();
+    let program = root.path().join("not-installed.exe");
+    let agent: Arc<dyn arco_agent_api::Agent> = Arc::new(arco_agent_acp::AcpAgent::new(
+        "magpie",
+        "Magpie",
+        arco_agent_api::process::SpawnSpec::new(program),
+    ));
+    let core = Core::new(home, Registry::new([agent]).unwrap());
+    let before = core.agents(false).await;
+    assert_eq!(before.len(), 1);
+    let lease = core.registry().exclusive("magpie").unwrap();
+    let during = tokio::time::timeout(Duration::from_secs(3), core.agents(true))
+        .await
+        .expect("detection blocked by the installer");
+    assert_eq!(during, before);
+    assert!(core.detection_refresh.try_lock().is_ok());
+    drop(lease);
+    assert_eq!(core.agents(true).await, before);
+}
+
+#[cfg(all(test, windows, target_arch = "x86_64", feature = "acp"))]
+#[tokio::test]
+async fn magpie_never_installs_over_a_manual_choice() {
+    let root = tempfile::tempdir().unwrap();
+    let home = Home::open(root.path().join("arco"), root.path().into()).unwrap();
+    let program = root.path().join("missing.exe");
+    let agent: Arc<dyn arco_agent_api::Agent> = Arc::new(arco_agent_acp::AcpAgent::new(
+        "magpie",
+        "Magpie",
+        arco_agent_api::process::SpawnSpec::new(program.clone()),
+    ));
+    let core = Core::new(home, Registry::new([agent]).unwrap());
+    for settings in [
+        serde_json::json!({"agents":{"magpie":{"enabled":true,"binaryPath":program}}}),
+        serde_json::json!({"agents":{"magpie":{"binaryPath":null}},"customAcpAgents":[{"id":"magpie","name":"Magpie","command":program}]}),
+    ] {
+        core.home.update_settings(settings, |_, _| Ok(())).unwrap();
+        let item = core.harnesses().await.remove(0);
+        assert!(!item.installed && item.command.is_none() && item.uninstall_command.is_none());
+        for action in [
+            HarnessAction::Install,
+            HarnessAction::Update,
+            HarnessAction::Uninstall,
+        ] {
+            let err = core
+                .run_harness(HarnessRunParams {
+                    harness: "magpie".into(),
+                    action,
+                })
+                .await
+                .unwrap_err();
+            assert!(err.message.contains("not managed"), "{err}");
+        }
+    }
+}
+
+#[cfg(all(test, windows, target_arch = "x86_64", feature = "acp"))]
+#[tokio::test]
+#[ignore = "downloads the public Magpie release in a disposable Windows profile"]
+async fn magpie_one_click_without_powershell() {
+    // Run in a child so no other test inherits the temporary profile or PATH.
+    const ROOT: &str = "ARCO_TEST_MAGPIE_ROOT";
+    let Some(root) = std::env::var_os(ROOT).map(PathBuf::from) else {
+        let dir = tempfile::tempdir().unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--ignored",
+                "--exact",
+                "service::harnesses::magpie_one_click_without_powershell",
+                "--nocapture",
+            ])
+            .env(ROOT, dir.path())
+            .env("PATH", "")
+            .env("LOCALAPPDATA", dir.path().join("local"))
+            .env("APPDATA", dir.path().join("roaming"))
+            .env("USERPROFILE", dir.path())
+            .env("HOME", dir.path())
+            .env("ARCO_HOME", dir.path().join("arco"))
+            .env_remove("MAGPIE_BASE_URL")
+            .env_remove("MAGPIE_API_KEY")
+            .env_remove("MAGPIE_KEY_FILE")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    };
+    assert_eq!(std::env::var_os("PATH").unwrap_or_default(), "");
+    let path = harness::magpie::program().unwrap();
+    assert_eq!(path, root.join("local/Programs/ArcoMagpie/arco-magpie.exe"));
+    assert!(!path.exists());
+    let home = Home::open(root.join("arco"), root.clone()).unwrap();
+    let mut spec = arco_agent_api::process::SpawnSpec::new(path.clone());
+    spec.args.push("acp".into());
+    let agent: Arc<dyn arco_agent_api::Agent> =
+        Arc::new(arco_agent_acp::AcpAgent::new("magpie", "Magpie", spec));
+    let core = Core::new(home, Registry::new([agent]).unwrap());
+    let before = core.harnesses().await.remove(0);
+    assert!(!before.installed && before.command.is_some() && !path.exists());
+    core.run_harness(HarnessRunParams {
+        harness: "magpie".into(),
+        action: HarnessAction::Install,
+    })
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(165), async {
+        loop {
+            let item = core.harnesses().await.remove(0);
+            if let Some(task) = item.task {
+                assert!(task.error.is_none(), "{:?}", task.error);
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            } else {
+                assert!(item.installed && item.uninstall_command.is_some());
+                let version = item.version.unwrap();
+                let output = std::process::Command::new(&path)
+                    .arg("--version")
+                    .output()
+                    .unwrap();
+                assert!(output.status.success());
+                assert_eq!(
+                    String::from_utf8_lossy(&output.stdout).trim(),
+                    format!("arco-magpie {version}")
+                );
+                println!("Verified clean install of Magpie {version} without PATH");
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let moved = root.join("moved.exe");
+    std::fs::rename(&path, &moved).unwrap();
+    assert!(!core.harnesses().await[0].installed);
+    std::fs::rename(&moved, &path).unwrap();
+    assert!(core.harnesses().await[0].installed);
+    core.run_harness(HarnessRunParams {
+        harness: "magpie".into(),
+        action: HarnessAction::Uninstall,
+    })
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let item = core.harnesses().await.remove(0);
+            if let Some(task) = item.task {
+                assert!(task.error.is_none(), "{:?}", task.error);
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            } else {
+                assert!(!item.installed && item.command.is_some());
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(!path.exists() && !path.with_file_name("release.json").exists());
 }

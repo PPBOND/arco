@@ -207,6 +207,8 @@ pub(crate) struct Sidebar {
     pub peers: HashSet<usize>,
     pub expires: Option<i64>,
     pub rows: Vec<crate::sidebar::Row>,
+    /// For each row, the levels of child sessions that go on below it.
+    pub branches: Vec<u8>,
     pub busy_children: HashMap<String, Vec<String>>,
     /// The part of each conversation that stood above the projects because it needs the user.
     pub lifted: HashMap<String, u8>,
@@ -224,6 +226,7 @@ impl Default for Sidebar {
             peers: HashSet::new(),
             expires: None,
             rows: Vec::new(),
+            branches: Vec::new(),
             busy_children: HashMap::new(),
             lifted: HashMap::new(),
             places: Default::default(),

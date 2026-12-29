@@ -200,11 +200,25 @@ fn magpie_is_optional_and_uses_the_verified_release() {
         .unwrap();
     assert_eq!(agent.commands, ["arco-magpie"]);
     assert_eq!(agent.default_args, ["acp"]);
-    if on_path("pwsh").is_some() {
-        let command = install(magpie).unwrap();
-        assert!(!command.asks);
-        let script = command.spec.args.last().unwrap().to_string_lossy();
-        assert!(script.contains(&format!("{}/releases/download/", magpie.website)));
-        assert!(script.contains("Get-FileHash"));
+    let plan = command(Some(magpie), None, HarnessAction::Install).unwrap();
+    assert!(matches!(plan, Plan::Magpie(HarnessAction::Install)));
+    assert!(plan.shown().contains("PPBOND/magpie-harness"));
+    assert!(command(Some(magpie), None, HarnessAction::Uninstall).is_none());
+    let custom = Some((&Source::Other, Path::new(r"C:\Tools\arco-magpie.exe")));
+    for action in [
+        HarnessAction::Install,
+        HarnessAction::Update,
+        HarnessAction::Uninstall,
+    ] {
+        assert!(command(Some(magpie), custom, action).is_none());
     }
+    assert_eq!(known_magpie_version(magpie::PINNED_DIGEST), Some("0.6.2"));
+    assert_eq!(
+        known_magpie_version("5829c3ed7567a1212614b8a1468f379ed2805fbfcb34f4d421cbd577daba38ea"),
+        Some("0.6.1")
+    );
+    assert_eq!(
+        known_magpie_version("1f9a15dfd5047a270aa0882d4cf96f24fe89effc28b8159e2daf9a71efb30447"),
+        Some("0.5.1")
+    );
 }

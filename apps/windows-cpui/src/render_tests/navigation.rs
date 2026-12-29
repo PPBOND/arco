@@ -78,10 +78,9 @@ fn long_project_names_leave_room_for_sidebar_counts_and_the_thread_title() {
                 .unwrap()
         };
         let project = bounds(Role::Button, name);
-        let arrow = bounds(Role::Button, &format!("项目: {name}"));
         assert!(
-            arrow.x0 >= 0. && arrow.x1 <= project.x0 && project.x1 <= f64::from(width) - 18.,
-            "{project:?} {arrow:?}"
+            project.x0 == 8. && project.x1 <= f64::from(width) - 18.,
+            "{project:?}"
         );
         // The sidebar exposes the full name on its button, the header as plain text.
         let crumb = bounds(Role::Label, name);
@@ -167,7 +166,7 @@ fn project_quick_actions_keep_the_folder_state_and_use_its_path() {
 
 #[cfg(windows)]
 #[test]
-fn the_project_chevron_toggles_without_navigating() {
+fn a_project_folds_without_navigating_and_its_sessions_stand_below_its_name() {
     let mut app = fixture();
     let path = "C:/fixture/workspace";
     app.0.product.catalogue.projects = vec![arco_proto::Project {
@@ -185,7 +184,7 @@ fn the_project_chevron_toggles_without_navigating() {
     app.0.product.prefs["projectExpanded"] = json!({(path):false});
     let selected = app.0.selected.clone();
     let mut d = crate::test_driver::Driver::with_size(app, 1152., 720.);
-    d.click(cpui::accesskit::Role::Button, "项目: workspace");
+    d.click(cpui::accesskit::Role::Button, "workspace");
     assert_eq!(d.app.0.product.prefs["projectExpanded"][path], true);
     assert_eq!(d.app.0.selected, selected);
     d.frame();
@@ -197,13 +196,13 @@ fn the_project_chevron_toggles_without_navigating() {
         .node(cpui::accesskit::Role::Link, "Parity fixture")
         .bounds()
         .unwrap();
-    // Compare centers: the 16 px agent icon has 8 px of padding, the 21 px folder has 1.5 px.
+    // The icon of a session is 8 px into its row, and the name of a project 32 px into its button.
     assert!(
-        session.y0 >= folder.y1 && (session.x0 + 16. - (folder.x0 + 12.)).abs() < 1.,
+        session.y0 >= folder.y1 && (session.x0 + 8. - (folder.x0 + 32.)).abs() < 1.,
         "{folder:?} {session:?}"
     );
     assert!((session.height() - 32.).abs() < 1., "{session:?}");
-    d.click(cpui::accesskit::Role::Button, "项目: workspace");
+    d.click(cpui::accesskit::Role::Button, "workspace");
     assert_eq!(d.app.0.product.prefs["projectExpanded"][path], false);
     assert_eq!(d.app.0.selected, selected);
 }

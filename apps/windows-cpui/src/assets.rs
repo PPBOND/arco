@@ -476,9 +476,9 @@ mod tests;
 mod icons;
 pub(crate) use icons::arco_mark;
 pub use icons::icon;
-pub(crate) use icons::project_folder;
 pub(crate) use icons::straight_rgba;
 pub use icons::svg_bitmap;
+pub(crate) use icons::{open_project_folder, project_folder};
 
 pub use icons::icon_color_at;
 pub(crate) use icons::settings_icon;

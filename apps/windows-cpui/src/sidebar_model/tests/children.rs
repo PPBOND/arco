@@ -9,7 +9,7 @@ fn rows(app: &mut Conversation) -> Vec<String> {
     let rows = app.product.sidebar.rows.iter();
     rows.filter_map(|row| match row {
         Row::Thread(thread, depth, ..) => Some([&"-".repeat(*depth), &*thread.id].concat()),
-        Row::Empty(_, text, _) => Some(text.clone()),
+        Row::Empty(_, text, ..) => Some(text.clone()),
         _ => None,
     })
     .collect()

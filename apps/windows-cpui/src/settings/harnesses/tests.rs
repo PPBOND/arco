@@ -42,6 +42,75 @@ fn magpie_download_only_starts_on_an_explicit_click() {
     assert_eq!(sent, [json!({"harness":"magpie","action":"install"})]);
 }
 
+#[cfg(all(windows, target_arch = "x86_64"))]
+#[test]
+fn magpie_detail_can_install_or_reset_a_missing_manual_path() {
+    use crate::backend::{Backend, Command};
+    use cpui::{App, accesskit::Role};
+    struct Page(Conversation);
+    impl App for Page {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            self.0.harness_page(ui, "magpie");
+        }
+    }
+    for manual in [false, true] {
+        let (backend, mut commands) = Backend::recording();
+        let mut app = Conversation::default();
+        app.backend = Some(backend);
+        app.product.connected = true;
+        if manual {
+            app.product.settings =
+                json!({"agents":{"magpie":{"binaryPath":"C:/absent/arco-magpie.exe"}}});
+        }
+        let mut item = HarnessInfo {
+            id: "magpie".into(),
+            name: "Magpie".into(),
+            ..Default::default()
+        };
+        if !manual {
+            item.command = Some("GitHub release".into());
+        }
+        app.product.harnesses.answered(vec![item], true);
+        let mut driver = crate::test_driver::Driver::with_size(Page(app), 740., 740.);
+        driver.frame();
+        crate::render_tests::save(
+            &driver.r,
+            if manual {
+                "magpie-reset"
+            } else {
+                "magpie-install"
+            },
+        );
+        driver.click(
+            Role::Button,
+            assets::t(if manual {
+                "harness.detect"
+            } else {
+                "harness.install"
+            }),
+        );
+        let calls: Vec<_> = std::iter::from_fn(|| commands.try_recv().ok())
+            .filter_map(|cmd| match cmd {
+                Command::Rpc(_, method @ ("harnesses.run" | "settings.update"), params) => {
+                    Some((method, params))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(calls.len(), 1);
+        if manual {
+            assert_eq!(calls[0].0, "settings.update");
+            assert_eq!(
+                calls[0].1.pointer("/patch/agents/magpie/binaryPath"),
+                Some(&Value::Null)
+            );
+        } else {
+            assert_eq!(calls[0].0, "harnesses.run");
+            assert_eq!(calls[0].1, json!({"harness":"magpie","action":"install"}));
+        }
+    }
+}
+
 #[test]
 fn an_id_is_made_of_the_plain_letters_of_a_name() {
     assert_eq!(slug("  My Agent / 2  "), "my-agent-2");

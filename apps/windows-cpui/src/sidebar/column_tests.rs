@@ -92,6 +92,16 @@ fn sidebar(dark: bool, width: f32) -> Driver<Shown> {
         thread(&format!("codex:m{n}"), &format!("会话 {n}"), "D:/arco", at)
     });
     app.upsert(many.collect());
+    let child = |id: &str, title: &str, agent: &str, status: &str| {
+        let parent = json!({"threadId": "claude:2", "confidence": "exact", "delegated": true});
+        let rest = json!({"agentId": agent, "status": status, "parent": parent});
+        thread(id, title, "D:/arco", rest)
+    };
+    app.upsert(vec![
+        child("codex:c1", "审核性能、记忆和可用性", "codex", "idle"),
+        child("pi:c2", "补全测试", "pi", "running"),
+    ]);
+    app.product.sidebar.children_open.insert("claude:2".into());
     app.product.sidebar.dirty = true;
     let mut driver = Driver::with_size(Shown(app), width, 860.);
     #[cfg(windows)]
@@ -144,6 +154,13 @@ fn icons_counts_and_headings_keep_to_shared_lines() {
     }
     let heading = place(&driver, None, "项目").0;
     assert_eq!(heading, 16.);
+    // Each level has its icons below the names of the one above. They are 8 px into their rows.
+    let link = |label: &str| place(&driver, Some(Role::Link), label).0;
+    let name = button("arco").0 + 32.;
+    assert_eq!(link("会话 0") + 8., name);
+    assert_eq!(link("补全测试") + 8., name + 22.);
+    // The arrow of a parent stands close to its icon.
+    assert_eq!(button("2 个关联").1 + 1., name);
     for dark in [true, false] {
         let narrow = sidebar(dark, 700.);
         render_tests::save(
@@ -154,5 +171,39 @@ fn icons_counts_and_headings_keep_to_shared_lines() {
                 "sidebar-columns-narrow"
             },
         );
+    }
+}
+
+/// The fill of a row starts at the edge, and all of it opens the conversation but the arrow.
+#[test]
+fn the_room_before_an_icon_opens_its_row_and_the_arrow_there_folds() {
+    let mut driver = sidebar(false, 1100.);
+    let parent = "修正 Demo DatePicker 日期显示错位一天";
+    let selected = driver.app.0.selected.clone();
+    driver.app.0.product.sidebar.places.settle();
+    driver.click(Role::Button, "2 个关联");
+    let app = &driver.app.0;
+    assert!(!app.product.sidebar.children_open.contains("claude:2"));
+    assert_eq!(app.selected, selected);
+    for _ in 0..2 {
+        driver.frame();
+    }
+    let row = driver.node(Role::Link, parent).bounds().unwrap();
+    driver.app.0.product.sidebar.places.settle();
+    driver.click_at((14., ((row.y0 + row.y1) / 2.) as f32));
+    assert_eq!(driver.app.0.selected, "claude:2");
+}
+
+#[test]
+fn keyboard_reopens_the_selected_thread_over_usage() {
+    let mut d = sidebar(false, 1100.);
+    d.app.0.product.sidebar.places.settle();
+    d.click(Role::Link, "修正 Demo DatePicker 日期显示错位一天");
+    assert_eq!(d.app.0.selected, "claude:2");
+    for key in [cpui::Key::Enter, cpui::Key::Space] {
+        d.app.0.product.usage_board.open = true;
+        d.key(key);
+        assert!(!d.app.0.product.usage_board.open);
+        assert_eq!(d.app.0.selected, "claude:2");
     }
 }

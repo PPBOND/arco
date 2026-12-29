@@ -37,12 +37,43 @@ pub enum Row {
         bool,
         Option<(crate::catalogue::Scope, PageInfo)>,
     ),
-    Remote(crate::catalogue::Scope, PageInfo, u8, bool),
+    Remote(crate::catalogue::Scope, PageInfo, u8, bool, usize),
     Section(String, String, usize, bool),
-    Empty(String, String, bool),
+    Empty(String, String, bool, usize),
     LoadOlder,
 }
 const ADD_PROJECT: &str = "sidebar-add-project";
+
+/// Child sessions further down than this share a level.
+const MOST_LEVELS: usize = 6;
+
+/// Where the icon of a row starts: in the first column, or below the name of its project.
+fn column(nested: bool) -> f32 {
+    if nested { grid::OPENED } else { grid::START }
+}
+
+/// For each row, the levels at which another child session of the same parent follows further
+/// down, as bits. The lines beside the rows go on there and turn into the last one otherwise.
+fn branches(rows: &[Row]) -> Vec<u8> {
+    let mut open = 0u8;
+    let mut below = vec![0; rows.len()];
+    for (row, below) in rows.iter().zip(&mut below).rev() {
+        match row {
+            Row::Thread(_, 0, ..) => open = 0,
+            Row::Thread(_, depth, ..) => {
+                let level = 1u8 << (*depth).min(MOST_LEVELS);
+                *below = open & (level | (level - 1));
+                open = open & (level - 1) | level;
+            }
+            // These stand among the children of a conversation.
+            Row::Remote(_, _, _, _, depth) | Row::Empty(_, _, _, depth) if *depth > 0 => {
+                *below = open & ((1u8 << (*depth).min(MOST_LEVELS)) - 1);
+            }
+            _ => open = 0,
+        }
+    }
+    below
+}
 
 impl Row {
     fn key(&self) -> (u8, u8, &str) {
@@ -51,12 +82,12 @@ impl Row {
             Self::Project(path, ..) => (1, 0, path),
             Self::Thread(t, _, scope, _, _) => (2, *scope, &t.id),
             Self::More(p, ..) => (3, 0, p),
-            Self::Remote(crate::catalogue::Scope::Project(path), _, slot, _) => (4, *slot, path),
-            Self::Remote(crate::catalogue::Scope::Children(parent), _, slot, _) => {
+            Self::Remote(crate::catalogue::Scope::Project(path), _, slot, ..) => (4, *slot, path),
+            Self::Remote(crate::catalogue::Scope::Children(parent), _, slot, ..) => {
                 (7, *slot, parent)
             }
             Self::Section(key, ..) => (5, 0, key),
-            Self::Empty(key, _, nested) => (6, *nested as u8, key),
+            Self::Empty(key, _, nested, _) => (6, *nested as u8, key),
             Self::LoadOlder => (8, 0, "root"),
         }
     }
@@ -132,8 +163,10 @@ pub(crate) mod grid {
     pub const END: f32 = EDGE + 6.;
     /// Icons and headings start here.
     pub const START: f32 = EDGE + PAD;
-    /// Icons of what an arrow opens start here, below the icon of the row with the arrow.
-    pub const OPENED: f32 = 34.;
+    /// Icons of the conversations in a project start here, below its name.
+    pub const OPENED: f32 = START + ICON + PAD;
+    /// How much further in a child session stands than its parent, past the line from there.
+    pub const CHILD: f32 = 22.;
     /// Inside a fill, and between an icon and its words.
     pub const PAD: f32 = 8.;
     /// Icons, and the arrows that take the place of one.
@@ -248,34 +281,33 @@ fn new_thread_button(ui: &mut Ui<'_>) -> cpui::Response {
     })
 }
 
-/// Let the name shrink before the status, count and disclosure arrow.
+/// Let the name shrink before the status and count. The arrow behind it shows while the row is
+/// `lit`. Until then the folder alone says whether it is open.
 fn project_button(
     ui: &mut Ui<'_>,
     name: &str,
-    state: Option<model::Mark>,
-    running: bool,
+    open: bool,
+    (state, running): (Option<model::Mark>, bool),
     hover: cpui::Color,
+    lit: impl Fn(&Ui<'_>, &cpui::Response) -> bool,
 ) -> cpui::Response {
-    // Grow the folder around the agent icon's center without moving the text column.
-    const ICON: f32 = 21.;
+    // Grow the folder around the center of the first column without moving the names.
+    const ICON: f32 = 18.;
     const EXTRA: f32 = (ICON - grid::ICON) / 2.;
-    const INSET: f32 = 4. - EXTRA;
+    const INSET: f32 = grid::PAD - EXTRA;
     const GAP: f32 = grid::PAD - EXTRA;
-    const NAME_MAX: f32 = 168.;
+    const ARROW_GAP: f32 = 4.;
+    const NAME_MAX: f32 = 186.;
     let theme = ui.theme();
     let mut clipped = false;
-    let response = ui.action_row(name, None, |ui, response| {
-        let room = (response.rect().w - 2. * INSET - ICON - GAP).min(NAME_MAX);
-        let fits = |size| {
-            let font = cpui::Font::ui(size).weight(cpui::FontWeight::SEMIBOLD);
-            ui.font_system().measure(font, name) <= room + 0.5
-        };
-        // Keep names readable when the quick actions take the count's place.
-        let mut size = theme.font_size + 1.5;
-        if room > 0. && !fits(size) {
-            size = theme.font_size;
-            clipped = !fits(size);
+    let response = ui.disclosure_row(name, Some(open), |ui, response| {
+        let lit = lit(ui, response);
+        let mut room = (response.rect().w - 2. * INSET - ICON - GAP).min(NAME_MAX);
+        if lit {
+            room -= ARROW_GAP + grid::ARROW;
         }
+        let font = cpui::Font::ui(theme.font_size);
+        clipped = room > 0. && ui.font_system().measure(font, name) > room + 0.5;
         let hover = if response.hovered() {
             hover
         } else {
@@ -290,13 +322,24 @@ fn project_button(
             .rounded(theme.radius)
             .bg(hover)
             .children(|ui| {
-                assets::project_folder(ui, ICON);
-                ui.row().w_fill().max_w(NAME_MAX).children(|ui| {
-                    ui.text(name)
-                        .text_size(size)
-                        .font_semibold()
-                        .w_fill()
-                        .truncate();
+                if open {
+                    assets::open_project_folder(ui, ICON);
+                } else {
+                    assets::project_folder(ui, ICON);
+                }
+                let line = ui.row().w_fill().max_w(NAME_MAX).gap(ARROW_GAP);
+                line.items_center().children(|ui| {
+                    ui.text(name).truncate();
+                    if lit {
+                        let arrow = if open {
+                            "chevron-down"
+                        } else {
+                            "chevron-right"
+                        };
+                        let ink = theme.muted_foreground;
+                        let arrow = assets::icon_color_at(ui, arrow, false, ink, grid::ARROW);
+                        ui.image(&arrow).size(grid::ARROW, grid::ARROW);
+                    }
                 });
             });
     });
@@ -482,7 +525,8 @@ impl PageAction {
                 let row = if global {
                     row.px(5).gap(5).justify_center()
                 } else {
-                    row.px(grid::PAD).gap(grid::PAD + 2.)
+                    // Two of them share a row, and their words need the room.
+                    row.pl(grid::PAD).pr(3).gap(grid::PAD + 2.)
                 };
                 row.bg(theme.foreground.alpha(if hot { 0.065 } else { 0. }))
                     .children(|ui| {
@@ -585,16 +629,12 @@ impl Conversation {
         ui: &mut Ui<'_>,
         local: Option<(&str, usize)>,
         remote: Option<(&crate::catalogue::Scope, PageInfo)>,
-        nested: bool,
+        column: f32,
     ) {
         let lang = assets::language(&self.product.prefs);
         let paired = local.is_some() && remote.is_some();
         let narrow = paired && ui.available_width() < 248.;
-        let icons = if nested && !narrow {
-            grid::OPENED
-        } else {
-            grid::START
-        };
+        let icons = if narrow { grid::START } else { column };
         let rule = ui.theme().muted_foreground.alpha(0.22);
         ui.row()
             .w_fill()
@@ -712,17 +752,6 @@ fn section_row(
                 count_slot(ui, count);
             });
     })
-}
-
-/// `from` moved `by` times the way to `to`, past it when `by` is above 1.
-fn extend(from: cpui::Color, to: cpui::Color, by: f32) -> cpui::Color {
-    let step = |a: f32, b: f32| (a + (b - a) * by).clamp(0., 1.);
-    cpui::Color {
-        r: step(from.r, to.r),
-        g: step(from.g, to.g),
-        b: step(from.b, to.b),
-        a: to.a,
-    }
 }
 
 /// The thread sources a filter chip stands for, in the order shown.

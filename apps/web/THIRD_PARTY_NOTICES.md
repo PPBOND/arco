@@ -49,6 +49,15 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
+## Solar icons
+
+The folder of a project is `folder-with-files-bold-duotone` and `folder-open-bold-duotone` from
+the [Solar icon set](https://www.figma.com/community/file/1166831539721848736) by 480 Design,
+licensed under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). Arco draws them in its
+accent color and makes the lighter part more opaque. The browser has them in
+`src/components/ProjectIcon.tsx`, the desktop in `apps/windows-cpui/assets/project-folder.svg`
+and `project-folder-open.svg`.
+
 ## Bundled packages
 
 The built UI also contains these npm packages, each under its own license: React and React DOM

@@ -421,13 +421,13 @@ impl Conversation {
                         .w_fill()
                         .h(32)
                         .items_center()
-                        .px(10)
-                        .gap(10)
-                        .rounded(8)
+                        .px(crate::sidebar::grid::PAD)
+                        .gap(crate::sidebar::grid::PAD)
+                        .rounded(crate::sidebar::ROUND)
                         .bg(fill)
                         .children(|ui| {
                             ui.image(&icon).size(16, 16);
-                            ui.text(label).w_fill();
+                            ui.text(label).text_size(13.5).w_fill().truncate();
                             if board.data.is_some() {
                                 ui.text(short(board.summary.today, zh))
                                     .text_size(12.)

@@ -236,7 +236,7 @@ impl Conversation {
             agents::intro(ui, assets::t("settings.remoteReadOnly"));
         }
         self.version_group(ui, harness, read_only);
-        if harness.installed && !harness.custom {
+        if !harness.custom && !harness.removed && (harness.installed || id == "magpie") {
             self.program_group(ui, harness, read_only);
         }
         self.harness_agents(ui, harness);
@@ -404,7 +404,11 @@ impl Conversation {
                     }
                 },
             );
-            if let Some(command) = harness.command.as_ref().filter(|_| wanted && !read_only) {
+            if let Some(command) = harness
+                .command
+                .as_ref()
+                .filter(|_| wanted && !read_only && harness.id != "magpie")
+            {
                 row_divider(ui);
                 command_row(ui, command, harness.installed);
             } else if harness.outdated && harness.command.is_none() {
@@ -427,9 +431,14 @@ impl Conversation {
     }
 
     fn program_group(&mut self, ui: &mut Ui<'_>, harness: &HarnessInfo, read_only: bool) {
-        let Some(path) = &harness.path else { return };
+        // A missing manual binary still needs a way back to automatic detection.
+        let manual = self.product.settings["agents"][&harness.id]["binaryPath"].as_str();
+        let fallback = manual.filter(|_| harness.path.is_none()).map(str::to_owned);
+        let Some(path) = harness.path.as_ref().or(fallback.as_ref()) else {
+            return;
+        };
         sub_title(ui, assets::t("harness.program"), false);
-        let chosen = self.product.settings["agents"][&harness.id]["binaryPath"].is_string();
+        let chosen = manual.is_some();
         let mut choose = false;
         let mut detect = false;
         let mut show = false;

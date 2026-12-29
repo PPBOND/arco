@@ -57,7 +57,7 @@ impl RowBuilder<'_, '_> {
     fn thread(&self, out: &mut Vec<Row>, thread: &ThreadSummary, part: u8, nested: bool) {
         enum Visit<'a> {
             Thread(&'a ThreadSummary, usize),
-            More(&'a str, PageInfo),
+            More(&'a str, PageInfo, usize),
         }
         let app = self.catalog.app;
         let row = |thread: &ThreadSummary, depth| {
@@ -97,7 +97,7 @@ impl RowBuilder<'_, '_> {
                             pending,
                             failed,
                         };
-                        stack.push(Visit::More(&thread.id, info));
+                        stack.push(Visit::More(&thread.id, info, depth + 1));
                     }
                     let above = &self.groups.above;
                     let below = children.iter().filter(|c| !above.contains(c.id.as_str()));
@@ -105,16 +105,22 @@ impl RowBuilder<'_, '_> {
                         below.partition(|child| self.catalog.put_away(child));
                     let nothing = children.is_empty() || listed.is_empty() && !away.is_empty();
                     if nothing && !show_more {
-                        out.push(self.no_children(thread, part, pending, away.len()));
+                        out.push(self.no_children(
+                            thread,
+                            (part, nested, depth + 1),
+                            pending,
+                            away.len(),
+                        ));
                     }
                     let listed = listed.into_iter().rev();
                     stack.extend(listed.map(|child| Visit::Thread(child, depth + 1)));
                 }
-                Visit::More(parent, info) => out.push(Row::Remote(
+                Visit::More(parent, info, depth) => out.push(Row::Remote(
                     Scope::Children(parent.into()),
                     info,
                     part,
                     nested,
+                    depth,
                 )),
             }
         }
@@ -133,7 +139,13 @@ impl RowBuilder<'_, '_> {
             .map(|(_, label)| label.clone())
     }
 
-    fn no_children(&self, thread: &ThreadSummary, part: u8, loading: bool, archived: usize) -> Row {
+    fn no_children(
+        &self,
+        thread: &ThreadSummary,
+        (part, nested, depth): (u8, bool, usize),
+        loading: bool,
+        archived: usize,
+    ) -> Row {
         let label = if loading {
             "common.loading"
         } else if archived > 0 {
@@ -145,7 +157,12 @@ impl RowBuilder<'_, '_> {
         if archived > 0 && !loading {
             text = format!("{text} {archived}");
         }
-        Row::Empty(format!("children:{}:{part}", thread.id), text, true)
+        Row::Empty(
+            format!("children:{}:{part}", thread.id),
+            text,
+            nested,
+            depth,
+        )
     }
 
     fn flat(
@@ -316,6 +333,7 @@ impl RowBuilder<'_, '_> {
                     },
                 ),
                 false,
+                0,
             ));
         }
         self.flat(out, normal, &group.path, part::PROJECT, true);
@@ -327,7 +345,7 @@ impl RowBuilder<'_, '_> {
             {
                 *next = Some((scope, info));
             } else {
-                out.push(Row::Remote(scope, info, part::PROJECT, true));
+                out.push(Row::Remote(scope, info, part::PROJECT, true, 0));
             }
         }
         self.automated(out, group, automated);
@@ -384,6 +402,7 @@ impl RowBuilder<'_, '_> {
                     },
                 ),
                 false,
+                0,
             ));
         }
     }

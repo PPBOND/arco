@@ -221,10 +221,10 @@ fn project_nesting_is_attached_to_each_displayed_row_instead_of_its_cwd() {
             .any(|row| matches!(row, Row::More(path, _, true, Some(_)) if path == "C:/work"))
     );
     assert!(!rows.iter().any(
-        |row| matches!(row, Row::Remote(Scope::Project(path), _, _, true) if path == "C:/work")
+        |row| matches!(row, Row::Remote(Scope::Project(path), _, _, true, 0) if path == "C:/work")
     ));
     assert!(rows.iter().any(
-        |row| matches!(row, Row::Remote(Scope::Children(path), _, _, true) if path == "parent")
+        |row| matches!(row, Row::Remote(Scope::Children(path), _, _, true, 1) if path == "parent")
     ));
 }
 #[test]
@@ -251,7 +251,7 @@ fn an_active_root_beyond_the_history_page_remains_visible() {
     assert_eq!(parts(&rows, "old-active"), [part::PROJECT]);
     assert!(rows.iter().any(|row| matches!(
         row,
-        Row::More(_, _, true, Some(_)) | Row::Remote(Scope::Project(_), _, _, _)
+        Row::More(_, _, true, Some(_)) | Row::Remote(Scope::Project(_), ..)
     )));
 }
 #[test]
@@ -671,6 +671,7 @@ fn older_children_are_nested_and_offer_the_remaining_page() {
     let mut parent = thread("parent", Some("C:/work"), now);
     parent.child_count = 250;
     let mut child = thread("old-child", Some("C:/work"), 1);
+    child.child_count = 2;
     child.parent = Some(ThreadParent {
         delegated: false,
         thread_id: "parent".into(),
@@ -697,7 +698,26 @@ fn older_children_are_nested_and_offer_the_remaining_page() {
     );
     assert!(
         rows.iter()
-            .any(|row| matches!(row,Row::Remote(Scope::Children(id),_,2,true) if id=="parent"))
+            .any(|row| matches!(row,Row::Remote(Scope::Children(id),_,2,true,1) if id=="parent"))
+    );
+    app.product.sidebar.children_open.insert("old-child".into());
+    let (rows, _) = build(&app, now);
+    assert!(
+        rows.iter()
+            .any(|r| matches!(r,Row::Remote(Scope::Children(id),_,2,true,2) if id=="old-child"))
+    );
+    app.product.catalogue.pages.insert(
+        Scope::Children("old-child".into()),
+        crate::catalogue::Page {
+            status: crate::catalogue::PageStatus::Ready,
+            ..Default::default()
+        },
+    );
+    assert!(
+        build(&app, now)
+            .0
+            .iter()
+            .any(|r| matches!(r,Row::Empty(key,_,true,2) if key=="children:old-child:2"))
     );
 }
 #[test]
@@ -771,7 +791,7 @@ fn failed_initial_child_page_has_a_retry_and_does_not_claim_to_be_empty() {
     let rows = build(&app, now).0;
     assert!(
         rows.iter()
-            .any(|r| matches!(r,Row::Remote(s,p,_,_) if *s==scope && p.failed && !p.pending))
+            .any(|r| matches!(r,Row::Remote(s,p,..) if *s==scope && p.failed && !p.pending))
     );
     assert!(
         !rows
