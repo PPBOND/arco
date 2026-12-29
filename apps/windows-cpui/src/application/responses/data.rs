@@ -204,12 +204,14 @@ impl Conversation {
     }
 
     fn update_available(&mut self, value: Value) {
-        let progress = self.product.updates.status["progress"].clone();
+        let changed = self.product.updates.status["latestVersion"] != value["latestVersion"];
+        let progress = self.product.updates.status["progress"].take();
+        self.product.updates.finish_check(true);
         self.product.updates.status = value;
-        if !progress.is_null() {
+        if progress.is_object() && progress["done"] != true {
             self.product.updates.status["progress"] = progress;
         }
-        if self.product.updates.status["available"] == true && self.status.is_empty() {
+        if changed && self.product.updates.status["available"] == true && self.status.is_empty() {
             self.status = assets::t("update.availableToast").replace(
                 "{version}",
                 &format!(

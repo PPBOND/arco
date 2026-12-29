@@ -2,11 +2,9 @@ use super::*;
 
 impl Conversation {
     pub(crate) fn dispatch_draft_rpc(&mut self, id: u64, command: crate::backend::Command) {
-        if matches!(
+        if !matches!(
             self.shutdown,
-            crate::Shutdown::Backend(_)
-                | crate::Shutdown::FinalDrafts(_)
-                | crate::Shutdown::Failed(_)
+            crate::Shutdown::Running | crate::Shutdown::Drafts(_)
         ) {
             self.reject_reply(
                 id,

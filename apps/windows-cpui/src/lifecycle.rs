@@ -22,10 +22,7 @@ impl Conversation {
     }
 
     pub(super) fn begin_shutdown(&mut self, action: ExitAction) {
-        if matches!(
-            self.shutdown,
-            Shutdown::Drafts(_) | Shutdown::Backend(_) | Shutdown::FinalDrafts(_)
-        ) {
+        if !matches!(self.shutdown, Shutdown::Running | Shutdown::Failed(_)) {
             return;
         }
         self.product.dialogs.confirm = None;
@@ -130,13 +127,40 @@ impl Conversation {
                 #[cfg(windows)]
                 if let ExitAction::PrepareUpdate(installer) = action {
                     drop(std::mem::take(&mut self.ssh));
-                    installer.prepare();
+                    // Keep the UI closed to new work until this exact handoff
+                    // completes. The core may already have stopped agents.
+                    self.shutdown = Shutdown::PreparingUpdate(installer.prepare());
                     return false;
                 }
                 if let Some(backend) = &mut self.backend {
                     backend.request_shutdown();
                 }
                 action
+            }
+            #[cfg(windows)]
+            Shutdown::PreparingUpdate(preparation) => {
+                use std::sync::mpsc::TryRecvError;
+                match preparation.try_recv() {
+                    Ok(Ok(installer)) => {
+                        if let Some(backend) = &mut self.backend {
+                            backend.request_shutdown();
+                        }
+                        ExitAction::Update(installer)
+                    }
+                    Err(TryRecvError::Empty) => {
+                        self.shutdown = Shutdown::PreparingUpdate(preparation);
+                        return false;
+                    }
+                    Err(TryRecvError::Disconnected) => {
+                        self.shutdown =
+                            Shutdown::Failed("Update preparation ended unexpectedly".into());
+                        return false;
+                    }
+                    Ok(Err(error)) => {
+                        self.shutdown = Shutdown::Failed(error);
+                        return false;
+                    }
+                }
             }
             Shutdown::Backend(action) => action,
             Shutdown::FinalDrafts(action) => {
@@ -249,6 +273,33 @@ mod tests {
         app.product.connected = true;
         app.product.prefs = json!({"language":"en"});
         (app, commands)
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn update_preparation_blocks_new_work_and_another_quit_until_completion() {
+        for disconnected in [false, true] {
+            let (mut app, mut commands) = connected();
+            let (tx, rx) = std::sync::mpsc::channel();
+            app.shutdown = Shutdown::PreparingUpdate(rx);
+            assert!(!app.poll_shutdown());
+            assert!(app.shutting_down());
+            app.request_shutdown();
+            assert!(matches!(app.shutdown, Shutdown::PreparingUpdate(_)));
+            app.fetch("app.checkUpdate", json!({}), "update");
+            assert!(commands.try_recv().is_err() && !commands.is_closed());
+            if !disconnected {
+                assert!(tx.send(Err("stopped".into())).is_ok());
+            }
+            drop(tx);
+            assert!(!app.poll_shutdown());
+            assert!(matches!(&app.shutdown, Shutdown::Failed(error) if !error.is_empty()));
+            assert!(!commands.is_closed());
+            app.request_shutdown();
+            assert!(!app.poll_shutdown());
+            assert!(commands.is_closed());
+            assert!(app.poll_shutdown());
+        }
     }
 
     fn write(commands: &mut UnboundedReceiver<Command>) -> (u64, Value) {

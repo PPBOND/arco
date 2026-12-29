@@ -1,5 +1,62 @@
 use super::*;
 
+#[tokio::test]
+#[ignore = "downloads the public Windows release into a temporary home without launching it"]
+async fn live_signed_update_download_reaches_confirmation_and_cancels_cleanly() {
+    let folder = tempfile::tempdir().unwrap();
+    let home = Home::open(folder.path().join("arco"), folder.path().to_owned()).unwrap();
+    let core = Core::new(home, arco_core::registry::Registry::default());
+    let (send, mut receive) = tokio::sync::mpsc::unbounded_channel();
+    let updater = NativeUpdater::new(
+        &core,
+        "1.1.18",
+        Arc::new(move |installer, step| {
+            assert!(matches!(step, Step::Ask));
+            send.send(installer).map_err(|_| "closed".to_string())
+        }),
+    );
+    let result = updater.check().await.unwrap();
+    assert!(
+        result.available && result.can_auto_install,
+        "no signed update"
+    );
+    let latest = result.latest_version.as_deref().unwrap();
+    let current = NativeUpdater::new(&core, latest, Arc::new(|_, _| unreachable!()));
+    let same = current.check().await.unwrap();
+    assert!(!same.available && !same.can_auto_install);
+    println!("1.1.18 detects {latest}, {latest} reports up to date");
+    let (events, mut progress) = tokio::sync::mpsc::unbounded_channel();
+    updater
+        .install(
+            Arc::new(move |e| {
+                let _ = events.send(e);
+            }),
+            false,
+        )
+        .await
+        .unwrap();
+    let installer = loop {
+        tokio::select! {
+            Some(installer) = receive.recv() => break installer,
+            Some(event) = progress.recv() => {
+                if let ServerEvent::UpdateProgress {error: Some(message), ..} = event {
+                    panic!("download failed: {message}");
+                }
+            }
+            _ = tokio::time::sleep(Duration::from_secs(90)) => panic!("no download progress"),
+        }
+    };
+    let path = installer.download.path.clone();
+    assert!(installer.bytes > 0 && path.is_file());
+    println!(
+        "Verified {:?}, {} bytes",
+        result.latest_version, installer.bytes
+    );
+    installer.cancel();
+    assert!(!path.exists());
+    assert!(!updater.installing.load(Ordering::Acquire));
+}
+
 fn candidate(version: &str) -> Candidate {
     Candidate {
         version: version.into(),
@@ -7,6 +64,71 @@ fn candidate(version: &str) -> Candidate {
             url: String::new(),
             signature: String::new(),
         },
+    }
+}
+
+#[tokio::test]
+async fn interrupted_transfers_restart_from_zero_once_but_rejections_do_not_retry() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    for (first, second, expected) in [
+        (
+            "200 OK\r\nContent-Length: 100\r\n\r\nMZpartial data",
+            Some("200 OK\r\n\r\nMZok"),
+            None,
+        ),
+        (
+            "503 Unavailable\r\n\r\n",
+            Some("503 Unavailable\r\n\r\n"),
+            Some("after retry"),
+        ),
+        ("404 Not Found\r\n\r\n", None, Some("404")),
+        ("206 Partial Content\r\n\r\nMZ", None, Some("206")),
+        (
+            "200 OK\r\nContent-Length: 536870913\r\n\r\n",
+            None,
+            Some("too large"),
+        ),
+    ] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/setup.exe", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            for (n, reply) in std::iter::once(first).chain(second).enumerate() {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut io = tokio::io::BufReader::new(stream);
+                let mut line = String::new();
+                io.read_line(&mut line).await.unwrap();
+                assert!(line.starts_with("GET /setup.exe"));
+                assert_eq!(line.contains("?retry="), n == 1);
+                loop {
+                    line.clear();
+                    assert_ne!(io.read_line(&mut line).await.unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                }
+                io.get_mut()
+                    .write_all(format!("HTTP/1.1 {reply}").as_bytes())
+                    .await
+                    .unwrap();
+            }
+        });
+        let mut out = std::io::BufWriter::new(tempfile::tempfile().unwrap());
+        let publish: Publish = Arc::new(|_| {});
+        let result = download_installer(&http, &url, &mut out, &publish).await;
+        if let Some(reason) = expected {
+            assert!(result.unwrap_err().to_string().contains(reason));
+        } else {
+            assert_eq!(result.unwrap(), 4);
+            out.rewind().unwrap();
+            let mut bytes = Vec::new();
+            out.get_mut().read_to_end(&mut bytes).unwrap();
+            assert_eq!(bytes, b"MZok");
+        }
+        tokio::time::timeout(Duration::from_secs(3), server)
+            .await
+            .unwrap()
+            .unwrap();
     }
 }
 
@@ -211,13 +333,14 @@ fn remote_access_does_not_come_back_without_the_restart() {
     };
     // Either the window is gone, or Windows does not start the installer.
     let left = [false, true].map(|window| {
-        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
         let home = Home::open(root.clone(), folder.path().to_owned()).unwrap();
         let core =
             runtime.block_on(async { Core::new(home, arco_core::registry::Registry::default()) });
         let (events, told) = std::sync::mpsc::channel();
-        let (sender, installers) = std::sync::mpsc::channel();
-        let at = root.clone();
         let busy = Arc::new(AtomicBool::new(true));
         let installer = Installer {
             _file: File::open(&package).unwrap(),
@@ -231,32 +354,46 @@ fn remote_access_does_not_come_back_without_the_restart() {
             }),
             bytes: 2,
             core: Arc::downgrade(&core),
-            ready: Arc::new(move |installer, _| {
-                assert!(returns(&at));
-                if window {
-                    sender.send(installer).map_err(|error| error.to_string())
-                } else {
-                    Err("no window".into())
-                }
-            }),
             runtime: runtime.handle().clone(),
             prepared: false,
             agreed: true,
             remote: None,
         };
-        installer.prepare();
+        let installers = installer.prepare();
         if window {
-            let installer = installers.recv_timeout(Duration::from_secs(20)).unwrap();
+            let installer = runtime.block_on(async {
+                tokio::task::spawn_blocking(move || {
+                    installers.recv_timeout(Duration::from_secs(20))
+                })
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap()
+            });
+            assert!(returns(&root));
             drop(core);
             runtime.shutdown_timeout(Duration::from_secs(5));
             assert!(installer.launch().is_err());
         } else {
-            let failure = std::iter::from_fn(|| told.recv_timeout(Duration::from_secs(20)).ok())
-                .find_map(|(event, busy)| match event {
-                    ServerEvent::UpdateProgress { error, .. } => error.map(|error| (error, busy)),
-                    _ => None,
-                });
-            assert_eq!(failure, Some(("no window".to_owned(), true)));
+            drop(installers);
+            let failure = runtime.block_on(async {
+                tokio::task::spawn_blocking(move || {
+                    std::iter::from_fn(|| told.recv_timeout(Duration::from_secs(20)).ok()).find_map(
+                        |(event, busy)| match event {
+                            ServerEvent::UpdateProgress { error, .. } => {
+                                error.map(|error| (error, busy))
+                            }
+                            _ => None,
+                        },
+                    )
+                })
+                .await
+                .unwrap()
+            });
+            assert_eq!(
+                failure,
+                Some(("The desktop window is no longer available".to_owned(), true))
+            );
         }
         returns(&root)
     });

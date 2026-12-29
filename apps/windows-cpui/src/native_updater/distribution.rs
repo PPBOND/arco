@@ -3,6 +3,8 @@ use super::*;
 pub(super) fn client() -> Result<reqwest::Client> {
     reqwest::Client::builder()
         .user_agent("Arco native updater")
+        .connect_timeout(Duration::from_secs(12))
+        .read_timeout(Duration::from_secs(45))
         .redirect(reqwest::redirect::Policy::custom(|attempt| {
             if attempt.previous().len() >= 5 || attempt.url().scheme() != "https" {
                 attempt.stop()
@@ -186,7 +188,6 @@ pub(super) fn verify_installer(
         publish,
         bytes,
         core: launch.core,
-        ready: launch.ready,
         runtime: launch.runtime,
         prepared: false,
         agreed: launch.agreed,

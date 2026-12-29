@@ -387,6 +387,8 @@ The script creates a disposable Codex profile, workspace and Arco home in a fres
 
 The desktop checks the latest GitHub release for `latest.json`. The installer URL must match the repository, tag and x64 filename. The desktop verifies the signed version and installer bytes against [the public key](updater.pub) before displaying the final restart confirmation. Dismissing the dialog cancels installation. Windows Authenticode signing is a separate operation.
 
+The embedded Windows client checks a few seconds after startup and every six hours thereafter. Failed checks retry after one minute, then five minutes, then every 30 minutes. A transient network interruption allows one fresh download within the original 15-minute limit. A retry truncates the partial file and follows a new redirect from the same release URL. Write failures and signature failures stop the update. Arco never automatically retries an installation or restart.
+
 Use [sign.ps1](installer/sign.ps1) with Minisign and the maintainer’s Ed25519 key to sign the finished installer locally. The script verifies the signature against the public key and writes a base64-encoded `.sig` file. The trusted comment binds both the installer name and version.
 
 ```powershell

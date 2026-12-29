@@ -1501,7 +1501,7 @@ function AboutSection() {
             {updateCheck?.available && !readOnly ? (
               <Button
                 size="sm"
-                disabled={updateInstalling}
+                disabled={updateChecking || updateInstalling}
                 onClick={() => void actions.installUpdate()}
               >
                 {updateInstalling ? <Spinner className="size-3.5" /> : <DownloadIcon className="size-3.5" />}
@@ -1570,10 +1570,7 @@ function AboutSection() {
                 </Button>
                 <Button
                   variant="destructive"
-                  onClick={() => {
-                    actions.dismissUpdateConfirm();
-                    void actions.installUpdate(true);
-                  }}
+                  onClick={() => void actions.installUpdate(true)}
                 >
                   {t(app?.remoteClient ? "update.installRestart" : "update.activeWorkConfirm")}
                 </Button>

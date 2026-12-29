@@ -15,7 +15,11 @@ impl Conversation {
         self.discard_draft_rpc(id);
         if self.product.updates.auto_request == Some(id) {
             self.product.updates.auto_request = None;
-            self.product.pending.remove(&id);
+            if let Some(Pending::Data("update", _, revision)) = self.product.pending.remove(&id)
+                && self.product.revisions.get("update") == Some(&revision)
+            {
+                self.product.updates.finish_check(false);
+            }
             return;
         }
         let Some(pending) = self.product.pending.remove(&id) else {
@@ -456,6 +460,9 @@ impl Conversation {
             && self.product.revisions.get(key) != Some(&revision)
         {
             return;
+        }
+        if key == "update" {
+            self.product.updates.finish_check(false);
         }
         #[cfg(windows)]
         if matches!(key, "relayCheck" | "relayProfile") {

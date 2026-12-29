@@ -152,6 +152,8 @@ enum Shutdown {
     #[default]
     Running,
     Drafts(ExitAction),
+    #[cfg(windows)]
+    PreparingUpdate(native_updater::Preparation),
     Backend(ExitAction),
     FinalDrafts(ExitAction),
     Failed(String),

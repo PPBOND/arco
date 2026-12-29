@@ -124,6 +124,46 @@ async function connect(...sessions) {
   };
 }
 
+test("a successful update check clears only earlier progress and cannot race an install", async () => {
+  const { actions, host, send, state } = await connect();
+  const available = { available: true, canAutoInstall: true, latestVersion: "2" };
+  host.answer["app.checkUpdate"] = () => available;
+  send("update.progress", { stage: "error", done: true, error: "transfer interrupted" });
+  assert.equal(state().updateProgress.error, "transfer interrupted");
+  await actions.checkUpdate();
+  assert.equal(state().updateProgress, null);
+  const pending = Promise.withResolvers();
+  host.answer["app.checkUpdate"] = () => pending.promise;
+  const check = actions.checkUpdate();
+  await actions.installUpdate();
+  assert.equal(state().updateConfirm, false);
+  send("update.progress", { stage: "downloading", done: false });
+  pending.resolve(available);
+  await check;
+  assert.equal(state().updateProgress.stage, "downloading");
+  assert.equal(await actions.checkUpdate(), null);
+  assert.equal(host.calls.filter((name) => name === "app.checkUpdate").length, 2);
+  assert(!host.calls.includes("app.installUpdate"));
+});
+
+test("a restart confirmation is valid only on the same connection and only once", async () => {
+  const { actions, host, reconnect, state } = await connect();
+  host.answer["app.checkUpdate"] = () => ({ available: true, canAutoInstall: true, latestVersion: "2" });
+  await actions.checkUpdate();
+  await actions.installUpdate();
+  assert.equal(state().updateConfirm, true);
+  await reconnect(() => {});
+  assert.equal(state().updateConfirm, false);
+  await actions.installUpdate(true);
+  assert(!host.calls.includes("app.installUpdate"));
+  await actions.installUpdate();
+  const installs = [];
+  host.answer["app.installUpdate"] = (params) => { installs.push(params); return { restarting: false }; };
+  await actions.installUpdate(true);
+  await actions.installUpdate(true);
+  assert.deepEqual(installs, [{ force: true }]);
+});
+
 test("a confirmed start leaves only the new thread to open again", async () => {
   const { actions, host, state } = await connect();
   const created = thread("claude:created", "running");

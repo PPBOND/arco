@@ -98,7 +98,7 @@ impl Conversation {
                                 }))
                                 .primary()
                                 .small()
-                                .disabled(busy)
+                                .disabled(checking || busy)
                                 .clicked()
                         {
                             self.install_update();
@@ -110,16 +110,21 @@ impl Conversation {
     /// Another computer asks nothing on its own screen, because nobody may be there. Here the
     /// question comes before the download, and a release page opens where it can be read.
     fn install_update(&mut self) {
-        if !self.remote_files() {
-            return self.action("app.installUpdate", json!({}));
-        }
         let update = &self.product.updates.status;
-        if update["canAutoInstall"] == true {
+        if update["canAutoInstall"] != true {
+            if let Some(url) = update["releaseUrl"]
+                .as_str()
+                .filter(|url| url.starts_with("https://"))
+                .map(str::to_owned)
+            {
+                self.open_link(&url);
+            }
+        } else if self.remote_files() {
             let question = assets::t("update.thereConfirm").replace("{computer}", self.host_name());
             let params = json!({"force": true});
             self.product.dialogs.confirm = Some(("app.installUpdate", params, question));
-        } else if let Some(url) = update["releaseUrl"].as_str().map(str::to_owned) {
-            self.open_link(&url);
+        } else {
+            self.action("app.installUpdate", json!({}));
         }
     }
     fn update_progress(&self, ui: &mut Ui<'_>, busy: bool) {

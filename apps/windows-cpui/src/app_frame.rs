@@ -218,10 +218,6 @@ impl Conversation {
             Some((installer, Step::Prepare)) => {
                 return self.begin_shutdown(ExitAction::PrepareUpdate(installer));
             }
-            Some((installer, Step::Launch)) => {
-                shell::Shell::show(app);
-                return self.begin_shutdown(ExitAction::Update(installer));
-            }
             None => {}
         }
         if self.product.updates.installer.is_some() && self.product.dialogs.confirm.is_none() {

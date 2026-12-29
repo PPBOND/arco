@@ -701,6 +701,7 @@ function handleEvent(event: ServerEvent) {
     case "update.progress":
       set({
         updateProgress: event.data,
+        updateConfirm: false,
         updateInstalling: !event.data.done,
       });
       if (event.data.error) toast.error(event.data.error);
@@ -1053,6 +1054,7 @@ async function syncLists() {
 let started = false;
 let updateCheckTimer: ReturnType<typeof setTimeout> | null = null;
 let updateCheckDone = false;
+let updateConnection = 0;
 let badgeClearedOnFocus = false;
 let lastBadgeCount: number | null = null;
 
@@ -1105,10 +1107,11 @@ export function startSync() {
     const previous = get().app;
     const drafts = info?.remoteClient && !previous ? restorePairedDrafts() : undefined;
     set({ connection: status, ...(info ? { app: info } : {}), ...(drafts ? { drafts } : {}) });
-    if (info && previous) {
+    if (status === "closed" || (info && previous)) {
+      updateConnection++;
       // An update ends the core that reported on it. A download that goes on reports again.
-      set({ updateProgress: null, updateInstalling: false });
-      if (info.version !== previous.version) {
+      set({ updateProgress: null, updateInstalling: false, updateChecking: false, updateConfirm: false });
+      if (info && previous && info.version !== previous.version) {
         updateCheckDone = false;
         set({ updateCheck: null });
       }
@@ -2307,13 +2310,18 @@ export const actions = {
   },
 
   async checkUpdate(silent = false): Promise<UpdateCheckResult | null> {
-    if (get().updateChecking) return get().updateCheck;
+    const { updateChecking, updateInstalling, updateConfirm, updateProgress } = get();
+    if (updateChecking || updateInstalling || updateConfirm) return null;
+    const connection = updateConnection;
     set({ updateChecking: true });
     try {
       const updateCheck = await client().request("app.checkUpdate", {});
-      set({ updateCheck, updateChecking: false });
+      if (connection !== updateConnection) return null;
+      // Keep newer progress from a download started on another device.
+      set({ updateCheck, updateChecking: false, ...(get().updateProgress === updateProgress ? { updateProgress: null } : {}) });
       return updateCheck;
     } catch (error) {
+      if (connection !== updateConnection) return null;
       set({ updateChecking: false });
       if (!silent) toast.error(errorMessage(error));
       return null;
@@ -2325,22 +2333,28 @@ export const actions = {
   },
 
   async installUpdate(force = false) {
-    const { app, updateCheck, updateInstalling } = get();
-    if (updateInstalling) return;
-    if (app?.remoteClient && !force) {
-      // The host asks nothing on its own screen then, because nobody may be there.
-      if (updateCheck?.canAutoInstall) set({ updateConfirm: true });
-      else if (updateCheck?.releaseUrl) window.open(updateCheck.releaseUrl, "_blank", "noopener,noreferrer");
+    const { app, updateCheck, updateInstalling, updateChecking, updateConfirm } = get();
+    if (updateInstalling || updateChecking || !updateCheck?.available || force !== updateConfirm) return;
+    if (!updateCheck.canAutoInstall) {
+      if (updateCheck.releaseUrl?.startsWith("https://")) window.open(updateCheck.releaseUrl, "_blank", "noopener,noreferrer");
       return;
     }
+    if (app?.remoteClient && !force) {
+      // The host asks nothing on its own screen then, because nobody may be there.
+      set({ updateConfirm: true });
+      return;
+    }
+    const connection = updateConnection;
     set({ updateInstalling: true, updateProgress: null, updateConfirm: false });
     try {
       const result = await client().request("app.installUpdate", force ? { force } : {});
+      if (connection !== updateConnection || get().updateProgress) return;
       if (result.openedExternal) sayOpenedThere();
       if (!result.restarting) {
         set({ updateInstalling: false });
       }
     } catch (error) {
+      if (connection !== updateConnection || get().updateProgress) return;
       if (!force && error instanceof RpcFailure && error.code === "background_work") {
         set({ updateInstalling: false, updateConfirm: true });
       } else {

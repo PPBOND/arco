@@ -37,7 +37,7 @@ fn failure(error: impl std::fmt::Display) -> AgentError {
     AgentError::new(ErrorCode::Internal, error.to_string())
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 struct Platform {
     url: String,
     signature: String,
@@ -49,6 +49,7 @@ struct Manifest {
     pub_date: Option<String>,
     platforms: HashMap<String, Platform>,
 }
+#[derive(Clone)]
 struct Candidate {
     version: String,
     platform: Platform,
@@ -65,8 +66,6 @@ pub(crate) enum Step {
     Ask,
     /// The user of another device agreed to the restart before the download.
     Prepare,
-    /// Arco's processes have stopped, so it can start.
-    Launch,
 }
 
 pub(crate) struct NativeUpdater {
@@ -158,14 +157,17 @@ pub(crate) struct Installer {
     publish: Publish,
     bytes: u64,
     core: Weak<Core>,
-    ready: Ready,
     runtime: tokio::runtime::Handle,
     prepared: bool,
     agreed: bool,
     installing: Arc<Installing>,
 }
+
+pub(crate) type Preparation = std::sync::mpsc::Receiver<std::result::Result<Installer, String>>;
+
 impl Installer {
-    pub(crate) fn prepare(self) {
+    pub(crate) fn prepare(self) -> Preparation {
+        let (sender, receiver) = std::sync::mpsc::channel();
         let runtime = self.runtime.clone();
         runtime.spawn(async move {
             // A failed handoff drops the installer before we publish its final event.
@@ -189,19 +191,30 @@ impl Installer {
                     .map_err(|_| {
                         failure("Managed processes did not stop before the update timeout")
                     })?;
-                let ready = self.ready.clone();
                 let mut installer = self;
                 if installer.agreed {
                     installer.remote = Some(RemoteReturn::keep(&core)?);
                 }
                 installer.prepared = true;
-                ready(installer, Step::Launch).map_err(failure)
+                Ok::<_, AgentError>(installer)
             }
             .await;
-            if let Err(error) = result {
-                progress(&publish, "error", 0, None, true, Some(error.to_string()));
-            }
+            let error = match result {
+                Ok(installer) => {
+                    if sender.send(Ok(installer)).is_ok() {
+                        return;
+                    }
+                    "The desktop window is no longer available".to_owned()
+                }
+                Err(error) => {
+                    let message = error.to_string();
+                    let _ = sender.send(Err(message.clone()));
+                    message
+                }
+            };
+            progress(&publish, "error", 0, None, true, Some(error));
         });
+        receiver
     }
     pub(crate) fn cancel(self) {
         progress(
@@ -273,6 +286,7 @@ impl NativeUpdater {
         let client = client()?;
         let mut response = client
             .get(UPDATER_ENDPOINT)
+            .header(reqwest::header::CACHE_CONTROL, "no-cache")
             .timeout(Duration::from_secs(15))
             .send()
             .await
@@ -367,7 +381,9 @@ impl UpdateDriver for NativeUpdater {
                 ));
             }
             let guard = Arc::new(Installing(self.installing.clone()));
-            let cached = self.pending.lock().unwrap().candidate.take();
+            // A failed transfer or a cancelled prompt can be retried against
+            // the same signed metadata. A new check replaces it by serial.
+            let cached = self.pending.lock().unwrap().candidate.clone();
             let candidate = match cached {
                 Some(candidate) => candidate,
                 None => match self.release().await {
@@ -406,19 +422,22 @@ async fn prepare_download(
         .core
         .upgrade()
         .ok_or_else(|| failure("The desktop core is no longer running"))?;
-    let root = update_directory(core.home.root())?;
+    let root = update_directory(core.home.root())
+        .map_err(|e| failure(format!("Update directory: {e}")))?;
+    drop(core);
     let path = root.join(format!("{}.exe", uuid::Uuid::new_v4()));
     let created = OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(&path)
-        .map_err(failure)?;
+        .map_err(write_failure)?;
     let download = Download {
         path: path.clone(),
         retain: false,
     };
     let mut output = std::io::BufWriter::with_capacity(128 * 1024, created);
-    let bytes = stream_download(&candidate, &mut output, &publish).await?;
+    let bytes =
+        download_installer(&client()?, &candidate.platform.url, &mut output, &publish).await?;
     let verify_publish = publish.clone();
     let ready = launch.ready.clone();
     let step = if launch.agreed {
@@ -427,47 +446,117 @@ async fn prepare_download(
         Step::Ask
     };
     let installer = tokio::task::spawn_blocking(move || {
-        output.flush().map_err(failure)?;
-        output.get_ref().sync_all().map_err(failure)?;
+        output.flush().map_err(write_failure)?;
+        output.get_ref().sync_all().map_err(write_failure)?;
         drop(output);
         verify_installer(download, candidate, guard, verify_publish, bytes, launch)
+            .map_err(|e| failure(format!("Update verification failed: {e}")))
     })
     .await
     .map_err(failure)??;
     ready(installer, step).map_err(failure)
 }
-async fn stream_download(
-    candidate: &Candidate,
-    output: &mut impl Write,
+fn write_failure(error: std::io::Error) -> AgentError {
+    failure(format!("Could not write update installer: {error}"))
+}
+
+enum TransferError {
+    Interrupted(String),
+    Failed(AgentError),
+}
+
+fn interrupted(error: reqwest::Error) -> TransferError {
+    // GitHub redirects to a temporarily signed URL. Do not send it to the UI.
+    let reason = if error.is_timeout() {
+        "timed out".to_owned()
+    } else if error.is_connect() {
+        "connection failed".to_owned()
+    } else {
+        error.without_url().to_string()
+    };
+    TransferError::Interrupted(reason)
+}
+
+async fn download_installer(
+    http: &reqwest::Client,
+    url: &str,
+    output: &mut std::io::BufWriter<File>,
     publish: &Publish,
 ) -> Result<u64> {
-    let mut response = client()?
-        .get(&candidate.platform.url)
-        .timeout(Duration::from_secs(15 * 60))
-        .send()
-        .await
-        .map_err(failure)?
-        .error_for_status()
-        .map_err(failure)?;
+    let mut source = reqwest::Url::parse(url).map_err(failure)?;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15 * 60);
+    let mut retried = false;
+    loop {
+        let request = http
+            .get(source.clone())
+            .header(reqwest::header::CACHE_CONTROL, "no-cache")
+            .header(reqwest::header::ACCEPT_ENCODING, "identity");
+        let result = tokio::time::timeout_at(deadline, stream_download(request, output, publish))
+            .await
+            .map_err(|_| failure("Update download timed out"))?;
+        match result {
+            Ok(bytes) => return Ok(bytes),
+            Err(TransferError::Failed(error)) => return Err(error),
+            Err(TransferError::Interrupted(reason)) if retried => {
+                return Err(failure(format!(
+                    "Update download failed after retry: {reason}"
+                )));
+            }
+            Err(TransferError::Interrupted(_)) => {
+                retried = true;
+                // Never append a second response to a partial executable. Ask
+                // the release URL for a fresh redirect, not the expired CDN URL.
+                output.rewind().map_err(write_failure)?;
+                output.get_ref().set_len(0).map_err(write_failure)?;
+                progress(publish, "downloading", 0, None, false, None);
+                source
+                    .query_pairs_mut()
+                    .append_pair("retry", &uuid::Uuid::new_v4().to_string());
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+        }
+    }
+}
+
+async fn stream_download(
+    request: reqwest::RequestBuilder,
+    output: &mut impl Write,
+    publish: &Publish,
+) -> std::result::Result<u64, TransferError> {
+    use TransferError::{Failed, Interrupted};
+    let mut response = request.send().await.map_err(interrupted)?;
+    let status = response.status();
+    if status != reqwest::StatusCode::OK {
+        let reason = format!("HTTP {status}");
+        return Err(
+            if status.is_server_error() || matches!(status.as_u16(), 403 | 408 | 618) {
+                Interrupted(reason)
+            } else {
+                Failed(failure(format!("Update download failed: {reason}")))
+            },
+        );
+    }
     let total = response.content_length();
     if total.is_some_and(|total| total > MAX_INSTALLER) {
-        return Err(failure("The update installer is too large"));
+        return Err(Failed(failure("The update installer is too large")));
     }
     let mut bytes = 0u64;
     let mut emitted = 0u64;
-    while let Some(chunk) = response.chunk().await.map_err(failure)? {
+    while let Some(chunk) = response.chunk().await.map_err(interrupted)? {
         bytes = bytes
             .checked_add(chunk.len() as u64)
             .filter(|bytes| *bytes <= MAX_INSTALLER)
-            .ok_or_else(|| failure("The update installer is too large"))?;
-        output.write_all(&chunk).map_err(failure)?;
+            .ok_or_else(|| Failed(failure("The update installer is too large")))?;
+        output
+            .write_all(&chunk)
+            .map_err(|e| Failed(write_failure(e)))?;
         if bytes.saturating_sub(emitted) >= 131_072 {
             emitted = bytes;
             progress(publish, "downloading", bytes, total, false, None);
         }
     }
     if bytes == 0 || total.is_some_and(|total| total != bytes) {
-        return Err(failure("The update installer download is incomplete"));
+        return Err(Interrupted("incomplete installer".into()));
     }
     Ok(bytes)
 }

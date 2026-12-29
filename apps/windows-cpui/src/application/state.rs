@@ -160,11 +160,44 @@ pub(crate) struct Host {
 #[derive(Default)]
 pub(crate) struct Updates {
     pub status: Value,
+    #[cfg(windows)]
     pub due: Option<std::time::Instant>,
-    pub checked: bool,
+    #[cfg(windows)]
+    pub timer: Option<tokio::task::JoinHandle<()>>,
+    pub checking: bool,
+    pub failures: u8,
     pub auto_request: Option<u64>,
     #[cfg(windows)]
     pub installer: Option<crate::native_updater::Installer>,
+}
+
+impl Updates {
+    pub(super) fn begin_check(&mut self) {
+        self.checking = true;
+        #[cfg(windows)]
+        if let Some(timer) = self.timer.take() {
+            timer.abort();
+        }
+    }
+
+    pub(super) fn finish_check(&mut self, success: bool) {
+        self.checking = false;
+        self.failures = if success {
+            0
+        } else {
+            self.failures.saturating_add(1)
+        };
+        #[cfg(windows)]
+        {
+            let seconds = match self.failures {
+                0 => 6 * 60 * 60,
+                1 => 60,
+                2 => 5 * 60,
+                _ => 30 * 60,
+            };
+            self.due = Some(std::time::Instant::now() + std::time::Duration::from_secs(seconds));
+        }
+    }
 }
 
 #[derive(Default)]
@@ -276,6 +309,32 @@ impl Default for ThemeEditor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(windows)]
+    #[test]
+    fn update_rechecks_back_off_and_do_not_revive_completed_progress() {
+        let mut app = Conversation::default();
+        for delay in [60, 300, 1800, 1800] {
+            app.fetch("app.checkUpdate", json!({}), "update");
+            let request = app.product.next;
+            app.product.updates.auto_request = Some(request);
+            let before = std::time::Instant::now();
+            app.reject_reply(request, "network".into(), "offline".into());
+            let updates = &app.product.updates;
+            assert!(!updates.checking && updates.auto_request.is_none());
+            assert_eq!(updates.due.unwrap().duration_since(before).as_secs(), delay);
+        }
+        let found = json!({"available":true, "latestVersion":"1.2.0","canAutoInstall":true});
+        app.product.updates.status = json!({"progress":{"done":true,"error":"old error"}});
+        app.fetch("app.checkUpdate", json!({}), "update");
+        app.receive_reply(app.product.next, found.clone());
+        assert_eq!(app.product.updates.failures, 0);
+        assert_eq!(app.product.updates.status, found);
+        let active = json!({"done":false, "stage":"downloading","downloadedBytes":123});
+        app.product.updates.status["progress"] = active.clone();
+        app.fetch("app.checkUpdate", json!({}), "update");
+        app.receive_reply(app.product.next, found);
+        assert_eq!(app.product.updates.status["progress"], active);
+    }
     #[test]
     fn initial_window_has_editable_preferences_and_rebuilds_its_sidebar() {
         let product = Product::default();

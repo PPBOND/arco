@@ -5,7 +5,7 @@ impl Conversation {
     pub(crate) fn startup_updates(&mut self, waker: cpui::Waker) {
         if !self.product.ready
             || !self.product.connected
-            || self.product.updates.checked
+            || self.product.updates.checking
             || self.product.host.app_info.is_none()
             || self.core.upgrade().is_none()
         {
@@ -15,18 +15,25 @@ impl Conversation {
             return;
         };
         let now = std::time::Instant::now();
-        let due = *self.product.updates.due.get_or_insert_with(|| {
-            let delay = std::time::Duration::from_millis(4500);
-            runtime.spawn(async move {
-                tokio::time::sleep(delay).await;
-                waker.wake();
+        let updates = &mut self.product.updates;
+        let due = *updates
+            .due
+            .get_or_insert_with(|| now + std::time::Duration::from_millis(4500));
+        if now < due {
+            updates.timer.get_or_insert_with(|| {
+                runtime.spawn(async move {
+                    tokio::time::sleep_until(due.into()).await;
+                    waker.wake();
+                })
             });
-            now + delay
-        });
-        if now >= due {
-            self.fetch("app.checkUpdate", json!({}), "update");
-            self.product.updates.auto_request = Some(self.product.next);
+            return;
         }
+        let progress = &updates.status["progress"];
+        if updates.installer.is_some() || (progress.is_object() && progress["done"] != true) {
+            return;
+        }
+        self.fetch("app.checkUpdate", json!({}), "update");
+        self.product.updates.auto_request = Some(self.product.next);
     }
     /// Notices the window coming to the front, when files may have changed in the meantime.
     pub(crate) fn window_focus(&mut self, ui: &mut Ui<'_>) {
@@ -150,7 +157,7 @@ impl Conversation {
     }
     pub(crate) fn fetch(&mut self, method: &'static str, params: Value, key: &'static str) {
         if method == "app.checkUpdate" {
-            self.product.updates.checked = true;
+            self.product.updates.begin_check();
         }
         if key == "prefs" {
             self.product.pref_store.begin_read();
