@@ -8,7 +8,7 @@ fn archive_follows_the_indexed_family_even_through_an_archived_child() {
     let add = |name: &str, parent: Option<&str>, delegated: bool, updated_at| {
         let mut thread: ThreadSummary = serde_json::from_value(json!({
             "id":format!("codex:{name}"), "nativeId":name, "agentId":"codex",
-            "title":name,"source":"cli","cwd":root.path(),"status":"idle",
+            "title":name,"source":"cli","cwd":crate::files::normalize(root.path()),"status":"idle",
             "updatedAt":updated_at,"archived":false,"live":false,"resumable":true,"childCount":0
         }))
         .unwrap();
