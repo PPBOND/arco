@@ -16,7 +16,7 @@ const LEAST: u64 = FRAME as u64;
 const START: u64 = 4 * LEAST;
 /// A fast link gets this much, or half as much again as it needs to stay busy over its round trip.
 /// Two seconds' worth would take too long to drain when it turns weak all of a sudden.
-const AMPLE: u64 = 32 * LEAST;
+const AMPLE: u64 = 16 * LEAST;
 /// After this long without an answer the window may be too large for the link.
 const FORGET: Duration = Duration::from_secs(10);
 /// A relay that says nothing for this long and owes an answer is gone. It waits for a silent end
@@ -97,6 +97,7 @@ impl Flow {
         let Some(asked) = last else {
             return;
         };
+        let arrived = asked.position - self.read;
         self.read = asked.position;
         self.answered = now;
         let took = now.duration_since(asked.at).as_secs_f64().max(1e-6);
@@ -104,8 +105,11 @@ impl Flow {
         let rate = asked.ahead as f64 / took;
         let busy = (1.5 * rate * self.trip).max(AMPLE as f64);
         let window = ((WAIT * rate).min(busy) as u64).max(LEAST);
-        // A little on its own takes the round trip on any link and tells no more than that.
-        if window > self.window || took > WAIT || took > 2.0 * self.trip {
+        if window > self.window {
+            // Only by what got there. Many networks let a little through at full speed first.
+            self.window = window.min(self.window + arrived);
+        } else if took > WAIT || took > 2.0 * self.trip {
+            // A little on its own takes the round trip on any link and tells no more than that.
             self.window = window;
         }
     }
@@ -198,9 +202,18 @@ mod tests {
 
     #[test]
     fn a_link_that_turns_weak_drains_in_time() {
-        let (took, waits) = upload(4 << 20, |time| if time < 1.0 { 2e6 } else { 20e3 });
+        let (took, waits) = upload(4 << 20, |time| if time < 1.0 { 2e6 } else { 10e3 });
         assert!(took > 60.0 && waits[1] > 20.0, "it is no test of that");
         assert!(survives(&waits), "{waits:.0?}");
+    }
+
+    /// Some networks let a little through at full speed and only then keep to their rate.
+    #[test]
+    fn a_quick_start_does_not_fill_the_link() {
+        for burst in [0.01, 0.02, 0.03] {
+            let (_, waits) = upload(650 << 10, |time| if time < burst { 2e6 } else { 6250.0 });
+            assert!(survives(&waits), "{burst} s: {waits:.0?}");
+        }
     }
 
     #[test]
