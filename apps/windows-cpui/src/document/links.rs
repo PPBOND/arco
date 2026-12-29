@@ -43,6 +43,61 @@ pub(crate) fn file_link(target: &str) -> Option<(&str, Option<&str>)> {
     (!name.is_empty() && !scheme).then_some((path, lines))
 }
 
+/// Inline code has no destination to disambiguate a file from a command or dotted identifier.
+/// Match a whole path without probing the filesystem (the host may be another computer).
+pub(super) fn code_file(text: &str) -> Option<String> {
+    let raw = text.trim();
+    if raw.len() > 4096 || raw.chars().any(char::is_control) {
+        return None;
+    }
+    let (path, lines) = file_link(raw)?;
+    let uri = raw.starts_with("file://");
+    // Check the same path the preview will open, including encoded network prefixes.
+    let decoded;
+    let path = if uri {
+        raw.strip_prefix("file:///")?;
+        decoded = crate::inline_images::decode(path)?;
+        decoded.as_str()
+    } else {
+        path
+    };
+    let drive = matches!(
+        path.as_bytes(),
+        [b'a'..=b'z' | b'A'..=b'Z', b':', b'/' | b'\\', ..]
+    );
+    let (parent, name) = path.rsplit_once(['/', '\\'])?;
+    let body = if drive { &path[2..] } else { path };
+    if body.contains([':', '<', '>', '"', '|', '*', '?', '`', '$'])
+        || body.chars().any(char::is_control)
+        || matches!(body.as_bytes(), [b'/' | b'\\', b'/' | b'\\', ..])
+        || raw.contains('#') && lines.is_none()
+    {
+        return None;
+    }
+    if !drive
+        && !path.starts_with('/')
+        && !path.starts_with("~/")
+        && !path.starts_with("./")
+        && (path.starts_with(['-', '@', '\\']) || parent.contains(char::is_whitespace))
+    {
+        return None;
+    }
+    let (_, ext) = name.rsplit_once('.')?;
+    if !ext.bytes().any(|b| b.is_ascii_alphabetic())
+        || !ext.bytes().all(|b| b.is_ascii_alphanumeric())
+        || ext.len() > 12
+        || path.contains(" -")
+    {
+        return None;
+    }
+    // A literal percentage in a path must survive the normal link decoder.
+    Some(if uri {
+        raw.to_owned()
+    } else {
+        raw.replace('%', "%25")
+    })
+}
+
 /// The file a local link opens, percent-decoded, and the first line it points at.
 pub(crate) fn local_file(target: &str) -> Option<(String, Option<u32>)> {
     let (path, lines) = file_link(target)?;

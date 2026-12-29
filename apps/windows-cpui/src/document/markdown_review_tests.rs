@@ -416,6 +416,70 @@ fn web_images_open_from_their_caption_and_plan_steps_show_their_status() {
 }
 
 #[test]
+fn inline_code_links_only_unambiguous_file_paths_in_conversations() {
+    let source = r"`C:\repo\设计 文档\api_v2.md` `src/lib.rs:24:5` `/tmp/report.md#L7` [`docs/a.md`](actual.md)";
+    let check = |blocks: &[Block]| {
+        let Block::Paragraph(runs, _) = blocks[0].content() else {
+            panic!()
+        };
+        let targets: Vec<_> = runs
+            .iter()
+            .filter(|r| r.code)
+            .map(|r| r.link.as_deref().unwrap())
+            .collect();
+        assert_eq!(
+            targets,
+            [
+                r"C:\repo\设计 文档\api_v2.md",
+                "src/lib.rs:24:5",
+                "/tmp/report.md#L7",
+                "actual.md"
+            ]
+        );
+    };
+    check(&markdown(source));
+    check(&markdown_stream(source).0);
+    check(
+        &history_markdown(source)
+            .into_iter()
+            .map(localize)
+            .collect::<Vec<_>>(),
+    );
+    let review = markdown_with_ranges(source).0;
+    assert!(matches!(review[0].content(), Block::Paragraph(runs, _) if runs[0].link.is_none()));
+    for code in [
+        "x.y",
+        "a / b",
+        "v1.0",
+        "cargo test",
+        "cat docs/report.md",
+        r"git diff -- src\lib.rs",
+        "https://example.org/a.md",
+        r"\\host\share\a.md",
+        "//host/share/a.md",
+        "file://host/share/a.md",
+        "file:///%2Fhost/share/a.md",
+        "docs/*.md",
+        "src/a.rs --help",
+        "docs/",
+        "javascript:alert(1)",
+        "foo::bar/baz.rs",
+    ] {
+        assert_eq!(links::code_file(code), None, "{code}");
+    }
+    let literal = r"C:\docs\100%20real.md";
+    let url = links::code_file("file:///C:/docs/Client%20design.md#L2").unwrap();
+    assert_eq!(
+        local_file(&url),
+        Some(("C:/docs/Client design.md".into(), Some(2)))
+    );
+    assert_eq!(
+        local_file(&links::code_file(literal).unwrap()),
+        Some((literal.into(), None))
+    );
+}
+
+#[test]
 fn file_links_split_into_the_file_its_name_and_its_lines() {
     assert_eq!(
         file_link("src/a.rs#L24-L27"),

@@ -497,7 +497,13 @@ impl<'a, I> Renderer<'a, I> {
 
     fn content(&mut self, event: Event<'_>) {
         match event {
-            Event::Code(s) => self.runs.push(self.text_run(s.into_string(), true)),
+            Event::Code(s) => {
+                let mut run = self.text_run(s.into_string(), true);
+                if !self.review && run.link.is_none() {
+                    run.link = links::code_file(&run.text);
+                }
+                self.runs.push(run);
+            }
             Event::Html(s) | Event::InlineHtml(s)
                 if self.comment || s.trim_start().starts_with("<!--") =>
             {

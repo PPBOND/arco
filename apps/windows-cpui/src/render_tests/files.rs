@@ -231,6 +231,58 @@ fn narrow_markdown_sheet_keeps_the_download_menu_and_cancel_button_interactive()
 }
 
 #[test]
+fn inline_windows_file_in_a_reply_opens_markdown_in_the_viewer() {
+    use crate::{
+        backend::{Backend, Command},
+        test_driver::Driver,
+    };
+    use cpui::accesskit::Role;
+    let mut app = fixture();
+    app.0.product.connected = true;
+    let (backend, mut requests) = Backend::recording();
+    app.0.backend = Some(backend);
+    app.0.timeline = Default::default();
+    let path = r"C:\Users\example\Desktop\project\doc\client_detailed_design.md";
+    app.0.timeline.set(Item {
+        id: "document".into(),
+        ordinal: 1,
+        turn_id: None,
+        ts: None,
+        kind: ItemKind::AgentMessage {
+            streaming: false,
+            text: format!("文件在 `{path}`（约 980 行，Markdown）。"),
+        },
+    });
+    let mut d = Driver::with_size(app, 1152., 720.);
+    for _ in 0..5 {
+        d.frame();
+    }
+    save(&d.r, "inline-file-link");
+    d.click(Role::Link, path);
+    let mut reads = vec![];
+    while let Ok(request) = requests.try_recv() {
+        match request {
+            Command::Rpc(id, "workspace.readFile", params) => reads.push((id, params)),
+            Command::Rpc(_, "workspace.openExternal", _) => panic!("expected an in-app preview"),
+            _ => {}
+        }
+    }
+    let [(id, params)] = reads.as_slice() else {
+        panic!("expected one read: {reads:?}")
+    };
+    assert_eq!(params["path"], path);
+    d.app.0.receive_reply(*id,json!({
+        "path":path,"resolvedPath":path,"sizeBytes":16,
+        "content":{"kind":"text","language":"markdown","text":"# Client design\n","truncated":false}
+    }));
+    for _ in 0..4 {
+        d.frame();
+    }
+    assert!(d.app.0.workspace.open && d.app.0.workspace.markdown_open());
+    save(&d.r, "inline-file-preview");
+}
+
+#[test]
 fn file_links_show_their_type_icon_name_and_lines() {
     use cpui::accesskit::Role;
     let mut app = fixture();
