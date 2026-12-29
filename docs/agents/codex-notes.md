@@ -83,6 +83,13 @@ lowers it to reading. The adapter checks the requested settings before writing t
 first prompt. When a name fits nothing or an agent refuses a model, the error
 lists those it offers.
 
+Speed tiers belong to the selected model. A parent can see a child's model
+name in its own catalogue without knowing the child's tiers. When an explicit
+speed cannot be resolved for that model, Arco asks the target Codex account
+for its options with the model selected before starting a child. The models
+in `arco_list_agents` include their individual speeds where known. The
+agent-level list alone cannot rule out a tier for a different model.
+
 **Results.** Every tool that concerns a child answers with JSON:
 
 | Field | Meaning |

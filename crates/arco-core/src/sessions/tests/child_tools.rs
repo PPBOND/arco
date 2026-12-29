@@ -147,8 +147,33 @@ impl Agent for Fake {
     async fn options(
         &self,
         _: Option<&Path>,
-        _: &BTreeMap<String, String>,
+        selected: &BTreeMap<String, String>,
     ) -> Result<AgentOptions> {
+        if self.id == SPEED_ACCOUNT {
+            let model = selected
+                .get("model")
+                .map_or("gpt-6.3-astra", String::as_str);
+            let mut tiers = vec![
+                json!({"value":"default","name":"Standard"}),
+                json!({"value":"priority","name":"Fast"}),
+            ];
+            if model == "gpt-6.2-sol" {
+                tiers.push(json!({"value":"ultrafast","name":"Ultrafast"}));
+            }
+            let options = json!([
+                {"id":"model","name":"Model","category":"model","currentValue":model,"choices":[
+                    {"value":"gpt-6.3-astra","name":"GPT-6.3-Astra"},
+                    {"value":"gpt-6.2-sol","name":"GPT-6.2-Sol"}]},
+                {"id":"effort","name":"Effort","category":"thought_level","currentValue":"xhigh",
+                    "choices":[{"value":"xhigh","name":"Extra high"}]},
+                {"id":"serviceTier","name":"Speed","category":"other","currentValue":"default",
+                    "choices":tiers}
+            ]);
+            return Ok(AgentOptions {
+                options: serde_json::from_value(options).unwrap(),
+                commands: vec![],
+            });
+        }
         Err(internal("It has not said what it offers"))
     }
     async fn list(&self, _: Option<String>) -> Result<SessionPage> {
@@ -644,6 +669,29 @@ async fn a_new_conversation_asks_nothing_unless_the_user_says_so() {
         let started = setup.world.started.lock().unwrap();
         assert_eq!(started.last().unwrap().1["access"], value);
     }
+}
+
+const SPEED_ACCOUNT: &str = "codex-00000000000000ab";
+
+#[tokio::test]
+async fn child_speed_uses_the_named_models_tiers_on_a_cold_cache() {
+    let setup = Setup::with(&["claude", SPEED_ACCOUNT]);
+    setup.parent("bypassPermissions").await;
+    let start = async |model: &str| {
+        let task = json!({"title":"Check","prompt":"Check","agent":SPEED_ACCOUNT,
+            "model":model,"effort":"xhigh","speed":"ultrafast"});
+        setup.call("s1", "arco_start_child", task).await
+    };
+    let (text, failed) = start("sol 6.2").await;
+    assert!(!failed, "{text}");
+    let started = setup.world.started.lock().unwrap().last().unwrap().clone();
+    assert_eq!(started.0, SPEED_ACCOUNT);
+    assert_eq!(started.1["model"], "gpt-6.2-sol");
+    assert_eq!(started.1["effort"], "xhigh");
+    assert_eq!(started.1["serviceTier"], "ultrafast");
+    let (text, failed) = start("gpt-6.3-astra").await;
+    assert!(failed && text.contains("has no speed"), "{text}");
+    assert_eq!(setup.world.started.lock().unwrap().len(), 2);
 }
 
 #[tokio::test]

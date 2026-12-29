@@ -166,7 +166,10 @@ fn models(catalogues: &[Catalogue]) -> Vec<&ConfigChoice> {
 }
 
 /// The options as they are with this model.
-fn with_model<'a>(catalogues: &'a [Catalogue], model: Option<&str>) -> Option<&'a Catalogue> {
+pub(super) fn with_model<'a>(
+    catalogues: &'a [Catalogue],
+    model: Option<&str>,
+) -> Option<&'a Catalogue> {
     let model = model?;
     catalogues.iter().find(|options| {
         let current = option(options, ConfigCategory::Model);
@@ -390,11 +393,20 @@ impl Core {
 
     /// What an agent offers when it is asked now.
     pub(crate) async fn offered_now(&self, agent: &str, cwd: Option<&str>) -> Option<Catalogue> {
+        self.offered_for_model(agent, cwd, None).await
+    }
+
+    pub(super) async fn offered_for_model(
+        &self,
+        agent: &str,
+        cwd: Option<&str>,
+        model: Option<&str>,
+    ) -> Option<Catalogue> {
         let params = AgentOptionsParams {
             agent_id: agent.into(),
             cwd: cwd.map(str::to_owned),
-            selected: None,
-            prepare: None,
+            selected: model.map(|value| BTreeMap::from([("model".into(), value.into())])),
+            prepare: model.map(|_| true),
             thread_id: None,
         };
         let loaded = tokio::time::timeout(LOADING, self.agent_options(params)).await;
@@ -473,6 +485,11 @@ fn describe(id: &str, name: &str, catalogues: &[Catalogue], saved: &Value) -> Va
             let mut model = json!({"id": choice.value, "name": choice.name});
             if let Some(Some(efforts)) = levels(catalogues, Some(&choice.value)) {
                 model["efforts"] = efforts.choices.iter().map(shown).collect();
+            }
+            if let Some(options) = with_model(catalogues, Some(&choice.value))
+                && let Some(speed) = options.iter().find(|o| SPEEDS.contains(&o.id.as_str()))
+            {
+                model["speeds"] = speed.choices.iter().map(shown).collect();
             }
             model
         })

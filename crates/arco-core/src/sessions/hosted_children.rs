@@ -125,7 +125,16 @@ impl Core {
             })?
         };
         if let Some(speed) = speed {
-            options.extend(speed::native(&target, &catalogues, &options, &speed)?);
+            let model = options.get("model").cloned().or_else(|| {
+                session?
+                    .current_options()?
+                    .into_iter()
+                    .find(|o| o.category == ConfigCategory::Model)
+                    .map(|o| o.current_value)
+            });
+            options.extend(
+                speed::resolve(self, &target, &catalogues, model.as_deref(), cwd, &speed).await?,
+            );
         }
         if parent.parent.is_some() || parent.native_id != caller.session.native_id() {
             return Err(crate::bad_request(

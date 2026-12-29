@@ -1,6 +1,6 @@
 //! How fast a child answers. The user says fast or 1.5x, and each agent has its own word for it.
-use super::super::child_choices::SPEEDS;
-use super::super::{BTreeMap, ConfigCategory, ConfigChoice, ConfigOption, Result, bad_request};
+use super::super::child_choices::{Catalogue, SPEEDS, with_model};
+use super::super::{ConfigChoice, Core, Result, bad_request};
 
 const STANDARD: [&str; 9] = [
     "standard", "default", "normal", "regular", "off", "1x", "标准", "普通", "默认",
@@ -67,25 +67,42 @@ fn pick<'a>(wanted: &str, offered: &'a [ConfigChoice]) -> Option<&'a str> {
     None
 }
 
-/// The option that sets this speed for a child, with its value. `None` when nothing has to be set.
-pub(in crate::sessions) fn native(
+/// Codex advertises tiers per model. A catalogue for the parent lists the other
+/// model names, but only the parent's tiers. Ask for the selected model on a miss.
+pub(in crate::sessions) async fn resolve(
+    core: &Core,
     agent: &str,
-    catalogues: &[Vec<ConfigOption>],
-    options: &BTreeMap<String, String>,
+    catalogues: &[Catalogue],
+    model: Option<&str>,
+    cwd: Option<&str>,
     wanted: &str,
 ) -> Result<Option<(String, String)>> {
-    let speeds = |options: &'_ &Vec<ConfigOption>| {
-        let known = |option: &ConfigOption| SPEEDS.contains(&option.id.as_str());
-        options.iter().any(known)
-    };
-    let model = |catalogue: &&Vec<ConfigOption>| {
-        let mut options_seen = catalogue.iter();
-        let model = options_seen.find(|option| option.category == ConfigCategory::Model);
-        model.map(|model| &model.current_value) == options.get("model")
-    };
-    // The speeds are those of a model. Others tell at least what the agent calls them.
-    let of_model = catalogues.iter().filter(speeds).find(model);
-    let known = of_model.or_else(|| catalogues.iter().find(speeds));
+    let cached = native(agent, catalogues, model, wanted);
+    if crate::history::is_codex(agent)
+        && model.is_some()
+        && !matches!(cached, Ok(Some(_)))
+        && let Some(fresh) = core.offered_for_model(agent, cwd, model).await
+    {
+        return native(agent, &[fresh], model, wanted);
+    }
+    cached
+}
+
+/// The option that sets this speed for a child, with its value. `None` when nothing has to be set.
+fn native(
+    agent: &str,
+    catalogues: &[Catalogue],
+    model: Option<&str>,
+    wanted: &str,
+) -> Result<Option<(String, String)>> {
+    let known = with_model(catalogues, model).or_else(|| {
+        if model.is_some() && crate::history::is_codex(agent) {
+            return None;
+        }
+        catalogues
+            .iter()
+            .find(|options| options.iter().any(|o| SPEEDS.contains(&o.id.as_str())))
+    });
     let option = known.and_then(|catalogue| {
         let mut options = catalogue.iter();
         options.find(|option| SPEEDS.contains(&option.id.as_str()))
@@ -115,6 +132,7 @@ pub(in crate::sessions) fn native(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use arco_proto::ConfigOption;
     use serde_json::json;
 
     fn catalogue(option: &str, model: &str, speeds: serde_json::Value) -> Vec<ConfigOption> {
@@ -141,7 +159,7 @@ mod tests {
         );
         let find = |catalogue: &Vec<ConfigOption>, wanted: &str| {
             let catalogues = [catalogue.clone()];
-            native("agent", &catalogues, &BTreeMap::new(), wanted)
+            native("agent", &catalogues, None, wanted)
         };
         for (wanted, codex_value, claude_value) in [
             ("fast", "priority", "fast"),
@@ -184,15 +202,13 @@ mod tests {
                 json!([{"value": "default", "name": "Standard"}, {"value": "b", "name": "Fast"}]),
             ),
         ];
-        for (model, value) in [("small", "a"), ("big", "b"), ("new", "a")] {
-            let options = BTreeMap::from([("model".to_owned(), model.to_owned())]);
-            let found = native("codex", &two, &options, "fast").unwrap().unwrap();
+        for (model, value) in [("small", "a"), ("big", "b")] {
+            let found = native("codex", &two, Some(model), "fast").unwrap().unwrap();
             assert_eq!(found.1, value, "{model}");
         }
-        assert_eq!(
-            native("pi", &[], &BTreeMap::new(), "standard").unwrap(),
-            None
-        );
-        assert!(native("pi", &[], &BTreeMap::new(), "fast").is_err());
+        assert!(native("codex", &two, Some("new"), "fast").is_err());
+        assert!(native("codex", &two, Some("big"), "a").is_err());
+        assert_eq!(native("pi", &[], None, "standard").unwrap(), None);
+        assert!(native("pi", &[], None, "fast").is_err());
     }
 }
