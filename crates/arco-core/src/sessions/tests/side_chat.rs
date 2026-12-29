@@ -104,3 +104,97 @@ async fn unbound_threads_ignore_a_damaged_ledger_and_managed_auth_is_single_shot
     assert_eq!(count.load(Ordering::SeqCst), 1);
     assert!(arco_agent_api::SINGLE_SUBMISSION.try_with(|_| ()).is_err());
 }
+
+/// Magpie answers side questions from what it saved, so a conversation at rest is attached first.
+struct SavedContextAgent(AtomicU64);
+
+#[arco_agent_api::async_trait]
+impl arco_agent_api::Agent for SavedContextAgent {
+    fn id(&self) -> &str {
+        "magpie"
+    }
+    /// Before its process runs, a snapshot cannot tell what it supports.
+    fn snapshot(&self) -> Option<AgentInfo> {
+        let mut info = crate::registry::disabled_info(self.id());
+        info.installed = true;
+        Some(info)
+    }
+    async fn info(&self) -> AgentInfo {
+        let mut info = self.snapshot().unwrap();
+        info.capabilities.side_question = true;
+        info
+    }
+    async fn authenticate(&self, _: &str) -> Result<arco_agent_api::SignIn> {
+        unreachable!()
+    }
+    async fn options(
+        &self,
+        _: Option<&Path>,
+        _: &BTreeMap<String, String>,
+    ) -> Result<arco_agent_api::AgentOptions> {
+        unreachable!()
+    }
+    async fn list(&self, _: Option<String>) -> Result<arco_agent_api::SessionPage> {
+        Ok(arco_agent_api::SessionPage::default())
+    }
+    async fn read(&self, _: &str, _: Option<&Path>) -> Result<Transcript> {
+        Ok(Transcript::default())
+    }
+    async fn start(
+        &self,
+        _: StartRequest,
+        _: arco_agent_api::EventSink,
+    ) -> Result<Arc<dyn Session>> {
+        unreachable!()
+    }
+    async fn attach(
+        &self,
+        _: &str,
+        _: Option<&Path>,
+        _: arco_agent_api::EventSink,
+    ) -> Result<Arc<dyn Session>> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Ok(Arc::new(QuietSession))
+    }
+    async fn shutdown(&self) {}
+}
+
+#[tokio::test]
+async fn a_side_chat_attaches_a_resting_conversation_unless_it_moves_to_another_agent() {
+    use arco_proto::rpc::{SideChatId, SideChatParams};
+    let root = tempfile::tempdir().unwrap();
+    let home = crate::home::Home::open(root.path().join(".arco"), root.path().into()).unwrap();
+    let agent = Arc::new(SavedContextAgent(AtomicU64::new(0)));
+    let core = Core::new(
+        home,
+        crate::registry::Registry::new([agent.clone() as Arc<dyn arco_agent_api::Agent>]).unwrap(),
+    );
+    core.ledger_ready().await;
+    let state = Timeline::new(new_summary("magpie", "live", "Main".into(), None));
+    let thread_id = state.summary.id.clone();
+    let thread = core.sessions.insert(Arc::new(Thread::new(&core, state)));
+    let mut chats = crate::sessions::side_chat::Slot::default();
+    let mut ask = || {
+        chats
+            .prepare(SideChatParams {
+                id: SideChatId {
+                    thread_id: thread_id.clone(),
+                    chat_id: 1,
+                },
+                question: "Why?".into(),
+                follow: true,
+                require_existing: false,
+                inference: Default::default(),
+            })
+            .unwrap()
+            .run(&core)
+    };
+    let moving = thread.route_gate.write().await;
+    assert_eq!(ask().await.unwrap_err().code, ErrorCode::Busy);
+    assert_eq!(agent.0.load(Ordering::SeqCst), 0);
+    drop(moving);
+    // The fixture has no answer. The question got as far as the attached session.
+    assert_eq!(ask().await.unwrap_err().code, ErrorCode::BadRequest);
+    assert_eq!(agent.0.load(Ordering::SeqCst), 1);
+    assert!(thread.state.lock().unwrap().session.is_some());
+}

@@ -22,6 +22,8 @@ impl AcpSession {
             image: capabilities.image,
             steering: capabilities.steering,
             kiro_steering: capabilities.kiro_steering,
+            magpie_history: capabilities.magpie_history,
+            side_question: capabilities.side_question,
             can_close: capabilities.close,
             quota: capabilities.quota.clone(),
             outbound: AsyncMutex::new(()),
@@ -89,6 +91,7 @@ impl AcpSession {
         self: &Arc<Self>,
         params: Value,
         turn_id: String,
+        follow_up: Option<String>,
         retry: bool,
     ) -> Result<()> {
         let session = Arc::downgrade(self);
@@ -157,7 +160,7 @@ impl AcpSession {
                     });
                     return;
                 }
-                session.complete_prompt(&turn_id, reply);
+                session.complete_prompt_part(&turn_id, follow_up.as_deref(), reply);
             })
             .await
     }

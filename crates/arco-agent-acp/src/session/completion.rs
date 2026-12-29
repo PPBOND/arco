@@ -19,6 +19,30 @@ impl AcpSession {
         if state.resolve_agy_input(injection, &reply) {
             return;
         }
+        if self.connection.dialect == Dialect::Magpie
+            && let Some(item_id) = injection
+        {
+            // A cancelled request alone says nothing about delivery. Only the harness can
+            // confirm that a specific follow-up never reached the model.
+            if matches!(&reply, Ok(v) if v["_meta"]["arco.dev/unread"] == true) {
+                state.emit(SessionEvent::Unread {
+                    item_id: item_id.to_owned(),
+                });
+            } else if let Err(Error::Remote(error)) = &reply
+                && state.turn.as_ref().is_some_and(|turn| turn.pending > 1)
+            {
+                let id = state.id("notice");
+                let notice = state.draft(
+                    id,
+                    ItemKind::Notice {
+                        level: NoticeLevel::Error,
+                        text: error.message.clone(),
+                        detail: None,
+                    },
+                );
+                state.upsert(notice);
+            }
+        }
         if matches!(&reply, Err(Error::Remote(error)) if error.code == -32000) {
             state.emit(SessionEvent::AuthRequired);
         }

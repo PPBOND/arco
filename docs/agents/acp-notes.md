@@ -10,6 +10,50 @@ installed Devin Desktop application's uninstall registry entries.
 `with_mid_turn_input` enables steering for a custom agent that supports it.
 `wire_log()` inspects the currently started process.
 
+### Magpie follow-ups
+
+Use the runtime's `promptCapabilities.midTurnInput` flag. The released Magpie 0.7.0 lacks it.
+With the flag, ordinary steering is another `session/prompt` on the same session.
+Magpie keeps the original request alive, handles new input at a model boundary
+and responds once per prompt. A queued message stays in Arco until its turn
+or until the user steers it. Neither operation sends `session/cancel`.
+
+Only a follow-up response with `_meta["arco.dev/unread"] == true` identifies
+input Magpie never used. Arco returns that specific local echo to the queue.
+Cancellation on its own does not establish non-delivery.
+
+During `session/load`, Magpie replays the visible reply fragment and a separate
+warning carrying `_meta["arco.dev/stopReason"]`. The adapter records a notice
+and an explicit cancelled or failed turn end. A later prompt cannot turn the
+fragment into a successful answer. Ordinary message text has no special meaning.
+
+For an isolated integration check, set `ARCO_ACP_MAGPIE` to an absolute path
+to a steering-capable executable and run
+`cargo test --locked -p arco-core --features acp --lib magpie_steering_and_queue -- --ignored`.
+The test runs a loopback gateway with synthetic responses.
+
+| Capability | Magpie integration |
+| --- | --- |
+| Model and effort | Changes are saved immediately and apply at the next model request, including a continuation in the same turn. The outstanding request finishes with its original settings. |
+| History | List, load, resume and close. A stopped turn can be followed by another prompt on the same session. |
+| Attachments | Image input and replay. Resource links are sent as references to files. |
+| Fork and rollback | Fork the whole conversation or through a named turn. Rollback drops the selected turn and later turns after validating the last visible user message. |
+| File rewind | Preview and restore tracked workspace edits made by Magpie's file tools. Changed files and unsafe links block a restore. Shell and MCP effects and edits made before tracking are outside this journal. |
+| Side questions | Separate model request with recent saved context and no tools. Closing it cancels the side request. The main turn and history are independent. |
+| Deletion | The harness accepts `session/delete`. Arco uses it for probe cleanup. The adapter does not expose permanent deletion of user conversations. |
+
+New Magpie builds advertise `arco.dev/historyEdit` and `arco.dev/sideQuestion`
+under `sessionCapabilities._meta`. Only these builds receive Arco's opaque
+turn and user-message IDs in `session/prompt`. Stored sessions created by
+older builds get stable IDs from their history rows when loaded. Magpie's
+ACP extensions keep native history and file recovery in its own process.
+Kettu uses the same executable through ACP and reads the model-specific
+reasoning choices from the sessionless catalogue. Additional directories
+are granted on attachment. The context report uses gateway totals with
+clearly marked estimates for individual categories.
+
+### Sessions and options
+
 `options()` creates a session without sending a prompt and caches the reported
 options and available commands per process. It closes the probe if the agent
 advertises `close` and deletes it if the agent advertises `delete`. Agents with

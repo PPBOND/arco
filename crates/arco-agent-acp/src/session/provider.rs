@@ -8,6 +8,46 @@ impl AcpSession {
     }
 }
 
+impl AcpSession {
+    async fn magpie_side_question(&self, question: &str) -> Result<String> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let key = NEXT.fetch_add(1, Ordering::Relaxed).to_string();
+        let params = json!({"sessionId":self.id,"requestId":key,"question":question});
+        let mut cancel = SideCancel {
+            connection: self.connection.clone(),
+            params: Some(json!({"sessionId":self.id,"requestId":key})),
+        };
+        let reply = self
+            .connection
+            .call("_magpie/session/sideQuestion", params)
+            .await
+            .map_err(agent_error)?;
+        cancel.params = None;
+        string(&reply, "answer")
+            .ok_or_else(|| AgentError::new(ErrorCode::Internal, "Magpie returned no side answer"))
+    }
+}
+
+struct SideCancel {
+    connection: Arc<Connection>,
+    params: Option<Value>,
+}
+
+impl Drop for SideCancel {
+    fn drop(&mut self) {
+        if let Some(params) = self.params.take()
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            let connection = self.connection.clone();
+            runtime.spawn(async move {
+                let _ = connection
+                    .notify("_magpie/session/cancelSideQuestion", params)
+                    .await;
+            });
+        }
+    }
+}
+
 #[async_trait]
 impl Session for AcpSession {
     fn native_id(&self) -> &str {
@@ -167,6 +207,42 @@ impl Session for AcpSession {
             }
         }
         Ok(self.options().options)
+    }
+
+    async fn rewind_files(
+        &self,
+        user_message_id: &str,
+        dry_run: bool,
+    ) -> Result<arco_proto::rpc::RewindFilesResult> {
+        if !self.magpie_history {
+            return Err(AgentError::new(
+                ErrorCode::BadRequest,
+                "The agent does not support file rewind",
+            ));
+        }
+        let _outbound = self.outbound.lock().await;
+        let reply = self
+            .connection
+            .call(
+                "_magpie/session/rewindFiles",
+                json!({
+                    "sessionId": self.id, "userMessageId":user_message_id, "dryRun":dry_run
+                }),
+            )
+            .await
+            .map_err(agent_error)?;
+        serde_json::from_value(reply)
+            .map_err(|error| AgentError::new(ErrorCode::Internal, error.to_string()))
+    }
+
+    async fn side_question(&self, question: &str) -> Result<String> {
+        if !self.side_question {
+            return Err(AgentError::new(
+                ErrorCode::BadRequest,
+                "The agent does not support side questions",
+            ));
+        }
+        self.magpie_side_question(question).await
     }
 
     async fn respond(&self, id: &str, resolution: RequestResolution) -> Result<()> {
@@ -335,7 +411,7 @@ impl AcpSession {
             .session(&self.id)
             .ok_or_else(|| agent_error(Error::Closed))?;
         arco_agent_api::claim_prompt(self)?;
-        let (turn_id, steering) = {
+        let (turn_id, steering, follow_up, history) = {
             let mut state = self.state.lock().unwrap();
             state.ensure_open()?;
             if arco_agent_api::SUGGESTED_INPUT
@@ -386,7 +462,7 @@ impl AcpSession {
                     ));
                 }
                 turn.steering.early = Some(HashMap::new());
-                (turn.id.clone(), Some(text.clone()))
+                (turn.id.clone(), Some(text.clone()), None, None)
             } else {
                 if session_running && (!self.steering || state.antigravity) {
                     return Err(AgentError::new(
@@ -395,10 +471,39 @@ impl AcpSession {
                     ));
                 }
                 Self::queue_user_turn(&mut state, content);
-                (state.turn.as_ref().unwrap().id.clone(), None)
+                let turn = state.turn.as_ref().unwrap();
+                // Later output can replace the echo ID before this specific prompt replies.
+                let follow_up = if session_running && self.connection.dialect == Dialect::Magpie {
+                    turn.user_item_id.clone()
+                } else {
+                    None
+                };
+                let history = if self.magpie_history {
+                    turn.user_item_id
+                        .as_ref()
+                        .map(|user| json!({"arco.dev/history":{"turnId":turn.id,"userId":user}}))
+                } else {
+                    None
+                };
+                (turn.id.clone(), None, follow_up, history)
             }
         };
-        self.submit_turn(steering, turn_id, session, prompt).await
+        if let Some(message) = steering {
+            arco_agent_api::writing_prompt(Some(&turn_id));
+            return session.steer_kiro(turn_id, message).await;
+        }
+        let mut params = json!({ "sessionId": self.id, "prompt": prompt });
+        if let Some(history) = history {
+            params["_meta"] = history;
+        }
+        session
+            .submit_prompt(
+                params,
+                turn_id,
+                follow_up,
+                arco_agent_api::SINGLE_SUBMISSION.try_with(|_| ()).is_err(),
+            )
+            .await
     }
 
     fn queue_user_turn(state: &mut State, content: Vec<ContentBlock>) {
@@ -443,26 +548,6 @@ impl AcpSession {
         }
 
         state.turn.is_some()
-    }
-
-    async fn submit_turn(
-        &self,
-        steering: Option<String>,
-        turn_id: String,
-        session: Arc<crate::session::AcpSession>,
-        prompt: Vec<Value>,
-    ) -> Result<()> {
-        if let Some(message) = steering {
-            arco_agent_api::writing_prompt(Some(&turn_id));
-            return session.steer_kiro(turn_id, message).await;
-        }
-        session
-            .submit_prompt(
-                json!({ "sessionId": self.id, "prompt": prompt }),
-                turn_id,
-                arco_agent_api::SINGLE_SUBMISSION.try_with(|_| ()).is_err(),
-            )
-            .await
     }
 }
 

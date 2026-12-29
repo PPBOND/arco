@@ -77,6 +77,8 @@ pub(crate) struct AcpSession {
     image: bool,
     steering: bool,
     kiro_steering: bool,
+    magpie_history: bool,
+    side_question: bool,
     pub can_close: bool,
     /// The agent's own quota command, read again after each turn.
     quota: Option<(Arc<crate::quota::QuotaReader>, SpawnSpec)>,
@@ -100,6 +102,7 @@ struct State {
     instance: u64,
     counter: u64,
     replay_turn: u64,
+    native_replay_turn: Option<String>,
     config: mapping::Config,
     antigravity: bool,
     goose: bool,
@@ -247,6 +250,10 @@ fn replay_turns(items: Vec<ItemDraft>) -> Vec<ItemDraft> {
     let mut answered = false;
     let mut pending = false;
     for mut item in items {
+        if item.turn_id.is_some() {
+            replay.push(item);
+            continue;
+        }
         match &item.kind {
             ItemKind::UserMessage { .. } => {
                 if let Some(previous) = turn.filter(|_| answered && !pending) {

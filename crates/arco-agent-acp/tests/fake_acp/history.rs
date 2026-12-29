@@ -254,6 +254,72 @@ async fn assert_devin_replay(agent: &AcpAgent) {
     ));
 }
 
+pub(super) async fn magpie_interrupted_replay() {
+    let mut spec = SpawnSpec::new(env::current_exe().unwrap());
+    spec.args = vec!["--agent".into(), "magpie-interrupted".into()];
+    let agent = AcpAgent::new("magpie", "Magpie", spec);
+    let transcript = agent.read("stored", None).await.unwrap();
+    let items = &transcript.items;
+    assert_eq!(items.len(), 10);
+    for (turn, reason) in items
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip([StopReason::Cancelled, StopReason::Error])
+    {
+        assert!(turn[0].turn_id.is_some());
+        assert!(turn.iter().all(|item| item.turn_id == turn[0].turn_id));
+        assert!(
+            matches!(&turn[1].kind, ItemKind::AgentMessage { text, streaming:false }
+            if text == "partial response")
+        );
+        assert!(matches!(&turn[2].kind, ItemKind::Notice { text, .. } if text == "interrupted"));
+        assert!(
+            matches!(turn[3].kind, ItemKind::TurnEnd { stop_reason, .. } if stop_reason == reason)
+        );
+    }
+    assert_ne!(items[3].turn_id, items[4].turn_id);
+    assert_ne!(items[7].turn_id, items[8].turn_id);
+    assert!(
+        matches!(&items[9].kind, ItemKind::AgentMessage { text, .. } if text.starts_with("[cancelled]"))
+    );
+    agent.shutdown().await;
+}
+
+pub(super) async fn magpie_native_replay() {
+    let mut spec = SpawnSpec::new(env::current_exe().unwrap());
+    spec.args = vec!["--agent".into(), "magpie-history".into()];
+    let agent = AcpAgent::new("magpie", "Magpie", spec);
+    let transcript = agent.read("stored", None).await.unwrap();
+    // Both turns use the same tool ID. Each keeps its own step, in its own place.
+    assert_eq!(transcript.items.len(), 6);
+    for (items, turn) in transcript
+        .items
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .zip(["first", "second"])
+    {
+        assert!(
+            items
+                .iter()
+                .all(|item| item.turn_id.as_deref() == Some(turn))
+        );
+        assert_eq!(items[0].id, [turn, "user"].join(":"));
+        assert!(matches!(&items[1].kind, ItemKind::ToolCall(call)
+            if call.title == turn && call.status == ToolStatus::Completed));
+        assert!(matches!(
+            items[2].kind,
+            ItemKind::TurnEnd {
+                stop_reason: StopReason::EndTurn,
+                ..
+            }
+        ));
+    }
+    assert_ne!(transcript.items[1].id, transcript.items[4].id);
+    agent.shutdown().await;
+}
+
 pub(super) async fn acp_replay_boundaries() {
     let mut spec = SpawnSpec::new(env::current_exe().unwrap());
     spec.args = vec!["--agent".into(), "replay-boundaries".into()];

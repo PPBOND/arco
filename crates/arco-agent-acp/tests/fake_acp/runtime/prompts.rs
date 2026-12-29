@@ -29,6 +29,24 @@ impl Runtime<'_> {
         let session = &params["sessionId"];
         self.expected_session = session.clone();
         match params["prompt"][0]["text"].as_str().unwrap() {
+            "working" if self.scenario == "magpie-steering" => {
+                self.prompt_id = id.clone();
+                chunk(session, "agent_message_chunk", "First part");
+                return;
+            }
+            "guide" if self.scenario == "magpie-steering" => {
+                chunk(session, "agent_message_chunk", "Following the correction");
+            }
+            "not read" if self.scenario == "magpie-steering" => {
+                output(json!({"id":id,"result":{"stopReason":"cancelled",
+                    "_meta":{"arco.dev/unread":true}}}));
+                return;
+            }
+            "finish" if self.scenario == "magpie-steering" => {
+                output(json!({"id":id,"result":{"stopReason":"end_turn"}}));
+                output(json!({"id":self.prompt_id,"result":{"stopReason":"end_turn"}}));
+                return;
+            }
             "live mode" if self.scenario == "magpie" => {
                 self.prompt_id = id.clone();
                 assert_eq!(params["prompt"][1]["data"], PNG);

@@ -19,6 +19,7 @@ impl AcpAgent {
         let dialect = Dialect::of(&id);
         Self {
             steering: false,
+            magpie_history: false.into(),
             handshake_version_only: false,
             adapted_cli: None,
             previous_method: dialect
@@ -165,6 +166,10 @@ impl AcpAgent {
         let agent = &initial["agentCapabilities"];
         let session = &agent["sessionCapabilities"];
         let supports = |key: &str| session[key].is_object() || session[key].as_bool() == Some(true);
+        let magpie = self.dialect == Dialect::Magpie;
+        let magpie_history = magpie && session["_meta"]["arco.dev/historyEdit"] == true;
+        self.magpie_history
+            .store(magpie_history, std::sync::atomic::Ordering::Release);
         let kiro_steering = self.dialect == Dialect::Kiro && agent["_meta"]["kiro"].is_object();
         let kiro_presets = kiro_steering
             && array(&agent["_meta"]["kiro"]["extensionMethods"])
@@ -195,6 +200,8 @@ impl AcpAgent {
                 close: supports("close"),
                 delete: supports("delete"),
                 fork: supports("fork"),
+                magpie_history,
+                side_question: magpie && session["_meta"]["arco.dev/sideQuestion"] == true,
                 logout: agent["auth"]["logout"].is_object(),
                 auth_status: agent["auth"]["status"].is_object(),
                 tool_servers: agent["mcpCapabilities"]["http"].as_bool() == Some(true),

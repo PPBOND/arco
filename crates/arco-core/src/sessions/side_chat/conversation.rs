@@ -252,12 +252,27 @@ impl Chat {
         let question = params.question.as_str();
         self.check_control_support(core, registry, summary, params)
             .await?;
-        let session = attached.as_ref().ok_or_else(|| {
-            AgentError::new(
-                ErrorCode::NotResumable,
-                "Open a live conversation to use this agent's native side question",
-            )
-        })?;
+        let newly_attached =
+            if attached.is_none() && arco_proto::harness_of(&summary.agent_id) == "magpie" {
+                // A conversation that moves to another agent must not get its old session back.
+                let _gate = thread
+                    .route_gate
+                    .try_read()
+                    .map_err(|_| crate::conversation::busy())?;
+                let _operation = thread.operations.lock().await;
+                Some(thread.attach(None).await?)
+            } else {
+                None
+            };
+        let session = attached
+            .as_ref()
+            .or(newly_attached.as_ref())
+            .ok_or_else(|| {
+                AgentError::new(
+                    ErrorCode::NotResumable,
+                    "Open a live conversation to use this agent's native side question",
+                )
+            })?;
         if self
             .native_control
             .as_ref()
@@ -293,15 +308,16 @@ impl Chat {
         summary: &ThreadSummary,
         params: &SideChatParams,
     ) -> Result<()> {
-        let supported = match registry.get(&summary.agent_id)?.snapshot() {
-            Some(info) => info.capabilities.side_question,
-            None => {
-                core.agent_info(&summary.agent_id)
-                    .await?
-                    .capabilities
-                    .side_question
-            }
-        };
+        // A snapshot cannot tell what an agent supports whose process does not run yet.
+        let supported = registry
+            .get(&summary.agent_id)?
+            .snapshot()
+            .is_some_and(|info| info.capabilities.side_question)
+            || core
+                .agent_info(&summary.agent_id)
+                .await?
+                .capabilities
+                .side_question;
         if !supported {
             return Err(AgentError::new(
                 ErrorCode::NotResumable,

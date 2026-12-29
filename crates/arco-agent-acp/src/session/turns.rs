@@ -190,7 +190,11 @@ impl State {
         ItemDraft {
             id,
             ts: None,
-            turn_id: self.turn.as_ref().map(|turn| turn.id.clone()),
+            turn_id: self
+                .turn
+                .as_ref()
+                .map(|turn| turn.id.clone())
+                .or_else(|| self.native_replay_turn.clone()),
             kind,
         }
     }
@@ -261,6 +265,46 @@ impl State {
         }
     }
 
+    // A stopped reply can have visible text. Supply an explicit ending so replay_turns
+    // cannot infer a successful answer when the next user message arrives.
+    pub(super) fn replay_interruption(&mut self, text: String, stop_reason: StopReason) {
+        self.end_message();
+        let id = self.id("notice");
+        let notice = self.draft(
+            id,
+            ItemKind::Notice {
+                level: if stop_reason == StopReason::Cancelled {
+                    NoticeLevel::Warning
+                } else {
+                    NoticeLevel::Error
+                },
+                text,
+                detail: None,
+            },
+        );
+        self.upsert(notice);
+        self.replay_native_end(stop_reason);
+    }
+
+    pub(super) fn replay_native_end(&mut self, stop_reason: StopReason) {
+        self.end_message();
+        let end = if let Some(turn) = &self.native_replay_turn {
+            ItemDraft::turn_end(turn, stop_reason, None, None, None)
+        } else {
+            let id = self.id("end");
+            self.draft(
+                id,
+                ItemKind::TurnEnd {
+                    stop_reason,
+                    duration_ms: None,
+                    usage: None,
+                },
+            )
+        };
+        self.upsert(end);
+        self.native_replay_turn = None;
+    }
+
     pub(super) fn message(&mut self, role: Role, value: &Value, agent: &str) {
         let Some(block) = mapping::content(&value["content"]) else {
             arco_agent_api::drift::report(
@@ -312,6 +356,12 @@ impl State {
                 None
             };
             let id = echoed_id.unwrap_or_else(|| {
+                if role == Role::User
+                    && self.native_replay_turn.is_some()
+                    && let Some(id) = string(&value["_meta"]["arco.dev/history"], "userId")
+                {
+                    return id;
+                }
                 let Some(id) = &native_id else {
                     return self.id("message");
                 };
@@ -428,7 +478,15 @@ impl State {
             self.end_message();
         }
         let mut draft = previous.unwrap_or_else(|| {
-            self.draft(id.clone(), ItemKind::ToolCall(mapping::new_tool(call_id)))
+            // A gateway can use an ID again in a later turn. That step must not replace the
+            // earlier one in the replayed history.
+            let item_id = match (&self.native_replay_turn, &self.replay) {
+                (Some(turn), Some(replay)) if replay.index.contains_key(&id) => {
+                    [id.as_str(), turn].join("@")
+                }
+                _ => id.clone(),
+            };
+            self.draft(item_id, ItemKind::ToolCall(mapping::new_tool(call_id)))
         });
         draft.ts = draft.ts.or_else(|| mapping::update_timestamp(value));
         if let ItemKind::ToolCall(tool) = &mut draft.kind {

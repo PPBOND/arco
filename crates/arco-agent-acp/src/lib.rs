@@ -43,6 +43,7 @@ pub struct AcpAgent {
     name: String,
     spec: SpawnSpec,
     steering: bool,
+    magpie_history: std::sync::atomic::AtomicBool,
     handshake_version_only: bool,
     adapted_cli: Option<&'static str>,
     version: OnceCell<Option<String>>,
@@ -89,6 +90,8 @@ pub(crate) struct Capabilities {
     close: bool,
     delete: bool,
     fork: bool,
+    magpie_history: bool,
+    side_question: bool,
     logout: bool,
     auth_status: bool,
     /// Takes tool servers over HTTP, as Arco's child tools are.

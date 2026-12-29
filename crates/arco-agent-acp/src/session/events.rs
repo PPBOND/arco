@@ -55,6 +55,18 @@ impl AcpSession {
                 state.message(Role::User, value, &self.connection.agent_id)
             }
             Some("agent_message_chunk") => {
+                if state.replay.is_some()
+                    && self.connection.dialect == Dialect::Magpie
+                    && let Some(reason) = match value["_meta"]["arco.dev/stopReason"].as_str() {
+                        Some("cancelled") => Some(StopReason::Cancelled),
+                        Some("error") => Some(StopReason::Error),
+                        _ => None,
+                    }
+                    && let Some(text) = string(&value["content"], "text")
+                {
+                    state.replay_interruption(text, reason);
+                    return;
+                }
                 state.message(Role::Agent, value, &self.connection.agent_id)
             }
             Some("agent_thought_chunk") => {
@@ -117,6 +129,17 @@ impl AcpSession {
         state.upsert(draft);
     }
     fn session_info(&self, state: &mut State, value: &Value) {
+        if self.magpie_history && state.replay.is_some() {
+            let history = &value["_meta"]["arco.dev/history"];
+            if let Some(turn) = string(history, "turnId") {
+                state.end_message();
+                state.native_replay_turn = Some(turn);
+                // Tool IDs can be reused by a gateway in a later model response.
+                state.tools.clear();
+            } else if history["stopReason"] == "end_turn" && state.native_replay_turn.is_some() {
+                state.replay_native_end(StopReason::EndTurn);
+            }
+        }
         state.permission_resolution(&value["_meta"]["arco.dev/permissionResolution"]);
         if self.kiro_steering {
             let update = &value["_meta"]["kiro"];

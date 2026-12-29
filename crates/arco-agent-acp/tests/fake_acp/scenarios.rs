@@ -10,10 +10,13 @@ pub(super) async fn suites() {
     }
     devin_history_replay().await;
     acp_replay_boundaries().await;
+    magpie_interrupted_replay().await;
+    magpie_native_replay().await;
     kiro_native_history_metadata().await;
     kiro_native_options_and_steering().await;
     antigravity_turbo_mode().await;
     magpie_live_permissions().await;
+    magpie_steering().await;
     native_quota_command().await;
     cancel_without_reply().await;
 
@@ -47,6 +50,7 @@ async fn magpie_live_permissions() {
     spec.args = vec!["--agent".into(), "magpie".into()];
     let agent = AcpAgent::new("magpie", "Magpie", spec);
     assert!(agent.info().await.capabilities.image_input);
+    assert!(!agent.info().await.capabilities.mid_turn_input);
     let catalogue = agent.options_without_session(None).await.unwrap();
     let model = catalogue.options.iter().find(|o| o.id == "model").unwrap();
     assert_eq!(model.choices.len(), 4);
@@ -118,6 +122,65 @@ async fn magpie_live_permissions() {
                 .code,
             ErrorCode::NotFound
         );
+        session.detach().await;
+    }
+    agent.shutdown().await;
+}
+
+async fn magpie_steering() {
+    let mut spec = SpawnSpec::new(env::current_exe().unwrap());
+    spec.args = vec!["--agent".into(), "magpie-steering".into()];
+    let agent = AcpAgent::new("magpie", "Magpie", spec);
+    assert!(agent.info().await.capabilities.mid_turn_input);
+    assert!(agent.snapshot().unwrap().capabilities.mid_turn_input);
+    for stop in [false, true] {
+        let (sink, mut events) = mpsc::unbounded_channel();
+        let session = agent
+            .start(request(vec![text("working")]), sink)
+            .await
+            .unwrap();
+        let turn = session.steerable_turn().unwrap();
+        assert!(!session.can_send_during_turn(&[text("wait")], true));
+        session.steer(&turn, vec![text("guide")]).await.unwrap();
+        assert_eq!(session.steerable_turn().as_ref(), Some(&turn));
+        if stop {
+            session.send(vec![text("not read")]).await.unwrap();
+            session.interrupt().await.unwrap();
+        } else {
+            session.send(vec![text("finish")]).await.unwrap();
+        }
+        let (reason, seen) = until_end(&mut events).await;
+        assert_eq!(
+            reason,
+            if stop {
+                StopReason::Cancelled
+            } else {
+                StopReason::EndTurn
+            }
+        );
+        let users: Vec<_> = seen
+            .iter()
+            .filter_map(|event| {
+                let SessionEvent::Item(item) = event else {
+                    return None;
+                };
+                let ItemKind::UserMessage { content, .. } = &item.kind else {
+                    return None;
+                };
+                assert_eq!(item.turn_id.as_ref(), Some(&turn));
+                Some((&item.id, content))
+            })
+            .collect();
+        assert_eq!(users.len(), 3);
+        assert_eq!(users[1].1, &[text("guide")]);
+        let unread: Vec<_> = seen
+            .iter()
+            .filter_map(|event| match event {
+                SessionEvent::Unread { item_id } => Some(item_id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(unread, if stop { vec![users[2].0] } else { vec![] });
         session.detach().await;
     }
     agent.shutdown().await;

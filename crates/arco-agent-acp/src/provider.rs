@@ -21,11 +21,13 @@ impl Agent for AcpAgent {
         let path = spec
             .ok()
             .map(|spec| spec.program.to_string_lossy().into_owned());
-        let steering = self.runtime.try_lock().ok().and_then(|current| {
-            current
-                .as_ref()
-                .map(|runtime| runtime.capabilities.steering || runtime.capabilities.kiro_steering)
-        });
+        let runtime = self
+            .runtime
+            .try_lock()
+            .ok()
+            .and_then(|current| current.clone());
+        let caps = runtime.as_ref().map(|runtime| &runtime.capabilities);
+        let steering = caps.map(|caps| caps.steering || caps.kiro_steering);
         Some(AgentInfo {
             id: self.id.clone(),
             name: self.name.clone(),
@@ -41,6 +43,7 @@ impl Agent for AcpAgent {
                     self.steering || self.dialect.steers(version)
                 }),
                 history_edit: self.history_edit_capabilities(),
+                side_question: caps.is_some_and(|caps| caps.side_question),
                 ..AgentCapabilities::default()
             },
             error: (!installed).then(|| self.missing_program()),
@@ -438,13 +441,13 @@ impl Agent for AcpAgent {
         turn_id: Option<&str>,
         sink: EventSink,
     ) -> Result<Arc<dyn Session>> {
-        if turn_id.is_some() {
+        let runtime = self.runtime(cwd).await?;
+        if turn_id.is_some() && !runtime.capabilities.magpie_history {
             return Err(AgentError::new(
                 ErrorCode::BadRequest,
                 "This ACP agent only supports forking the whole session",
             ));
         }
-        let runtime = self.runtime(cwd).await?;
         if !runtime.capabilities.fork {
             return Err(AgentError::new(
                 ErrorCode::NotResumable,
@@ -454,12 +457,11 @@ impl Agent for AcpAgent {
         let cwd = self.stored_cwd(&runtime, native_id, cwd).await?;
         let _lifecycle = runtime.connection.lifecycle.lock().await;
         let _capture = runtime.connection.capture_new();
-        let result = runtime
-            .call(
-                "session/fork",
-                session_params(native_id, &cwd, &runtime.capabilities),
-            )
-            .await?;
+        let mut params = session_params(native_id, &cwd, &runtime.capabilities);
+        if let Some(turn) = turn_id {
+            params["turnId"] = json!(turn);
+        }
+        let result = runtime.call("session/fork", params).await?;
         let id = string(&result, "sessionId").ok_or_else(|| {
             AgentError::new(ErrorCode::Internal, "ACP session/fork omitted sessionId")
         })?;
@@ -489,6 +491,38 @@ impl Agent for AcpAgent {
             }
             runtime.connection.stop().await;
         }
+    }
+
+    fn history_edit_capabilities(&self) -> arco_proto::HistoryEditCapabilities {
+        let supported = self
+            .magpie_history
+            .load(std::sync::atomic::Ordering::Acquire);
+        arco_proto::HistoryEditCapabilities {
+            rollback_conversation: supported,
+            rewind_files: supported,
+            preview_rewind_files: supported,
+            ..Default::default()
+        }
+    }
+
+    async fn rollback_conversation(
+        &self,
+        id: &str,
+        cwd: Option<&Path>,
+        before: &str,
+        last: &str,
+    ) -> Result<()> {
+        let runtime = self.runtime(cwd).await?;
+        if !runtime.capabilities.magpie_history {
+            return Err(AgentError::new(
+                ErrorCode::BadRequest,
+                "The agent does not support conversation rollback",
+            ));
+        }
+        let cwd = self.stored_cwd(&runtime, id, cwd).await?;
+        let _lifecycle = runtime.connection.lifecycle.lock().await;
+        runtime.call("_magpie/session/rollback", json!({"sessionId":id,"cwd":cwd,"beforeTurnId":before,"lastSeenUserMessageId":last})).await?;
+        Ok(())
     }
 
     /// The process signs in itself, and its conversations follow. Only a sign-in in a terminal
@@ -606,10 +640,10 @@ impl AcpAgent {
                     list_sessions: caps.list,
                     fork: arco_proto::ForkCapabilities {
                         whole: caps.fork,
-                        at_turn: false,
+                        at_turn: caps.fork && caps.magpie_history,
                     },
                     history_edit: self.history_edit_capabilities(),
-                    side_question: false,
+                    side_question: caps.side_question,
                     mention_targets: false,
                 };
                 info.auth.methods.clone_from(&runtime.methods);

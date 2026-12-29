@@ -255,7 +255,11 @@ impl Connection {
             let _ = sender.send(reply);
         }))?;
         let pending = Pending(self, id);
-        let timeout = if method == "authenticate" { 300 } else { 30 };
+        let timeout = if matches!(method, "authenticate" | "_magpie/session/sideQuestion") {
+            300
+        } else {
+            30
+        };
         let result = tokio::time::timeout(Duration::from_secs(timeout), async {
             self.write(json!({ "id": id, "method": method, "params": params }))
                 .await?;

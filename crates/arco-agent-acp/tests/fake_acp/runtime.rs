@@ -183,6 +183,13 @@ impl Runtime<'_> {
         if matches!(self.scenario, "dario-options" | "magpie") {
             result["agentCapabilities"]["sessionCapabilities"]["options"] = json!({});
         }
+        if self.scenario == "magpie-steering" {
+            result["agentCapabilities"]["promptCapabilities"]["midTurnInput"] = json!(true);
+        }
+        if self.scenario == "magpie-history" {
+            result["agentCapabilities"]["sessionCapabilities"]["_meta"] =
+                json!({"arco.dev/historyEdit":true});
+        }
         if self.scenario == "child-tools" {
             result["agentCapabilities"]["mcpCapabilities"] = json!({"http": true});
         }
@@ -298,7 +305,47 @@ impl Runtime<'_> {
         output(json!({"id":id,"result":{"configOptions":self.config}}));
     }
     fn replay(&self, id: &Value, params: &Value) {
-        if self.scenario == "replay-boundaries" {
+        if self.scenario == "magpie-interrupted" {
+            let session = &params["sessionId"];
+            for reason in ["cancelled", "error"] {
+                chunk(session, "user_message_chunk", "request");
+                chunk(session, "agent_message_chunk", "partial response");
+                update(
+                    session,
+                    json!({
+                        "sessionUpdate":"agent_message_chunk",
+                        "content":{"type":"text","text":"interrupted"},
+                        "_meta":{"arco.dev/stopReason":reason}
+                    }),
+                );
+            }
+            chunk(session, "user_message_chunk", "next");
+            chunk(
+                session,
+                "agent_message_chunk",
+                "[cancelled] as ordinary model text",
+            );
+        } else if self.scenario == "magpie-history" {
+            let session = &params["sessionId"];
+            for turn in ["first", "second"] {
+                let user = json!([turn, "user"].join(":"));
+                for value in [
+                    json!({"sessionUpdate":"session_info_update",
+                        "_meta":{"arco.dev/history":{"turnId":turn}}}),
+                    json!({"sessionUpdate":"user_message_chunk","messageId":user,
+                        "content":{"type":"text","text":"request"},
+                        "_meta":{"arco.dev/history":{"userId":user}}}),
+                    json!({"sessionUpdate":"tool_call","toolCallId":"call_0",
+                        "title":turn,"status":"pending"}),
+                    json!({"sessionUpdate":"tool_call_update","toolCallId":"call_0",
+                        "status":"completed"}),
+                    json!({"sessionUpdate":"session_info_update",
+                        "_meta":{"arco.dev/history":{"stopReason":"end_turn"}}}),
+                ] {
+                    update(session, value);
+                }
+            }
+        } else if self.scenario == "replay-boundaries" {
             for line in include_str!("../fixtures/acp_replay.jsonl").lines() {
                 output(serde_json::from_str(line).unwrap());
             }

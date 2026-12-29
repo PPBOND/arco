@@ -1,6 +1,8 @@
 mod child_manage;
 mod child_tools;
 mod follow;
+#[cfg(feature = "acp")]
+mod magpie;
 mod native_children;
 mod ordering;
 mod projection;
