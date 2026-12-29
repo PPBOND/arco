@@ -133,13 +133,15 @@ impl ChildRows<'_> {
             after_answer: self.after_answer.take(),
             ..Default::default()
         };
+        let rows = projection.visible_rows();
         ui.list(projection.len())
             .estimated_row_height(40)
             .fill()
             .stick_to_end()
-            .row_key(|at| projection.at(at).unwrap().key())
+            .row_key(|at| rows(at).key())
             .show(|ui, at| {
-                let (ordinal, part) = projection.at(at).unwrap().anchor();
+                let visible = rows(at);
+                let (ordinal, part) = visible.anchor();
                 let lead = if at == 0 { first } else { 0. };
                 let above = |ui: &mut Ui<'_>| {
                     Above::Older { busy }.show(ui, false);
@@ -151,7 +153,7 @@ impl ChildRows<'_> {
                     0.
                 };
                 leads.row(ui, at, (spot, lead, own), above, |ui| {
-                    self.render_row(ui, view, at, &caps);
+                    self.render_row(ui, view, at, visible, &caps);
                 });
                 let by = view.images.grown();
                 if by != 0. {
@@ -164,12 +166,12 @@ impl ChildRows<'_> {
         ui: &mut Ui<'_>,
         view: &mut timeline_view::View<'_>,
         at: usize,
+        visible: work_projection::Visible,
         caps: &crate::history_actions::Caps,
     ) {
         let projection = view.projection;
         let actions = self.actions;
         ui.column().w(cpui::Sizing::Percent(1.)).children(|ui| {
-            let visible = projection.at(at).unwrap();
             let (paint, body, position) = view.row_with_response(ui, at, visible, 0., self.toggle);
             if let Some(action) = paint {
                 match action {

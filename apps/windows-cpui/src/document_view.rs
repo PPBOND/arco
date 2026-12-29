@@ -54,13 +54,16 @@ pub(crate) fn markup_with_line<R>(
             ui.row().w_fill().gap(0).items_stretch().children(|ui| {
                 let available = ui.available_width();
                 let indent = indent_markers(ui, layout, size, line, available);
+                let inner = (available - indent).max(1.);
                 ui.column()
                     .w_fill()
-                    .max_w((available - indent).max(1.))
+                    .max_w(inner)
                     .pt(layout.inner_before)
-                    .children(|ui| match quieter {
-                        true => ui.with_theme(quiet, draw),
-                        false => draw(ui),
+                    .children(|ui| {
+                        ui.with_width_estimate(inner, |ui| match quieter {
+                            true => ui.with_theme(quiet, draw),
+                            false => draw(ui),
+                        })
                     })
             })
         })

@@ -237,8 +237,9 @@ impl RowPainter<'_> {
                 None => 40,
             },
         );
+        let rows = projection.visible_rows();
         let current = |at| {
-            let visible = projection.at(at).unwrap();
+            let visible = rows(at);
             let (ordinal, part) = visible.anchor();
             (Spot::Item(ordinal, part), visible)
         };
@@ -304,7 +305,11 @@ impl RowPainter<'_> {
                 } else {
                     let at = i - earlier + trim;
                     let (spot, visible) = current(at);
-                    let starts = self.answers(at, visible);
+                    let (ordinal, part) = visible.anchor();
+                    let starts = matches!(part, 0 | usize::MAX)
+                        && !projection.is_user(ordinal)
+                        && at > 0
+                        && self.view.is_answered(rows(at - 1).anchor().0);
                     let (position, space) = self.view.locate_row(at, visible);
                     let padding = timeline_view::row_padding(visible, space);
                     let own = padding + if starts { SPEAKER } else { 0. };
@@ -397,18 +402,6 @@ impl RowPainter<'_> {
                     }
                 }
             });
-    }
-
-    /// The first row after a message names the agent that answers it.
-    fn answers(&self, index: usize, visible: work_projection::Visible) -> bool {
-        let (ordinal, part) = visible.anchor();
-        // Continuation blocks follow another part of this same item.
-        matches!(part, 0 | usize::MAX)
-            && !self.view.projection.is_user(ordinal)
-            && index
-                .checked_sub(1)
-                .and_then(|at| self.view.projection.at(at))
-                .is_some_and(|previous| self.view.is_answered(previous.anchor().0))
     }
 
     fn content(

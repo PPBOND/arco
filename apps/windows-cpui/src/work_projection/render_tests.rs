@@ -200,6 +200,62 @@ fn an_open_turn_review_gains_earlier_files_without_retargeting_comments() {
 }
 
 #[test]
+fn visible_change_card_follows_replacements_and_turn_boundaries() {
+    let change = |path: &str| {
+        let mut row = tool(1);
+        let ItemKind::ToolCall(call) = &mut row.kind else {
+            unreachable!()
+        };
+        call.kind = ToolKind::Edit;
+        call.content.push(arco_proto::ToolContent::Diff {
+            path: path.into(),
+            old_text: Some("old".into()),
+            new_text: Some("new".into()),
+            unified: None,
+        });
+        row
+    };
+    let end = |at| {
+        item(
+            at,
+            ItemKind::TurnEnd {
+                stop_reason: arco_proto::StopReason::EndTurn,
+                usage: None,
+                duration_ms: None,
+            },
+        )
+    };
+    let mut f = fixture();
+    f.0.timeline.set(change("before.rs"));
+    f.0.timeline.set(end(4));
+    let mut d = crate::test_driver::Driver::with_size(f, 1152., 720.);
+    d.frame();
+    d.node(Role::Button, "before.rs");
+    d.app.0.timeline.set(change("after.rs"));
+    d.frame();
+    d.node(Role::Button, "after.rs");
+    let mut foreign = end(4);
+    foreign.turn_id = Some("other".into());
+    d.app.0.timeline.set(foreign);
+    d.frame();
+    assert!(
+        !d.nodes()
+            .iter()
+            .any(|(_, n)| n.label() == Some("after.rs") && n.role() == Role::Button)
+    );
+    d.app.0.timeline.set(end(4));
+    d.frame();
+    d.node(Role::Button, "after.rs");
+    d.app.0.timeline.set(item(3, ItemKind::user(vec![])));
+    d.frame();
+    assert!(
+        !d.nodes()
+            .iter()
+            .any(|(_, n)| n.label() == Some("after.rs") && n.role() == Role::Button)
+    );
+}
+
+#[test]
 fn completed_turn_groups_file_changes_and_keeps_other_turns_out() {
     let mut f = fixture();
     f.0.product.host.app_info = Some(arco_proto::rpc::AppInfo {

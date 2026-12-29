@@ -3,6 +3,7 @@ use super::*;
 use crate::document::Block;
 
 const PAGE_PAD: f32 = 20.;
+const BLOCK_GAP: f32 = 10.;
 const NOTE_LEFT: f32 = 10.;
 const NOTE_RIGHT: f32 = 20.;
 
@@ -16,6 +17,7 @@ struct Preview<'a> {
     accent: cpui::Color,
     note_icon: std::cell::OnceCell<cpui::Bitmap>,
     last_line: Option<u64>,
+    menu_row: Option<usize>,
 }
 
 #[test]
@@ -43,6 +45,68 @@ fn markdown_new_rich_text_uses_the_pane_and_note_insets_in_one_pass() {
         d.frame();
         assert_eq!(d.ctx.frame_times().passes, 1, "annotated={annotated}");
     }
+}
+
+#[test]
+fn scrolling_single_line_markdown_does_not_rebuild_the_window_for_new_rows() {
+    struct Page(Conversation);
+    impl cpui::App for Page {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            self.0.markdown_preview(ui);
+        }
+    }
+    for text in ["正文段落", "Body paragraph"] {
+        let mut app = Conversation::default();
+        let source = (0..100)
+            .map(|i| format!("{text} {i}\n\n"))
+            .collect::<String>();
+        (app.workspace.markdown, app.workspace.markdown_ranges) =
+            crate::document::markdown_with_ranges(&source);
+        app.workspace.file["review"]["lastLine"] = serde_json::json!(200);
+        let mut d = crate::test_driver::Driver::new(Page(app));
+        d.ctx.input.pointer = Some((4., 150.));
+        d.frame();
+        for _ in 0..5 {
+            d.ctx.input.scroll = 48.;
+            d.frame();
+            assert_eq!(d.ctx.frame_times().passes, 1, "{text}");
+        }
+        assert!(
+            d.nodes()
+                .iter()
+                .any(|(_, n)| n.value() == Some(&format!("{text} 12")))
+        );
+    }
+}
+
+#[test]
+fn markdown_table_keeps_the_review_menu_after_the_secondary_click() {
+    use cpui::accesskit::Role;
+    struct Page(Conversation);
+    impl cpui::App for Page {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            self.0.markdown_preview(ui);
+        }
+    }
+    let mut app = Conversation::default();
+    (app.workspace.markdown, app.workspace.markdown_ranges) =
+        crate::document::markdown_with_ranges("| A | B |\n|---|---|\n| left | right |");
+    app.workspace.file["review"]["lastLine"] = serde_json::json!(3);
+    let mut d = crate::test_driver::Driver::new(Page(app));
+    let bounds = d
+        .nodes()
+        .into_iter()
+        .find(|(_, n)| n.value() == Some("right"))
+        .unwrap()
+        .1
+        .bounds()
+        .unwrap();
+    d.ctx.input.pointer = Some((bounds.x0 as f32 + 5., ((bounds.y0 + bounds.y1) / 2.) as f32));
+    d.ctx.input.secondary = true;
+    d.frame();
+    d.frame();
+    d.click(Role::MenuItem, assets::t("review.add"));
+    assert_eq!(d.app.0.workspace.selection, Some(("source".into(), 1, 3)));
 }
 
 #[test]
@@ -78,7 +142,7 @@ impl Conversation {
             .workspace
             .preview_width
             .unwrap_or_else(|| ui.available_width());
-        let preview = Preview {
+        let mut preview = Preview {
             blocks: &blocks,
             width: width - crate::code_view::PREVIEW_GUTTER - 2. * PAGE_PAD,
             group,
@@ -87,13 +151,45 @@ impl Conversation {
             accent: assets::color(&palette["accent"]),
             note_icon: Default::default(),
             last_line: self.workspace.file["review"]["lastLine"].as_u64(),
+            menu_row: ui.local(("markdown-menu", group), || None),
         };
+        // CPUI rebuilds the frame when a newly measured row changes the scroll
+        // extent. Match ordinary one-line paragraphs, including their gap, and
+        // avoid building a screenful of extra rows on a large wheel step.
+        let (size, font) = assets::chat_style();
+        let line = ui.local(("preview-line", group, size.to_bits(), font), || {
+            blocks
+                .iter()
+                .take(32)
+                .find_map(|block| match block.content() {
+                    Block::Paragraph(runs, _) if !runs.metrics().heading() => {
+                        Some(runs.metrics().line(size, font))
+                    }
+                    _ => None,
+                })
+                .unwrap_or(size * crate::typography::LATIN_LEADING)
+        });
+        let height = line * ui.theme().text_scale + BLOCK_GAP;
         let mut texts = Vec::new();
+        let mut hover = None;
         let list = crate::code_view::preview_list(ui, blocks.len())
-            .estimated_row_height(24)
+            .estimated_row_height_px(height)
             .show(|ui, i| {
-                self.markdown_row(ui, i, &preview, &mut clicked_link, &mut texts);
+                if self.markdown_row(ui, i, &mut preview, &mut clicked_link, &mut texts) {
+                    hover = Some(i);
+                }
             });
+        if ui.input().secondary {
+            ui.local_mut(
+                ("markdown-menu", group),
+                || None,
+                |row| *row = preview.menu_row,
+            );
+        }
+        if hover != self.workspace.markdown_hover {
+            self.workspace.markdown_hover = hover;
+            ui.request_repaint();
+        }
         self.workspace.markdown = blocks;
         if let Some(anchor) = self.workspace.markdown_anchor.as_deref() {
             let input = ui.input();
@@ -163,10 +259,10 @@ impl Conversation {
         &mut self,
         ui: &mut Ui<'_>,
         i: usize,
-        preview: &Preview<'_>,
+        preview: &mut Preview<'_>,
         clicked_link: &mut Option<String>,
         texts: &mut Vec<cpui::Response>,
-    ) {
+    ) -> bool {
         let Annotation {
             range,
             active,
@@ -182,9 +278,9 @@ impl Conversation {
         if range.is_some() {
             width -= NOTE_LEFT + NOTE_RIGHT;
         }
-        if matches!(content, Block::Highlighted(_)) {
-            width -= 2. * (crate::painting::CODE_PAD + 1.);
-        }
+        // Keep the clicked row's targets through menu dismissal and fade-out.
+        // Ordinary scrolling needs no response buffer or menu per table cell.
+        let menus = ui.input().secondary || preview.menu_row == Some(i);
         let row = ui
             .column()
             .w(cpui::Sizing::Percent(1.))
@@ -192,11 +288,16 @@ impl Conversation {
             .pt(top)
             .pb(bottom);
         let paint = |ui: &mut Ui<'_>| {
-            crate::rich_text::with_texts(texts, || {
+            let mut draw = || {
                 ui.with_width_estimate(width, |ui| {
                     self.paint_markdown(ui, i, preview, clicked_link)
                 });
-            });
+            };
+            if menus {
+                crate::rich_text::with_texts(texts, draw);
+            } else {
+                draw();
+            }
             if active || marked {
                 ui.column()
                     .absolute()
@@ -218,18 +319,22 @@ impl Conversation {
                     .w_fill()
                     .pl(NOTE_LEFT)
                     .pr(NOTE_RIGHT)
-                    .rounded(4)
-                    .bg(info.alpha(if active { 0.15 } else { 0. }))
+                    .when(active, |row| row.rounded(4).bg(info.alpha(0.15)))
                     .children_with_response(paint)
             })
         } else {
             row.children_with_response(paint)
         };
-        for target in texts.iter().chain([&block]) {
-            self.markdown_menu(ui, target, range, preview);
+        if menus {
+            for target in texts.iter().chain([&block]) {
+                if target.secondary_clicked() {
+                    preview.menu_row = Some(i);
+                }
+                self.markdown_menu(ui, target, range, preview);
+            }
         }
         if range.is_none() {
-            return;
+            return false;
         }
         if active
             && let Some((start, end)) = range
@@ -242,13 +347,8 @@ impl Conversation {
             self.workspace.note_anchor = Some(block);
         }
         // Selectable text and the comment button can own the pointer.
-        let hovered = ui
-            .pointer()
-            .is_some_and(|(x, y)| block.rect().contains(x, y));
-        if hovered != (self.workspace.markdown_hover == Some(i)) {
-            self.workspace.markdown_hover = hovered.then_some(i);
-            ui.request_repaint();
-        }
+        ui.pointer()
+            .is_some_and(|(x, y)| block.rect().contains(x, y))
     }
     fn markdown_menu(
         &mut self,
@@ -275,7 +375,7 @@ impl Conversation {
         // rows join into one framed card, so only its last row keeps the gap.
         let gap = match content {
             Block::CodeHeader(..) | Block::Highlighted(_) | Block::CodeFold(_) => 0.,
-            _ => 10.,
+            _ => BLOCK_GAP,
         };
         let top = if i == 0 { 16. } else { 0. };
         let bottom = if i + 1 == count { 16. } else { gap };
@@ -320,7 +420,7 @@ impl Conversation {
         shown: bool,
         preview: &Preview<'_>,
     ) {
-        let label = format!("{} · {}–{}", assets::t("review.add"), start, end);
+        let label = format_args!("{} · {}–{}", assets::t("review.add"), start, end);
         let icon = preview.note_icon.get_or_init(|| {
             assets::icon_color_at(
                 ui,

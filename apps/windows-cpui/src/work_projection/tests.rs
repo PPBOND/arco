@@ -8,14 +8,17 @@ fn visible_rows_follow_insertions_and_height_changes_after_a_jump() {
     for n in 1..=100 {
         set(&mut p, &user(n, None));
     }
-    for index in [0, 64, 0] {
-        assert_eq!(p.at(index).unwrap().anchor(), (index as u64 + 1, 0));
+    {
+        let rows = p.visible_rows();
+        for index in [0, 64, 0, 1, 1, 99] {
+            assert_eq!(rows(index).anchor(), (index as u64 + 1, 0));
+        }
     }
     set(&mut p, &user(0, None));
-    assert_eq!(p.at(0).unwrap().anchor(), (0, 0));
-    assert_eq!(p.at(1).unwrap().anchor(), (1, 0));
+    assert_eq!(p.visible_rows()(0).anchor(), (0, 0));
+    assert_eq!(p.visible_rows()(1).anchor(), (1, 0));
     p.rows_changed(0, 2);
-    assert_eq!(p.at(1).unwrap().anchor(), (0, 1));
+    assert_eq!(p.visible_rows()(1).anchor(), (0, 1));
 }
 
 #[test]

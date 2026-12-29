@@ -22,10 +22,20 @@ pub(crate) fn files(
     cwd: &str,
     end: u64,
 ) -> Files {
-    let mut files = Files::new();
-    let Some(start) = projection.change_start(end) else {
-        return files;
+    let Some((start, _)) = projection.change_scope(end) else {
+        return Files::new();
     };
+    collect_files(projection, rows, tools, cwd, start..end)
+}
+
+fn collect_files(
+    projection: &crate::work_projection::Projection,
+    rows: &imbl::Vector<(u64, String)>,
+    tools: &std::collections::HashMap<String, crate::tool_log::Tool>,
+    cwd: &str,
+    std::ops::Range { start, end }: std::ops::Range<u64>,
+) -> Files {
+    let mut files = Files::new();
     let first = rows
         .binary_search_by(|(n, _)| n.cmp(&start))
         .unwrap_or_else(|i| i);
@@ -89,21 +99,42 @@ pub(crate) fn card(
     changeable: bool,
     review: &mut Option<crate::workspace::turn::Review>,
 ) {
-    let files = files(
-        view.projection,
-        view.tools.rows,
-        view.tools.tools,
+    let Some(scope) = view.projection.change_scope(end) else {
+        return;
+    };
+    // CPUI drops the local when the row leaves the viewport. The entries point
+    // into tool_rows, so a prepend, replacement or new timeline must invalidate
+    // them even if all the displayed file counts stayed the same.
+    let cache = (
+        "turn-files",
+        view.group,
         view.cwd,
         end,
+        scope,
+        view.tools.summary_revision,
+        view.tools.rows.len(),
     );
+    let (files, lines) = ui
+        .local_mut(cache, || None, Option::take)
+        .unwrap_or_else(|| {
+            let files = collect_files(
+                view.projection,
+                view.tools.rows,
+                view.tools.tools,
+                view.cwd,
+                scope.0..end,
+            );
+            let lines = files.values().fold((0, 0), |(added, deleted), file| {
+                (added + file.added, deleted + file.deleted)
+            });
+            (files, lines)
+        });
     if files.is_empty() {
+        ui.local_mut(cache, || None, |slot| *slot = Some((files, lines)));
         return;
     }
     let zh = assets::current_language().starts_with("zh");
     let n = files.len();
-    let lines = files.values().fold((0, 0), |(added, deleted), file| {
-        (added + file.added, deleted + file.deleted)
-    });
     let title = if zh {
         format!("{n} 个文件有改动")
     } else if n == 1 {
@@ -117,6 +148,10 @@ pub(crate) fn card(
     let mut action = None;
     let mut requested = None;
     let room = ui.available_width();
+    const CARD_PAD: f32 = 5.;
+    // Every file row fills the same card, including the first frame after
+    // scrolling into view. Resolve the text budget once for all of them.
+    let name_room = (room - 2. * (CARD_PAD + FILE_PAD) - 23. - 84. * theme.text_scale).max(40.);
     let narrow = room < 540. * theme.text_scale;
     // The turn's footer stays close to its last words. A card keeps the room of a block.
     ui.column().w_fill().h(8).children(|_| {});
@@ -125,7 +160,7 @@ pub(crate) fn card(
         .rounded(crate::CARD)
         .border(1, theme.border)
         .bg(crate::code_surface())
-        .p(5)
+        .p(CARD_PAD)
         .gap(1)
         .children(|ui| {
             let mut controls = |ui: &mut Ui<'_>| {
@@ -200,7 +235,7 @@ pub(crate) fn card(
                 return;
             }
             for (path, file) in files.iter().take(if display.all { n } else { 3 }) {
-                let response = ui.key(path, |ui| file_row(ui, path, file, view.cwd));
+                let response = ui.key(path, |ui| file_row(ui, path, file, view.cwd, name_room));
                 if response.clicked() {
                     requested = Some(path.clone());
                 }
@@ -234,6 +269,8 @@ pub(crate) fn card(
         ));
     } else if let Some(action) = action {
         *dialog = Some(Dialog::new(view, files, lines, action));
+    } else {
+        ui.local_mut(cache, || None, |slot| *slot = Some((files, lines)));
     }
 }
 
@@ -243,8 +280,9 @@ fn file_parts<'a>(path: &'a str, cwd: &str) -> (&'a str, &'a str) {
         .unwrap_or(("", path))
 }
 
+const FILE_PAD: f32 = 10.;
 /// A changed file: its name, then the folder it is in, and how many lines changed.
-fn file_row(ui: &mut Ui<'_>, path: &str, file: &File, cwd: &str) -> cpui::Response {
+fn file_row(ui: &mut Ui<'_>, path: &str, file: &File, cwd: &str, name_room: f32) -> cpui::Response {
     let theme = ui.theme();
     let response = ui.action_row(path, None, |ui, response| {
         let hot = response.hovered() || response.focused();
@@ -252,7 +290,7 @@ fn file_row(ui: &mut Ui<'_>, path: &str, file: &File, cwd: &str) -> cpui::Respon
         ui.row()
             .w_fill()
             .h(30)
-            .px(10)
+            .px(FILE_PAD)
             .gap(6)
             .items_center()
             .rounded(6)
@@ -261,9 +299,8 @@ fn file_row(ui: &mut Ui<'_>, path: &str, file: &File, cwd: &str) -> cpui::Respon
                 let icon = assets::file_icon(ui, path, 15., 0.)
                     .unwrap_or_else(|| assets::icon(ui, "file", false));
                 ui.image(&icon).size(15, 15);
-                let room = (ui.available_width() - 23. - 84. * theme.text_scale).max(40.);
                 ui.row().w_fill().gap(7).items_center().children(|ui| {
-                    ui.row().max_w(room).children(|ui| {
+                    ui.row().max_w(name_room).children(|ui| {
                         ui.text(name).text_size(13.).truncate();
                     });
                     if !folder.is_empty() {

@@ -196,3 +196,50 @@ fn perf_scroll_cost() {
     }
     println!("WHEEL {}", json!(output));
 }
+
+#[test]
+#[ignore = "release wheel timings across large folded turns with file changes"]
+fn perf_scroll_changes() {
+    let mut items = Vec::new();
+    for turn in 0..32 {
+        let mut push = |kind| items.push(item(items.len() as u64, turn, kind));
+        push(ItemKind::user(vec![ContentBlock::Text {
+            text: prose(turn, 1),
+        }]));
+        for n in 0..100 {
+            let path = format!("src/module_{turn}/file_{}.rs", n % 24);
+            push(ItemKind::ToolCall(ToolCall {
+                call_id: format!("edit-{turn}-{n}"),
+                kind: ToolKind::Edit,
+                name: None,
+                title: path.clone(),
+                status: ToolStatus::Completed,
+                input: None,
+                output: None,
+                content: vec![arco_proto::ToolContent::Diff {
+                    path,
+                    old_text: Some("old".into()),
+                    new_text: Some("new".into()),
+                    unified: None,
+                }],
+                locations: vec![],
+                child_thread_ids: vec![],
+            }));
+        }
+        push(ItemKind::AgentMessage {
+            text: prose(turn, 3),
+            streaming: false,
+        });
+        push(ItemKind::TurnEnd {
+            stop_reason: StopReason::EndTurn,
+            usage: None,
+            duration_ms: Some(3000),
+        });
+    }
+    let mut bench = Bench::new(loaded(&items), true);
+    bench.settle(30, None);
+    assert!(bench.label_visible("24 files changed"));
+    bench.snapshot("scroll-changes");
+    let samples = [60., 180.].map(|step| record(&mut bench, step));
+    println!("CHANGES {}", json!(samples));
+}

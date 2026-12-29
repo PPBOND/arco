@@ -19,7 +19,18 @@ fn perf_file_return() {
     app.workspace.tab = "files".into();
     app.workspace.status = json!({"root":"C:/work","isRepo":true});
     let mut d = crate::test_driver::Driver::with_size(Preview(app), 960., 640.);
-    let doc = "# Sample report\n\nBody **text** and `code`.\n\n- First\n- Second\n\n".repeat(800);
+    let review = std::env::var_os("ARCO_PREVIEW_REVIEW").is_some();
+    let doc = if review {
+        (0..200).map(|i| format!(
+            "## {i} 数据读取与写入\n\n> 状态说明。通过 `read_{i}` 和 `write_{i}` 接口读取数据，支持多个客户端同时访问。\n\n\
+             |编号|原始设计|修改方案|章节|\n|---|---|---|---|\n\
+             |{i}|按块读取并等待所有并发请求完成|**改为批量读取**，通过 `cache_{i}` 查询已有记录。|2.3|\n\
+             |{i}|每次写入一条记录|合并写入相邻的记录，保证不同对象的生命周期相互独立。|4.1|\n\n\
+             1. **验证结果**。依次读取每个数据块，并检查返回的版本和长度是否符合预期。\n\n"
+        )).collect()
+    } else {
+        "# Sample report\n\nBody **text** and `code`.\n\n- First\n- Second\n\n".repeat(800)
+    };
     let code: String = (0..3000)
         .map(|i| format!("let item_{i} = compute({i});\n"))
         .collect();
@@ -38,6 +49,10 @@ fn perf_file_return() {
                 },
             );
             reply["sizeBytes"] = json!(body.len());
+            if review && path == "a.md" {
+                reply["review"] =
+                    json!({"snapshot":"report","lastLine":body.lines().count(),"notes":[]});
+            }
             let leaving_settled = d.app.0.workspace.code.source.settled();
             let started = Instant::now();
             d.app.0.read_file(path.into());
@@ -67,13 +82,16 @@ fn perf_file_return() {
             d.ctx.input.pointer = Some((480., 320.));
             let mut scroll = Vec::with_capacity(40);
             let mut phases = Vec::with_capacity(40);
-            for delta in [-step, step] {
+            let mut passes = Vec::with_capacity(40);
+            // The file opens at the top. Scroll into the document before returning.
+            for delta in [step, -step] {
                 for _ in 0..20 {
                     d.ctx.input.scroll = delta;
                     let start = Instant::now();
                     let output = d.frame();
                     scroll.push(start.elapsed().as_secs_f64() * 1000.);
                     let times = d.ctx.frame_times();
+                    passes.push(times.passes);
                     phases.push([
                         times.build.as_micros() as u64,
                         times.layout.as_micros() as u64,
@@ -83,6 +101,9 @@ fn perf_file_return() {
                     ]);
                 }
             }
+            if review && n == 1 && path == "a.md" {
+                crate::render_tests::save(&d.r, "markdown-review-return");
+            }
             if n > 0 {
                 println!(
                     "PERF {}",
@@ -90,7 +111,7 @@ fn perf_file_return() {
                     "first_ms":first.as_secs_f64()*1000.,"frames":frames,"scroll_ms":scroll,
                     "leaving_settled":leaving_settled,"pending":pending,"first_us":first_us,
                     "highlighted":highlighted,"highlight_us":highlight_us,
-                    "step":step,"phases_us_and_damage":phases})
+                    "step":step,"passes":passes,"phases_us_and_damage":phases})
                 );
             }
         }

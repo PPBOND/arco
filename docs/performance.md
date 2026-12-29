@@ -102,6 +102,10 @@ lines of Rust in a 960 × 640 offscreen view. After one warm-up round it reports
 five returns to each file. Compare the synchronous handler, the first frame
 with content and 20 scroll inputs in each direction. Set `ARCO_PREVIEW_STEP`
 to `48` for small steps or `360` for large steps (the default). Each
+`passes` sample counts UI builds for that input. Set
+`ARCO_PREVIEW_REVIEW=1` to use a Chinese document with tables, lists,
+quotes, inline code and review controls. The preview starts at the top,
+so each sample series scrolls down first and then back up. Each
 `phases_us_and_damage` sample gives build, layout, preparation and drawing in
 microseconds, followed by reported damage area. Damage can overlap across
 passes. `first_us` gives the same four phases for the first frame with content.
@@ -156,7 +160,12 @@ tail. It excludes checking the label. The page is synthetic, so measure
 database reads and transport separately. External accessibility polling can
 add scheduler delays to this interval.
 
-The wheel test replays 120 events in each direction at two distances with a
+Run `perf_scroll_changes` alongside `perf_scroll_cost` for turns with many
+edits. It renders 32 turns, each with 100 completed edits across 24 files.
+The `CHANGES` output uses the same fields as `WHEEL`. Set `ARCO_SNAPSHOT_DIR`
+to save the initial view as `perf-scroll-changes.png`.
+
+Each wheel test replays 120 events in each direction at two distances with a
 fixed frame clock. Compare thread cycles, frame counts, frame time and P95.
 The cycle counter covers the UI thread. Check process CPU separately to
 include workers. Set `ARCO_PERF_COMPARE_RAIL=1` for a diagnostic run without

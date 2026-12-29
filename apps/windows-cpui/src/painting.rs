@@ -310,13 +310,18 @@ fn highlighted(
 ) -> Option<PaintAction> {
     let mut link = None;
     let last = line == CodeLine::Last;
+    // Syntax highlighting tests whether all runs fit on one line. Seed that
+    // test with the padded code width when this row enters a virtual list.
+    let inner = ui.available_width() - 2. * (CODE_PAD + 1.);
     code_card(ui, false, last, |ui| {
         ui.column()
             .w_fill()
             .px(CODE_PAD)
             .pb(under_code(line))
             .children(|ui| {
-                link = runs(ui, text, size * 0.9, false, math, cpui::FontKind::Mono);
+                link = ui.with_width_estimate(inner, |ui| {
+                    runs(ui, text, size * 0.9, false, math, cpui::FontKind::Mono)
+                });
             });
         if line == CodeLine::Fading {
             let surface = code_surface();

@@ -185,14 +185,17 @@ impl Projection {
         }
     }
 
-    pub(super) fn bounds(&self, ordinal: u64) -> (u64, u64) {
-        let start = self
-            .user_boundaries
+    fn start(&self, ordinal: u64) -> u64 {
+        self.user_boundaries
             .range(..=ordinal)
             .next_back()
             .copied()
             .max(self.end_boundaries.range(..=ordinal).next_back().copied())
-            .unwrap_or(0);
+            .unwrap_or(0)
+    }
+
+    pub(super) fn bounds(&self, ordinal: u64) -> (u64, u64) {
+        let start = self.start(ordinal);
         let next = self
             .user_boundaries
             .range((
@@ -215,10 +218,15 @@ impl Projection {
         (start, next.map_or(u64::MAX, |n| n - 1))
     }
 
-    pub(crate) fn change_start(&self, end: u64) -> Option<u64> {
-        let (first, _) = self.bounds(end);
+    pub(crate) fn change_scope(&self, end: u64) -> Option<(u64, Option<&str>)> {
+        let all = self.records.total();
+        if all.edits == 0 && all.additions == 0 && all.deletions == 0 {
+            return None;
+        }
+        let first = self.start(end);
         let stats = self.records.range(first, end);
-        (stats.edits > 0 || stats.additions > 0 || stats.deletions > 0).then_some(first)
+        (stats.edits > 0 || stats.additions > 0 || stats.deletions > 0)
+            .then(|| (first, self.records.get(end).and_then(|r| r.turn.as_deref())))
     }
 
     pub(crate) fn belongs_to_turn(&self, ordinal: u64, end: u64) -> bool {
@@ -501,6 +509,25 @@ impl Projection {
 
     pub fn len(&self) -> usize {
         self.spans.total().rows
+    }
+
+    /// CPUI asks for the keys of a window of rows before drawing those same
+    /// rows. Share the lookups only for this pass, while the projection is
+    /// borrowed. A larger window or a jump can evict entries without growing it.
+    pub(crate) fn visible_rows(&self) -> impl Fn(usize) -> Visible + '_ {
+        use std::cell::Cell;
+        let slots = [const { Cell::new(None::<(usize, Visible)>) }; 64];
+        move |index: usize| {
+            let slot = &slots[index % slots.len()];
+            if let Some((at, row)) = slot.get()
+                && at == index
+            {
+                return row;
+            }
+            let row = self.at(index).expect("row in projection");
+            slot.set(Some((index, row)));
+            row
+        }
     }
 
     pub fn at(&self, row: usize) -> Option<Visible> {

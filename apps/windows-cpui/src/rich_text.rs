@@ -195,7 +195,7 @@ fn paint_runs(
     if let Some(width) = cell_width {
         ui.column()
             .w(width)
-            .children(|ui| paint_rich(ui, runs, layout, math))
+            .children(|ui| ui.with_width_estimate(width, |ui| paint_rich(ui, runs, layout, math)))
     } else {
         paint_rich(ui, runs, layout, math)
     }

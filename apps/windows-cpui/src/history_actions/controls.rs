@@ -1,4 +1,5 @@
 use super::*;
+use std::rc::Rc;
 
 #[cfg(test)]
 pub(crate) fn row(
@@ -109,7 +110,10 @@ fn user_actions(ui: &mut Ui<'_>, index: &Index, item: &Item, caps: &Caps) -> Opt
     let mut action = None;
     ui.spacer();
     if let Some(ts) = item.ts {
-        ui.text(crate::tool_log::clock(ts)).text_size(12.).muted();
+        // Windows resolves the local time zone for each conversion. Keep the
+        // result for this visible row, including while its controls fade.
+        let clock = ui.local(("user-clock", ts), || Rc::new(crate::tool_log::clock(ts)));
+        ui.text(clock.as_str()).text_size(12.).muted();
     }
     if message_button(ui, "copy", assets::t("common.copy"), (20., 12.))
         && let ItemKind::UserMessage { content, .. } = &item.kind
@@ -173,22 +177,30 @@ fn answer_actions(
             && latest
             && index.settled.last().copied() > projection.last_work();
         ended = show_stop_reason(ui, stop_reason, finished);
-        duration = duration_ms
-            .map(|ms| assets::t("item.turnEnd").replace("{duration}", &format_duration(ms)));
+        let language = assets::current_language();
+        duration = duration_ms.map(|ms| {
+            ui.local(("duration", language, ms), || {
+                Rc::new(assets::t("item.turnEnd").replace("{duration}", &format_duration(ms)))
+            })
+        });
         tokens = usage
             .as_ref()
             .filter(|usage| usage.input.is_some() || usage.output.is_some())
             .map(|usage| {
-                assets::t("item.turnTokens")
-                    .replace("{input}", &format_tokens(usage.input))
-                    .replace("{output}", &format_tokens(usage.output))
+                ui.local(("tokens", language, usage.input, usage.output), || {
+                    Rc::new(
+                        assets::t("item.turnTokens")
+                            .replace("{input}", &format_tokens(usage.input))
+                            .replace("{output}", &format_tokens(usage.output)),
+                    )
+                })
             });
     } else if let Some(name) = &caps.after_answer
         && index.closing(ordinal)
     {
         // The answer is complete. How long the turn took shows here once it is over.
         ended = show_stop_reason(ui, &arco_proto::StopReason::EndTurn, true);
-        duration = Some(assets::t("now.run").replace("{name}", name));
+        duration = Some(Rc::new(assets::t("now.run").replace("{name}", name)));
     }
     let first = !show_metadata(ui, ended, duration, tokens) && !ended;
     let fork = end.filter(|_| caps.idle).and_then(|end| {
@@ -216,8 +228,8 @@ fn answer_actions(
 fn show_metadata(
     ui: &mut Ui<'_>,
     ended: bool,
-    duration: Option<String>,
-    tokens: Option<String>,
+    duration: Option<Rc<String>>,
+    tokens: Option<Rc<String>>,
 ) -> bool {
     let Some(meta) = duration.as_ref().or(tokens.as_ref()) else {
         return false;
