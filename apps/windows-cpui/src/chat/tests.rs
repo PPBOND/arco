@@ -486,6 +486,118 @@ fn new_conversation_focuses_the_rendered_composer_before_the_first_keystroke() {
     assert_eq!(driver.app.0.drafts[""], "visible first draft");
 }
 #[cfg(windows)]
+struct PastePage(Conversation);
+
+#[cfg(windows)]
+impl cpui::App for PastePage {
+    fn ui(&mut self, ui: &mut Ui<'_>) {
+        // Keep the system clipboard out of this fixture.
+        ui.copy_text("");
+        self.0.render(ui);
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn pasted_files_follow_the_selection_and_only_send_on_request() {
+    use cpui::{Shortcut, accesskit::Role};
+    let mut app = crate::render_tests::conversation_fixture();
+    let (backend, mut commands) = crate::backend::Backend::recording();
+    app.backend = Some(backend);
+    app.product.connected = true;
+    let owner = app.selected.clone();
+    app.drafts.insert(owner.clone(), "已有文字".into());
+    let mut d = crate::test_driver::Driver::with_size(PastePage(app), 1152., 720.);
+    d.click(Role::MultilineTextInput, assets::t("native.messageLabel"));
+    d.key(Key::End);
+    let copied = || {
+        COPIED_FILES.set(Some(vec![
+            "C:/目录/说明 文档.md".into(),
+            "D:/two.rs".into(),
+        ]))
+    };
+    copied();
+    d.ctx.input.shortcuts.push(Shortcut::command('v'));
+    d.frame();
+    d.frame();
+    let visible = "已有文字 @C:/目录/说明 文档.md @D:/two.rs ";
+    assert_eq!(d.app.0.drafts[&owner], visible);
+    crate::render_tests::save(&d.r, "composer-pasted-files");
+    assert_eq!(
+        d.node(Role::MultilineTextInput, assets::t("native.messageLabel"))
+            .value(),
+        Some(visible)
+    );
+    d.key(Key::Undo);
+    assert_eq!(d.app.0.drafts[&owner], "已有文字");
+    d.ctx.input.shortcuts.push(Shortcut::command('v'));
+    d.ctx.input.text = " plain text".into();
+    d.frame();
+    assert_eq!(d.app.0.drafts[&owner], "已有文字 plain text");
+    d.key(Key::Undo);
+    copied();
+    d.click(Role::Button, assets::t("composer.add"));
+    d.click(Role::MenuItem, "粘贴文件或图片");
+    d.frame();
+    assert_eq!(d.app.0.drafts[&owner], visible);
+    while let Ok(command) = commands.try_recv() {
+        assert!(!matches!(
+            command,
+            crate::backend::Command::Rpc(_, "threads.send" | "workspace.readFile", _)
+        ));
+    }
+    d.click(Role::Button, assets::t("composer.send"));
+    let sent = std::iter::from_fn(|| commands.try_recv().ok())
+        .find_map(|cmd| match cmd {
+            crate::backend::Command::Rpc(_, "threads.send", params) => Some(params),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(sent["content"][0], json!({"type":"text","text":visible}));
+    let parts = sent["content"].as_array().unwrap();
+    assert_eq!(parts.len(), 3);
+    for path in ["C:/目录/说明 文档.md", "D:/two.rs"] {
+        assert!(
+            parts
+                .iter()
+                .any(|part| part["type"] == "file" && part["path"] == path)
+        );
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn mixed_file_paste_keeps_documents_and_reads_only_supported_images() {
+    use cpui::{Shortcut, accesskit::Role};
+    let mut app = crate::render_tests::conversation_fixture();
+    let (backend, mut commands) = crate::backend::Backend::recording();
+    app.backend = Some(backend);
+    app.product.connected = true;
+    app.product.agents = serde_json::from_value(json!([{
+        "id":"codex","name":"Codex","kind":"codex","installed":true,
+        "auth":{"state":"ok","methods":[]},"capabilities":{"imageInput":true,
+        "midTurnInput":true,"resume":true,"listSessions":true}
+    }]))
+    .unwrap();
+    let owner = app.selected.clone();
+    let mut d = crate::test_driver::Driver::with_size(PastePage(app), 1050., 780.);
+    d.click(Role::MultilineTextInput, assets::t("native.messageLabel"));
+    COPIED_FILES.set(Some(vec!["C:/目录/说明.pdf".into(), "D:/图像.PNG".into()]));
+    d.ctx.input.shortcuts.push(Shortcut::command('v'));
+    d.frame();
+    d.frame();
+    assert_eq!(d.app.0.drafts[&owner], "@C:/目录/说明.pdf ");
+    let reads = std::iter::from_fn(|| commands.try_recv().ok())
+        .filter_map(|cmd| match cmd {
+            crate::backend::Command::Rpc(_, "workspace.readFile", params) => {
+                Some(params["path"].clone())
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(reads, [json!("D:/图像.PNG")]);
+}
+#[cfg(windows)]
 #[test]
 fn picked_file_paths_survive_the_composer_frame_and_reach_the_send_request() {
     use cpui::{App, accesskit::Role};

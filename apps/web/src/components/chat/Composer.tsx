@@ -872,16 +872,16 @@ export function Composer(props: ComposerProps) {
           }}
           onPaste={(event) => {
             const data = event.clipboardData;
-            const fromFiles = [...data.files].filter(isImageFile);
-            const images =
+            const fromFiles = [...data.files];
+            const files =
               fromFiles.length > 0
                 ? fromFiles
                 : [...data.items]
-                    .map((item) => (item.kind === "file" && item.type.startsWith("image/") ? item.getAsFile() : null))
+                    .map((item) => (item.kind === "file" ? item.getAsFile() : null))
                     .filter((file): file is File => file !== null);
-            if (images.length > 0) {
+            if (files.length > 0) {
               event.preventDefault();
-              void addFiles(images);
+              void addFiles(files);
             }
           }}
           onKeyDown={(event) => {

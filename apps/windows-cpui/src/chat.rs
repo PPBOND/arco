@@ -173,6 +173,8 @@ thread_local! {
     /// What the next attachment dialog picks in tests, which have no system dialog.
     static PICKED_ATTACHMENT_FILES: std::cell::RefCell<Option<Vec<std::path::PathBuf>>> = const { std::cell::RefCell::new(None) };
     static ATTACHMENT_DIALOG_SHOWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    #[cfg(windows)]
+    static COPIED_FILES: std::cell::RefCell<Option<Vec<std::path::PathBuf>>> = const { std::cell::RefCell::new(None) };
 }
 
 /// Opens the system's file dialog for `owner`'s attachments; it runs beside the window, which

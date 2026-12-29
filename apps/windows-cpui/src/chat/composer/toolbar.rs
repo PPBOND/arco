@@ -194,10 +194,14 @@ impl Conversation {
         {
             pick_attachment_files(ui, &frame.selected);
         }
-        let paste = if assets::language(&self.product.prefs).starts_with("zh") {
-            "粘贴图片"
-        } else {
-            "Paste image"
+        let paste = match (
+            cfg!(windows),
+            assets::language(&self.product.prefs).starts_with("zh"),
+        ) {
+            (true, true) => "粘贴文件或图片",
+            (true, false) => "Paste files or image",
+            (false, true) => "粘贴图片",
+            (false, false) => "Paste image",
         };
         let clipboard = assets::icon(ui, "clipboard", false);
         if ui.menu_item(paste).icon(&clipboard).clicked() {
@@ -205,7 +209,9 @@ impl Conversation {
                 self.paste_attachment(&image, frame);
             } else {
                 #[cfg(windows)]
-                let handled = self.paste_image_files(ui);
+                let handled = frame
+                    .composer_input
+                    .is_some_and(|input| self.paste_files(ui, &input, frame));
                 #[cfg(not(windows))]
                 let handled = false;
                 if !handled {

@@ -110,7 +110,14 @@ fn composer_reads_windows_fixture() {
         d.ctx.input.text = "mixed clipboard text".into()
     }
     d.frame();
-    assert_eq!(d.app.0.drafts[&owner], "existing");
+    d.frame();
+    if let Ok(document) = std::env::var("ARCO_TEST_DOCUMENT") {
+        assert_eq!(d.app.0.drafts[&owner], format!("existing @{document} "));
+        assert!(d.app.0.product.composer.mentioned[&owner].contains(&document));
+        save(&d.r, "composer-pasted-files");
+    } else {
+        assert_eq!(d.app.0.drafts[&owner], "existing");
+    }
     if files {
         let mut paths = vec![];
         while let Ok(cmd) = requests.try_recv() {

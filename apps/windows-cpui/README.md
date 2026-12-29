@@ -8,9 +8,10 @@ The desktop can preview local PNG, JPEG, GIF and WebP files outside the project.
 Images larger than 4 MiB and up to 64 MiB use a reduced still preview.
 The original file stays unchanged. Network images never load automatically.
 
-For an agent that accepts images, focus the composer and press Ctrl+V or choose
-**+ → Paste image**. Clipboard pixels take priority over accompanying text.
-Windows Explorer image files use the same attachment path as the file picker.
+Focus the composer and press Ctrl+V or choose **+ → Paste files or image** on Windows.
+Clipboard pixels take priority over accompanying text. Files copied in Explorer
+follow the file picker rules in local conversations. Images go inline for
+agents that accept them. Other files appear as editable `@path` references.
 The existing draft and its selection survive an image paste.
 
 Click a thumbnail to preview it. Right-click an attached or displayed image to

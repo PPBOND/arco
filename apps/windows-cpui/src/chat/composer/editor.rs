@@ -124,7 +124,7 @@ impl Conversation {
                     self.paste_attachment(&image, frame);
                 } else if response.pasted() && !response.changed() {
                     #[cfg(windows)]
-                    self.paste_image_files(ui);
+                    self.paste_files(ui, &response, frame);
                 }
                 #[cfg(windows)]
                 self.voice_insert(ui, &response, &frame.draft);
@@ -166,27 +166,56 @@ impl Conversation {
     }
 
     #[cfg(windows)]
-    pub(super) fn paste_image_files(&mut self, ui: &Ui<'_>) -> bool {
-        let paths = ui
-            .clipboard_files()
-            .into_iter()
-            .filter(|p| {
-                p.extension()
-                    .and_then(|v| v.to_str())
-                    .is_some_and(super::super::queue::image_extension)
-            })
-            .collect::<Vec<_>>();
+    pub(super) fn paste_files(
+        &mut self,
+        ui: &mut Ui<'_>,
+        input: &cpui::Response,
+        frame: &ComposerFrame,
+    ) -> bool {
+        #[cfg(test)]
+        let paths = super::super::COPIED_FILES
+            .with_borrow_mut(Option::take)
+            .unwrap_or_else(|| ui.clipboard_files());
+        #[cfg(not(test))]
+        let paths = ui.clipboard_files();
         if paths.is_empty() {
             return false;
         }
-        if !self
-            .attachment_agent()
-            .is_some_and(|agent| agent.capabilities.image_input)
-        {
-            self.report(self.no_images());
+        if self.remote_files() {
+            self.report(assets::t("composer.filesNeedDesktop").to_owned());
             return true;
         }
-        self.attach_paths(paths);
+        // The editor owns the draft until commit_composer. Replace through
+        // it so a paste is one undo step and follows the current selection.
+        let hints = self.attach_paths(paths);
+        if !hints.is_empty() {
+            let end = frame.draft.len();
+            let range = ui
+                .text_selection(input)
+                .map(|s| s.range())
+                .unwrap_or(end..end);
+            let mut text = String::new();
+            if frame
+                .draft
+                .get(..range.start)
+                .and_then(|s| s.chars().next_back())
+                .is_some_and(|c| !c.is_whitespace())
+            {
+                text.push(' ');
+            }
+            let mentioned = self
+                .product
+                .composer
+                .mentioned
+                .entry(frame.selected.clone())
+                .or_default();
+            for path in hints {
+                super::super::append_path_hint(&mut text, &path);
+                mentioned.insert(path);
+            }
+            ui.replace_text(input, range, &text);
+        }
+        ui.focus(input);
         true
     }
     fn editor_enter(&mut self, ui: &mut Ui<'_>, draft: &str) -> (bool, bool) {
