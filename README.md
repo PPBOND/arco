@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/PPBOND/arco/releases/download/v1.1.10/Arco-1.1.10-windows-x64-setup.exe"><img src="docs/images/arco/download.svg" width="17" height="17" alt="" align="absmiddle">&nbsp;<strong>下载安装版</strong></a> &emsp;·&emsp; <a href="https://github.com/PPBOND/arco/releases/download/v1.1.10/Arco-1.1.10-windows-x64-portable.zip">免安装版</a> &emsp;·&emsp; <a href="https://github.com/PPBOND/arco/releases/tag/v1.1.10">v1.1.10 更新说明</a>
+  <a href="https://github.com/PPBOND/arco/releases/download/v1.1.20/Arco-1.1.20-windows-x64-setup.exe"><img src="docs/images/arco/download.svg" width="17" height="17" alt="" align="absmiddle">&nbsp;<strong>下载安装版</strong></a> &emsp;·&emsp; <a href="https://github.com/PPBOND/arco/releases/download/v1.1.20/Arco-1.1.20-windows-x64-portable.zip">免安装版</a> &emsp;·&emsp; <a href="https://github.com/PPBOND/arco/releases/tag/v1.1.20">v1.1.20 更新说明</a>
   &emsp;·&emsp;
   <a href="#工作流编排">工作流</a>
   &emsp;·&emsp;
@@ -20,7 +20,7 @@
 </p>
 
 <p align="center">
-  <sub>Windows x64 · v1.1.10　<a href="https://github.com/PPBOND/arco/releases/download/v1.1.10/SHA256SUMS.txt">SHA-256 校验清单</a></sub>
+  <sub>Windows x64 · v1.1.20　<a href="https://github.com/PPBOND/arco/releases/download/v1.1.20/SHA256SUMS.txt">SHA-256 校验清单</a></sub>
 </p>
 
 <p align="center">
@@ -95,6 +95,10 @@
 ## 工作流编排
 
 适合把定位、实现、评审、验证等可复用的多步任务固化成模板：模型在独立子会话中分头执行，关键环节暂停等你做决定。
+
+### 从新建会话运行工作流
+
+在「新建会话」中点击标题下方的「工作流」，选择已保存的模板。确认项目路径，按需填写本次运行的补充要求，再点击「运行」。聊天草稿和附件会保留在原处。需要调整步骤时，可以从侧栏打开工作流编辑器。
 
 ### 侧栏固定入口与四种起步方式
 
