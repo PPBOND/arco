@@ -12,8 +12,8 @@ pub(crate) mod services;
 #[cfg(test)]
 mod tests;
 mod usage;
-pub(crate) use usage::limit_reset;
 pub(super) use usage::limit_span as span;
+pub(crate) use usage::{limit_reset, limit_span};
 
 #[derive(Default)]
 pub(crate) struct Accounts {

@@ -43,7 +43,7 @@ pub(super) fn limit_bucket(ms: i64) -> (&'static str, i64, i64, i64) {
         first(upper),
     )
 }
-pub(in crate::settings) fn limit_span(ms: i64) -> String {
+pub(crate) fn limit_span(ms: i64) -> String {
     let (key, count, ..) = limit_bucket(ms);
     assets::t(key).replace("{n}", &count.to_string())
 }

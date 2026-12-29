@@ -1,7 +1,7 @@
 //! Usage is read on demand. Keep the aggregations off the frame path until a filter changes.
 use crate::{Conversation, application::Pending, assets};
 use arco_proto::rpc::{UsageSummary, UsageTokens};
-use cpui::{Color, Rect, Ui};
+use cpui::{Color, LineCap, Path, Rect, StrokeStyle, Ui};
 use serde_json::json;
 use std::{
     collections::BTreeMap,
@@ -63,6 +63,7 @@ pub(crate) struct Board {
     pub open: bool,
     popup: bool,
     remaining: bool,
+    first_account: Option<String>,
     ticket: u64,
     busy: bool,
     due: Option<Instant>,
@@ -218,14 +219,24 @@ fn ring(ui: &mut Ui<'_>, side: f32, slices: &[(f64, Color)]) {
     });
 }
 
-fn quota_ink(used: f64) -> Color {
-    Color::hex(if used >= 95. {
-        0xd75050
+fn quota_ink(ui: &Ui<'_>, used: f64) -> Color {
+    if used >= 95. {
+        crate::work_header::token("errorForeground")
     } else if used >= 80. {
-        0xe39427
+        crate::work_header::token("warningForeground")
     } else {
-        COLORS[0]
-    })
+        ui.theme().accent
+    }
+}
+
+/// How much of a limit is used now. Past its reset the window has started again, whatever the
+/// last reading says.
+fn used_now(limit: &arco_proto::RateLimit, now: i64) -> f64 {
+    if limit.resets_at.is_some_and(|at| at <= now) {
+        0.
+    } else {
+        limit.used_percent.clamp(0., 100.)
+    }
 }
 
 fn card(ui: &mut Ui<'_>, draw: impl FnOnce(&mut Ui<'_>)) {
@@ -239,7 +250,7 @@ fn card(ui: &mut Ui<'_>, draw: impl FnOnce(&mut Ui<'_>)) {
         .border(1, t.border)
         .children(draw);
 }
-fn bars(ui: &mut Ui<'_>, series: &[u64], height: f32, ink: Color) {
+fn bars(ui: &mut Ui<'_>, series: &[u64], height: impl Into<cpui::Sizing>, ink: Color) {
     let track = ui.theme().foreground.alpha(0.08);
     let max = series.iter().copied().max().unwrap_or(0).max(1) as f32;
     // The parent row still has the full viewport while its two cards are being
@@ -295,67 +306,517 @@ fn heatmap(ui: &mut Ui<'_>, days: &[u64]) {
             }
         });
 }
-fn windows(ui: &mut Ui<'_>, agents: &[arco_proto::AgentInfo], remaining: bool, zh: bool) {
-    let now = crate::wall_time::now_ms();
-    let mut any = false;
-    for agent in agents.iter().filter(|a| !a.rate_limits.is_empty()) {
-        any = true;
-        ui.key(&agent.id, |ui| {
-            let mark = if agent.id == "magpie"
-                && agent
-                    .rate_limits
-                    .iter()
-                    .any(|l| l.label.starts_with("claude"))
-            {
-                "claude"
+/// One limit of an account, taken apart so that its line says only what the card does not.
+struct Window<'a> {
+    limit: &'a arco_proto::RateLimit,
+    /// The models it counts, where the agent has limits for several groups of them.
+    scope: &'a str,
+    /// How long it runs, such as `7d`, or `7d · Fable` when it counts a single model.
+    span: &'a str,
+    used: f64,
+}
+
+/// The length of a span in minutes, or 0 when it does not say.
+fn minutes(span: &str) -> u32 {
+    let head = span.split(" · ").next().unwrap_or_default();
+    [("m", 1), ("h", 60), ("d", 1440)]
+        .into_iter()
+        .find_map(|(unit, scale)| {
+            let count = head.strip_suffix(unit)?.parse::<u32>().ok()?;
+            Some(count.saturating_mul(scale))
+        })
+        .unwrap_or(0)
+}
+
+fn span_name(span: &str, zh: bool) -> String {
+    if !zh || minutes(span) == 0 {
+        return span.to_owned();
+    }
+    let (head, model) = span.split_at(span.find(" · ").unwrap_or(span.len()));
+    let (count, unit) = head.split_at(head.len() - 1);
+    let unit = match unit {
+        "d" => "天",
+        "h" => "小时",
+        _ => "分钟",
+    };
+    [count, " ", unit, model].concat()
+}
+
+/// Show shared limits first, then each model group, longest window first within each group.
+fn limit_windows(agent: &arco_proto::AgentInfo, now: i64) -> Vec<Window<'_>> {
+    let harness = arco_proto::harness_of(&agent.id);
+    let mut windows: Vec<_> = agent
+        .rate_limits
+        .iter()
+        .map(|limit| {
+            let label = limit
+                .label
+                .strip_prefix("claude · ")
+                .unwrap_or(&limit.label);
+            let (scope, span) = label
+                .strip_suffix(')')
+                .and_then(|label| label.rsplit_once(" ("))
+                .filter(|(_, span)| minutes(span) > 0)
+                .unwrap_or(("", label));
+            // `codex (7d)` on the card of Codex would only repeat its name.
+            let scope = if scope.eq_ignore_ascii_case(harness) {
+                ""
             } else {
-                &agent.id
+                scope
             };
-            let icon = assets::icon_color_at(ui, mark, true, ui.theme().foreground, 16.);
-            ui.row().w_fill().items_center().gap(7).children(|ui| {
-                ui.image(&icon).size(16, 16);
-                ui.text(&agent.name)
-                    .font_semibold()
-                    .text_size(13.)
-                    .w_fill()
-                    .truncate();
-            });
-            for limit in &agent.rate_limits {
-                let used = limit.used_percent.clamp(0., 100.);
-                let n = if remaining { 100. - used } else { used };
-                let label = limit
-                    .label
-                    .strip_prefix("claude · ")
-                    .unwrap_or(&limit.label);
-                let label = if zh {
-                    label.replace("5h", "5 小时").replace("7d", "7 天")
-                } else {
-                    label.to_owned()
-                };
-                ui.row().w_fill().items_center().gap(8).children(|ui| {
-                    ring(ui, 21., &[(n / 100., quota_ink(used))]);
-                    ui.text(&label).text_size(12.).w_fill().truncate();
-                    if let Some(reset) = limit.resets_at {
-                        let reset = crate::settings::agents::limit_reset(Some(reset), now);
-                        ui.text(reset).muted().text_size(11.).truncate();
-                    }
-                    ui.text(format!("{n:.0}%"))
-                        .tabular_nums(true)
+            Window {
+                limit,
+                scope,
+                span,
+                used: used_now(limit, now),
+            }
+        })
+        .collect();
+    let mut scopes = vec![""];
+    for window in &windows {
+        if !scopes.contains(&window.scope) {
+            scopes.push(window.scope);
+        }
+    }
+    windows.sort_by_key(|window| {
+        (
+            scopes.iter().position(|scope| *scope == window.scope),
+            std::cmp::Reverse(minutes(window.span)),
+            window.span.contains(" · "),
+        )
+    });
+    windows
+}
+
+/// The outside ring belongs to the first line. In the popup the mark lives in the heading.
+fn rings(ui: &mut Ui<'_>, mark: Option<&str>, windows: &[Window<'_>], remaining: bool) {
+    let side = if mark.is_some() { 52. } else { 36. };
+    let (stroke, gap, size) = match windows.len() {
+        0..=2 => (4., 2., 18.),
+        3 => (3.5, 1.5, 14.),
+        4 => (3., 1.2, 14.),
+        n => (10. / n as f32, 5. / n as f32, 14.),
+    };
+    let theme = ui.theme();
+    let track = theme
+        .foreground
+        .alpha(if theme.is_dark() { 0.17 } else { 0.10 });
+    let colors: Vec<_> = windows.iter().map(|w| quota_ink(ui, w.used)).collect();
+    ui.stack().size(side, side).center().children(|ui| {
+        ui.canvas(side, side).pointer_events_none().paint(|p| {
+            use std::f32::consts::{FRAC_PI_2, TAU};
+            let center = (side / 2., side / 2.);
+            let mut path = Path::new();
+            for (i, (window, &ink)) in windows.iter().zip(&colors).enumerate() {
+                let radius = (side - stroke) / 2. - i as f32 * (stroke + gap);
+                p.circle(center, radius, stroke, track);
+                let share = (shown(window.used, remaining) / 100.).clamp(0., 1.) as f32;
+                if share >= 1. {
+                    p.circle(center, radius, stroke, ink);
+                } else if share > 0. {
+                    path.clear();
+                    // Leave room for both round caps so a nearly full ring still has a gap.
+                    let cap = (stroke / (2. * radius)).min(share * TAU * 0.49);
+                    path.arc(
+                        center,
+                        radius,
+                        cap - FRAC_PI_2,
+                        share * TAU - FRAC_PI_2 - cap,
+                    );
+                    let style = StrokeStyle::new(stroke).cap(LineCap::Round);
+                    p.stroke_path(&path, style, ink);
+                }
+            }
+        });
+        if let Some(mark) = mark {
+            let icon = assets::icon_color_at(ui, mark, true, theme.foreground, size);
+            ui.image(&icon).size(size, size);
+        }
+    });
+}
+
+fn shown(used: f64, remaining: bool) -> f64 {
+    if remaining { 100. - used } else { used }
+}
+
+/// How long ago limits were read, in the words of the settings.
+fn read_age(at: i64, now: i64) -> String {
+    let age = now.saturating_sub(at);
+    if age < 60_000 {
+        assets::t("usage.updatedNow").into()
+    } else {
+        let span = crate::settings::agents::limit_span(age);
+        assets::t("usage.updated").replace("{time}", &span)
+    }
+}
+
+/// How long a window runs, when it starts again, and how much of it is used or left.
+fn window_line(ui: &mut Ui<'_>, window: &Window<'_>, remaining: bool, now: i64, zh: bool) {
+    let n = shown(window.used, remaining);
+    let ink = quota_ink(ui, window.used);
+    let scale = ui.theme().text_scale;
+    ui.row().w_fill().items_center().gap(8).children(|ui| {
+        let name = ui
+            .text(if window.scope.is_empty() {
+                span_name(window.span, zh)
+            } else {
+                short_window(window, zh)
+            })
+            .text_size(12.)
+            .w_fill()
+            .truncate();
+        match &window.limit.detail {
+            Some(detail) => name.tooltip(detail),
+            None if !window.scope.is_empty() => name.tooltip(&window.limit.label),
+            None => name,
+        };
+        if window.limit.resets_at.is_some() {
+            let reset = crate::settings::agents::limit_reset(window.limit.resets_at, now);
+            ui.text(reset).muted().text_size(11.).truncate();
+        }
+        ui.text(format!("{n:.0}%"))
+            .tabular_nums(true)
+            .font_bold()
+            .text_size(12.5)
+            .text_align(cpui::Align::End)
+            .w(44. * scale)
+            .when(window.used >= 80., |text| text.text_color(ink));
+    });
+}
+
+fn account_mark(agent: &arco_proto::AgentInfo) -> &str {
+    if agent.id == "magpie"
+        && agent
+            .rate_limits
+            .iter()
+            .any(|l| l.label.starts_with("claude"))
+    {
+        "claude"
+    } else {
+        &agent.id
+    }
+}
+
+fn short_window(window: &Window<'_>, zh: bool) -> String {
+    if window.scope.is_empty() {
+        return window
+            .span
+            .split_once(" · ")
+            .map_or_else(|| span_name(window.span, zh), |(_, name)| name.to_owned());
+    }
+    let scope = window
+        .scope
+        .rsplit_once(' ')
+        .filter(|(_, tail)| {
+            tail.eq_ignore_ascii_case("models") || tail.eq_ignore_ascii_case("model")
+        })
+        .map_or(window.scope, |(name, _)| name);
+    format!("{} · {scope}", span_name(window.span, zh))
+}
+
+fn limit_tile(
+    ui: &mut Ui<'_>,
+    agent: &arco_proto::AgentInfo,
+    windows: &[Window<'_>],
+    remaining: bool,
+    now: i64,
+    zh: bool,
+) -> bool {
+    let theme = ui.theme();
+    // Keep each window readable to assistive technology outside the heading button.
+    let (heading, row) = ui
+        .column()
+        .w_fill()
+        .p(8)
+        .gap(6)
+        .rounded(9)
+        .bg(theme.surface)
+        .hover(|style| style.bg(theme.accent.alpha(0.08)))
+        .border(1, theme.foreground.alpha(0.07))
+        .children_with_response(|ui| {
+            let heading = ui.action_row(&agent.name, None, |ui, _| {
+                ui.row().w_fill().items_center().gap(5).children(|ui| {
+                    let icon =
+                        assets::icon_color_at(ui, account_mark(agent), true, theme.foreground, 14.);
+                    ui.image(&icon).size(14, 14);
+                    ui.text(&agent.name)
+                        .text_size(12.)
                         .font_medium()
-                        .text_size(12.);
+                        .truncate()
+                        .w_fill();
                 });
+            });
+            ui.row().w_fill().items_center().gap(9).children(|ui| {
+                rings(ui, None, windows, remaining);
+                ui.column().w_fill().gap(1).children(|ui| {
+                    for window in windows {
+                        let label = short_window(window, zh);
+                        ui.row().w_fill().items_center().gap(4).children(|ui| {
+                            let ink = quota_ink(ui, window.used);
+                            ui.text(label)
+                                .muted()
+                                .text_size(11.)
+                                .line_height(14)
+                                .w_fill()
+                                .truncate();
+                            ui.text(format!("{:.0}%", shown(window.used, remaining)))
+                                .text_size(11.5)
+                                .line_height(14)
+                                .font_medium()
+                                .tabular_nums(true)
+                                .when(window.used >= 80., |t| t.text_color(ink));
+                        });
+                    }
+                });
+            });
+            heading
+        });
+    if row.hovered() {
+        ui.set_cursor(cpui::CursorIcon::Pointer);
+    }
+    if row.hovered() || heading.hovered() || heading.focused() {
+        let mut lines = vec![agent.name.clone()];
+        for window in windows {
+            let reset = crate::settings::agents::limit_reset(window.limit.resets_at, now);
+            lines.push(
+                format!(
+                    "{} {}  {:.0}%  {reset}",
+                    window.scope,
+                    span_name(window.span, zh),
+                    shown(window.used, remaining)
+                )
+                .trim()
+                .to_owned(),
+            );
+            if let Some(detail) = &window.limit.detail {
+                lines.push(detail.clone());
+            }
+        }
+        if let Some(at) = agent.rate_limits_updated_at {
+            lines.push(read_age(at, now));
+        }
+        ui.tooltip(
+            if row.hovered() { &row } else { &heading },
+            lines.join("\n"),
+        );
+    }
+    row.clicked() || heading.clicked()
+}
+
+fn limit_tiles(
+    ui: &mut Ui<'_>,
+    agents: &[arco_proto::AgentInfo],
+    remaining: bool,
+    zh: bool,
+    width: f32,
+) -> Option<String> {
+    let now = crate::wall_time::now_ms();
+    let mut cards = agents
+        .iter()
+        .filter(|a| !a.rate_limits.is_empty())
+        .map(|a| (a, limit_windows(a, now)))
+        .peekable();
+    if cards.peek().is_none() {
+        no_limits(ui, zh);
+    }
+    let mut jump = None;
+    let short = |windows: &[Window<'_>]| windows.iter().all(|w| w.scope.is_empty());
+    while let Some((agent, windows)) = cards.next() {
+        let pair = width >= 310. * ui.theme().text_scale
+            && short(&windows)
+            && cards.peek().is_some_and(|(_, next)| short(next));
+        ui.row().w_fill().gap(4).items_stretch().children(|ui| {
+            let mut tile =
+                |ui: &mut Ui<'_>, agent: &arco_proto::AgentInfo, windows: &[Window<'_>]| {
+                    ui.key(&agent.id, |ui| {
+                        if limit_tile(ui, agent, windows, remaining, now, zh) {
+                            jump = Some(agent.id.clone());
+                        }
+                    });
+                };
+            tile(ui, agent, &windows);
+            if pair && let Some((agent, next)) = cards.next() {
+                tile(ui, agent, &next);
             }
         });
     }
-    if !any {
-        ui.text(if zh {
-            "暂无可读取的套餐额度"
-        } else {
-            "No reported plan limits"
-        })
-        .muted()
-        .text_size(12.);
+    jump
+}
+
+fn no_limits(ui: &mut Ui<'_>, zh: bool) {
+    ui.text(if zh {
+        "暂无可读取的套餐额度"
+    } else {
+        "No reported plan limits"
+    })
+    .muted()
+    .text_size(12.);
+}
+
+// Quota resets do not say when a subscription ends. Keep a user-entered calendar date
+// with this device's preferences, separate for each profile and reported sign-in.
+const SUBSCRIPTIONS: &str = "subscriptionDates";
+
+fn subscription_key(agent: &arco_proto::AgentInfo) -> String {
+    json!([
+        agent.id,
+        agent
+            .auth
+            .email
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_lowercase)
+    ])
+    .to_string()
+}
+
+fn saved_date(value: &serde_json::Value) -> Option<cpui::Date> {
+    let [year, month, day] = value.as_array()?.as_slice() else {
+        return None;
+    };
+    cpui::Date::new(
+        year.as_i64()?.try_into().ok()?,
+        month.as_u64()?.try_into().ok()?,
+        day.as_u64()?.try_into().ok()?,
+    )
+}
+
+fn subscription(
+    ui: &mut Ui<'_>,
+    date: &mut Option<cpui::Date>,
+    agent: &arco_proto::AgentInfo,
+    zh: bool,
+) {
+    let label = if zh {
+        "订阅到期"
+    } else {
+        "Subscription ends"
+    };
+    let hint = match (zh, agent.auth.email.is_some()) {
+        (true, true) => "手动记录，仅保存在此设备上",
+        (true, false) => "未提供账号邮箱，日期按此智能体配置保存在本设备上",
+        (false, true) => "Recorded manually on this device",
+        (false, false) => {
+            "No account email reported. This date belongs to this agent profile on this device."
+        }
+    };
+    ui.text(label).text_size(11.5).muted().tooltip(hint);
+    let mut theme = ui.theme();
+    theme.control_height = theme.control_height_sm;
+    theme.font_size = theme.font_size_sm;
+    ui.with_theme(theme, |ui| {
+        ui.date_picker(date)
+            .placeholder(if zh { "手动设置" } else { "Set date" })
+            .aria_label(format!("{} · {label}", agent.name))
+            .tooltip(hint);
+    });
+    if date.is_some()
+        && assets::button(
+            ui,
+            "x",
+            if zh {
+                "清除到期日"
+            } else {
+                "Clear end date"
+            },
+        )
+    {
+        *date = None;
     }
+}
+
+fn account(
+    ui: &mut Ui<'_>,
+    agent: &arco_proto::AgentInfo,
+    remaining: bool,
+    now: i64,
+    zh: bool,
+    date: &mut Option<cpui::Date>,
+) {
+    let theme = ui.theme();
+    let windows = limit_windows(agent, now);
+    ui.row()
+        .w_fill()
+        .items_center()
+        .gap(14)
+        .px(12)
+        .py(10)
+        .rounded(theme.radius)
+        .bg(theme.foreground.alpha(0.04))
+        .children(|ui| {
+            rings(ui, Some(account_mark(agent)), &windows, remaining);
+            ui.column().w_fill().gap(3).children(|ui| {
+                let inline = ui.available_width() >= 360. * theme.text_scale;
+                ui.row().w_fill().items_center().gap(8).children(|ui| {
+                    ui.text(&agent.name)
+                        .font_semibold()
+                        .text_size(13.)
+                        .w_fill()
+                        .truncate()
+                        .tooltip(&agent.name);
+                    // The foot has the newest reading. An account that lags behind says so.
+                    if let Some(at) = agent.rate_limits_updated_at
+                        && now.saturating_sub(at) > HOUR
+                    {
+                        ui.text(read_age(at, now)).muted().text_size(11.).truncate();
+                    }
+                    if inline {
+                        subscription(ui, date, agent, zh);
+                    }
+                });
+                for window in &windows {
+                    window_line(ui, window, remaining, now, zh);
+                }
+                if !inline {
+                    ui.row()
+                        .w_fill()
+                        .items_center()
+                        .gap(5)
+                        .flex_wrap()
+                        .children(|ui| subscription(ui, date, agent, zh));
+                }
+            });
+        });
+}
+
+fn windows(
+    ui: &mut Ui<'_>,
+    agents: &[arco_proto::AgentInfo],
+    remaining: bool,
+    zh: bool,
+    dates: &serde_json::Value,
+    first: Option<&str>,
+) -> Option<serde_json::Value> {
+    let now = crate::wall_time::now_ms();
+    let mut any = false;
+    let mut changed = None;
+    let accounts = agents.iter().filter(|a| !a.rate_limits.is_empty());
+    let chosen = |a: &&arco_proto::AgentInfo| Some(a.id.as_str()) == first;
+    for agent in accounts
+        .clone()
+        .filter(chosen)
+        .chain(accounts.filter(|a| !chosen(a)))
+    {
+        any = true;
+        let key = subscription_key(agent);
+        let saved = saved_date(&dates[&key]);
+        let mut date = saved;
+        ui.key(&key, |ui| account(ui, agent, remaining, now, zh, &mut date));
+        if date != saved {
+            let mut entries = dates.as_object().cloned().unwrap_or_default();
+            if let Some(day) = date {
+                entries.insert(key, json!([day.year(), day.month(), day.day()]));
+            } else {
+                entries.remove(&key);
+            }
+            changed = Some(serde_json::Value::Object(entries));
+        }
+    }
+    if !any {
+        no_limits(ui, zh);
+    }
+    changed
 }
 fn window_head(ui: &mut Ui<'_>, remaining: &mut bool, zh: bool) {
     ui.row().w_fill().gap(6).items_center().children(|ui| {
@@ -370,7 +831,8 @@ fn window_head(ui: &mut Ui<'_>, remaining: &mut bool, zh: bool) {
 }
 
 impl Conversation {
-    fn show_usage(&mut self) {
+    fn show_usage(&mut self, first_account: Option<String>) {
+        self.product.usage_board.first_account = first_account;
         self.product.usage_board.popup = false;
         self.product.usage_board.open = true;
         self.product.workflows.page = None;
@@ -441,7 +903,7 @@ impl Conversation {
             if board.open {
                 self.product.usage_board.open = false;
             } else {
-                self.show_usage();
+                self.show_usage(None);
             }
         }
     }
@@ -449,19 +911,21 @@ impl Conversation {
     pub(crate) fn quota_button(&mut self, ui: &mut Ui<'_>) {
         let zh = assets::current_language().starts_with("zh");
         let label = if zh { "套餐限额" } else { "Plan limits" };
+        let now = crate::wall_time::now_ms();
         let top = self
             .product
             .agents
             .iter()
             .flat_map(|a| a.rate_limits.iter())
-            .map(|l| l.used_percent)
+            .map(|l| used_now(l, now))
             .max_by(f64::total_cmp);
         let mut trigger = None;
         ui.row().w(30).children(|ui| {
             trigger = Some(ui.action_row(label, None, |ui, _| {
                 ui.row().size(30, 30).center().children(|ui| {
                     if let Some(used) = top {
-                        ring(ui, 20., &[(used / 100., quota_ink(used))]);
+                        let ink = quota_ink(ui, used);
+                        ring(ui, 20., &[(used / 100., ink)]);
                     } else {
                         let icon = assets::usage_icon(ui);
                         ui.image(&icon).size(16, 16);
@@ -482,8 +946,9 @@ impl Conversation {
             return;
         }
         let mut jump = false;
-        let height = (ui.window_size().1 - 194.).clamp(130., 450.);
-        let width = (ui.window_size().0 - 28.).clamp(228., 386.);
+        let mut selected = None;
+        let height = (ui.window_size().1 - 150.).clamp(112., 320.);
+        let width = (ui.window_size().0 - 28.).clamp(228., 356.);
         let board = &mut self.product.usage_board;
         ui.popover(&trigger)
             .open(&mut open)
@@ -493,31 +958,57 @@ impl Conversation {
             .w(width)
             .compact()
             .children(|ui| {
-                ui.column().w_fill().p(14).gap(12).children(|ui| {
-                    window_head(ui, &mut board.remaining, zh);
-                    ui.separator();
-                    ui.scroll().w_fill().max_h(height).gap(10).children(|ui| {
-                        windows(ui, &self.product.agents, board.remaining, zh);
+                ui.column().w_fill().p(6).gap(5).children(|ui| {
+                    ui.row().w_fill().pl(4).children(|ui| {
+                        window_head(ui, &mut board.remaining, zh);
                     });
-                    ui.separator();
-                    let icon = assets::usage_icon(ui);
-                    jump = ui
-                        .button(if zh {
-                            "在用量页打开"
-                        } else {
-                            "Open usage dashboard"
-                        })
-                        .icon(&icon)
-                        .icon_size(15.)
-                        .ghost()
-                        .small()
+                    let well = ui.theme().foreground.alpha(0.045);
+                    ui.scroll()
                         .w_fill()
-                        .clicked();
+                        .max_h(height)
+                        .gap(4)
+                        .p(4)
+                        .rounded(10)
+                        .bg(well)
+                        .children(|ui| {
+                            selected =
+                                limit_tiles(ui, &self.product.agents, board.remaining, zh, width);
+                        });
+                    ui.row().w_fill().pl(4).gap(8).children(|ui| {
+                        let read = self
+                            .product
+                            .agents
+                            .iter()
+                            .filter(|a| !a.rate_limits.is_empty())
+                            .filter_map(|a| a.rate_limits_updated_at)
+                            .max();
+                        if let Some(at) = read {
+                            ui.text(read_age(at, now))
+                                .muted()
+                                .text_size(11.)
+                                .w_fill()
+                                .truncate();
+                        } else {
+                            ui.spacer();
+                        }
+                        let icon = assets::usage_icon(ui);
+                        jump = ui
+                            .button(if zh {
+                                "在用量页打开"
+                            } else {
+                                "Open usage dashboard"
+                            })
+                            .icon(&icon)
+                            .icon_size(14.)
+                            .ghost()
+                            .small()
+                            .clicked();
+                    });
                 });
             });
         board.popup = open;
-        if jump {
-            self.show_usage();
+        if jump || selected.is_some() {
+            self.show_usage(selected);
         }
     }
 
@@ -533,6 +1024,8 @@ impl Conversation {
             self.read_usage_board();
         }
         let mut refresh = false;
+        let mut dates = None;
+        let saved = &self.product.prefs[SUBSCRIPTIONS];
         let agents = &self.product.agents;
         let board = &mut self.product.usage_board;
         if let Some(at) = board.due {
@@ -565,7 +1058,11 @@ impl Conversation {
                     .pb(36)
                     .gap(14)
                     .children(|ui| {
-                        let row = if wide { ui.row() } else { ui.column() };
+                        let row = if wide {
+                            ui.row().items_stretch()
+                        } else {
+                            ui.column()
+                        };
                         row.w_fill().gap(12).children(|ui| {
                             card(ui, |ui| {
                                 ui.text(tr("今日用量", "Today"))
@@ -579,7 +1076,14 @@ impl Conversation {
                                 });
                                 let s = &board.summary.days;
                                 if s.len() >= 30 {
-                                    bars(ui, &s[s.len() - 30..], 38., Color::hex(COLORS[0]));
+                                    ui.column().fill().min_h(38).children(|ui| {
+                                        bars(
+                                            ui,
+                                            &s[s.len() - 30..],
+                                            cpui::Sizing::Percent(1.),
+                                            Color::hex(COLORS[0]),
+                                        );
+                                    });
                                     ui.text(format!(
                                         "{}  {} tokens",
                                         tr("近 30 天", "Last 30 days"),
@@ -591,11 +1095,17 @@ impl Conversation {
                             });
                             card(ui, |ui| {
                                 window_head(ui, &mut board.remaining, zh);
-                                ui.scroll()
-                                    .w_fill()
-                                    .max_h(138)
-                                    .gap(7)
-                                    .children(|ui| windows(ui, agents, board.remaining, zh));
+                                let height = (ui.window_size().1 * 0.4).max(176.);
+                                ui.scroll().w_fill().max_h(height).gap(8).children(|ui| {
+                                    dates = windows(
+                                        ui,
+                                        agents,
+                                        board.remaining,
+                                        zh,
+                                        saved,
+                                        board.first_account.as_deref(),
+                                    )
+                                });
                             });
                         });
                         let row = if wide {
@@ -684,6 +1194,9 @@ impl Conversation {
         if close {
             board.open = false;
         }
+        if let Some(dates) = dates {
+            self.pref(SUBSCRIPTIONS, dates);
+        }
         if refresh {
             self.fetch("agents.refresh", json!({}), "agents");
             self.read_usage_board();
@@ -765,7 +1278,11 @@ impl Board {
                 }
             });
         }
-        let row = if wide { ui.row() } else { ui.column() };
+        let row = if wide {
+            ui.row().items_stretch()
+        } else {
+            ui.column()
+        };
         row.w_fill().gap(12).children(|ui| {
             card(ui, |ui| {
                 ui.text(if self.range == 0 {
@@ -961,13 +1478,93 @@ mod tests {
         b.rebuild();
         assert_eq!(b.summary.total.requests, 0);
     }
+    fn agent(id: &str, name: &str, limits: &[(&str, f64, Option<i64>)]) -> arco_proto::AgentInfo {
+        let mut agent: arco_proto::AgentInfo = serde_json::from_value(json!({
+            "id":id,"name":name,"kind":"acp","installed":true,
+            "auth":{"state":"ok","methods":[]},
+            "capabilities":{"imageInput":true,"midTurnInput":false,"resume":true,"listSessions":true}
+        }))
+        .unwrap();
+        agent.rate_limits = limits
+            .iter()
+            .map(|&(label, used_percent, resets_at)| RateLimit {
+                label: label.into(),
+                used_percent,
+                resets_at,
+                detail: None,
+            })
+            .collect();
+        agent
+    }
+    #[test]
+    fn windows_go_by_model_group_and_length_and_start_again_at_their_reset() {
+        let lines = |agent: &arco_proto::AgentInfo| -> Vec<(String, String, f64)> {
+            limit_windows(agent, 1000)
+                .iter()
+                .map(|w| (w.scope.to_owned(), span_name(w.span, true), w.used))
+                .collect()
+        };
+        let line = |scope: &str, span: &str, used| (scope.to_owned(), span.to_owned(), used);
+        let magpie = [
+            ("claude · 5h", 8., Some(1000)),
+            ("claude · 7d · Fable", 3., Some(1001)),
+            ("claude · 7d", 1., None),
+        ];
+        assert_eq!(
+            lines(&agent("magpie", "Magpie", &magpie)),
+            [
+                line("", "7 天", 1.),
+                line("", "7 天 · Fable", 3.),
+                line("", "5 小时", 0.),
+            ]
+        );
+        let codex = [
+            ("Spark (5h)", 2., None),
+            ("Spark (7d)", 4., None),
+            ("codex (7d)", 16., None),
+        ];
+        assert_eq!(
+            lines(&agent("codex-0123456789abcdef", "Work", &codex)),
+            [
+                line("", "7 天", 16.),
+                line("Spark", "7 天", 4.),
+                line("Spark", "5 小时", 2.),
+            ]
+        );
+        let other = [("Credits (extra)", 120., None), ("90m", 5., None)];
+        assert_eq!(
+            lines(&agent("other", "Other", &other)),
+            [line("", "90 分钟", 5.), line("", "Credits (extra)", 100.)]
+        );
+        assert_eq!(span_name("7d", false), "7d");
+    }
+    #[test]
+    fn subscription_dates_follow_the_profile_and_sign_in_only() {
+        let mut a = agent("codex", "Codex", &[("7d", 15., Some(1000))]);
+        a.auth.email = Some("alice@example.invalid".into());
+        let key = subscription_key(&a);
+        a.name = "Renamed".into();
+        a.rate_limits.clear();
+        assert_eq!(key, subscription_key(&a));
+        a.id = "codex-0123456789abcdef".into();
+        assert_ne!(key, subscription_key(&a));
+        a.id = "codex".into();
+        a.auth.email = Some("bob@example.invalid".into());
+        assert_ne!(key, subscription_key(&a));
+        assert!(saved_date(&json!([2027, 2, 29])).is_none());
+        assert_eq!(
+            saved_date(&json!([2028, 2, 29])),
+            cpui::Date::new(2028, 2, 29)
+        );
+    }
+
     #[cfg(windows)]
     #[test]
     fn quota_and_dashboard_preview() {
         struct Page(Conversation);
         impl cpui::App for Page {
             fn ui(&mut self, ui: &mut Ui<'_>) {
-                assets::set_current(&self.0.product.prefs, false);
+                assets::set_current(&self.0.product.prefs, ui.theme().is_dark());
                 if self.0.product.usage_board.open {
                     self.0.usage_dashboard(ui, ui.window_size().0);
                 } else {
@@ -978,38 +1575,136 @@ mod tests {
                 }
             }
         }
-        let mut app = crate::render_tests::conversation_fixture();
-        app.product.prefs = json!({"language":"zh"});
-        app.product.usage_board = fixture();
-        let mut agent:arco_proto::AgentInfo=serde_json::from_value(json!({
-            "id":"magpie","name":"Magpie","kind":"acp","installed":true,
-            "auth":{"state":"ok","methods":[]},
-            "capabilities":{"imageInput":true,"midTurnInput":false,"resume":true,"listSessions":true}
-        })).unwrap();
-        agent.rate_limits = vec![
-            RateLimit {
-                label: "claude · 5h".into(),
-                used_percent: 28.,
-                resets_at: None,
-                detail: None,
-            },
-            RateLimit {
-                label: "claude · 7d".into(),
-                used_percent: 12.,
-                resets_at: None,
-                detail: None,
-            },
+        let now = crate::wall_time::now_ms();
+        let (soon, later) = (Some(now + 3 * HOUR), Some(now + 6 * DAY));
+        let mut agents = vec![
+            agent(
+                "antigravity",
+                "Antigravity",
+                &[
+                    ("Gemini Models (7d)", 8., later),
+                    ("Gemini Models (5h)", 5., Some(now - HOUR)),
+                    ("Claude and GPT models (7d)", 0., None),
+                    ("Claude and GPT models (5h)", 0., None),
+                ],
+            ),
+            agent("codex", "Codex", &[("codex (7d)", 86., later)]),
+            agent(
+                "magpie",
+                "Magpie",
+                &[
+                    ("claude · 5h", 97., soon),
+                    ("claude · 7d", 12., later),
+                    ("claude · 7d · Fable", 0., later),
+                ],
+            ),
         ];
-        app.product.agents = vec![agent];
-        let mut d = crate::test_driver::Driver::with_size(Page(app), 1140., 920.);
-        for _ in 0..3 {
-            d.frame();
-        }
-        d.click(cpui::accesskit::Role::Button, "套餐限额");
+        agents[0].rate_limits_updated_at = Some(now - 3 * HOUR);
+        agents[1].rate_limits_updated_at = Some(now);
+        let preview = |width, height, dark, zoom, name: &str, accounts| {
+            let mut app = crate::render_tests::conversation_fixture();
+            app.product.prefs = json!({"language":"zh"});
+            app.product.usage_board = fixture();
+            app.product.agents = accounts;
+            let key = subscription_key(&app.product.agents[1]);
+            app.product.prefs[SUBSCRIPTIONS] = json!({key: [2027, 3, 15]});
+            let prefs = &app.product.prefs;
+            let mut d = crate::test_driver::Driver {
+                r: cpui::Offscreen::with_fonts(width, height, 1., &assets::fonts(prefs)).unwrap(),
+                ctx: cpui::Context::new(assets::theme(prefs, dark)),
+                app: Page(app),
+            };
+            d.ctx.set_zoom(zoom);
+            for _ in 0..4 {
+                d.frame();
+            }
+            d.click(cpui::accesskit::Role::Button, "套餐限额");
+            for _ in 0..4 {
+                d.frame();
+            }
+            crate::render_tests::save(&d.r, name);
+            assert!(!d.nodes().iter().any(|(_, node)| {
+                [node.label(), node.value()]
+                    .into_iter()
+                    .flatten()
+                    .any(|s| s.contains("订阅到期") || s.contains("2027-03-15"))
+            }));
+            let button = d
+                .node(cpui::accesskit::Role::Button, "在用量页打开")
+                .bounds()
+                .unwrap();
+            assert!(
+                button.x1 < width as f64 && button.y1 < height as f64,
+                "{button:?}"
+            );
+            d
+        };
+        let mut four = agents.clone();
+        four.insert(
+            2,
+            agent(
+                "codex-0123456789abcdef",
+                "Codex · Second account",
+                &[("codex (7d)", 8., later)],
+            ),
+        );
+        let mut popup = preview(460., 540., false, 1., "plan-popup-four", four);
+        let first = popup
+            .node(cpui::accesskit::Role::Button, "Codex")
+            .bounds()
+            .unwrap();
+        let second = popup
+            .node(cpui::accesskit::Role::Button, "Codex · Second account")
+            .bounds()
+            .unwrap();
+        assert_eq!(first.y0, second.y0);
+        assert!(first.x1 <= second.x0);
+        // The ring and the numbers below the heading also open this account.
+        popup.click_at((first.x0 as f32 + 16., first.y1 as f32 + 22.));
         for _ in 0..4 {
-            d.frame();
+            popup.frame();
         }
-        crate::render_tests::save(&d.r, "plan-popup");
+        assert!(popup.app.0.product.usage_board.open);
+        assert_eq!(
+            popup.app.0.product.usage_board.first_account.as_deref(),
+            Some("codex")
+        );
+        crate::render_tests::save(&popup.r, "usage-board-narrow");
+        preview(1140., 920., true, 1., "plan-popup-dark", agents.clone());
+        preview(420., 640., false, 1., "plan-popup-narrow", agents.clone());
+        let mut d = preview(1140., 920., false, 1., "plan-popup", agents.clone());
+        agents.push(agent(
+            "codex-0123456789abcdef",
+            "Work",
+            &[
+                ("codex (5h)", 35., soon),
+                ("codex (7d)", 80., later),
+                ("Spark (5h)", 12., soon),
+                ("Spark (7d)", 95., later),
+                ("Review (5h)", 100., soon),
+                ("Review (7d)", 64., later),
+            ],
+        ));
+        let many = preview(420., 840., true, 1.1, "plan-popup-many", agents);
+        let nodes = many.nodes();
+        let percent = |text: &str| {
+            nodes
+                .iter()
+                .find(|(_, node)| node.value() == Some(text) || node.label() == Some(text))
+                .and_then(|(_, node)| node.bounds())
+                .expect("visible percentage")
+        };
+        let last = percent("100%");
+        let previous = percent("64%");
+        assert!(
+            (last.height() - previous.height()).abs() < 1.,
+            "{last:?} {previous:?}"
+        );
+        let foot = many
+            .node(cpui::accesskit::Role::Button, "在用量页打开")
+            .bounds()
+            .unwrap();
+        assert!(last.y1 < foot.y0 && last.x1 <= foot.x1, "{last:?} {foot:?}");
         d.click(cpui::accesskit::Role::Button, "在用量页打开");
         for _ in 0..4 {
             d.frame();
@@ -1021,5 +1716,30 @@ mod tests {
             .bounds()
             .unwrap();
         assert!(quota.x1 < 1140. && quota.x0 > 540., "{quota:?}");
+        let key = subscription_key(&d.app.0.product.agents[1]);
+        assert_eq!(
+            saved_date(&d.app.0.product.prefs[SUBSCRIPTIONS][&key]),
+            cpui::Date::new(2027, 3, 15)
+        );
+        d.click(cpui::accesskit::Role::Button, "清除到期日");
+        d.frame();
+        assert_eq!(
+            saved_date(&d.app.0.product.prefs[SUBSCRIPTIONS][&key]),
+            None
+        );
+        let picker = d
+            .nodes()
+            .into_iter()
+            .find(|(_, node)| node.label() == Some("Codex · 订阅到期"))
+            .unwrap()
+            .1;
+        d.click_node(&picker);
+        for _ in 0..4 {
+            d.frame();
+        }
+        d.key(cpui::Key::Right);
+        d.key(cpui::Key::Enter);
+        d.frame();
+        assert!(saved_date(&d.app.0.product.prefs[SUBSCRIPTIONS][&key]).is_some());
     }
 }
