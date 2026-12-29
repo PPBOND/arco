@@ -288,6 +288,198 @@ fn narrow_popup_steers_the_active_thread_and_returns_to_its_run() {
     assert!(!d.app.0.child.visible());
 }
 
+fn step_access() -> serde_json::Value {
+    json!([
+        {"id":"permissions","name":"Sandbox","category":"mode","currentValue":":danger-full-access","choices":[
+            {"name":"Read only","value":":read-only"},{"name":"Full access","value":":danger-full-access","danger":true}]},
+        {"id":"approvalPolicy","name":"Approval policy","category":"mode","currentValue":"never","choices":[
+            {"name":"On request","value":"on-request"},{"name":"Never ask","value":"never","danger":true}]}
+    ])
+}
+
+#[test]
+fn dormant_step_requests_its_own_project_and_keeps_its_confirmed_sandbox() {
+    use crate::{
+        backend::{Backend, Command},
+        test_driver::Driver,
+    };
+    use cpui::accesskit::Role;
+    let mut app = popup_fixture();
+    let mut run = paused_run();
+    run.updated_at += 1;
+    run.steps[3].thread_id = Some("codex:step".into());
+    app.0.workflow_updated(run);
+    let (backend, mut commands) = Backend::recording();
+    app.0.backend = Some(backend);
+    let mut d = Driver::with_size(app, 1160., 860.);
+    for _ in 0..4 {
+        d.frame();
+    }
+    d.click(Role::Button, "Review");
+    let mut history = popup_history("idle");
+    history["thread"]["id"] = json!("codex:step");
+    history["thread"]["agentId"] = json!("codex");
+    history["thread"]["live"] = json!(false);
+    history["thread"]["cwd"] = json!("C:/worktrees/review");
+    history["options"] = json!([{"id":"sandbox","name":"Sandbox","category":"mode",
+        "currentValue":"read-only","choices":[{"name":"Read only","value":"read-only"}]}]);
+    d.app.0.receive_reply(d.app.0.product.next, history);
+    d.app.0.finish_history_for_test();
+    for _ in 0..4 {
+        d.frame();
+    }
+    d.click(Role::Button, assets::t("composer.loadOptions"));
+    let mut reads = 0;
+    while let Ok(cmd) = commands.try_recv() {
+        if let Command::Rpc(id, "agents.options", params) = cmd {
+            assert_eq!(
+                params,
+                json!({"threadId":"codex:step","agentId":"codex",
+                "cwd":"C:/worktrees/review","prepare":true})
+            );
+            d.app.0.receive_reply(id, json!({"options":step_access()}));
+            reads += 1;
+        }
+    }
+    assert_eq!(reads, 1);
+    let options = &d.app.0.child.options;
+    assert_eq!(options.len(), 2);
+    assert_eq!(options[0].current_value, "read-only");
+    assert_eq!(options[1].id, "approvalPolicy");
+    assert!(options[1].current_value.is_empty());
+    for (old, fresh) in [("sandbox", "permissions"), ("permissions", "sandbox")] {
+        d.app.0.child.options[0].id = old.into();
+        d.app.0.child.options[0].choices.clear();
+        d.app.0.child.options[0].current_value = if old == "sandbox" {
+            "read-only"
+        } else {
+            ":read-only"
+        }
+        .into();
+        let confirmed = d.app.0.child.options[0].clone();
+        let mut offered = step_access();
+        if fresh == "sandbox" {
+            offered[0] = json!({"id":"sandbox","name":"Sandbox","category":"mode","currentValue":"danger-full-access",
+                "choices":[{"name":"Full access","value":"danger-full-access","danger":true}]});
+        }
+        for _ in 0..3 {
+            d.frame();
+        }
+        d.click(Role::Button, assets::t("composer.loadOptions"));
+        d.app
+            .0
+            .receive_reply(d.app.0.product.next, json!({"options":offered}));
+        let options = &mut d.app.0.child.options;
+        assert_eq!(options[0], confirmed);
+        let added = options.pop().unwrap();
+        assert_eq!(added.id, fresh);
+        assert!(added.current_value.is_empty() && !added.choices.is_empty());
+    }
+}
+
+#[test]
+fn step_access_changes_target_the_open_session_and_keep_newer_reports() {
+    use crate::{
+        backend::{Backend, Command},
+        test_driver::Driver,
+    };
+    use cpui::accesskit::Role;
+    let mut app = popup_fixture();
+    let mut run = paused_run();
+    run.updated_at += 1;
+    run.steps[3].thread_id = Some("codex:step".into());
+    run.steps[3].status = arco_proto::rpc::WorkflowStepStatus::AwaitingInput;
+    run.attention.clear();
+    app.0.workflow_updated(run);
+    let (backend, mut commands) = Backend::recording();
+    app.0.backend = Some(backend);
+    let mut d = Driver::with_size(app, 1160., 860.);
+    for _ in 0..4 {
+        d.frame();
+    }
+    d.click(Role::Button, "Review");
+    let mut history = popup_history("awaiting_input");
+    history["thread"]["id"] = json!("codex:step");
+    history["thread"]["agentId"] = json!("codex");
+    history["pendingRequests"] = json!([{
+        "id":"approval","ordinal":0,"turnId":"one","type":"request","requestId":"command",
+        "title":"Approve command execution","detail":"Write spec.md?",
+        "body":{"type":"permission","options":[{"id":"accept","label":"Allow once","kind":"allow_once"}]}
+    }]);
+    history["options"] = step_access();
+    history["options"][0]["currentValue"] = json!(":read-only");
+    history["options"][1]["currentValue"] = json!("on-request");
+    d.app.0.receive_reply(d.app.0.product.next, history);
+    d.app.0.finish_history_for_test();
+    for _ in 0..4 {
+        d.frame();
+    }
+    for accepted in [false, true] {
+        d.click(Role::Button, "Read only");
+        for _ in 0..3 {
+            d.frame();
+        }
+        d.click(Role::ListBoxOption, "Full access");
+        let id = d.app.0.product.next;
+        assert!(d.app.0.child.access_pending);
+        if accepted {
+            d.app.0.child_event(
+                3,
+                arco_proto::ThreadEvent::Options {
+                    options: serde_json::from_value(step_access()).unwrap(),
+                },
+            );
+            d.app.0.receive_reply(id, json!({"options":[]}));
+        } else {
+            d.app
+                .0
+                .reject_reply(id, "busy".into(), "Change rejected".into());
+        }
+        assert!(!d.app.0.child.access_pending);
+        for _ in 0..3 {
+            d.frame();
+        }
+    }
+    for _ in 0..8 {
+        d.frame();
+    }
+    d.node(Role::Button, "Full access");
+    d.node(Role::Button, "Never ask");
+    save(&d.r, "workflow-step-access");
+    d.click(Role::Button, "允许一次");
+    let mut changes = 0;
+    let mut approval = None;
+    while let Ok(command) = commands.try_recv() {
+        match command {
+            Command::Rpc(_, "threads.setOption", params) => {
+                assert_eq!(
+                    params,
+                    json!({"threadId":"codex:step","optionId":"permissions","value":":danger-full-access"})
+                );
+                changes += 1;
+            }
+            Command::Rpc(id, "threads.respond", params) => {
+                assert_eq!(
+                    params,
+                    json!({"threadId":"codex:step","requestId":"command","resolution":{"type":"selected","optionId":"accept"}})
+                );
+                assert!(approval.replace(id).is_none());
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(changes, 2);
+    d.app.0.reject_reply(
+        approval.unwrap(),
+        "not_found".into(),
+        "Already answered".into(),
+    );
+    assert!(matches!(commands.try_recv(), Ok(Command::Subscriptions(_))));
+    assert!(
+        matches!(commands.try_recv(), Ok(Command::Rpc(_, "threads.open", params)) if params["threadId"] == "codex:step")
+    );
+}
+
 #[test]
 fn popup_interrupt_requires_success_before_sending() {
     use crate::{
@@ -586,7 +778,7 @@ fn parallel_editor_keeps_model_settings_and_branches_visible() {
         .as_mut()
         .unwrap()
         .select("code");
-    app.0.workflow_reply(crate::workflows::Request::Options("codex".into()),json!({"options":[
+    let mut options = json!([
         {"id":"model","name":"模型","category":"model","currentValue":"gpt-6.3-astra","choices":[
             {"name":"GPT-6.3 Astra","value":"gpt-6.3-astra","danger":false},
             {"name":"GPT-6.2 Sol","value":"gpt-6.2-sol","danger":false}
@@ -594,7 +786,15 @@ fn parallel_editor_keeps_model_settings_and_branches_visible() {
         {"id":"reasoning_effort","name":"推理强度","category":"thought_level","currentValue":"high","choices":[
             {"name":"High","value":"high","danger":false},{"name":"Medium","value":"medium","danger":false}
         ]}
-    ]}));
+    ]);
+    options
+        .as_array_mut()
+        .unwrap()
+        .append(step_access().as_array_mut().unwrap());
+    app.0.workflow_reply(
+        crate::workflows::Request::Options("codex".into()),
+        json!({"options":options}),
+    );
     for (width, height, dark, name) in [
         (1536., 1130., false, "workflow-parallel"),
         (1280., 860., true, "workflow-dark"),

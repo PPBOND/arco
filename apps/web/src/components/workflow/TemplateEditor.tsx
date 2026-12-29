@@ -5,9 +5,10 @@ import type { ConfigOption } from "~/api/bindings/ConfigOption";
 import type { WorkflowStep } from "~/api/bindings/WorkflowStep";
 import type { WorkflowTemplate } from "~/api/bindings/WorkflowTemplate";
 import { ArcoMark } from "~/components/ArcoMark";
+import { isAccessOption, isDangerChoice, localizeOption } from "~/components/chat/composerOptions";
 import {
   ArrowLeftIcon, ArrowRightIcon, BotIcon, CircleCheckIcon, BrainIcon, ChevronDownIcon, CornerDownRightIcon,
-  ExternalLinkIcon, GitBranchIcon, HandIcon, PencilIcon, PlayIcon, PlusIcon,
+  ExternalLinkIcon, GitBranchIcon, HandIcon, LockIcon, PencilIcon, PlayIcon, PlusIcon,
   SlidersHorizontalIcon, Trash2Icon, Undo2Icon, XIcon,
 } from "~/components/icons";
 import { Dialog, DialogPopup, DialogTitle } from "~/components/ui/overlay";
@@ -267,7 +268,7 @@ export function TemplateEditor({ initial }: { initial: WorkflowTemplate }) {
             </div>
           )}
         </div>
-        {step && panel ? <StepInspector key={step.id + panel} panel={panel} step={step} steps={steps} agents={agents}
+        {step && panel ? <StepInspector key={step.id + panel + step.agentId} panel={panel} step={step} steps={steps} agents={agents}
           close={closePanel} patch={(f) => patch(step.id, f)} connect={(id, back) => connect(step.id, id, back)} remove={() => remove(step.id)} /> : null}
       </div>
     </div>
@@ -294,18 +295,24 @@ function StepInspector({
 }) {
   const t = useT();
   const [options, setOptions] = useState<ConfigOption[]>([]);
+  const [load, setLoad] = useState<"prepare" | "retry">();
+  const [attempt, setAttempt] = useState(0);
   useEffect(() => {
-    setOptions([]);
+    setLoad(undefined);
     if (panel === "prompt" || step.kind !== "agent" || !step.agentId) return;
     let live = true;
     void client()
-      .request("agents.options", { agentId: step.agentId })
-      .then((result) => live && setOptions(result.options.filter((o) => o.category === "model" || o.category === "thought_level")))
-      .catch(() => undefined);
+      .request("agents.options", { agentId: step.agentId, prepare: attempt > 0 })
+      .then((result) => {
+        if (!live) return;
+        setOptions(result.options.filter((o) => o.category === "model" || o.category === "thought_level" || isAccessOption(o)));
+        if (result.needsSession) setLoad("prepare");
+      })
+      .catch(() => { if (live) setLoad("retry"); });
     return () => {
       live = false;
     };
-  }, [step.agentId, step.kind, panel]);
+  }, [step.agentId, step.kind, panel, attempt]);
   const others = steps.filter((s) => s.id !== step.id);
   const earlier = useMemo(() => ancestors(steps, step.id), [steps, step.id]);
   // Antigravity is excluded from the list; explain why only to people who have it installed.
@@ -321,11 +328,24 @@ function StepInspector({
   const model = options.find((o) => o.category === "model");
 
   function choice(option: ConfigOption) {
-    const selected = step.options[option.id] ?? option.currentValue;
+    const access = isAccessOption(option);
+    const alias = step.agentId && harnessOf(step.agentId) === "codex"
+      ? option.id === "permissions" ? "sandbox" : option.id === "sandbox" ? "permissions" : undefined
+      : undefined;
+    const selected = step.options[option.id] ?? (alias && step.options[alias]) ?? (access ? "" : option.currentValue);
+    const fallback = option.choices.find((c) => c.value === option.currentValue)?.name;
+    const current = option.choices.find((c) => c.value === (selected || option.currentValue));
     return (
-      <select aria-label={option.name} value={selected} title={option.choices.find((item) => item.value === selected)?.name ?? selected}
-        onChange={(e) => patch({ options: { ...step.options, [option.id]: e.target.value } })}>
-        {!option.choices.some((c) => c.value === selected) && (
+      <select aria-label={option.name} value={selected} title={current?.name ?? selected}
+        className={access && current && isDangerChoice(option, current) ? "text-warning-foreground!" : undefined}
+        onChange={(e) => {
+          const options = { ...step.options, [option.id]: e.target.value };
+          if (alias) delete options[alias];
+          if (access && !e.target.value) delete options[option.id];
+          patch({ options });
+        }}>
+        {access && <option value="">{fallback && `${fallback} · `}{t("settings.fontScale.default")}</option>}
+        {(!access || !!selected) && !option.choices.some((c) => c.value === selected) && (
           <option disabled value={selected}>{!selected ? t("settings.fontScale.default") : option.category === "model" ? optionLabels(step).model : selected}</option>
         )}
         {option.choices.map((c) => <option key={c.value} value={c.value}>{c.name}</option>)}
@@ -396,20 +416,26 @@ function StepInspector({
             <div className="wf-field">
               <WorkflowMark agent={step.agentId || "bot"} />
               <select className="wf-agent" aria-label={t("workflow.agent")} value={step.agentId ?? ""}
-                onChange={(e) => { setOptions([]); patch({ agentId: e.target.value, options: {} }); }}>
+                onChange={(e) => patch({ agentId: e.target.value, options: {} })}>
                 {!step.agentId && <option disabled value="">{t("workflow.agent")}</option>}
                 {step.agentId && !agents.some((a) => a.id === step.agentId) && <option value={step.agentId}>{step.agentId}</option>}
                 {agents.map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}
               </select>
               {model ? choice(model) : <span className="max-w-1/2 truncate text-xs text-muted-foreground">{step.options.model}</span>}
             </div>
-            {options.filter((o) => o !== model).map((o) => (
+            {options.filter((o) => o !== model).map((o) => localizeOption(o, t)).map((o) => (
               <label key={o.id} className="wf-field">
-                <BrainIcon className="size-4 text-muted-foreground" />
-                {o.category === "thought_level" ? t("workflow.effort") : o.name}
+                {o.category === "thought_level" ? <BrainIcon className="size-4 text-muted-foreground" />
+                  : o.id === "approvalPolicy" ? <HandIcon className="size-4 text-muted-foreground" />
+                  : <LockIcon className="size-4 text-muted-foreground" />}
+                {o.category === "thought_level" ? t("workflow.effort") : o.id === "approvalPolicy" ? t("composer.approval")
+                  : o.id === "permissions" || o.id === "sandbox" ? t("composer.sandbox") : o.name}
                 {choice(o)}
               </label>
             ))}
+            {load && <Button size="xs" variant="ghost" onClick={() => setAttempt((n) => n + 1)}>
+              {t(load === "retry" ? "common.retry" : "composer.loadOptions")}
+            </Button>}
           </div>
           {policyAgent && <p className="mt-2 text-[11px] leading-relaxed text-muted-foreground">{t("workflow.antigravityNote")}</p>}
         </section>

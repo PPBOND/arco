@@ -1869,9 +1869,16 @@ export const actions = {
 
   async respond(threadId: string, requestId: string, resolution: RequestResolution) {
     if (requestId.startsWith("arco:suggested-reply:") && resolution.type === "answered" && get().changingOptions[threadId]) return;
-    await client()
-      .request("threads.respond", { threadId, requestId, resolution })
-      .catch((error) => toast.error(errorMessage(error)));
+    try {
+      await client().request("threads.respond", { threadId, requestId, resolution });
+    } catch (error) {
+      const message = errorMessage(error);
+      toast.error(message);
+      if (error instanceof RpcFailure && error.code === "not_found") {
+        void actions.openThread(threadId, true).catch((failure) => toast.error(errorMessage(failure)));
+      }
+      return message;
+    }
   },
 
   async setOption(threadId: string, optionId: string, value: string) {

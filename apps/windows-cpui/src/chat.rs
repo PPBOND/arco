@@ -217,6 +217,13 @@ use model_catalog::{MoreModels, more_models};
 mod controls;
 use controls::{access_control, effort_control, picker_foot, picker_keys, switch_row};
 
+pub(crate) fn access_picker(
+    ui: &mut cpui::Ui<'_>,
+    option: &arco_proto::ConfigOption,
+) -> Option<(String, String)> {
+    access_control(ui, std::slice::from_ref(option), &[0], None, 0, 180.).0
+}
+
 mod call_panel;
 pub(crate) use call_panel::{CallAction, CallPanel, Known};
 

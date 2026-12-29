@@ -69,6 +69,10 @@ impl Core {
                 text,
                 ..
             } => {
+                self.workflow_access(&agent, &cwd, &mut options).await?;
+                if job.cancelled() {
+                    return Err(bad_request("Step stopped"));
+                }
                 // A step is over with its turn. A child that it did not wait for would start another.
                 options
                     .entry(arco_proto::CHILD_SESSIONS_OPTION.into())
@@ -83,7 +87,7 @@ impl Core {
                     recover_only: None,
                 };
                 let (summary, actor) = self
-                    .start_session_for(params, false, Arc::downgrade(&job.wake))
+                    .start_session_for(params, false, Some(&job.wake))
                     .await?;
                 Ok((actor, 0, Update::Started(summary.id)))
             }

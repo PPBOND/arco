@@ -20,6 +20,13 @@ pub(crate) use canvas::display_model;
 use canvas::{Canvas, Hit};
 pub(crate) use editor::Editor;
 
+pub(crate) fn access_option(option: &arco_proto::ConfigOption) -> bool {
+    !option.choices.is_empty()
+        && option.id != arco_proto::CHILD_SESSIONS_OPTION
+        && !(option.id == "mode" && option.name == "Collaboration mode")
+        && arco_agent_api::is_access_option(option)
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) enum Page {
     List,

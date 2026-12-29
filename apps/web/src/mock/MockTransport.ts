@@ -703,8 +703,8 @@ export class MockTransport implements Transport {
 
   private workflows = new MockWorkflows({
     emit: (event) => this.emit(event),
-    startThread: (agentId, cwd, text, link) => {
-      const { id } = this.startThread({ agentId, cwd, content: [{ type: "text", text }], options: {} }).thread;
+    startThread: (agentId, cwd, text, options, link) => {
+      const { id } = this.startThread({ agentId, cwd, content: [{ type: "text", text }], options }).thread;
       const parent = { threadId: `workflow:${link.runId}`, delegated: false, callId: link.stepId, confidence: "exact" as const };
       this.updateSummary(this.thread(id), { parent, title: link.title });
       return id;

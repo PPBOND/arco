@@ -29,7 +29,7 @@ impl Core {
         self: &Arc<Self>,
         params: ThreadStartParams,
         managed: bool,
-        waiter: std::sync::Weak<tokio::sync::Notify>,
+        waiter: Option<&Arc<tokio::sync::Notify>>,
     ) -> Result<(ThreadSummary, Arc<Thread>)> {
         self.start_in_project(params, managed, waiter, None, None)
             .await
@@ -39,7 +39,7 @@ impl Core {
         self: &Arc<Self>,
         mut params: ThreadStartParams,
         managed: bool,
-        waiter: std::sync::Weak<tokio::sync::Notify>,
+        waiter: Option<&Arc<tokio::sync::Notify>>,
         owner: Option<(&dyn Session, &str)>,
         hosted: Option<(HostedCall, Option<ChildFolder>)>,
     ) -> Result<(ThreadSummary, Arc<Thread>)> {
@@ -101,8 +101,8 @@ impl Core {
         } else {
             Default::default()
         };
-        // Takeovers and children bring the access of the conversation that they come from.
-        if !managed && call_id.is_none() {
+        // Takeovers, hosted children and workflow steps already chose their access.
+        if !managed && call_id.is_none() && waiter.is_none() {
             let folder = cwd.to_string_lossy();
             self.ask_nothing(&params.agent_id, &folder, &mut params.options)
                 .await;
@@ -169,7 +169,7 @@ impl Core {
         self.bind_tools(&tools, &summary);
         let mut state = self.new_timeline(summary, session.as_ref(), tools);
         state.managed = managed;
-        state.workflow_waiter = waiter;
+        state.workflow_waiter = waiter.map(Arc::downgrade).unwrap_or_default();
         for text in from_parent.iter().flatten() {
             state.family.expect(text);
             if let Some(parent) = state.family.parent.clone() {

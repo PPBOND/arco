@@ -4,15 +4,21 @@ import { useEffect, useRef, useState } from "react";
 import type { WorkflowRun } from "~/api/bindings/WorkflowRun";
 import type { WorkflowStep } from "~/api/bindings/WorkflowStep";
 import type { WorkflowStepState } from "~/api/bindings/WorkflowStepState";
+import type { ConfigOption, ThreadSummary } from "~/api/types";
 import { client } from "~/api/client";
 import { MAX_SEND_BACK_LIMIT } from "~/api/protocol";
 import { Timeline } from "~/components/chat/Timeline";
+import { DockedRequests } from "~/components/chat/ThreadView";
+import { isAccessOption } from "~/components/chat/composerOptions";
+import { hasStepAccess } from "~/components/chat/historyOptions";
+import { OptionPicker } from "~/components/chat/OptionPicker";
+import { useHistoryOptions } from "~/components/chat/useHistoryOptions";
 import { ArrowLeftIcon, ArrowUpIcon, ExternalLinkIcon, InfoIcon, MinusIcon, SquareFillIcon, XIcon } from "~/components/icons";
 import { Button } from "~/components/ui/button";
 import { Spinner, Textarea } from "~/components/ui/primitives";
 import { type MessageKey, useT } from "~/i18n";
 import { cn } from "~/lib/utils";
-import { actions, useStore } from "~/state/store";
+import { actions, useFullAccess, useStore } from "~/state/store";
 import { errorMessage, toast } from "~/state/toast";
 import { useWorkflows, workflowActions } from "~/state/workflows";
 import { optionLabels, WorkflowMark } from "./WorkflowCanvas";
@@ -95,6 +101,20 @@ export function StepSession({ run, step, state, onClose }: Props) {
   );
 }
 
+function StepAccess({ summary, confirmed, disabled }: { summary: ThreadSummary; confirmed: ConfigOption[]; disabled: boolean }) {
+  const agent = useStore((s) => s.agents.find((a) => a.id === summary.agentId));
+  const load = useFullAccess() && !summary.live && summary.resumable && agent?.installed &&
+    !agent.error && agent.auth.state !== "required" && !hasStepAccess(agent, confirmed);
+  const { options, leading } = useHistoryOptions(summary, load ? agent : undefined, confirmed, true);
+  return <>
+    {leading}
+    {options.filter(isAccessOption).map((option) => (
+      <OptionPicker key={option.id} option={option} disabled={disabled}
+        onChange={(value) => void actions.setOption(summary.id, option.id, value)} />
+    ))}
+  </>;
+}
+
 function SessionBody({ run, state, threadId }: Pick<Props, "run" | "state"> & { threadId: string }) {
   const t = useT();
   const [attempt, setAttempt] = useState(0);
@@ -104,12 +124,13 @@ function SessionBody({ run, state, threadId }: Pick<Props, "run" | "state"> & { 
   const draft = useStore((s) => s.drafts[threadId]?.text ?? "");
   const unconfirmed = useStore((s) => !!s.unconfirmedDrafts[threadId]);
   const sending = useWorkflows((s) => s.sending.has(threadId));
+  const changing = useStore((s) => !!s.changingOptions[threadId]);
   const summary = thread?.summary;
   const supportsSteer = useStore((s) => s.agents.some((a) => steerableThread(summary) && a.id === summary?.agentId && a.capabilities.midTurnInput));
   const busy = summary?.status === "running" || summary?.status === "awaiting_input";
   const active = ["queued", "running", "awaiting_input"].includes(state.status);
   const readOnly = !!summary && !summary.resumable && !summary.live && !guidedChild(summary);
-  const ready = connected && !!thread && !readOnly && !sending && !!draft.trim();
+  const ready = connected && !!thread && !readOnly && !sending && !changing && !!draft.trim();
   const attention = run.attention.find((a) => a.stepId === state.stepId);
   const canResume = attention?.remedy === "continue" || (attention?.remedy === "raise_limit" && state.sendBackUsed < MAX_SEND_BACK_LIMIT);
 
@@ -150,12 +171,15 @@ function SessionBody({ run, state, threadId }: Pick<Props, "run" | "state"> & { 
 
   return (
     <>
-      <Timeline threadId={threadId} />
-      <div className="max-h-[48dvh] shrink-0 space-y-2 overflow-y-auto px-3.5 pt-2 pb-4 sm:px-5">
+      <Timeline threadId={threadId} dockRequests />
+      <div className="flex min-h-0 max-h-[48%] flex-col px-3.5 pt-2 sm:px-5 [&_[data-docked-request]_pre]:max-h-[min(7rem,14dvh)]">
+        {thread && <DockedRequests thread={thread} shortcuts={false} />}
+      </div>
+      <div className="max-h-[48dvh] shrink-0 space-y-2 overflow-y-auto px-3.5 pb-4 sm:px-5">
         {attention && (
           <div className="flex items-center justify-between gap-2 text-xs text-destructive-foreground">
             <span>{attention.reason}</span>
-            {canResume && <Button size="xs" disabled={sending || !connected} onClick={() => void workflowActions.resume(run.id, state.stepId)}>
+            {canResume && <Button size="xs" disabled={sending || changing || !connected} onClick={() => void workflowActions.resume(run.id, state.stepId)}>
               {t(attention.remedy === "raise_limit" ? "workflow.oneMore" : "workflow.continue")}
             </Button>}
           </div>
@@ -171,7 +195,7 @@ function SessionBody({ run, state, threadId }: Pick<Props, "run" | "state"> & { 
         </div>}
         {!!thread?.queue.length && <p className="text-xs text-muted-foreground">{t("composer.queued")} · {thread.queue.length}</p>}
         {readOnly ? <p>{t("thread.readOnly")}</p> : (
-          <div className="rounded-[18px] border bg-card p-2.5 shadow-[0_3px_12px_rgb(0_0_0/0.05)] focus-within:border-primary/50 focus-within:ring-3 focus-within:ring-primary/7">
+          <div className="@container rounded-[18px] border bg-card p-2.5 shadow-[0_3px_12px_rgb(0_0_0/0.05)] focus-within:border-primary/50 focus-within:ring-3 focus-within:ring-primary/7">
             <Textarea
               data-composer={threadId} rows={2} className="field-sizing-content min-h-11 max-h-36 resize-none border-0 bg-transparent px-1 py-0.5 font-sans text-sm shadow-none focus-visible:ring-0 sm:text-sm dark:bg-transparent"
               value={draft} readOnly={sending} aria-label={t("composer.send")}
@@ -183,24 +207,31 @@ function SessionBody({ run, state, threadId }: Pick<Props, "run" | "state"> & { 
                 send(busy && (event.ctrlKey || event.metaKey));
               }}
             />
-            <div className="mt-1 flex flex-wrap items-center gap-1.5">
-              {active && <Button size="xs" variant="ghost" className="text-destructive-foreground" disabled={sending || !connected}
-                onClick={() => void workflowActions.stopStep(run.id, state.stepId)}><SquareFillIcon />{t("workflow.stopStep")}</Button>}
-              {!connected && <span className="text-xs text-muted-foreground">{t("native.reconnecting")}</span>}
-              {!busy && !active && connected && <span className="ps-1 text-[11px] text-muted-foreground max-sm:hidden">{t("workflow.sendHint")}</span>}
-              <span className="flex-1" />
-              {busy && <Button size="sm" className="rounded-full text-xs sm:text-xs" variant="secondary" disabled={!ready || unconfirmed || !!thread?.queue.length} onClick={() => send(true)}>
-                {t("workflow.interruptSend")}
-              </Button>}
-              <Button size={busy ? "sm" : "icon"} className="rounded-full text-xs sm:h-8 sm:text-xs" disabled={!ready || unconfirmed}
-                aria-label={t(busy ? (supportsSteer ? "composer.steer" : "composer.queue") : "composer.send")} onClick={() => send(false)}>
-                {busy && t(supportsSteer ? "composer.steer" : "composer.queue")}
-                {sending ? <Spinner className="size-3.5" /> : <ArrowUpIcon />}
-              </Button>
+            <div className="wf-step-controls mt-1 flex flex-wrap items-center gap-1">
+              <div className="wf-step-access flex min-w-0 max-w-full items-center gap-1 empty:hidden">
+                {thread && <StepAccess summary={thread.summary} confirmed={thread.options} disabled={!connected || sending || changing} />}
+              </div>
+              <div className="flex grow items-center gap-1.5">
+                {active && <Button size="sm" variant="ghost" className="gap-1 rounded-full px-1.5 text-destructive-foreground @max-[18.5rem]:size-8 @max-[18.5rem]:bg-destructive/8"
+                  aria-label={t("workflow.stopStep")} disabled={sending || !connected} onClick={() => void workflowActions.stopStep(run.id, state.stepId)}>
+                  <SquareFillIcon className="size-3.5 text-current" />
+                  <span className="@max-[18.5rem]:hidden">{t("workflow.stopStep")}</span>
+                </Button>}
+                {busy && <Button size="sm" className="ms-auto rounded-full" variant="secondary" disabled={!ready || unconfirmed || !!thread?.queue.length} onClick={() => send(true)}>
+                  {t("workflow.interruptSend")}
+                </Button>}
+                <Button size={busy ? "sm" : "icon"} className={cn("gap-1 rounded-full @max-[30rem]:size-8 @max-[30rem]:p-0", !busy && "ms-auto")} disabled={!ready || unconfirmed}
+                  aria-label={t(busy ? (supportsSteer ? "composer.steer" : "composer.queue") : "composer.send")} onClick={() => send(false)}>
+                  {busy && <span className="@max-[30rem]:hidden">{t(supportsSteer ? "composer.steer" : "composer.queue")}</span>}
+                  {sending ? <Spinner className="size-3.5" /> : <ArrowUpIcon className="size-4" />}
+                </Button>
+              </div>
             </div>
           </div>
         )}
-        {!readOnly && (busy || active) && <p className="text-center text-[11px] text-muted-foreground max-sm:hidden">{t(busy && supportsSteer ? "workflow.steerHint" : "workflow.sendHint")}</p>}
+        {!readOnly && <p className={cn("text-center text-[11px] text-muted-foreground", connected && "max-sm:hidden")}>
+          {t(!connected ? "native.reconnecting" : busy && supportsSteer ? "workflow.steerHint" : "workflow.sendHint")}
+        </p>}
       </div>
     </>
   );

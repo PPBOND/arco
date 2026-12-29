@@ -8,7 +8,7 @@ import { MAX_SEND_BACK_LIMIT, type Params, type Result, RpcFailure } from "~/api
 export interface MockHost {
   emit(event: ServerEvent): void;
   /** Starts a mock session for a step, listed under its run like the core does, and returns its id. */
-  startThread(agentId: string, cwd: string, text: string, link: { runId: string; stepId: string; title: string }): string;
+  startThread(agentId: string, cwd: string, text: string, options: WorkflowStep["options"], link: { runId: string; stepId: string; title: string }): string;
 }
 
 const TICK_MS = 1400;
@@ -179,7 +179,7 @@ export class MockWorkflows {
       }
       state.rounds += 1;
       state.status = "running";
-      state.threadId ??= this.host.startThread(def.agentId ?? "codex", run.cwd, `[Workflow "${run.template.name}" · Step "${def.title}"]\n${def.prompt}`, {
+      state.threadId ??= this.host.startThread(def.agentId ?? "codex", run.cwd, `[Workflow "${run.template.name}" · Step "${def.title}"]\n${def.prompt}`, def.options, {
         runId: run.id,
         stepId: def.id,
         title: `${def.title} · ${run.template.name}`,

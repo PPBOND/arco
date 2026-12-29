@@ -33,6 +33,9 @@ struct Script {
     /// Every message in any session, in order.
     sent: Vec<String>,
     sessions: usize,
+    started_with: Vec<BTreeMap<String, String>>,
+    restricted: bool,
+    options_unavailable: bool,
     interrupts: usize,
     slow_stop: bool,
     child_results: Vec<Result<String>>,
@@ -111,9 +114,29 @@ impl Agent for ScriptAgent {
     }
     async fn options(
         &self,
-        _: Option<&Path>,
+        cwd: Option<&Path>,
         _: &BTreeMap<String, String>,
     ) -> Result<AgentOptions> {
+        if self.id() == "codex" {
+            let script = self.0.lock().unwrap();
+            if script.options_unavailable {
+                return Err(crate::bad_request("No options available"));
+            }
+            let mut scopes = vec![serde_json::json!({"value":":read-only","name":"Read only"})];
+            if !script.restricted && !cwd.is_some_and(|path| path.ends_with("restricted")) {
+                scopes
+                    .push(serde_json::json!({"value":":danger-full-access","name":"Full access"}));
+            }
+            return Ok(AgentOptions {
+                options: serde_json::from_value(serde_json::json!([
+                    {"id":"permissions","name":"Sandbox","category":"mode","currentValue":":read-only",
+                     "choices":scopes},
+                    {"id":"approvalPolicy","name":"Approval","category":"mode","currentValue":"on-request",
+                     "choices":[{"value":"on-request","name":"On request"},{"value":"never","name":"Never ask"}]}
+                ])).unwrap(),
+                commands: vec![],
+            });
+        }
         Err(arco_agent_api::AgentError::new(
             ErrorCode::AgentUnavailable,
             "It has not said what it offers",
@@ -139,6 +162,7 @@ impl Agent for ScriptAgent {
         let native = {
             let mut script = self.0.lock().unwrap();
             script.sessions += 1;
+            script.started_with.push(request.options.clone());
             format!("session-{}", script.sessions)
         };
         let session = Arc::new(ScriptSession {
@@ -344,6 +368,10 @@ struct Fixture {
 mod children;
 
 fn fixture(replies: &[(&str, &[Option<&str>])]) -> Fixture {
+    fixture_for(AGENT, replies)
+}
+
+fn fixture_for(id: &'static str, replies: &[(&str, &[Option<&str>])]) -> Fixture {
     let script = Arc::new(Mutex::new(Script::default()));
     for (step, answers) in replies {
         let answers = answers.iter().map(|a| a.map(str::to_owned)).collect();
@@ -356,7 +384,7 @@ fn fixture(replies: &[(&str, &[Option<&str>])]) -> Fixture {
     let home = tempfile::tempdir().unwrap();
     let core = Core::new(
         Home::open(home.path().join("arco"), home.path().into()).unwrap(),
-        Registry::new([Arc::new(ScriptAgent(script.clone(), AGENT)) as Arc<dyn Agent>]).unwrap(),
+        Registry::new([Arc::new(ScriptAgent(script.clone(), id)) as Arc<dyn Agent>]).unwrap(),
     );
     Fixture {
         core,
@@ -547,6 +575,186 @@ fn state<'r>(run: &'r WorkflowRun, step: &str) -> &'r WorkflowStepState {
 
 fn is(status: WorkflowRunStatus) -> impl Fn(&WorkflowRun) -> bool {
     move |run| run.status == status
+}
+
+#[tokio::test]
+async fn workflow_access_uses_the_step_project_and_keeps_explicit_choices() {
+    let f = fixture_for(
+        "codex",
+        &[("Build", &[Some("built")]), ("Check", &[Some("checked")])],
+    );
+    let restricted = f.project.path().join("restricted");
+    std::fs::create_dir(&restricted).unwrap();
+    let other = f
+        .core
+        .offered_now("codex", restricted.to_str())
+        .await
+        .unwrap();
+    assert_eq!(
+        other
+            .iter()
+            .find(|o| o.id == "permissions")
+            .unwrap()
+            .current_value,
+        ":read-only"
+    );
+    let mut build = agent("build", "Build", &["check"]);
+    let mut check = agent("check", "Check", &[]);
+    build.agent_id = Some("codex".into());
+    check.agent_id = build.agent_id.clone();
+    check.options = BTreeMap::from([
+        ("sandbox".into(), "read-only".into()),
+        ("approvalPolicy".into(), "on-request".into()),
+    ]);
+    let run = f
+        .start(WorkflowTemplate {
+            steps: vec![build, check],
+            ..parallel_review(0)
+        })
+        .await;
+    f.wait(&run.id, is(WorkflowRunStatus::Done)).await;
+    let script = f.script.lock().unwrap();
+    let [build, check] = script.started_with.as_slice() else {
+        panic!("expected two starts")
+    };
+    assert_eq!(build["permissions"], ":danger-full-access");
+    assert_eq!(build["approvalPolicy"], "never");
+    assert_eq!(check["sandbox"], "read-only");
+    assert_eq!(check["approvalPolicy"], "on-request");
+    assert!(!check.contains_key("permissions"));
+}
+
+#[tokio::test]
+async fn workflow_rechecks_the_project_policy_and_never_guesses_codex_permissions() {
+    for unavailable in [false, true] {
+        let f = fixture_for("codex", &[("Build", &[Some("built")])]);
+        let cached = f
+            .core
+            .offered_now("codex", f.project.path().to_str())
+            .await
+            .unwrap();
+        assert_eq!(cached[0].current_value, ":danger-full-access");
+        {
+            let mut script = f.script.lock().unwrap();
+            script.restricted = true;
+            script.options_unavailable = unavailable;
+        }
+        let mut build = agent("build", "Build", &[]);
+        build.agent_id = Some("codex".into());
+        build
+            .options
+            .insert("approvalPolicy".into(), "on-request".into());
+        let run = f
+            .start(WorkflowTemplate {
+                steps: vec![build],
+                ..parallel_review(0)
+            })
+            .await;
+        let run = f.wait(&run.id, is(WorkflowRunStatus::Done)).await;
+        let id = state(&run, "build").thread_id.as_deref().unwrap();
+        let saved = f.core.home.saved_thread_options(id);
+        assert_eq!(saved["approvalPolicy"], "on-request");
+        assert_eq!(
+            saved.get("permissions").map(String::as_str),
+            (!unavailable).then_some(":read-only")
+        );
+        assert!(!saved.contains_key("sandbox"));
+        let script = f.script.lock().unwrap();
+        assert_eq!(script.started_with, [saved]);
+    }
+}
+
+#[tokio::test]
+async fn dormant_step_keeps_its_own_report_without_borrowing_a_new_threads_access() {
+    let f = fixture_for("codex", &[]);
+    let cwd = crate::files::directory(f.project.path()).unwrap();
+    let step = crate::sessions::new_summary(
+        "codex",
+        "saved",
+        "Build".into(),
+        Some(cwd.to_string_lossy().into_owned()),
+    );
+    let offered = f.core.offered_now("codex", cwd.to_str()).await.unwrap();
+    assert_eq!(offered[0].id, "permissions");
+    assert!(!f.core.cached_thread_options(&step).0.options.is_empty());
+    f.core
+        .home
+        .change_state(|state| {
+            state.threads.entry(step.id.clone()).or_default().workflow = Some(WorkflowLink {
+                run: "run".into(),
+                step: "build".into(),
+            });
+        })
+        .unwrap();
+    let (cached, own) = f.core.cached_thread_options(&step);
+    assert!(!own && cached.options.is_empty());
+    let mut legacy = offered[0].clone();
+    legacy.id = "sandbox".into();
+    legacy.current_value = "read-only".into();
+    legacy.choices.clear();
+    f.core
+        .store
+        .set_thread_options(
+            &step.id,
+            f.core.detected_options_version("codex"),
+            std::slice::from_ref(&legacy),
+        )
+        .unwrap();
+    let (cached, own) = f.core.cached_thread_options(&step);
+    assert!(own);
+    assert_eq!(cached.options, [legacy]);
+}
+
+#[tokio::test]
+async fn a_step_approval_resumes_the_same_turn_once() {
+    let f = fixture(&[("Build", &[None])]);
+    let mut template = parallel_review(3);
+    template.steps = vec![agent("build", "Build", &[])];
+    let run = f.start(template).await;
+    let run = f
+        .wait(&run.id, |r| state(r, "build").thread_id.is_some())
+        .await;
+    let id = state(&run, "build").thread_id.as_deref().unwrap();
+    let thread = f.core.control_thread(id).await.unwrap();
+    let native = thread.snapshot(Some(1)).thread.native_id;
+    let sink = f.script.lock().unwrap().sinks[&native].clone();
+    let turn = format!("{native}-1");
+    let request = serde_json::from_value(serde_json::json!({
+        "requestId":"command","title":"Approve command execution",
+        "body":{"type":"permission","options":[{"id":"accept","label":"Allow once","kind":"allow_once"}]}
+    })).unwrap();
+    sink.send(SessionEvent::Item(draft(
+        "approval",
+        &turn,
+        ItemKind::Request(request),
+    )))
+    .unwrap();
+    f.wait(&run.id, |r| {
+        state(r, "build").status == WorkflowStepStatus::AwaitingInput
+    })
+    .await;
+    let respond = || {
+        thread.respond_guarded(
+            ThreadRespondParams {
+                thread_id: id.into(),
+                request_id: "command".into(),
+                resolution: RequestResolution::Selected {
+                    option_id: "accept".into(),
+                },
+            },
+            None,
+            "browser",
+        )
+    };
+    respond().await.unwrap();
+    assert_eq!(respond().await.unwrap_err().code, ErrorCode::NotFound);
+    f.wait(&run.id, |r| {
+        state(r, "build").status == WorkflowStepStatus::Running
+    })
+    .await;
+    end_turn(&sink, &turn, "built");
+    f.wait(&run.id, is(WorkflowRunStatus::Done)).await;
+    assert_eq!(f.received("Build").len(), 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

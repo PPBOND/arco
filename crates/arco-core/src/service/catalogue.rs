@@ -418,19 +418,69 @@ impl Core {
         cwd: &str,
         chosen: &mut BTreeMap<String, String>,
     ) {
-        let mut known = self.cached_agent_options(agent);
-        known.retain(|options| !options.is_empty());
-        let mut offered = known.pop().unwrap_or_default();
-        // Codex refuses to start with a value that this version or its organization does not have.
-        // The names of the others stay the same.
-        if offered.is_empty() && arco_proto::harness_of(agent) == "codex" {
-            let now = self.offered_now(agent, Some(cwd)).await;
-            offered = now.unwrap_or_default();
+        let offered = if arco_proto::harness_of(agent) == "codex" {
+            if chosen.contains_key("approvalPolicy")
+                && (chosen.contains_key("permissions") || chosen.contains_key("sandbox"))
+            {
+                return;
+            }
+            let offered = self.offered_now(agent, Some(cwd)).await.unwrap_or_default();
             if offered.is_empty() {
                 return;
             }
-        }
+            offered
+        } else {
+            self.cached_agent_options(agent)
+                .into_iter()
+                .rfind(|options| !options.is_empty())
+                .unwrap_or_default()
+        };
         fill_access(agent, &offered, chosen);
+    }
+
+    /// A step can start hours after the template was saved, in a different worktree.
+    pub(crate) async fn workflow_access(
+        &self,
+        id: &str,
+        cwd: &str,
+        chosen: &mut BTreeMap<String, String>,
+    ) -> Result<()> {
+        self.check_agent_enabled(id)?;
+        let harness = arco_proto::harness_of(id);
+        let offered = if matches!(harness, "codex" | "magpie" | "dario") {
+            let complete = if harness == "codex" {
+                chosen.contains_key("approvalPolicy")
+                    && (chosen.contains_key("permissions") || chosen.contains_key("sandbox"))
+            } else {
+                chosen.contains_key("mode")
+            };
+            if complete {
+                return Ok(());
+            }
+            // These adapters can read current policy without preparing a second session.
+            let registry = self.registry();
+            let agent = registry.get(id)?;
+            let selected = BTreeMap::new();
+            let read = self.user_agent_call_on(&registry, id, || {
+                agent.options(Some(Path::new(cwd)), &selected)
+            });
+            let offered = tokio::time::timeout(std::time::Duration::from_secs(20), read).await;
+            match offered {
+                Ok(Ok(options)) if !options.options.is_empty() => options.options,
+                _ => return Ok(()),
+            }
+        } else {
+            self.cached_catalogue(&AgentOptionsParams {
+                agent_id: id.into(),
+                cwd: Some(cwd.into()),
+                selected: None,
+                prepare: None,
+                thread_id: None,
+            })
+            .options
+        };
+        fill_access(id, &offered, chosen);
+        Ok(())
     }
 
     async fn read_agent_options(&self, params: AgentOptionsParams) -> Result<AgentOptionsResult> {
@@ -634,7 +684,7 @@ impl Core {
             .filter(|stored| version.is_none() || stored.version == version)
             .filter(|stored| keeps_model(&stored.options));
         self.home.read_state(|state| {
-            let entries = match &version {
+            let mut entries = match &version {
                 Some(version) => Self::option_entries(&state.options, summary, version),
                 None => Vec::new(),
             };
@@ -644,11 +694,25 @@ impl Core {
                 .max_by_key(|(cwd, choices, _)| (*cwd, choices.is_empty()))
                 .map(|(_, _, value)| value.commands.clone())
                 .unwrap_or_default();
+            let step = state
+                .threads
+                .get(&summary.id)
+                .is_some_and(|t| t.workflow.is_some());
+            if step {
+                entries.retain(|(same_project, _, _)| *same_project);
+            }
             let (mut options, own) = match own {
                 Some(stored) => (stored.options, true),
                 None => (Self::matched_options(&entries, summary, &values), false),
             };
             self.show_thread_values(summary, &values, &mut options);
+            if step && !own {
+                // A menu's initial selection is not a report from this step.
+                options.retain(|o| {
+                    !arco_agent_api::is_access_option(o)
+                        || values.get(&o.id) == Some(&o.current_value)
+                });
+            }
             let result = AgentOptionsResult {
                 options,
                 commands,

@@ -601,6 +601,8 @@ function resolutionLabel(item: ItemOf<"request">, t: Translate) {
 
 export const RequestItem = memo(function RequestItem({ item, threadId, shortcuts }: { item: ItemOf<"request">; threadId: string; shortcuts?: boolean }) {
   const t = useT();
+  const [responding, setResponding] = useState<string>();
+  const [failure, setFailure] = useState<string>();
   const suggested = item.requestId.startsWith("arco:suggested-reply:") && item.body.type === "questions";
   if (item.resolution) {
     if (suggested) return null;
@@ -643,16 +645,25 @@ export const RequestItem = memo(function RequestItem({ item, threadId, shortcuts
           {item.body.options.map((option, index) => (
             <Button
               key={option.id}
+              type="button"
               size="sm"
+              disabled={responding !== undefined}
               variant={option.kind.startsWith("reject") ? "outline" : index === 0 ? "default" : "outline"}
-              onClick={() => void actions.respond(threadId, item.requestId, { type: "selected", optionId: option.id })}
+              onClick={async () => {
+                setResponding(option.id);
+                setFailure(undefined);
+                setFailure(await actions.respond(threadId, item.requestId, { type: "selected", optionId: option.id }));
+                setResponding(undefined);
+              }}
             >
+              {responding === option.id && <Spinner className="size-3.5" />}
               {option.label}
               {shortcuts && index < 9 ? (
                 <Kbd className="-me-1 h-4 min-w-4 bg-current/12 px-1 text-[10px] text-current opacity-70 max-sm:hidden">{index + 1}</Kbd>
               ) : null}
             </Button>
           ))}
+          {failure && <p role="alert" className="w-full text-xs text-destructive-foreground">{failure}</p>}
         </div>
       ) : (
         <QuestionsForm item={item} questions={item.body.questions} threadId={threadId} suggested={suggested} />

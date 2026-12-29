@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { hasModelChoices, historyOptions, mergeHistoryOptions } from "../src/components/chat/historyOptions.ts";
-import { partitionOptions } from "../src/components/chat/composerOptions.ts";
+import { hasModelChoices, hasStepAccess, historyOptions, mergeHistoryOptions } from "../src/components/chat/historyOptions.ts";
+import { isAccessOption, partitionOptions } from "../src/components/chat/composerOptions.ts";
 
 const thread = { id: "codex-profile:t", agentId: "codex-profile", cwd: "/work", model: "prior" };
 const codex = { kind: "codex" };
@@ -17,6 +17,54 @@ const approval = option("approvalPolicy", "mode", "never", ["on-request", "never
 // What the host answers for a thread: its own effort, and a speed that only Codex knows.
 const catalogue = { options: [mode, approval, permissions, { ...tier, currentValue: "" }, model, { ...effort, currentValue: "high" }] };
 const ids = (options) => options.map((entry) => entry.id);
+
+test("workflow access keeps approval and shared permission modes separate from planning and child tools", () => {
+  const collaboration = { ...mode, name: "Collaboration mode" };
+  const child = option("arcoChildSessions", "mode", "disabled", ["enabled", "disabled"]);
+  assert.deepEqual(ids([model, effort, tier, collaboration, permissions, approval, child].filter(isAccessOption)),
+    ["permissions", "approvalPolicy"]);
+  assert.ok(isAccessOption(option("mode", "mode", "auto", ["plan", "auto", "full-access"])));
+  assert.ok(isAccessOption(option("access", "other", "ask", ["ask", "never"])));
+  assert.ok(!isAccessOption({ ...permissions, choices: [] }));
+});
+
+test("a dormant step fills missing access independently of its model and keeps explicit sandbox choices", async () => {
+  const sandbox = option("sandbox", "mode", "read-only", ["read-only", "workspace-write"]);
+  const saved = [model, sandbox, { ...approval, currentValue: "on-request", choices: [] }];
+  assert.equal(hasStepAccess(codex, saved), false);
+  const available = await historyOptions(thread, codex, true, async () => ({ options: [model, approval, permissions] }), true);
+  const options = mergeHistoryOptions(saved, available, true);
+  assert.deepEqual(ids(options), ["model", "sandbox", "approvalPolicy"]);
+  assert.deepEqual(options.map((o) => o.currentValue), ["prior", "read-only", "on-request"]);
+  assert.equal(hasStepAccess(codex, options), true);
+  assert.equal(hasStepAccess(codex, [approval]), false);
+  assert.equal(hasStepAccess(codex, [permissions]), false);
+});
+
+test("an empty sandbox does not block the other spelling or adopt a new session's access", async () => {
+  const sandbox = option("sandbox", "mode", "read-only", ["read-only", "danger-full-access"]);
+  for (const [old, fresh] of [[sandbox, permissions], [permissions, sandbox]]) {
+    const confirmed = { ...old, choices: [] };
+    const loaded = await historyOptions(thread, codex, true, async () => ({ options: [fresh] }), true);
+    const result = mergeHistoryOptions([confirmed, approval], loaded, true);
+    assert.deepEqual(result, [confirmed, approval, { ...fresh, currentValue: "" }]);
+    assert.ok(hasStepAccess(codex, result));
+    assert.deepEqual(mergeHistoryOptions(result, loaded, true), result);
+  }
+});
+
+test("a step can explicitly load ACP access without adopting the default or requiring a model", async () => {
+  const acp = { kind: "acp" };
+  const access = option("access", "other", "never", ["ask", "never"]);
+  assert.equal(hasStepAccess(acp, [model]), false);
+  assert.deepEqual(await historyOptions(thread, acp, false, assert.fail, true), []);
+  const loaded = await historyOptions(thread, acp, true, async (params) => {
+    assert.deepEqual(params, { agentId: thread.agentId, threadId: thread.id, cwd: thread.cwd, prepare: true });
+    return { options: [access, effort] };
+  }, true);
+  assert.deepEqual(loaded, [{ ...access, currentValue: "" }]);
+  assert.ok(hasStepAccess(acp, loaded));
+});
 
 test("detached Codex shows all six controls without assuming new-session settings", async () => {
   const options = await historyOptions(thread, codex, false, async (params) => {

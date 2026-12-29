@@ -186,7 +186,11 @@ impl Conversation {
                     self.reload_child();
                 }
             }
-            ThreadEvent::Options { options } => self.child.options = options,
+            ThreadEvent::Options { mut options } => {
+                crate::options::localize(&mut options);
+                self.child.options_revision += 1;
+                self.child.options = options;
+            }
             ThreadEvent::Queue { messages } => self.child.queued = messages.len(),
             _ => {}
         }
@@ -216,6 +220,49 @@ impl Conversation {
         }
         let value = value.into();
         match read {
+            Read::Access {
+                revision,
+                catalogue,
+            } => {
+                self.child.access_pending = false;
+                // A newer report from the live session wins over the RPC reply.
+                if revision != self.child.options_revision {
+                    return;
+                }
+                let result = value.json().and_then(|mut value| {
+                    serde_json::from_value::<Vec<arco_proto::ConfigOption>>(value["options"].take())
+                });
+                match result {
+                    Ok(mut options) => {
+                        crate::options::localize(&mut options);
+                        if catalogue {
+                            // A dormant thread may not have confirmed any of the defaults.
+                            let scope = |id: &str| matches!(id, "permissions" | "sandbox");
+                            for mut option in
+                                options.into_iter().filter(crate::workflows::access_option)
+                            {
+                                let known = self.child.options.iter_mut().find(|old| {
+                                    old.id == option.id
+                                        || (scope(&old.id)
+                                            && scope(&option.id)
+                                            && !old.choices.is_empty())
+                                });
+                                if let Some(old) = known {
+                                    if old.id == option.id && old.choices.is_empty() {
+                                        old.choices = option.choices;
+                                    }
+                                } else {
+                                    option.current_value.clear();
+                                    self.child.options.push(option);
+                                }
+                            }
+                        } else {
+                            self.child.options = options;
+                        }
+                    }
+                    Err(error) => self.workflow_message_error(&error.to_string()),
+                }
+            }
             Read::Respond { id } => {
                 self.child.responding.remove(&id);
                 self.child.clear_error(ErrorKind::Response(id));
@@ -230,6 +277,7 @@ impl Conversation {
                         self.reload_child();
                         return;
                     }
+                    crate::options::localize(&mut open.options);
                     self.child.options = std::mem::take(&mut open.options);
                     self.child.queued = open.queue.len();
                     self.child.preparing = true;
@@ -353,11 +401,19 @@ impl Conversation {
             return;
         }
         match read {
+            Read::Access { .. } => {
+                self.child.access_pending = false;
+                self.workflow_message_error(&message);
+            }
             Read::Tool { id, .. } => {
                 self.child.loads.insert(id, ToolLoad::Failed(message));
             }
             Read::Respond { id } => {
                 self.child.responding.remove(&id);
+                if code == "not_found" && self.product.workflows.popup.is_some() {
+                    self.reload_child();
+                    return;
+                }
                 self.child.fail(ErrorKind::Response(id), message);
             }
             Read::Earlier => {

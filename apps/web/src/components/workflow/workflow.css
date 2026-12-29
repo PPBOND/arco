@@ -1,4 +1,8 @@
 /* Scoped to the lazy workflow view. */
+.wf-step-controls button { height: 32px; font-size: 12px; }
+.wf-step-access > button { gap: 4px; padding-inline: 5px; border-radius: 999px; }
+.wf-step-access > button > svg:first-child { width: 14px; height: 14px; }
+
 .wf-edit .wf-node { cursor: grab; user-select: none; touch-action: none; padding-bottom: 22px; }
 .wf-edit .wf-node > .cursor-text { margin-top: 4px; line-height: 16px; }
 .wf-insert-bar {

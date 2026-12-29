@@ -211,13 +211,33 @@ impl Conversation {
                         .any(|a| a.id == s.agent_id && a.capabilities.mid_turn_input)
             });
         let pending = self.product.pending_sends.contains(&thread);
+        let changing = self.child.access_pending;
+        let dormant = summary
+            .filter(|s| !s.live && s.resumable)
+            .filter(|s| {
+                let mut access = self
+                    .child
+                    .options
+                    .iter()
+                    .filter(|o| super::access_option(o));
+                if arco_proto::harness_of(&s.agent_id) == "codex" {
+                    !access.clone().any(|o| o.id == "approvalPolicy")
+                        || !access.any(|o| matches!(o.id.as_str(), "permissions" | "sandbox"))
+                } else {
+                    access.next().is_none()
+                }
+            })
+            .map(|s| (s.agent_id.clone(), s.cwd.clone()));
         let ready = self.child.ready_to_send()
             && self.product.connected
             && !read_only
+            && !changing
             && !pending
             && !self.product.recovery.contains_key(&thread)
             && !self.drafts_send_blocked(&thread);
         let mut send = None;
+        let mut change = None;
+        let mut load = false;
         let mut stop = false;
         let mut resume = false;
         let theme = ui.theme();
@@ -282,7 +302,7 @@ impl Conversation {
                             resume = ui
                                 .button(assets::t(label))
                                 .small()
-                                .disabled(!self.product.connected || pending)
+                                .disabled(!self.product.connected || pending || changing)
                                 .clicked();
                         }
                     });
@@ -338,7 +358,38 @@ impl Conversation {
                             .response();
                         popup.focused = field.focused();
                         changed = field.changed();
-                        let can_send = ready && !draft.trim().is_empty();
+                        let options = &self.child.options;
+                        let has_access = options.iter().any(super::access_option);
+                        if has_access || dormant.is_some() {
+                            ui.row()
+                                .w_fill()
+                                .items_center()
+                                .gap(5)
+                                .flex_wrap()
+                                .disabled(!ready)
+                                .children(|ui| {
+                                    if dormant.is_some() {
+                                        load = ui
+                                            .button(assets::t("composer.loadOptions"))
+                                            .small()
+                                            .ghost()
+                                            .clicked();
+                                    }
+                                    for option in options.iter().filter(|o| super::access_option(o))
+                                    {
+                                        if let Some(picked) = ui.key(&option.id, |ui| {
+                                            crate::chat::access_picker(ui, option)
+                                        }) {
+                                            change = Some(picked);
+                                        }
+                                    }
+                                    if changing {
+                                        crate::activity::loading(ui, 14.);
+                                    }
+                                });
+                        }
+                        let can_send =
+                            ready && change.is_none() && !load && !draft.trim().is_empty();
                         if can_send && enter && !(busy && alternate && self.child.queued > 0) {
                             send = Some(busy && alternate);
                         }
@@ -460,6 +511,35 @@ impl Conversation {
                 },
                 json!({"runId":run.id,"stepId":step.step_id}),
                 Pending::Workflow(Request::Run),
+            );
+        } else if ready && (load || change.is_some()) {
+            let (method, params) = match change {
+                Some((id, value)) => (
+                    "threads.setOption",
+                    json!({"threadId":thread,"optionId":id,"value":value}),
+                ),
+                None => {
+                    let Some((agent, cwd)) = dormant else {
+                        return;
+                    };
+                    (
+                        "agents.options",
+                        json!({"threadId":thread,"agentId":agent,"cwd":cwd,"prepare":true}),
+                    )
+                }
+            };
+            popup.error.clear();
+            self.child.access_pending = true;
+            self.rpc(
+                method,
+                params,
+                Pending::Child {
+                    epoch: self.child.epoch,
+                    read: crate::child::Read::Access {
+                        revision: self.child.options_revision,
+                        catalogue: load,
+                    },
+                },
             );
         } else if let Some(interrupt) = send
             && let Some(text) = self.drafts.get(&thread).cloned()

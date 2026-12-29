@@ -38,6 +38,12 @@ struct Removed {
     edges: Vec<(Vec<String>, Vec<String>)>,
 }
 
+#[derive(Default)]
+struct StepOptions {
+    choices: Vec<ConfigOption>,
+    load: Option<&'static str>,
+}
+
 pub(crate) struct Editor {
     removed: Option<Box<Removed>>,
     gesture: canvas::Gesture,
@@ -46,7 +52,7 @@ pub(crate) struct Editor {
     template: WorkflowTemplate,
     selected: Option<String>,
     prompt_draft: Option<(String, String)>,
-    options: HashMap<String, Option<Vec<ConfigOption>>>,
+    options: HashMap<String, StepOptions>,
     options_pending: HashSet<String>,
     start_open: bool,
     cwd: String,
@@ -56,7 +62,7 @@ pub(crate) struct Editor {
 
 enum Act {
     Save { then_start: bool },
-    Options(String),
+    Options { agent: String, prepare: bool },
     Back,
 }
 
@@ -106,16 +112,20 @@ impl Editor {
 
     pub(super) fn options_loaded(&mut self, agent: String, value: &Value) {
         self.options_pending.remove(&agent);
-        let mut options = Vec::<ConfigOption>::deserialize(&value["options"]).ok();
-        if let Some(options) = &mut options {
-            options.retain(|o| {
-                matches!(
-                    o.category,
-                    ConfigCategory::Model | ConfigCategory::ThoughtLevel
-                )
-            });
-        }
-        self.options.insert(agent, options);
+        let entry = self.options.entry(agent).or_default();
+        let Ok(mut options) = Vec::<ConfigOption>::deserialize(&value["options"]) else {
+            entry.load = Some("common.retry");
+            return;
+        };
+        options.retain(|o| {
+            matches!(
+                o.category,
+                ConfigCategory::Model | ConfigCategory::ThoughtLevel
+            ) || super::access_option(o)
+        });
+        crate::options::localize(&mut options);
+        entry.choices = options;
+        entry.load = (value["needsSession"] == true).then_some("composer.loadOptions");
     }
 
     #[cfg(test)]
@@ -773,11 +783,11 @@ impl Conversation {
                         }),
                     );
                 }
-                Act::Options(agent) => {
+                Act::Options { agent, prepare } => {
                     if self.product.connected && editor.options_pending.insert(agent.clone()) {
                         self.rpc(
                             "agents.options",
-                            json!({"agentId": agent}),
+                            json!({"agentId": agent, "prepare": prepare}),
                             Pending::Workflow(Request::Options(agent)),
                         );
                     }
@@ -1049,9 +1059,26 @@ mod starter_tests {
         let mut e = Editor::new(None);
         e.options_pending.insert("codex".into());
         e.options_loaded("codex".into(), &Value::Null);
-        assert!(e.options_pending.is_empty() && e.options["codex"].is_none());
+        assert!(e.options_pending.is_empty());
+        assert_eq!(e.options["codex"].load, Some("common.retry"));
         e.options_loaded("codex".into(), &json!({"options":[]}));
-        assert!(e.options["codex"].as_ref().unwrap().is_empty());
+        assert!(e.options["codex"].choices.is_empty() && e.options["codex"].load.is_none());
+    }
+
+    #[test]
+    fn partial_permissions_survive_failed_preparation() {
+        let mut e = Editor::new(None);
+        e.options_loaded(
+            "kiro".into(),
+            &json!({"needsSession":true,"options":[
+                {"id":"permissions","name":"Permissions","category":"mode","currentValue":"ask",
+                 "choices":[{"name":"Ask","value":"ask"}]}
+            ]}),
+        );
+        assert_eq!(e.options["kiro"].load, Some("composer.loadOptions"));
+        e.options_loaded("kiro".into(), &Value::Null);
+        assert_eq!(e.options["kiro"].load, Some("common.retry"));
+        assert_eq!(e.options["kiro"].choices[0].current_value, "ask");
     }
 
     #[test]

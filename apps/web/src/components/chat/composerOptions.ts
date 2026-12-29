@@ -57,6 +57,14 @@ export function isSpeedOption(option: ConfigOption) {
   return option.id === "serviceTier" || option.id === "speed";
 }
 
+/** Keep shared permission/plan modes, but leave standalone planning and child tools out. */
+export function isAccessOption(option: ConfigOption) {
+  if (!option.choices.length || option.id === CHILD_SESSIONS_OPTION ||
+    (option.id === "mode" && option.name === "Collaboration mode")) return false;
+  return option.category === "mode" || /sandbox|approval|permission|access|bypass/i.test(option.id) ||
+    option.choices.some((choice) => choice.danger);
+}
+
 /** Keep model-dependent settings together and show active elevated access even if it would overflow. */
 export function partitionOptions(reported: ConfigOption[]) {
   const options = reported.filter((option) => option.choices.length);

@@ -151,17 +151,39 @@ fn links(
 }
 
 fn select_option(ui: &mut Ui<'_>, step: &mut WorkflowStep, option: &ConfigOption) {
+    let access = super::super::access_option(option);
+    let alias = match (
+        step.agent_id.as_deref().map(arco_proto::harness_of),
+        option.id.as_str(),
+    ) {
+        (Some("codex"), "permissions") => Some("sandbox"),
+        (Some("codex"), "sandbox") => Some("permissions"),
+        _ => None,
+    };
     let current = step
         .options
         .get(&option.id)
-        .unwrap_or(&option.current_value)
-        .as_str();
+        .or_else(|| alias.and_then(|id| step.options.get(id)))
+        .map(String::as_str)
+        .unwrap_or(if access { "" } else { &option.current_value });
     let mut selected = current;
     let mut values: Vec<_> = option
         .choices
         .iter()
         .map(|c| (c.value.as_str(), c.name.as_str()))
         .collect();
+    let fallback;
+    if access {
+        let default = assets::t("settings.fontScale.default");
+        fallback = values
+            .iter()
+            .find(|(id, _)| *id == option.current_value)
+            .map_or_else(
+                || default.to_owned(),
+                |(_, name)| format!("{name} · {default}"),
+            );
+        values.insert(0, ("", &fallback));
+    }
     if !values.iter().any(|(id, _)| *id == current) {
         values.push((
             current,
@@ -173,7 +195,21 @@ fn select_option(ui: &mut Ui<'_>, step: &mut WorkflowStep, option: &ConfigOption
         ));
     }
     let mut theme = ui.theme();
-    theme.foreground = theme.accent;
+    let effective = if current.is_empty() {
+        &option.current_value
+    } else {
+        current
+    };
+    theme.foreground = if access
+        && option
+            .choices
+            .iter()
+            .any(|c| c.value == effective && c.danger)
+    {
+        theme.danger
+    } else {
+        theme.accent
+    };
     theme.border = theme.foreground.alpha(0.);
     theme.surface = theme.background;
     theme.border_strong = theme.border;
@@ -185,7 +221,15 @@ fn select_option(ui: &mut Ui<'_>, step: &mut WorkflowStep, option: &ConfigOption
             .changed()
     });
     if changed {
-        step.options.insert(option.id.clone(), selected.to_owned());
+        let selected = selected.to_owned();
+        if let Some(id) = alias {
+            step.options.remove(id);
+        }
+        if access && selected.is_empty() {
+            step.options.remove(&option.id);
+        } else {
+            step.options.insert(option.id.clone(), selected);
+        }
     }
 }
 
@@ -278,22 +322,36 @@ fn execution(
             ui.row()
                 .w_fill()
                 .h(40)
-                .gap(8)
+                .gap(4)
                 .items_center()
                 .children(|ui| {
-                    let glyph =
-                        assets::icon_color_at(ui, "brain", false, ui.theme().muted_foreground, 15.);
-                    ui.image(&glyph).size(15, 15);
-                    ui.text(if option.category == ConfigCategory::ThoughtLevel {
-                        assets::t("workflow.effort")
-                    } else {
-                        &option.name
-                    })
-                    .font_medium()
-                    .text_size(12.5);
-                    ui.spacer();
+                    let label = match option.id.as_str() {
+                        "approvalPolicy" => assets::t("composer.approval"),
+                        "permissions" | "sandbox" => assets::t("composer.sandbox"),
+                        _ if option.category == ConfigCategory::ThoughtLevel => {
+                            let glyph = assets::icon_color_at(
+                                ui,
+                                "brain",
+                                false,
+                                ui.theme().muted_foreground,
+                                15.,
+                            );
+                            ui.image(&glyph).size(15, 15);
+                            assets::t("workflow.effort")
+                        }
+                        _ => option.name.as_str(),
+                    };
+                    ui.text(label)
+                        .w_fill()
+                        .truncate()
+                        .font_medium()
+                        .text_size(12.5);
                     ui.row()
-                        .w(110)
+                        .w(if option.category == ConfigCategory::ThoughtLevel {
+                            110
+                        } else {
+                            150
+                        })
                         .children(|ui| select_option(ui, step, option));
                 });
         }
@@ -428,7 +486,7 @@ fn model_fields(
     ui: &mut Ui<'_>,
     step: &mut WorkflowStep,
     agents: &[(String, String)],
-    options: &std::collections::HashMap<String, Option<Vec<ConfigOption>>>,
+    options: &std::collections::HashMap<String, super::StepOptions>,
     pending: &std::collections::HashSet<String>,
     policy_agent: bool,
     acts: &mut Vec<Act>,
@@ -438,16 +496,20 @@ fn model_fields(
         if let Some(agent) = &step.agent_id
             && !pending.contains(agent)
             && (options.is_none()
-                || (matches!(options, Some(None))
-                    && ui.button(assets::t("common.retry")).small().clicked()))
+                || options
+                    .and_then(|o| o.load)
+                    .is_some_and(|key| ui.button(assets::t(key)).small().clicked()))
         {
-            acts.push(Act::Options(agent.clone()));
+            acts.push(Act::Options {
+                agent: agent.clone(),
+                prepare: options.is_some(),
+            });
         }
         execution(
             ui,
             step,
             agents,
-            options.and_then(|v| v.as_deref()).unwrap_or_default(),
+            options.map_or(&[], |o| o.choices.as_slice()),
         );
         if policy_agent {
             ui.text(assets::t("workflow.antigravityNote"))

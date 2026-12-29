@@ -22,7 +22,9 @@ pub(crate) struct State {
     unfolded: Option<String>,
     pub sheet_opened: bool,
     pub(crate) queued: usize,
-    options: Vec<arco_proto::ConfigOption>,
+    pub(crate) options: Vec<arco_proto::ConfigOption>,
+    pub(crate) options_revision: u64,
+    pub(crate) access_pending: bool,
     opening: bool,
     preparing: bool,
     loading: bool,
@@ -153,6 +155,10 @@ pub(crate) enum Action {
 }
 
 pub(crate) enum Read {
+    Access {
+        revision: u64,
+        catalogue: bool,
+    },
     Respond {
         id: String,
     },
