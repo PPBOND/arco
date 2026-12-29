@@ -81,6 +81,9 @@ impl Conversation {
             .gap(12)
             .children(|ui| {
                 self.new_title(ui, inset);
+                if self.product.new_parent().is_none() && !self.creating_worktree() {
+                    self.new_workflow_button(ui);
+                }
                 self.no_agent_hint(ui, inset);
                 self.sign_in_hint(ui, inset);
                 self.model_warning(ui, inset);
@@ -126,8 +129,7 @@ impl Conversation {
             || assets::t("new.ask").to_owned(),
             |project| assets::t("new.askIn").replace("{project}", &project.name),
         );
-        // The original's `mb-6` under the heading, with the 12-pixel gap.
-        let row = ui.row().w_fill().px(inset).pb(12).gap(10);
+        let row = ui.row().w_fill().px(inset).gap(10);
         row.justify_center().items_center().children(|ui| {
             // The tray below the message names the project's folder, except one that is gone.
             if exists == Some(false) {

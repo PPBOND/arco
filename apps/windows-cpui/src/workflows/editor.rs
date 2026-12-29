@@ -642,17 +642,6 @@ impl Conversation {
                             }
                         });
                 }
-                if editor.start_open {
-                    let projects: Vec<_> = self
-                        .product
-                        .catalogue
-                        .projects
-                        .iter()
-                        .filter(|p| p.exists && !p.hidden)
-                        .map(|p| (p.path.as_str(), p.name.as_str()))
-                        .collect();
-                    start_form(ui, &mut editor, &projects, isolates, can_save, &mut acts);
-                }
                 ui.row().fill().gap(0).children(|ui| {
                     let mut hits = Vec::new();
                     ui.scroll().both_axes().fill().children(|ui| {
@@ -683,10 +672,7 @@ impl Conversation {
                         let panel_w = (ui.available_width() * 0.31).clamp(278., 350.);
                         // Reserve the toolbar, window chrome and panel header. Let short
                         // inspectors end at the last action instead of stretching to the floor.
-                        let panel_h = (self.conversation_height(ui)
-                            - 184.
-                            - if editor.start_open { 46. } else { 0. })
-                        .max(120.);
+                        let panel_h = (self.conversation_height(ui) - 184.).max(120.);
                         ui.column()
                             .w(panel_w)
                             .h_fill()
@@ -758,6 +744,9 @@ impl Conversation {
                     }
                 });
             });
+        if editor.start_open && self.run_dialog(ui, &mut editor, can_save) {
+            acts.push(Act::Save { then_start: true });
+        }
         prompt_dialog(ui, &mut editor);
         inspector::quick_dialog(ui, &mut editor, &agents, policy_agent, &mut acts);
         let mut back = false;
@@ -766,12 +755,7 @@ impl Conversation {
                 Act::Save { then_start } => {
                     self.product.workflows.revision += 1;
                     let revision = self.product.workflows.revision;
-                    let start=then_start.then(||json!({
-                        "templateId":editor.template.id,
-                        "cwd":editor.cwd,
-                        "task":editor.task,
-                        "isolateParallel": isolates && editor.isolate && !editor.parallel_titles().is_empty()
-                    }));
+                    let start = then_start.then(|| editor.run_params(isolates));
                     let params = json!({ "template": editor.template });
                     self.rpc(
                         "workflows.saveTemplate",
@@ -880,91 +864,228 @@ fn header(
             .disabled(!can_save)
             .clicked()
         {
-            editor.start_open = !editor.start_open;
+            editor.start_open = true;
+            ui.open_dialog("workflow-launch");
         }
     });
 }
 
-fn start_form(
-    ui: &mut Ui<'_>,
-    editor: &mut Editor,
-    projects: &[(&str, &str)],
-    isolates: bool,
-    can_save: bool,
-    acts: &mut Vec<Act>,
-) {
-    let parallel = if isolates {
-        editor.parallel_titles()
-    } else {
-        Vec::new()
-    };
-    let theme = ui.theme();
-    ui.row()
-        .w_fill()
-        .px(16)
-        .pb(10)
-        .gap(10)
-        .items_center()
-        .bg(theme.muted.alpha(0.35))
-        .children(|ui| {
-            ui.text(assets::t("workflow.project")).text_size(12.);
-            if projects.is_empty() {
-                ui.text(assets::t("sidebar.noProjects"))
-                    .text_sm()
-                    .muted()
-                    .w_fill();
-            } else {
-                if editor.cwd.is_empty() {
-                    editor.cwd = projects[0].0.to_owned();
-                }
-                let mut cwd = editor.cwd.as_str();
-                if ui.select(&mut cwd, projects).changed() {
-                    editor.cwd = cwd.to_owned();
-                }
-            }
-            ui.column().w_fill().gap(3).children(|ui| {
-                let label = assets::t("workflow.runTask");
-                ui.text_input(&mut editor.task)
-                    .aria_label(label)
-                    .placeholder(label)
-                    .w_fill();
-                ui.text(assets::t("workflow.runHint"))
-                    .text_size(11.)
-                    .muted()
-                    .w_fill();
-            });
-            if !parallel.is_empty() {
-                ui.switch(&mut editor.isolate, assets::t("workflow.isolate"));
-                ui.text(parallel.join(", "))
-                    .text_size(11.)
-                    .muted()
-                    .truncate()
-                    .w_fill();
-            }
-            if ui
-                .button(assets::t("common.cancel"))
-                .small()
-                .ghost()
-                .clicked()
-            {
-                editor.start_open = false;
-            }
-            if ui
-                .button(assets::t("workflow.run"))
-                .primary()
-                .small()
-                .disabled(
-                    !can_save
-                        || !projects
-                            .iter()
-                            .any(|(path, _)| !path.is_empty() && *path == editor.cwd),
-                )
-                .clicked()
-            {
-                editor.start_open = false;
-                acts.push(Act::Save { then_start: true });
-            }
+impl Editor {
+    fn run_params(&self, isolates: bool) -> Value {
+        json!({
+            "templateId": self.template.id,
+            "templateUpdatedAt": self.template.updated_at,
+            "cwd": self.cwd,
+            "task": self.task,
+            "isolateParallel": isolates && self.isolate && !self.parallel_titles().is_empty()
+        })
+    }
+}
+
+impl Conversation {
+    /// A saved workflow starts from its exact revision, without writing a
+    /// template or borrowing any text or attachments from the chat draft.
+    pub(crate) fn new_workflow_button(&mut self, ui: &mut Ui<'_>) {
+        let pending = self.product.pending.values().any(|p| {
+            matches!(p,
+            Pending::Workflow(Request::StartedFromChat(view)) if *view == self.view)
         });
+        let mut selected = None;
+        let mut create = false;
+        ui.row().w_fill().justify_center().pb(4).children(|ui| {
+            let icon = assets::icon_color_at(ui, "git-fork", false, ui.theme().accent, 15.);
+            let button = ui
+                .button(assets::t("workflow.templates"))
+                .icon(&icon)
+                .icon_size(15.)
+                .small()
+                .outline()
+                .disabled(!self.product.connected || pending)
+                .response();
+            if button.clicked() {
+                self.load_workflows();
+            }
+            ui.dropdown_menu(&button).children(|ui| {
+                let state = &self.product.workflows;
+                if state.templates_load == super::Load::Loading {
+                    ui.menu_label(assets::t("common.loading"));
+                } else if state.templates_load == super::Load::Failed {
+                    if ui.menu_item(assets::t("common.retry")).clicked() {
+                        self.fetch_templates();
+                    }
+                } else {
+                    let flow = assets::icon(ui, "git-fork", false);
+                    for template in &state.templates {
+                        if ui.menu_item(&template.name).icon(&flow).clicked() {
+                            selected = Some(template.clone());
+                        }
+                    }
+                    if !state.templates.is_empty() {
+                        ui.menu_separator();
+                    }
+                }
+                let plus = assets::icon(ui, "plus", false);
+                create = ui
+                    .menu_item(assets::t("workflow.newTemplate"))
+                    .icon(&plus)
+                    .clicked();
+            });
+        });
+        if create {
+            self.open_workflows(Page::Template(None));
+            return;
+        }
+        if let Some(template) = selected {
+            let mut editor = Editor::new(Some(template));
+            editor.start_open = true;
+            self.product.workflows.quick = Some((self.view, Box::new(editor)));
+            ui.open_dialog("workflow-launch");
+        }
+        if self
+            .product
+            .workflows
+            .quick
+            .as_ref()
+            .is_some_and(|(view, _)| *view == self.view)
+            && let Some((view, mut editor)) = self.product.workflows.quick.take()
+        {
+            let ready = !pending && self.can_save_template(&editor.template.id);
+            if self.run_dialog(ui, &mut editor, ready) {
+                self.rpc(
+                    "workflows.start",
+                    editor.run_params(self.full_access()),
+                    Pending::Workflow(Request::StartedFromChat(view)),
+                );
+            } else if editor.start_open {
+                self.product.workflows.quick = Some((view, editor));
+            }
+        }
+    }
+
+    fn run_dialog(&self, ui: &mut Ui<'_>, editor: &mut Editor, ready: bool) -> bool {
+        let key = "workflow-launch";
+        if !ui.is_dialog_open(key) {
+            editor.start_open = false;
+            return false;
+        }
+        let projects: Vec<_> = self
+            .product
+            .catalogue
+            .projects
+            .iter()
+            .filter(|p| p.exists && !p.hidden)
+            .map(|p| (p.path.as_str(), p.name.as_str()))
+            .collect();
+        if editor.cwd.is_empty() && !projects.is_empty() {
+            let current = crate::sidebar::path_key(&self.product.cwd);
+            editor.cwd = projects
+                .iter()
+                .find(|(path, _)| crate::sidebar::path_key(path) == current)
+                .unwrap_or(&projects[0])
+                .0
+                .to_owned();
+        }
+        let parallel = if self.full_access() {
+            editor.parallel_titles()
+        } else {
+            Vec::new()
+        };
+        let reserve = if parallel.is_empty() { 320. } else { 390. };
+        let rows = ((ui.window_size().1 - reserve) / 24.).clamp(2., 4.) as u32;
+        let mut run = false;
+        ui.dialog(key)
+            .title(&editor.template.name)
+            .w(480)
+            .children(|ui| {
+                let theme = ui.theme();
+                ui.column().w_fill().gap(6).children(|ui| {
+                    let project = assets::t("workflow.project");
+                    ui.text(project).text_sm().font_medium();
+                    if projects.is_empty() {
+                        ui.text(assets::t("sidebar.noProjects"))
+                            .text_sm()
+                            .muted()
+                            .w_fill();
+                    } else {
+                        let mut cwd = editor.cwd.as_str();
+                        if ui
+                            .select(&mut cwd, &projects)
+                            .w_fill()
+                            .aria_label(project)
+                            .changed()
+                        {
+                            editor.cwd = cwd.to_owned();
+                        }
+                        ui.text(&editor.cwd)
+                            .text_size(11.5)
+                            .muted()
+                            .truncate()
+                            .w_fill();
+                    }
+                });
+                ui.column().w_fill().gap(6).children(|ui| {
+                    let task = assets::t("workflow.runTask");
+                    ui.text(task).text_sm().font_medium();
+                    let mut field = theme;
+                    field.ring = theme.accent.alpha(0.16);
+                    ui.with_theme(field, |ui| {
+                        ui.textarea(&mut editor.task)
+                            .aria_label(task)
+                            .multiline(rows)
+                            .max_rows(rows)
+                            .autofocus()
+                            .w_fill();
+                    });
+                    ui.text(assets::t("workflow.runHint"))
+                        .text_size(12.)
+                        .muted()
+                        .w_fill();
+                });
+                if !parallel.is_empty() {
+                    ui.column()
+                        .w_fill()
+                        .gap(4)
+                        .p(10)
+                        .rounded(10)
+                        .bg(theme.muted.alpha(0.4))
+                        .children(|ui| {
+                            ui.switch(&mut editor.isolate, assets::t("workflow.isolate"));
+                            ui.text(parallel.join(", "))
+                                .text_size(12.)
+                                .muted()
+                                .truncate()
+                                .w_fill();
+                        });
+                }
+                let valid = projects
+                    .iter()
+                    .any(|(path, _)| !path.is_empty() && *path == editor.cwd);
+                let (cancel, start) = crate::settings::dialog_footer(ui, |ui| {
+                    let arrow = assets::icon_color_at(
+                        ui,
+                        "arrow-right",
+                        false,
+                        theme.accent_foreground,
+                        14.,
+                    );
+                    (
+                        ui.button(assets::t("common.cancel")).ghost().clicked(),
+                        ui.button(assets::t("workflow.run"))
+                            .icon(&arrow)
+                            .icon_size(14.)
+                            .primary()
+                            .disabled(!ready || !valid)
+                            .clicked(),
+                    )
+                });
+                if cancel || start {
+                    ui.close_dialog(key);
+                    editor.start_open = false;
+                    run = start;
+                }
+            });
+        run
+    }
 }
 
 /// Steps that lead to `id`, directly or through other steps.

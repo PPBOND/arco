@@ -62,6 +62,7 @@ pub(crate) struct State {
     reveal_step: bool,
     show_recent: bool,
     pub(crate) editor: Option<Editor>,
+    quick: Option<(u64, Box<Editor>)>,
     pub(crate) popup: Option<Box<session::Popup>>,
 }
 
@@ -71,6 +72,7 @@ pub enum Request {
     Run,
     Limit(String, String),
     Started(u64),
+    StartedFromChat(u64),
     Interrupted {
         thread: String,
         text: String,
@@ -126,6 +128,7 @@ impl Conversation {
         }
         state.revision += 1;
         state.editor = None;
+        state.quick = None;
         state.notes.clear();
         state.selected = None;
         state.reveal_step = false;
@@ -232,7 +235,9 @@ impl Conversation {
     pub(crate) fn workflow_failed(&mut self, request: &Request) {
         let state = &mut self.product.workflows;
         match request {
-            Request::Saved { .. } if self.product.connected => self.fetch_templates(),
+            Request::Saved { .. } | Request::StartedFromChat(_) if self.product.connected => {
+                self.fetch_templates()
+            }
             Request::Runs => state.runs_load = Load::Failed,
             Request::Templates => state.templates_load = Load::Failed,
             Request::Options(agent) => {
@@ -299,18 +304,32 @@ impl Conversation {
                     state.runs_load = Load::Failed;
                 }
             }
-            Request::Run | Request::Started(_) | Request::Limit(..) => {
+            Request::Run
+            | Request::Started(_)
+            | Request::StartedFromChat(_)
+            | Request::Limit(..) => {
                 if let Ok(reply) =
                     serde_json::from_value::<arco_proto::rpc::WorkflowRunResult>(value)
                 {
                     let id = reply.run.id.clone();
-                    let open = matches!(request, Request::Started(revision) if revision == state.revision)
-                        && self.product.settings_page.is_none()
-                        && matches!(state.page, Some(Page::Template(_)))
-                        && state
-                            .editor
-                            .as_ref()
-                            .is_some_and(|e| e.unchanged(&reply.run.template));
+                    let open = self.product.settings_page.is_none()
+                        && match request {
+                            Request::Started(revision) => {
+                                revision == state.revision
+                                    && matches!(state.page, Some(Page::Template(_)))
+                                    && state
+                                        .editor
+                                        .as_ref()
+                                        .is_some_and(|e| e.unchanged(&reply.run.template))
+                            }
+                            Request::StartedFromChat(view) => {
+                                view == self.view
+                                    && self.selected.is_empty()
+                                    && self.product.new_thread_open
+                                    && state.page.is_none()
+                            }
+                            _ => false,
+                        };
                     self.workflow_updated(reply.run);
                     if open {
                         self.open_workflows(Page::Run(id));

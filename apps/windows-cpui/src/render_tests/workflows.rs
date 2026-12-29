@@ -1289,7 +1289,7 @@ fn workflow_entry_and_creation_work_with_both_sidebar_widths() {
         );
         d.click(Role::Button, assets::t("workflow.run"));
         d.frame();
-        d.node(Role::TextInput, assets::t("workflow.runTask"));
+        d.node(Role::MultilineTextInput, assets::t("workflow.runTask"));
         save(
             &d.r,
             if collapsed {
@@ -1299,6 +1299,79 @@ fn workflow_entry_and_creation_work_with_both_sidebar_widths() {
             },
         );
     }
+}
+
+#[test]
+fn a_new_chat_can_launch_a_saved_workflow_without_changing_the_draft() {
+    use cpui::accesskit::Role;
+    let mut app = fixture();
+    super::files::gallery_settings(&mut app.0);
+    let (backend, mut commands) = crate::backend::Backend::recording();
+    app.0.backend = Some(backend);
+    app.0.new_thread(Some("C:/demo/Beacon".into()));
+    app.0.drafts.insert(String::new(), "Keep this draft".into());
+    let mut d = crate::test_driver::Driver::with_size(app, 1060., 780.);
+    for _ in 0..4 {
+        d.frame();
+    }
+    save(&d.r, "new-workflow-entry");
+    let open = |d: &mut crate::test_driver::Driver<Fixture>| {
+        let button = d
+            .nodes()
+            .into_iter()
+            .rfind(|(_, node)| {
+                node.role() == Role::Button && node.label() == Some(assets::t("workflow.templates"))
+            })
+            .unwrap()
+            .1;
+        d.click_node(&button);
+    };
+    open(&mut d);
+    let request = std::iter::from_fn(|| commands.try_recv().ok())
+        .find_map(|cmd| match cmd {
+            crate::backend::Command::Rpc(id, "workflows.templates", _) => Some(id),
+            _ => None,
+        })
+        .unwrap();
+    d.app
+        .0
+        .receive_reply(request, json!({"templates":[template()]}));
+    for _ in 0..5 {
+        d.frame();
+    }
+    save(&d.r, "new-workflow-menu");
+    d.click(Role::MenuItem, "Flow");
+    for _ in 0..5 {
+        d.frame();
+    }
+    d.click(Role::MultilineTextInput, assets::t("workflow.runTask"));
+    d.type_text("Inspect the diff");
+    save(&d.r, "new-workflow-launch");
+    assert_eq!(d.app.0.drafts[""], "Keep this draft");
+    while let Ok(command) = commands.try_recv() {
+        assert!(!matches!(
+            command,
+            crate::backend::Command::Rpc(
+                _,
+                "workflows.start" | "workflows.saveTemplate" | "threads.start",
+                _
+            )
+        ));
+    }
+    d.click(Role::Button, assets::t("workflow.run"));
+    let (request, params) = std::iter::from_fn(|| commands.try_recv().ok())
+        .find_map(|cmd| match cmd {
+            crate::backend::Command::Rpc(id, "workflows.start", params) => Some((id, params)),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(
+        params,
+        json!({"templateId":"flow","templateUpdatedAt":1,"task":"Inspect the diff","cwd":"C:/demo/Beacon","isolateParallel":false})
+    );
+    d.app.0.receive_reply(request, json!({"run":paused_run()}));
+    assert!(matches!(d.app.0.product.workflows.page, Some(Page::Run(_))));
+    assert_eq!(d.app.0.drafts[""], "Keep this draft");
 }
 
 #[test]

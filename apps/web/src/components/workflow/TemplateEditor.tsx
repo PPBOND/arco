@@ -526,11 +526,16 @@ function parallelTitles(steps: WorkflowStep[]) {
   return agents.filter((a) => agents.some((b) => a.id !== b.id && !a.before.has(b.id) && !b.before.has(a.id))).map((s) => s.title);
 }
 
-function StartPanel({ template, save, onClose }: { template: WorkflowTemplate; save: (navigate: boolean) => Promise<WorkflowTemplate | null>; onClose: () => void }) {
+export function StartPanel({ template, save, initialCwd, onClose }: {
+  template: WorkflowTemplate;
+  save?: (navigate: boolean) => Promise<WorkflowTemplate | null>;
+  initialCwd?: string | null;
+  onClose: () => void;
+}) {
   const t = useT();
   const projects = useStore((s) => s.projects).filter((p) => p.exists && !p.hidden);
   const isolates = useFullAccess();
-  const [cwd, setCwd] = useState(projects[0]?.path ?? "");
+  const [cwd, setCwd] = useState(() => projects.find((p) => p.path === initialCwd)?.path ?? projects[0]?.path ?? "");
   const [task, setTask] = useState("");
   const [isolate, setIsolate] = useState(false);
   const parallel = useMemo(() => parallelTitles(template.steps), [template.steps]);
@@ -544,7 +549,7 @@ function StartPanel({ template, save, onClose }: { template: WorkflowTemplate; s
     if (busy) return;
     setBusy(true);
     try {
-      const saved = await save(false);
+      const saved = save ? await save(false) : template;
       if (!saved || !live.current) return;
       const run = await workflowActions.start(saved, cwd, task, isolate && isolates && parallel.length > 0);
       if (run && live.current) actions.navigate({ view: "workflow", runId: run.id, templateId: null });
@@ -553,34 +558,40 @@ function StartPanel({ template, save, onClose }: { template: WorkflowTemplate; s
     }
   };
   return (
-    <div className="absolute top-0 right-0 z-30 flex max-h-full w-80 max-w-full flex-col gap-3 overflow-auto rounded-[20px] border bg-popover p-4 text-sm shadow-lg">
-      <Label className="flex flex-col gap-1.5">
-        {t("workflow.project")}
-        <select className="h-8 rounded-md border bg-popover px-2" value={cwd} onChange={(e) => setCwd(e.target.value)}>
-          {!projects.length && <option disabled value="">{t("sidebar.noProjects")}</option>}
-          {projects.map((p) => (
-            <option key={p.path} value={p.path}>{p.name}</option>
-          ))}
-        </select>
-      </Label>
-      <Label className="flex flex-col gap-1.5">
-        {t("workflow.runTask")}
-        <span className="text-xs text-muted-foreground">{t("workflow.runHint")}</span>
-        <Textarea rows={3} value={task} onChange={(e) => setTask(e.target.value)} />
-      </Label>
-      {parallel.length && isolates ? (
-        <Label className="flex items-start justify-between gap-2">
-          <span>
-            {t("workflow.isolate")}
-            <span className="block text-[11px] text-muted-foreground">{parallel.join("、")}</span>
-          </span>
-          <Switch checked={isolate} onCheckedChange={setIsolate} />
-        </Label>
-      ) : null}
-      <div className="flex justify-end gap-2">
-        <Button size="sm" variant="ghost" onClick={onClose}>{t("common.cancel")}</Button>
-        <Button size="sm" disabled={!cwd || !projects.some((p) => p.path === cwd) || busy} onClick={() => void start()}>{t("workflow.run")}</Button>
-      </div>
-    </div>
+    <Dialog open onOpenChange={(open) => { if (!open && !busy) onClose(); }}>
+      <DialogPopup className="max-w-[30rem]">
+        <div className="flex max-h-[85dvh] flex-col gap-4 overflow-auto p-5 text-start text-sm">
+          <DialogTitle className="truncate pe-8">{template.name}</DialogTitle>
+          <Label className="flex flex-col gap-1.5">
+            {t("workflow.project")}
+            <select className="h-9 w-full rounded-lg border bg-popover px-2" value={cwd} disabled={busy} onChange={(e) => setCwd(e.target.value)}>
+              {!projects.some((p) => p.path === cwd) && <option disabled value={cwd}>{projects.length ? t("workflow.project") : t("sidebar.noProjects")}</option>}
+              {projects.map((p) => (
+                <option key={p.path} value={p.path}>{p.name}</option>
+              ))}
+            </select>
+            {cwd && <span dir="auto" title={cwd} className="truncate text-xs font-normal text-muted-foreground">{cwd}</span>}
+          </Label>
+          <Label className="flex flex-col gap-1.5">
+            {t("workflow.runTask")}
+            <Textarea autoFocus rows={4} className="min-h-24 resize-y" disabled={busy} value={task} onChange={(e) => setTask(e.target.value)} />
+            <span className="text-xs text-muted-foreground">{t("workflow.runHint")}</span>
+          </Label>
+          {parallel.length && isolates ? (
+            <Label className="flex items-center justify-between gap-2 rounded-xl bg-muted/50 p-3">
+              <span>
+                {t("workflow.isolate")}
+                <span className="block text-[11px] text-muted-foreground">{parallel.join("、")}</span>
+              </span>
+              <Switch disabled={busy} checked={isolate} onCheckedChange={setIsolate} />
+            </Label>
+          ) : null}
+          <div className="flex justify-end gap-2">
+            <Button size="sm" variant="ghost" disabled={busy} onClick={onClose}>{t("common.cancel")}</Button>
+            <Button size="sm" disabled={!cwd || !projects.some((p) => p.path === cwd) || busy} onClick={() => void start()}><PlayIcon />{t("workflow.run")}</Button>
+          </div>
+        </div>
+      </DialogPopup>
+    </Dialog>
   );
 }
