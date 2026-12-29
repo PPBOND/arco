@@ -500,6 +500,11 @@ impl Core {
         name: &str,
         plan: Plan,
     ) -> std::result::Result<(), String> {
+        // Only Windows has a second kind of plan.
+        #[cfg_attr(
+            not(all(windows, target_arch = "x86_64")),
+            allow(clippy::infallible_destructuring_match)
+        )]
         let command = match plan {
             Plan::Program(command) => command,
             #[cfg(all(windows, target_arch = "x86_64"))]
