@@ -82,7 +82,7 @@ fn sidebar(dark: bool, width: f32) -> Driver<Shown> {
             "codex:4",
             "最近打开首页的图片列表有点慢，放在 image-cdn",
             "D:/relay",
-            json!({}),
+            json!({"status": "running", "live": true}),
         ),
         thread("codex:5", "固定的会话", "D:/app", json!({"pinned": true})),
         thread("codex:6", "归档的会话", "D:/app", json!({"archived": true})),
@@ -103,7 +103,7 @@ fn sidebar(dark: bool, width: f32) -> Driver<Shown> {
     ]);
     app.product.sidebar.children_open.insert("claude:2".into());
     app.product.sidebar.dirty = true;
-    let mut driver = Driver::with_size(Shown(app), width, 860.);
+    let mut driver = Driver::with_size(Shown(app), width, 960.);
     #[cfg(windows)]
     driver.app.0.relay.sample_directory(arco_mobile::View {
         hosts: vec![arco_mobile::Entry::new("aa", "工作室", "")],
@@ -128,7 +128,7 @@ fn place(driver: &Driver<Shown>, role: Option<Role>, label: &str) -> (f64, f64) 
 }
 
 #[test]
-fn icons_counts_and_headings_keep_to_shared_lines() {
+fn project_rows_leave_the_end_for_activity_without_counts() {
     let driver = sidebar(false, 1100.);
     render_tests::save(&driver.r, "sidebar-columns");
     let button = |label: &str| place(&driver, Some(Role::Button), label);
@@ -143,13 +143,16 @@ fn icons_counts_and_headings_keep_to_shared_lines() {
             "{label} ends elsewhere"
         );
     }
-    // A count ends where the icon of a button ends.
-    for count in ["15", "1"] {
-        let end = place(&driver, None, count).1;
+    for (name, count) in [("arco", "15"), ("arco-relay", "1")] {
+        let row = driver.node(Role::Button, name).bounds().unwrap();
         assert!(
-            (edge - end - 6.).abs() < 1.1,
-            "{count} ends {} before",
-            edge - end
+            !driver.nodes().iter().any(|(_, node)| {
+                node.label().or(node.value()) == Some(count)
+                    && node
+                        .bounds()
+                        .is_some_and(|r| r.x1 <= edge && r.y0 >= row.y0 && r.y1 <= row.y1)
+            }),
+            "{name} still shows {count}"
         );
     }
     let heading = place(&driver, None, "项目").0;

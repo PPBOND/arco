@@ -22,14 +22,7 @@ pub struct PageInfo {
 #[derive(Clone)]
 pub enum Row {
     Heading(String),
-    Project(
-        String,
-        String,
-        bool,
-        usize,
-        Option<model::Mark>,
-        model::Running,
-    ),
+    Project(String, String, bool, Option<model::Mark>, model::Running),
     Thread(Box<ThreadSummary>, usize, u8, Option<String>, bool),
     More(
         String,
@@ -281,7 +274,7 @@ fn new_thread_button(ui: &mut Ui<'_>) -> cpui::Response {
     })
 }
 
-/// Let the name shrink before the status and count. The arrow behind it shows while the row is
+/// Let the name shrink before the status. The arrow behind it shows while the row is
 /// `lit`. Until then the folder alone says whether it is open.
 fn project_button(
     ui: &mut Ui<'_>,

@@ -140,7 +140,7 @@ const ROW_HEIGHT = { project: 34, thread: 37, more: 29, empty: 29, loadall: 37, 
 type Heading = Above | "pinned" | "quick" | "projects";
 
 type SidebarRow =
-  | { kind: "project"; key: string; project: Pick<Project, "path" | "name" | "exists" | "pinned" | "hidden">; suffix?: string; count: number; archivable: number; collapsed: boolean; attention: string | null; running: boolean }
+  | { kind: "project"; key: string; project: Pick<Project, "path" | "name" | "exists" | "pinned" | "hidden">; suffix?: string; archivable: number; collapsed: boolean; attention: string | null; running: boolean }
   | { kind: "thread"; key: string; thread: ThreadSummary; context?: string; childrenOpen?: boolean; childWorks?: boolean; parentId?: string; nested?: boolean; below?: "more" | "last" }
   | { kind: "more"; key: string; path: string; hidden: number; remote: number; expanded: boolean; flat?: boolean }
   | { kind: "section"; key: string; group: SectionGroup; count: number; open: boolean }
@@ -528,7 +528,7 @@ function ProjectMenuItems({ project, onArchive, onRemove }: { project: Pick<Proj
 
 const ProjectHeader = memo(function ProjectHeader({ row }: { row: Extract<SidebarRow, { kind: "project" }> }) {
   const t = useT();
-  const { project, collapsed, count, archivable, attention, running, suffix } = row;
+  const { project, collapsed, archivable, attention, running, suffix } = row;
   const [refusal, setRefusal] = useState<string | null>(null);
   const [archiveOpen, setArchiveOpen] = useState(false);
   const [archiving, setArchiving] = useState(false);
@@ -626,16 +626,6 @@ const ProjectHeader = memo(function ProjectHeader({ row }: { row: Extract<Sideba
             >
               {attention ? <span className={cn("size-1.5 rounded-full", attention)} /> : null}
               {running ? <RunningMark /> : null}
-            </span>
-          ) : null}
-          {collapsed && count > 0 ? (
-            <span
-              className={cn(
-                "shrink-0 text-xs tabular-nums text-sidebar-muted-foreground",
-                real && "group-hover/project-folder:hidden group-focus-within/project-folder:hidden group-has-[[data-popup-open]]/project-folder:hidden pointer-coarse:hidden",
-              )}
-            >
-              {count}
             </span>
           ) : null}
         </button>
@@ -1467,7 +1457,7 @@ export function SidebarContent() {
           !thread.pinned &&
           !thread.internal,
       ).length;
-      out.push({ kind: "project", key: `p:${project.path}`, project, suffix, count: list.length, archivable, collapsed, attention, running: folded.some(works) });
+      out.push({ kind: "project", key: `p:${project.path}`, project, suffix, archivable, collapsed, attention, running: folded.some(works) });
       if (collapsed) return;
       if (list.length === 0) {
         if (remote > 0) out.push({ kind: "more", key: `m:${project.path}`, path: project.path, hidden: 0, remote, expanded: true });

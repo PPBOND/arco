@@ -53,7 +53,7 @@ fn the_header_of_a_child_names_its_parent() {
 }
 
 #[test]
-fn long_project_names_leave_room_for_sidebar_counts_and_the_thread_title() {
+fn long_project_names_use_the_sidebar_and_leave_room_for_the_thread_title() {
     use cpui::accesskit::Role;
     let path = "C:/fixture/workspace";
     let name = "kettu-windows-cpui-webvi-9ad31ae1";
@@ -79,7 +79,7 @@ fn long_project_names_leave_room_for_sidebar_counts_and_the_thread_title() {
         };
         let project = bounds(Role::Button, name);
         assert!(
-            project.x0 == 8. && project.x1 <= f64::from(width) - 18.,
+            project.x0 == 8. && project.x1 <= f64::from(width) - 14.,
             "{project:?}"
         );
         // The sidebar exposes the full name on its button, the header as plain text.

@@ -130,7 +130,7 @@ fn marks_rank_input_before_failure_running_and_unread_and_collapsed_projects_car
     let (rows, _) = build(&app, now);
     assert!(rows.iter().any(|row| matches!(
         row,
-        Row::Project(path, _, false, _, Some(Mark::Error), running)
+        Row::Project(path, _, false, Some(Mark::Error), running)
             if path == "C:/work" && running.unlisted == ["running"]
     )));
 }
@@ -392,7 +392,7 @@ fn every_conversation_has_one_row() {
         .collect();
     let expected = ["Needs you", "Finished", "Pinned", "Projects", "Quick chats"];
     assert_eq!(headings, expected);
-    // A row above the projects says where it belongs, and leaves the count of its project alone.
+    // A row above the projects says where it belongs.
     let context = |id: &str| {
         rows.iter().find_map(|row| match row {
             Row::Thread(thread, .., context, _) if thread.id == id => context.as_deref(),
@@ -405,14 +405,14 @@ fn every_conversation_has_one_row() {
     assert_eq!(context("works"), None);
     assert!(rows.iter().any(|row| matches!(
         row,
-        Row::Project(_, _, true, 9, Some(Mark::Running), running)
+        Row::Project(_, _, true, Some(Mark::Running), running)
             if running.any && running.unlisted.is_empty()
     )));
 
     // Folded, the project stands for those at work that have no row elsewhere.
     app.product.prefs["projectExpanded"] = json!({"C:/work":false});
     let (rows, _) = build(&app, now);
-    let Some(Row::Project(.., 9, Some(Mark::Running), running)) =
+    let Some(Row::Project(.., Some(Mark::Running), running)) =
         rows.iter().find(|row| matches!(row, Row::Project(..)))
     else {
         panic!("no project");

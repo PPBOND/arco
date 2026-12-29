@@ -268,7 +268,6 @@ impl RowBuilder<'_, '_> {
             group.path.clone(),
             group.name.clone(),
             open,
-            group.count,
             group.state,
             Running {
                 any: !group.running.is_empty(),

@@ -145,7 +145,7 @@ fn a_child_in_another_folder_marks_and_opens_its_parents_project() {
     app.product.sidebar.children_open.clear();
     app.rebuild_sidebar();
     assert!(app.product.sidebar.rows.iter().any(|row| matches!(
-        row, Row::Project(path, _, false, _, _, running)
+        row, Row::Project(path, _, false, _, running)
             if path == "C:/work" && running.unlisted == ["apart"]
     )));
 

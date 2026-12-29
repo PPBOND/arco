@@ -18,7 +18,7 @@ impl Conversation {
         hover: cpui::Color,
         width: f32,
     ) {
-        let Row::Project(path, name, open, count, state, running) = entry else {
+        let Row::Project(path, name, open, state, running) = entry else {
             return;
         };
         // The same rhythm as the conversations: a fill of 32 px and 2 px to the next one.
@@ -66,12 +66,7 @@ impl Conversation {
                         ui.local_mut("project-menu", || false, |v| *v = open);
                     }
                 } else {
-                    let slot = ui.row().pr(grid::END - grid::EDGE);
-                    slot.children(|ui| {
-                        if *count > 0 {
-                            count_slot(ui, *count);
-                        }
-                    });
+                    ui.row().w(grid::END - grid::EDGE).children(|_| {});
                 }
                 if response.clicked() {
                     #[cfg(windows)]
