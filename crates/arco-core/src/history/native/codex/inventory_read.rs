@@ -95,6 +95,8 @@ pub(super) fn append_rollout_mark(mark: &mut String, record: Option<&SessionReco
         // the title is one of Arco's own shows only when the file is read.
         mark.push_str(":task-name-v3");
         mark.push_str(crate::history::WORDING);
+    } else if record.is_some_and(|r| r.title == "Codex thread" && r.resumable) {
+        mark.push_str(crate::history::WORDING);
     }
     if record.is_none_or(|record| {
         record.resumable || record.origin.as_deref() == Some("history projection")
@@ -182,8 +184,10 @@ pub(super) fn summary_record(
     let spawned_by = parent(&src);
     let native_worker = spawned_by.is_some();
     let parent = column(row, "attached_thread_parent_id").or(spawned_by);
-    let title =
-        column(row, "name").or_else(|| column(row, "title").filter(|t| t != "Codex thread"));
+    let title = ["name", "title"]
+        .into_iter()
+        .filter_map(|key| column(row, key))
+        .find(|value| value.trim() != "Codex thread");
     let preview = column(row, "preview");
     let first_message = (native_worker || preview.is_none())
         .then(|| column(row, "first_user_message"))

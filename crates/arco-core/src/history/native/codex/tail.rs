@@ -4,7 +4,7 @@ use std::io::{Seek, SeekFrom};
 
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 struct Cursor {
-    #[serde(default, rename = "task_header_v3")]
+    #[serde(default, rename = "task_header_v4")]
     header: Option<(arco_proto::ThreadSummary, Option<String>)>,
     #[serde(flatten)]
     place: ReadPlace,
@@ -145,7 +145,7 @@ pub(in crate::history) fn read_tail(
         None if start > 0
             && c.header
                 .as_ref()
-                .is_some_and(|(s, hint)| hint.is_none() || s.title != "Codex thread") =>
+                .is_some_and(|(s, _)| s.title != "Codex thread") =>
         {
             c.header.clone().unwrap()
         }
@@ -165,6 +165,9 @@ pub(in crate::history) fn read_tail(
         }
     };
     if db_state_missing {
+        if hint.is_none() && thread.title != "Codex thread" && !thread.title.trim().is_empty() {
+            summary.title.clone_from(&thread.title);
+        }
         summary.updated_at = c
             .latest
             .or(summary.created_at)

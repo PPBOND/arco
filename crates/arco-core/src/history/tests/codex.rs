@@ -133,6 +133,119 @@ impl Folder {
     }
 }
 
+#[tokio::test]
+async fn codex_titles_survive_partial_listings_and_recover_without_a_send() {
+    let root = tempfile::tempdir().unwrap();
+    let folder = Folder::new(root.path());
+    let file = folder.turn(ID, None, "First question");
+    let agent = CountingAgent::new("codex", Vec::new());
+    let registry = Registry::new([agent as Arc<dyn Agent>])
+        .unwrap()
+        .watch_history("codex", vec![folder.path.clone()]);
+    let home = Home::open(root.path().join(".arco"), root.path().into()).unwrap();
+    let core = Core::new(home, registry);
+    let title = || {
+        core.store
+            .get(&format!("codex:{ID}"))
+            .unwrap()
+            .unwrap()
+            .title
+    };
+    folder.state.execute("DELETE FROM threads", []).unwrap();
+    core.refresh_history().await;
+    assert_eq!(title(), "First question");
+
+    let index = Connection::open(root.path().join(".arco/index-v7.db")).unwrap();
+    index
+        .execute(
+            "UPDATE threads SET mark=replace(mark,?1,':worded-2'),
+          indexed=replace(indexed,?1,':worded-2'),
+          summary=json_set(summary,'$.title','Codex thread')",
+            [WORDING],
+        )
+        .unwrap();
+    assert_eq!(title(), "Codex thread");
+    core.refresh_history().await;
+    assert_eq!(title(), "First question");
+    folder
+        .state
+        .execute(
+            "INSERT INTO threads VALUES (?1,?2,'cli','Kept',1000)",
+            params![ID, file.to_string_lossy()],
+        )
+        .unwrap();
+    core.refresh_history().await;
+    assert_eq!(title(), "Kept");
+    folder
+        .state
+        .execute("UPDATE threads SET title=NULL", [])
+        .unwrap();
+    core.refresh_history().await;
+    assert_eq!(title(), "Kept");
+    let query = serde_json::from_value(json!({"query":"Kept"})).unwrap();
+    assert_eq!(core.search(query).unwrap().hits.len(), 1);
+    folder
+        .state
+        .execute("UPDATE threads SET title='Renamed'", [])
+        .unwrap();
+    core.refresh_history().await;
+    assert_eq!(title(), "Renamed");
+    folder.state.execute("DELETE FROM threads", []).unwrap();
+    core.refresh_history().await;
+    assert_eq!(title(), "Renamed");
+    folder
+        .state
+        .execute("INSERT INTO threads VALUES (?1,NULL,'cli',NULL,2000)", [ID])
+        .unwrap();
+    let id = format!("codex:{ID}");
+    let rename = json!({"threadId":id, "title":"My own title"});
+    core.update_thread(serde_json::from_value(rename).unwrap())
+        .unwrap();
+    fs::remove_file(&file).unwrap();
+    folder
+        .state
+        .execute("UPDATE threads SET title=NULL", [])
+        .unwrap();
+    core.refresh_history().await;
+    assert_eq!(title(), "Renamed");
+    assert_eq!(
+        core.overlay(core.store.get(&id).unwrap().unwrap()).title,
+        "My own title"
+    );
+}
+
+#[tokio::test]
+async fn codex_protocol_placeholder_uses_a_local_question_until_a_name_arrives() {
+    let root = tempfile::tempdir().unwrap();
+    let folder = Folder::new(root.path());
+    folder.turn(ID, None, "Local question");
+    drop(folder.state);
+    fs::remove_file(folder.path.join("state_5.sqlite")).unwrap();
+    let mut listing = record(ID);
+    listing.title = "Codex thread".into();
+    let agent = CountingAgent::new("codex", vec![listing]);
+    let registry = Registry::new([agent.clone() as Arc<dyn Agent>])
+        .unwrap()
+        .watch_history("codex", vec![folder.path]);
+    let home = Home::open(root.path().join(".arco"), root.path().into()).unwrap();
+    let core = Core::new(home, registry);
+    let title = || {
+        core.store
+            .get(&format!("codex:{ID}"))
+            .unwrap()
+            .unwrap()
+            .title
+    };
+    core.refresh_history().await;
+    assert_eq!(title(), "Local question");
+    agent.listing.lock().unwrap()[0].title = "Named".into();
+    core.refresh_history().await;
+    assert_eq!(title(), "Named");
+    agent.listing.lock().unwrap()[0].title = "Codex thread".into();
+    core.refresh_history().await;
+    assert_eq!(title(), "Named");
+}
+
 /// The user goes back in a conversation in Codex itself. What follows is in another file, which
 /// Codex's table lists as if it were a conversation. Nobody saw that one, or what was in it.
 #[tokio::test]
@@ -266,7 +379,7 @@ async fn other_words_for_a_name_leave_the_transcripts_alone() {
 
 #[test]
 fn a_mark_keeps_all_but_the_wording() {
-    let mark = native_mark("seconds:1:source:compressed:worded-2");
+    let mark = native_mark(&format!("seconds:1:source:compressed{WORDING}"));
     let plain = native_mark("seconds:1:source:compressed");
     assert_eq!(mark, [plain.as_str(), WORDING].concat());
     let here = |mark: &str| [mark, "|arco"].concat();

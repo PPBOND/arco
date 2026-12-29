@@ -294,6 +294,27 @@ impl Index {
         };
         let deepseek = Self::choose_archive(old.as_ref(), thread, chosen);
         let chosen = deepseek.as_ref().unwrap_or(chosen);
+        // A partial Codex listing can arrive before the state database is
+        // readable. Keep the last real title, including in the search index.
+        let mut named;
+        let codex = crate::history::is_codex(&chosen.agent_id);
+        let chosen = if codex
+            && chosen.title == "Codex thread"
+            && let Some(previous) = old
+                .as_ref()
+                .filter(|s| !s.title.trim().is_empty() && s.title != "Codex thread")
+        {
+            named = chosen.clone();
+            named.title.clone_from(&previous.title);
+            &named
+        } else {
+            chosen
+        };
+        let title = if codex && title == "Codex thread" {
+            chosen.title.as_str()
+        } else {
+            title
+        };
         // A native history refresh does not know about user-created links or reports.
         let mut delegated;
         let chosen = if let Some(old) = old

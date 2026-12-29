@@ -85,6 +85,11 @@ pub(in crate::history) fn rollout_task(
         return None;
     }
     let fallback = task_label(meta);
+    // A worker's state row can point into the ordinary conversation it
+    // inherited. Only a worker header can tell us its assignment.
+    if replacing.is_none() && parent(&meta["source"]).is_none() {
+        return None;
+    }
     if replacing.is_some_and(|name| {
         fallback.as_deref() != Some(name)
             && arco_agent_api::codex_worker_title(
@@ -162,8 +167,16 @@ fn header_from_rows(
                     timestamp(&payload["timestamp"]).or_else(|| timestamp(&row["timestamp"]));
                 record.cwd = string(payload, "cwd").map(PathBuf::from);
             }
-            Some("event_msg") if payload["type"] == "user_message" => {
-                let message = &payload["message"];
+            Some("event_msg") => {
+                // Recent rollouts can contain only the completed item, with no
+                // legacy user_message. Never infer a title from raw model input.
+                let message = match payload["type"].as_str() {
+                    Some("user_message") => &payload["message"],
+                    Some("item_completed") if payload["item"]["type"] == "UserMessage" => {
+                        &payload["item"]["content"]
+                    }
+                    _ => continue,
+                };
                 if record.parent_native_id.is_some() {
                     let texts = message.as_str().into_iter().chain(
                         message
@@ -182,16 +195,17 @@ fn header_from_rows(
                     }
                     continue;
                 }
-                record.preview = first_text(message);
-                if let Some(preview) = &record.preview {
-                    record.title = preview
-                        .lines()
-                        .next()
-                        .unwrap_or(preview)
-                        .chars()
-                        .take(100)
-                        .collect();
-                }
+                let Some(preview) = first_text(message) else {
+                    continue;
+                };
+                record.title = preview
+                    .lines()
+                    .next()
+                    .unwrap_or(&preview)
+                    .chars()
+                    .take(100)
+                    .collect();
+                record.preview = Some(preview);
                 break;
             }
             _ => {}

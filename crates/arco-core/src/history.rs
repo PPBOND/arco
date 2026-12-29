@@ -514,7 +514,7 @@ pub(crate) fn stopped_by_refusal(thread: &ThreadSummary, transcript: &Transcript
 /// the wording: another one needs a new line in the list, and no transcript has to be read again.
 const WORDED: &str = ":worded-";
 #[cfg(feature = "codex")]
-const WORDING: &str = ":worded-2";
+const WORDING: &str = ":worded-3";
 
 /// A mark without what it says about the wording of the title.
 fn unworded(mark: &str) -> Cow<'_, str> {

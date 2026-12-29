@@ -24,6 +24,32 @@ struct Scan<'a> {
 }
 
 impl Core {
+    // A partial state or protocol listing must not replace a name with a
+    // guess from the first message. Only read the header on a cache miss.
+    #[cfg(feature = "codex")]
+    async fn codex_title(
+        &self,
+        agent: &str,
+        thread_id: &str,
+        native_id: String,
+        path: std::path::PathBuf,
+        current: String,
+    ) -> Result<Option<String>> {
+        let store = self.store.clone();
+        let key = thread_id.to_owned();
+        blocking(job("task-label", agent, Some(thread_id)), move || {
+            if current == "Codex thread"
+                && let Some(saved) = store.get(&key)?
+                && saved.title != current
+                && !saved.title.trim().is_empty()
+            {
+                return Ok(Some(saved.title));
+            }
+            Ok(native::rollout_task(&path, &native_id, Some(&current)))
+        })
+        .await
+    }
+
     pub async fn refresh_history(self: &Arc<Self>) {
         let mut jobs = JoinSet::new();
         let registry = self.registry();
@@ -347,26 +373,36 @@ impl Scan<'_> {
             };
             #[cfg(feature = "codex")]
             if is_codex(id)
-                && entry.hint.is_some()
                 && (entry.thread.title == "Codex thread"
-                    || entry
-                        .thread
-                        .preview
-                        .as_deref()
-                        .and_then(arco_agent_api::child_task_title)
-                        .is_none())
+                    || entry.hint.is_some()
+                        && entry
+                            .thread
+                            .preview
+                            .as_deref()
+                            .and_then(arco_agent_api::child_task_title)
+                            .is_none())
             {
                 let current = entry.thread.title.clone();
+                if current == "Codex thread" {
+                    entry.mark.push_str(super::WORDING);
+                    if self
+                        .known
+                        .get(&thread_id)
+                        .and_then(|m| m.0.as_deref())
+                        .is_some_and(|m| m.strip_suffix("|arco").unwrap_or(m) == entry.mark)
+                    {
+                        return Ok(());
+                    }
+                }
                 if let Some(record) = file
                     .record
                     .filter(|r| current == "Codex thread" && r.title != "Codex thread")
                 {
                     entry.thread.title = record.title;
                 } else if let Some(path) = file.paths.into_iter().next()
-                    && let Some(task) =
-                        blocking(job("task-label", id, Some(&thread_id)), move || {
-                            Ok(native::rollout_task(&path, &native_id, Some(&current)))
-                        })
+                    && let Some(task) = self
+                        .core
+                        .codex_title(id, &thread_id, native_id, path, current)
                         .await?
                 {
                     entry.thread.title = task;
@@ -389,6 +425,20 @@ impl Scan<'_> {
         if let Some((mark, _)) = known {
             self.unindexed.push((thread_id, mark));
         } else if let Some(record) = file.record {
+            #[cfg(feature = "codex")]
+            let record = if is_codex(id)
+                && record.resumable
+                && record.title == "Codex thread"
+                && let Some(path) = file.paths.into_iter().next()
+                && let Some(title) = self
+                    .core
+                    .codex_title(id, &thread_id, native_id, path, record.title.clone())
+                    .await?
+            {
+                SessionRecord { title, ..record }
+            } else {
+                record
+            };
             insert(&mut self.entries, id, record, file.archived, file.mark);
         } else if !file.paths.is_empty() {
             self.read_metadata(native_id, thread_id, file, fallback)
@@ -445,8 +495,28 @@ impl Scan<'_> {
         let source = id.to_owned();
         let mark = file.mark;
         let paths = file.paths;
+        #[cfg(feature = "codex")]
+        let previous = (is_codex(id) && self.known.contains_key(&thread_id))
+            .then(|| (self.core.store.clone(), thread_id.clone()));
         match blocking(job("metadata", id, Some(&thread_id)), move || {
-            native::file_record(&source, &paths, native_id)
+            let record = native::file_record(&source, &paths, native_id)?;
+            // A rollout can still be listed while the state database is
+            // unavailable. Its first question is a fallback, never a rename.
+            #[cfg(feature = "codex")]
+            if let Some((store, key)) = previous
+                && record
+                    .as_ref()
+                    .is_some_and(|r| r.parent_native_id.is_none())
+                && let Some(saved) = store.get(&key)?
+                && saved.title != "Codex thread"
+                && !saved.title.trim().is_empty()
+            {
+                return Ok(record.map(|r| SessionRecord {
+                    title: saved.title,
+                    ..r
+                }));
+            }
+            Ok(record)
         })
         .await
         {
