@@ -22,6 +22,7 @@ use crate::{internal, now};
 
 pub struct Home {
     root: PathBuf,
+    scratch: PathBuf,
     user_home: PathBuf,
     settings: ArcSwap<Settings>,
     // Serialize read-modify-write operations through persistence. Readers keep
@@ -337,6 +338,7 @@ impl Home {
             write(&state_path, &state)?;
         }
         Ok(Self {
+            scratch: crate::files::normalize(&root).join("scratch"),
             root,
             user_home,
             settings: ArcSwap::from_pointee(settings),
@@ -382,6 +384,12 @@ impl Home {
 
     pub(crate) fn check_token(&self, token: &str) -> bool {
         self.read_state(|state| equal(&state.local_token, token))
+    }
+
+    /// Where `scratch_root` leads, without a look at the disk. The root itself may be a short
+    /// Windows name or a link, which the resolved folders of quick chats do not start with.
+    pub(crate) fn scratch(&self) -> &Path {
+        &self.scratch
     }
 
     pub fn scratch_root(&self) -> Result<PathBuf> {

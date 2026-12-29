@@ -242,11 +242,11 @@ impl Core {
         let Some(version) = self.detected_options_version(&params.agent_id) else {
             return empty();
         };
-        let scratch = self.home.root().join("scratch");
+        let scratch = self.home.scratch();
         let cwd = params
             .cwd
             .as_deref()
-            .map(|dir| Self::option_scope(&params.agent_id, Path::new(dir), &scratch));
+            .map(|dir| Self::option_scope(&params.agent_id, Path::new(dir), scratch));
         let selected = params.selected.clone().unwrap_or_default();
         self.home.read_state(|state| {
             for options in [&selected, &BTreeMap::new()] {

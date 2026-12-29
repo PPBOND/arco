@@ -190,7 +190,7 @@ impl Core {
         only: Option<&'a str>,
     ) -> impl Iterator<Item = Catalogue<'a>> {
         let settings = self.home.settings_snapshot();
-        let scratch = self.home.root().join("scratch");
+        let scratch = self.home.scratch();
         let workspace = std::path::Path::new(cwd);
         state.options.iter().filter_map(move |(key, entry)| {
             let Ok((agent_id, Some(version), path, selected)) =
@@ -204,7 +204,7 @@ impl Core {
                     .get(&agent_id)
                     .is_some_and(|config| !config.enabled || config.removed)
                 || path.as_deref().map(std::path::Path::new)
-                    != Some(Self::option_scope(&agent_id, workspace, &scratch))
+                    != Some(Self::option_scope(&agent_id, workspace, scratch))
                 || self.detected_options_version(&agent_id).as_ref() != Some(&version)
             {
                 return None;

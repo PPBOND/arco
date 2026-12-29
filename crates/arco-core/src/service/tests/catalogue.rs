@@ -2,6 +2,61 @@ use super::*;
 use crate::service::option_cache::OptionKey;
 use arco_proto::conversation::{ModelTarget, Target};
 
+/// An agent that is ready, with one model cached for a workspace.
+fn cache_model(core: &Core, id: &str, cwd: &Path) {
+    let mut info = crate::registry::disabled_info(id);
+    info.installed = true;
+    info.auth.account = Some(id.to_owned());
+    let version = options_version(info.version.as_deref());
+    core.detection
+        .write()
+        .unwrap()
+        .ready
+        .insert(id.to_owned(), info);
+    let scope = core.option_cache_cwd(id, Some(cwd)).unwrap();
+    let key = option_key(id, version.as_deref(), Some(&scope), &BTreeMap::new()).unwrap();
+    core.home.change_state(|state|{
+        state.options.insert(key,serde_json::from_value(json!({"commands":[],"needsSession":false,
+            "options":[{"id":"model","name":"Model","category":"model","currentValue":"m","choices":[{"name":"M","value":"m"}]}]
+        })).unwrap());
+    }).unwrap();
+}
+
+#[tokio::test]
+async fn quick_chats_find_cached_models_when_the_home_goes_by_another_name() {
+    let root = tempfile::tempdir().unwrap();
+    let real = root.path().join("arco");
+    std::fs::create_dir(&real).unwrap();
+    // Like the short names of Windows, this one resolves to a path that is spelled differently.
+    #[cfg(windows)]
+    let named = root.path().join("ARCO");
+    #[cfg(unix)]
+    let named = root.path().join("linked");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&real, &named).unwrap();
+    let home = Home::open(named, root.path().into()).unwrap();
+    let scratch = home.scratch_root().unwrap();
+    assert_eq!(home.scratch(), scratch);
+    assert!(!scratch.starts_with(home.root()));
+    let nested = scratch.join("draft-a");
+    std::fs::create_dir_all(&nested).unwrap();
+    let core = Core::new(home, Registry::default());
+    cache_model(&core, "codex", &nested);
+
+    let cwd = nested.to_str().unwrap();
+    let rows = core.targets(cwd);
+    assert_eq!(rows.len(), 1);
+    assert!(core.valid_target(cwd, &rows[0].target));
+    let cached = core.cached_catalogue(&AgentOptionsParams {
+        agent_id: "codex".into(),
+        cwd: Some(cwd.into()),
+        selected: None,
+        prepare: None,
+        thread_id: None,
+    });
+    assert_eq!(cached.options.len(), 1);
+}
+
 #[tokio::test]
 async fn scratch_switches_list_and_validate_the_prepared_account_only() {
     let root = tempfile::tempdir().unwrap();
@@ -18,22 +73,7 @@ async fn scratch_switches_list_and_validate_the_prepared_account_only() {
         "magpie",
         "dario",
     ] {
-        let mut info = crate::registry::disabled_info(id);
-        info.installed = true;
-        info.auth.account = Some(id.to_owned());
-        let version = options_version(info.version.as_deref());
-        core.detection
-            .write()
-            .unwrap()
-            .ready
-            .insert(id.to_owned(), info);
-        let scope = core.option_cache_cwd(id, Some(&nested)).unwrap();
-        let key = option_key(id, version.as_deref(), Some(&scope), &BTreeMap::new()).unwrap();
-        core.home.change_state(|state|{
-            state.options.insert(key,serde_json::from_value(json!({"commands":[],"needsSession":false,
-                "options":[{"id":"model","name":"Model","category":"model","currentValue":"m","choices":[{"name":"M","value":"m"}]}]
-            })).unwrap());
-        }).unwrap();
+        cache_model(&core, id, &nested);
     }
     let rows = core.targets(cwd);
     assert_eq!(rows.len(), 5);
