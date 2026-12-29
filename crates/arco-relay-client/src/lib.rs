@@ -459,7 +459,7 @@ impl Connection {
     ) -> Result<Option<Vec<u8>>> {
         let deadline = [
             Some(self.link.heard + SILENCE),
-            self.link.flow.deadline(),
+            self.link.flow.deadline(self.link.heard),
             self.input.deadline(),
         ];
         let deadline = deadline

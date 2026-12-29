@@ -19,7 +19,8 @@ const START: u64 = 4 * LEAST;
 const AMPLE: u64 = 32 * LEAST;
 /// After this long without an answer the window may be too large for the link.
 const FORGET: Duration = Duration::from_secs(10);
-/// A relay that answers nothing for this long is gone. It waits for a silent end almost as long.
+/// A relay that says nothing for this long and owes an answer is gone. It waits for a silent end
+/// almost as long.
 const STALL: Duration = Duration::from_secs(40);
 
 struct Asked {
@@ -114,10 +115,11 @@ impl Flow {
         self.due || !self.asked.is_empty()
     }
 
-    /// When the relay is given up.
-    pub fn deadline(&self) -> Option<Instant> {
+    /// When the relay is given up, last heard at `heard`. An answer may wait behind a large message
+    /// on its way here, or until the other end has room for more.
+    pub fn deadline(&self, heard: Instant) -> Option<Instant> {
         let first = self.asked.front()?;
-        Some(first.at.max(self.answered) + STALL)
+        Some(first.at.max(heard) + STALL)
     }
 }
 
@@ -138,7 +140,8 @@ mod tests {
         let mut answers: VecDeque<(f64, Bytes)> = VecDeque::new();
         let mut waits: Vec<f64> = Vec::new();
         while left > 0 || flow.outstanding() {
-            assert!(flow.deadline().is_none_or(|end| at(time) < end), "stalled");
+            let end = flow.deadline(flow.answered);
+            assert!(end.is_none_or(|end| at(time) < end), "stalled");
             while left > 0 && flow.open(at(time)) {
                 let part = left.min(LEAST);
                 left -= part;
@@ -201,6 +204,17 @@ mod tests {
     }
 
     #[test]
+    fn a_relay_that_owes_an_answer_may_be_silent_for_so_long() {
+        let start = Instant::now();
+        let at = |seconds| start + Duration::from_secs(seconds);
+        let mut flow = Flow::new(start);
+        flow.wrote(PAYLOAD, false);
+        assert!(flow.ask(at(100)).is_some());
+        assert_eq!(flow.deadline(at(90)), Some(at(140)), "asked after that");
+        assert_eq!(flow.deadline(at(130)), Some(at(170)), "still talking");
+    }
+
+    #[test]
     fn answers_count_once_and_only_for_what_was_asked() {
         let now = Instant::now();
         let mut flow = Flow::new(now);
@@ -213,7 +227,7 @@ mod tests {
         assert!(flow.outstanding());
         // The relay answers the last ping it read. What it says about the one before is old then.
         flow.answer(&second, now);
-        assert!(!flow.outstanding() && flow.deadline().is_none());
+        assert!(!flow.outstanding() && flow.deadline(now).is_none());
         flow.answer(&first, now);
         flow.answer(&u64::MAX.to_be_bytes(), now);
         flow.answer(b"other", now);

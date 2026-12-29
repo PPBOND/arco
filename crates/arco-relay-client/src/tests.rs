@@ -201,21 +201,21 @@ struct Circuit {
     _files: tempfile::TempDir,
 }
 
-/// Passes on `rate` bytes a second. Like a mobile network it takes in at once whatever comes and
-/// holds it in a queue, so the writer sees nothing of it.
+/// Passes on `rate` bytes a second. Like a mobile network it takes in at once what comes and holds
+/// 256 KiB of it in a queue. The rest waits in the socket of whoever sends.
 async fn slow(
     mut from: tokio::net::tcp::OwnedReadHalf,
     mut to: tokio::net::tcp::OwnedWriteHalf,
     rate: f64,
 ) -> std::io::Result<()> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let (hold, mut held) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+    let (hold, mut held) = tokio::sync::mpsc::channel::<Vec<u8>>(128);
     let take = async {
         loop {
             let mut part = vec![0; 2048];
             let size = from.read(&mut part).await?;
             part.truncate(size);
-            if size == 0 || hold.send(part).is_err() {
+            if size == 0 || hold.send(part).await.is_err() {
                 return Ok(());
             }
         }
@@ -372,6 +372,17 @@ async fn a_long_upload_outlives_the_heartbeat_of_the_relay() -> Result<()> {
 async fn a_long_download_outlives_the_heartbeat_of_the_relay() -> Result<()> {
     let took = transfer(circuit(FAST, 8e3).await?, 1100 * 1024, false).await?;
     assert!(took > Duration::from_secs(130), "{took:?}");
+    Ok(())
+}
+
+/// On Linux the sockets hold up to ten megabytes, and a full one takes nothing more until a third
+/// is gone. The relay cannot write to the device then, nor read what the host sends, for over ten
+/// seconds at a time.
+#[tokio::test]
+#[ignore = "takes almost three minutes and needs a relay that waits for a slow end"]
+async fn a_download_beyond_all_buffers_reaches_the_device() -> Result<()> {
+    let took = transfer(circuit(FAST, 1e5).await?, 16 << 20, false).await?;
+    assert!(took > Duration::from_secs(160), "{took:?}");
     Ok(())
 }
 
