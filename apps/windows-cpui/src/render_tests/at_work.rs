@@ -387,6 +387,46 @@ pub(super) fn draw(app: Fixture, width: f32, height: f32, name: &str) -> Scene {
     scene
 }
 
+#[test]
+fn expanded_thought_and_command_share_the_run_timeline() {
+    let mut app = at_work("light");
+    let c = &mut app.0;
+    let output = "PowerShell exit code: 0\nTest #1: import ................. Passed  0.04 sec\nTest #2: resume ................. Passed  0.03 sec\n\n100% tests passed, 0 tests failed out of 2";
+    let mut command = step(
+        "execute",
+        "PowerShell 7",
+        "completed",
+        json!([{"type":"text","text":output}]),
+    );
+    command["input"] = json!({"command":"ctest -R 'import|resume' --output-on-failure"});
+    put(c, 25, "two", command);
+    put(
+        c,
+        26,
+        "two",
+        said("两项测试均已通过，正在检查恢复后的批次号。", true),
+    );
+    c.timeline.projection.toggle(22);
+    c.timeline.thoughts.get_mut("item-24").unwrap().open();
+    c.product
+        .tools
+        .disclosures
+        .entry("item-25".into())
+        .or_default()
+        .expanded = true;
+    let scene = draw(app, 1140., 990., "expanded-run");
+    let nodes = scene.context.accessibility().nodes;
+    for expected in ["批次号要在事务里一起提交。", "100% tests passed"] {
+        assert!(
+            nodes
+                .iter()
+                .any(|(_, n)| n.value().is_some_and(|s| s.contains(expected))
+                    || n.label().is_some_and(|s| s.contains(expected))),
+            "{expected}"
+        );
+    }
+}
+
 /// The other states of the same conversation, for a look at the whole surface.
 #[test]
 fn snapshot_at_work_states() {

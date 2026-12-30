@@ -324,6 +324,7 @@ mod render {
         }
         assert_eq!(d.node(Role::Button, "中文 short").is_expanded(), Some(true));
         assert!(value(&d, "先看边界"));
+        crate::render_tests::save(&d.r, "expanded-thought");
         assert!(
             d.app.thought.viewport > 0. && d.app.thought.viewport < 100.,
             "{}",

@@ -268,16 +268,16 @@ impl View<'_> {
                         crate::CodeLine::Inside
                     },
                 };
+                let slot = tool.then(|| self.tools.at(message.row.ordinal)).flatten();
+                let cutoff = self.tools.unobserved_before;
                 let mut action = None;
                 let mut draw = |ui: &mut Ui<'_>| {
                     action = if tool {
-                        self.tools
-                            .at(message.row.ordinal)
-                            .and_then(|(at, _)| {
-                                self.tools
-                                    .show(ui, at, self.projection, self.images, indented)
-                            })
-                            .map(PaintAction::Picture)
+                        slot.and_then(|(at, _)| {
+                            self.tools
+                                .show(ui, at, self.projection, self.images, indented)
+                        })
+                        .map(PaintAction::Picture)
                     } else {
                         self.draw_item(ui, message)
                     };
@@ -310,24 +310,28 @@ impl View<'_> {
                             | Block::Table(_, false)
                     )
                 );
-                // The steps of an open group stand in one card, of which each row draws its part.
-                use crate::work_header::{STEP_INSET, STEP_PAD, TEXT};
-                let theme = ui.theme();
-                let edge = |outer: bool| if outer { STEP_PAD } else { 0. };
-                let beside = TEXT * theme.text_scale + STEP_INSET;
-                // A notice has no room of its own around its line.
-                let notice = matches!(message.row.block, Block::Notice(..));
-                let start = if notice { STEP_INSET } else { 0. };
-                crate::card_part(ui, (!above, !below), theme.surface, |ui| {
-                    ui.column()
-                        .w_fill()
-                        .gap(0)
-                        .pl(STEP_PAD + if icon { start } else { beside })
-                        .pr(STEP_PAD + if icon { 0. } else { STEP_INSET })
-                        .pt(edge(!above) + if icon { 0. } else { space.min(4.) })
-                        .pb(edge(!below) + if icon || joined { 0. } else { 4. })
-                        .children(|ui| draw(ui));
-                });
+                // Each virtual row paints only its own portion of the timeline.
+                // Reuse the header lookup for the dot, including the stale-turn cutoff.
+                use crate::work_header::{STEP_INSET, TEXT};
+                let scale = ui.theme().text_scale;
+                let beside = TEXT * scale + STEP_INSET;
+                let start = if matches!(message.row.block, Block::Notice(..)) {
+                    STEP_INSET
+                } else {
+                    0.
+                };
+                let status = slot.map(|(_, s)| (s, work_log::is_running(s, row.ordinal, cutoff)));
+                ui.column()
+                    .w_fill()
+                    .gap(0)
+                    .pl(16. * scale + if icon { start } else { beside })
+                    .pr(if icon { 0. } else { STEP_INSET })
+                    .pt(if icon { 0. } else { space.min(4.) })
+                    .pb(if icon || joined { 0. } else { 4. })
+                    .children(|ui| {
+                        crate::work_header::rail(ui, above, below, icon, status);
+                        draw(ui);
+                    });
                 action
             }
         }

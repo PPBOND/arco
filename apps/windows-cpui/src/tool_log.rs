@@ -119,6 +119,7 @@ pub(super) struct Lines {
     pending_newline: bool,
     displayed: usize,
     logical_row: usize,
+    newlines: usize,
     independent: bool,
     #[cfg(test)]
     boundary_calls: usize,
@@ -134,6 +135,7 @@ impl Default for Lines {
             pending_newline: false,
             displayed: 0,
             logical_row: 0,
+            newlines: 0,
             independent: true,
             #[cfg(test)]
             boundary_calls: 0,
@@ -205,6 +207,7 @@ impl Lines {
         }
         let row = self.pending_row.unwrap_or(self.rows.len() - 1);
         if newline {
+            self.newlines += 1;
             self.rows[row].end = end - 1;
             self.rows.push(end..end);
             self.logical_row = self.rows.len() - 1;
@@ -253,6 +256,8 @@ impl Lines {
                 ui.selection_block((&group, "log-text", self.epoch), [i as u64, 0, 0], |ui| {
                     ui.text(text[self.rows[i].clone()].trim_end_matches('\r'))
                         .mono()
+                        .text_size(13.)
+                        .line_height(22.)
                         .w(cpui::Sizing::Percent(1.))
                         .selectable();
                 });
@@ -300,6 +305,8 @@ impl Text {
             });
     }
 }
+
+mod shell;
 
 enum View {
     Pending(Preparation<ToolContent, PreparedView>),

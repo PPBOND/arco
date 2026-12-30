@@ -31,12 +31,23 @@ impl Header<'_> {
         label: impl FnOnce(&mut Ui<'_>, Color),
         detail: impl FnOnce(&mut Ui<'_>),
     ) -> Response {
+        self.show_step(ui, false, after, label, detail)
+    }
+
+    pub fn show_step(
+        self,
+        ui: &mut Ui<'_>,
+        leading: bool,
+        after: f32,
+        label: impl FnOnce(&mut Ui<'_>, Color),
+        detail: impl FnOnce(&mut Ui<'_>),
+    ) -> Response {
         // Static rows expose their text directly. There is no button for CPUI to describe.
         let button = self.expanded.is_some();
         let name = if button { self.name } else { "" };
         let response = ui.disclosure_row(name, self.expanded, |ui, response| {
             let hot = button && (response.hovered() || response.focused());
-            self.draw(ui, hot, after, label, detail);
+            self.draw(ui, hot, leading, after, label, detail);
         });
         if button {
             self.describe(ui, &response);
@@ -54,7 +65,7 @@ impl Header<'_> {
     ) -> Response {
         let response = ui.action_row(self.name, None, |ui, response| {
             let hot = response.hovered() || response.focused();
-            self.draw(ui, hot, after, label, detail);
+            self.draw(ui, hot, false, after, label, detail);
         });
         self.describe(ui, &response);
         response
@@ -91,10 +102,14 @@ impl Header<'_> {
         let Some((name, ink)) = self.icon else {
             return;
         };
-        let px = 15. * scale;
+        let theme = ui.theme();
+        let px = 12. * scale;
         let icon = assets::icon_color_at(ui, name, false, ink, px);
         ui.column()
-            .size(RAIL * scale, RAIL * scale)
+            .size(18. * scale, 18. * scale)
+            .rounded(5)
+            .bg(theme.surface)
+            .border(1, theme.border)
             .center()
             .children(|ui| {
                 ui.image(&icon).size(px, px);
@@ -105,6 +120,7 @@ impl Header<'_> {
         &self,
         ui: &mut Ui<'_>,
         hot: bool,
+        leading: bool,
         after: f32,
         label: impl FnOnce(&mut Ui<'_>, Color),
         detail: impl FnOnce(&mut Ui<'_>),
@@ -123,7 +139,7 @@ impl Header<'_> {
         // A step is a row of a card and lights up as one.
         let step = self.icon.is_some();
         let start = if step {
-            TEXT * scale + 2. * STEP_INSET
+            (TEXT + 2.) * scale + 2. * STEP_INSET
         } else {
             0.
         };
@@ -133,17 +149,17 @@ impl Header<'_> {
             row.min_h((ROW + 2.) * scale)
                 .px(STEP_INSET)
                 .rounded(7)
-                .bg(theme.foreground.alpha(if hot { 0.045 } else { 0. }))
+                .bg(theme
+                    .foreground
+                    .alpha(if hot && self.expanded != Some(true) {
+                        0.045
+                    } else {
+                        0.
+                    }))
         } else {
             row.min_h(ROW * scale)
         };
-        row.children(|ui| {
-            self.icon(ui, scale);
-            ui.row()
-                .max_w(room.max(24.))
-                .gap(6. * scale)
-                .items_center()
-                .children(|ui| label(ui, ink));
+        let arrow = |ui: &mut Ui<'_>| {
             if let Some(open) = self.expanded {
                 let glyph = if open {
                     "chevron-down"
@@ -157,6 +173,20 @@ impl Header<'_> {
                 };
                 let glyph = assets::icon_color_at(ui, glyph, false, ink, 12. * scale);
                 ui.image(&glyph).size(12. * scale, 12. * scale);
+            }
+        };
+        row.children(|ui| {
+            if leading {
+                arrow(ui);
+            }
+            self.icon(ui, scale);
+            ui.row()
+                .max_w(room.max(24.))
+                .gap(6. * scale)
+                .items_center()
+                .children(|ui| label(ui, ink));
+            if !leading {
+                arrow(ui);
             }
             detail(ui);
         });
@@ -176,22 +206,74 @@ impl Header<'_> {
     }
 }
 
-/// The line beside an open thought that stands between messages.
-pub(crate) fn rail(ui: &mut Ui<'_>) {
+/// The header and details share one surface. Keep the same parent when
+/// folded so keyboard focus does not move when the user opens a step.
+pub(crate) fn step_card<R>(ui: &mut Ui<'_>, open: bool, draw: impl FnOnce(&mut Ui<'_>) -> R) -> R {
     let theme = ui.theme();
     ui.column()
-        .absolute()
-        .left(RAIL * theme.text_scale / 2. - 1.)
-        .top(2)
-        .bottom(8)
-        .w(2)
-        .rounded(1)
-        .bg(theme.foreground.mix(theme.background, 0.88))
-        .children(|_| {});
+        .w_fill()
+        .pb(if open { 6. } else { 0. })
+        .children(|ui| {
+            let card = ui.column().w_fill().gap(0);
+            let card = if open {
+                card.rounded(crate::CARD)
+                    .bg(theme.surface)
+                    .border(1, theme.border)
+                    .clip_children()
+            } else {
+                card
+            };
+            card.children(draw)
+        })
 }
 
-/// The room inside a card of steps, beside its rows.
-pub(crate) const STEP_PAD: f32 = 5.;
+pub(crate) fn divider(ui: &mut Ui<'_>) {
+    let color = ui.theme().border;
+    ui.column().w_fill().h(1).bg(color).children(|_| {});
+}
+
+pub(crate) fn rail(
+    ui: &mut Ui<'_>,
+    above: bool,
+    below: bool,
+    step: bool,
+    status: Option<(arco_proto::ToolStatus, bool)>,
+) {
+    use arco_proto::ToolStatus;
+    let theme = ui.theme();
+    let scale = theme.text_scale;
+    let x = 8. * scale;
+    let y = 15. * scale;
+    let line = theme.foreground.mix(theme.background, 0.86);
+    if above || below {
+        let rail = ui
+            .column()
+            .absolute()
+            .left(x - 0.75)
+            .w(1.5)
+            .top(if above { 0. } else { y });
+        let rail = if below { rail.bottom(0) } else { rail.h(y) };
+        rail.bg(line).children(|_| {});
+    }
+    if step {
+        let (r, ink) = match status {
+            Some((ToolStatus::Failed, _)) => (4., theme.danger),
+            Some((ToolStatus::Cancelled, _)) => (4., theme.muted_foreground),
+            Some((_, true)) => (5., theme.accent),
+            _ => (4., line),
+        };
+        let radius = r * scale + 2.;
+        ui.column()
+            .absolute()
+            .left(x - radius)
+            .top(y - radius)
+            .size(radius * 2., radius * 2.)
+            .rounded(radius)
+            .bg(ink)
+            .border(2, theme.background)
+            .children(|_| {});
+    }
+}
 /// The room inside a row of it. Its icon and its words stand behind this.
 pub(crate) const STEP_INSET: f32 = 8.;
 

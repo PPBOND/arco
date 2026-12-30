@@ -374,6 +374,133 @@ fn native_diff_editor_button_uses_the_existing_backend_contract() {
     );
 }
 #[test]
+fn expanded_powershell_step_keeps_one_command_and_switches_to_raw_on_demand() {
+    let mut c = call();
+    c.title = "PowerShell 7".into();
+    c.input = Some(json!({"command":"cargo test --locked","fixture":"raw only"}));
+    c.content=vec![ToolContent::Text {text:"PowerShell exit code: 0\nRunning 3 tests\ntest side_chat ... ok\ntest queue ... ok\ntest interrupt ... ok".into()}];
+    for (width, theme) in [(1080., "light"), (580., "dark")] {
+        let mut page = fixture(c.clone());
+        page.0.product.prefs["theme"] = json!(theme);
+        let mut d = crate::test_driver::Driver::with_size(page, width, 660.);
+        d.click(Role::Button, "PowerShell 7");
+        for _ in 0..4 {
+            d.frame();
+        }
+        crate::render_tests::save(&d.r, &format!("expanded-shell-{theme}"));
+        let contains = |d: &crate::test_driver::Driver<Fixture>, s: &str| {
+            d.nodes().iter().any(|(_, n)| {
+                n.value().is_some_and(|v| v.contains(s)) || n.label().is_some_and(|v| v.contains(s))
+            })
+        };
+        assert!(
+            d.node(Role::Button, "PowerShell 7")
+                .description()
+                .is_some_and(|s| s.contains("cargo test --locked"))
+        );
+        assert!(contains(&d, "Running 3 tests"));
+        assert!(!contains(&d, "raw only"));
+        d.click(Role::Button, "原始数据");
+        d.frame();
+        assert!(contains(&d, "raw only") && !contains(&d, "Running 3 tests"));
+        d.click(Role::Button, "原始数据");
+        d.frame();
+        assert!(contains(&d, "Running 3 tests"));
+    }
+}
+#[test]
+fn shell_step_shows_the_tail_and_copies_the_entire_result() {
+    let command =
+        "Remove-Item -LiteralPath $temporary -Force\nctest --test-dir build --output-on-failure";
+    let mut c = call();
+    c.title = "PowerShell 7".into();
+    c.input = Some(json!({"command":command}));
+    let printed = (1..=18)
+        .map(|i| format!("Test #{i:02}   session_case_{i:02}  ..........   Passed    0.03 sec"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    for native in [false, true] {
+        c.content = if native {
+            vec![ToolContent::Terminal {
+                command: Some(command.into()),
+                cwd: None,
+                output: printed.clone(),
+                exit_code: Some(0),
+                output_deferred: None,
+            }]
+        } else {
+            vec![ToolContent::Text {
+                text: format!("PowerShell exit code: 0\r\n{printed}\n"),
+            }]
+        };
+        let mut d = crate::test_driver::Driver::with_size(fixture(c.clone()), 1150., 990.);
+        d.click(Role::Button, "PowerShell 7");
+        for _ in 0..5 {
+            d.frame();
+        }
+        let has = |d: &crate::test_driver::Driver<Fixture>, text: &str| {
+            d.nodes()
+                .iter()
+                .any(|(_, node)| node.value().is_some_and(|v| v.contains(text)))
+        };
+        crate::render_tests::save(
+            &d.r,
+            if native {
+                "kettu-terminal"
+            } else {
+                "kettu-powershell"
+            },
+        );
+        assert!(!has(&d, "exit code: 0"));
+        assert!(has(&d, "session_case_18"));
+        assert!(!has(&d, "session_case_01"));
+        let copy = d
+            .nodes()
+            .into_iter()
+            .filter(|(_, n)| {
+                n.role() == Role::Button && n.label() == Some(assets::t("common.copy"))
+            })
+            .map(|(_, n)| n)
+            .last()
+            .unwrap();
+        let copied = d.click_at(crate::test_driver::center(&copy));
+        assert_eq!(copied.clipboard.as_deref(), Some(printed.as_str()));
+        d.click(Role::Button, "查看前 6 行");
+        for _ in 0..3 {
+            d.frame();
+        }
+        assert!(has(&d, "session_case_01"));
+        d.click(Role::Button, assets::t("item.showLess"));
+        d.frame();
+        assert!(!has(&d, "session_case_01"));
+    }
+}
+
+#[test]
+fn shell_exit_status_is_visible_without_repeating_the_provider_preamble() {
+    let mut c = call();
+    c.title = "PowerShell 7".into();
+    c.status = ToolStatus::Failed;
+    c.content = vec![ToolContent::Text {
+        text: "PowerShell exit code: 17\r\nBuild failed".into(),
+    }];
+    c.input = Some(json!({"command":"cargo test"}));
+    let mut d = crate::test_driver::Driver::with_size(fixture(c), 960., 650.);
+    d.click(Role::Button, "PowerShell 7");
+    for _ in 0..4 {
+        d.frame();
+    }
+    crate::render_tests::save(&d.r, "expanded-failed-command");
+    let visible = |text: &str| {
+        d.nodes()
+            .iter()
+            .any(|(_, n)| n.value() == Some(text) || n.label() == Some(text))
+    };
+    assert!(visible("退出码 17") && visible("Build failed"));
+    assert!(!visible("PowerShell exit code: 17"));
+}
+
+#[test]
 fn large_tool_output_keeps_a_virtual_visible_text_window() {
     let mut c = call();
     c.content = vec![ToolContent::Terminal {

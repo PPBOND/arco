@@ -309,58 +309,76 @@ impl Thought {
         let scale = ui.theme().text_scale;
         let can_expand = self.can_expand();
         let streaming = self.streaming && place.current;
-        self.show_header(ui, can_expand, streaming, place.step);
-        if !self.expanded || !can_expand {
-            return None;
-        }
-        self.parse();
-        let content = self.content.as_ref().unwrap();
-        let limit = 384. * scale;
-        let height = if self.viewport > 0. {
-            self.viewport.min(limit)
-        } else {
-            (content.rows.len() as f32 * 28. * scale).clamp(28. * scale, limit)
-        };
-        let mut action = None;
-        let fold = &mut self.fold;
-        let inset = if place.step {
-            crate::work_header::STEP_INSET
-        } else {
-            0.
-        };
-        ui.column()
-            .w_fill()
-            .pl(crate::work_header::TEXT * scale + inset)
-            .pr(6. * scale)
-            .pt(2)
-            .pb(8)
-            .children(|ui| {
-                if !place.step {
-                    crate::work_header::rail(ui);
-                }
-                let mut theme = ui.theme();
-                theme.foreground = theme.foreground.mix(theme.muted_foreground, 0.65);
-                ui.with_theme(theme, |ui| {
-                    let rows = &content.rows;
-                    ui.key(self.disclosure_epoch, |ui| {
-                        let measured = Self::thought_rows(
-                            ui,
-                            rows,
-                            (&mut action, fold, math, images),
-                            cwd,
-                            (group, ordinal),
-                            height,
-                            streaming,
-                        );
-                        let measured = measured.min(limit);
-                        if measured > 0. && (measured - self.viewport).abs() > 0.01 {
-                            self.viewport = measured;
-                            ui.request_repaint_after(std::time::Duration::ZERO);
-                        }
+        crate::work_header::step_card(ui, self.expanded && can_expand, |ui| {
+            self.show_header(ui, can_expand, streaming, place.step);
+            if !self.expanded || !can_expand {
+                return None;
+            }
+            self.parse();
+            let content = self.content.as_ref().unwrap();
+            // A code block already folds after its own preview. Give it room
+            // for the fold control instead of placing one fold inside another.
+            let code_first = content
+                .rows
+                .front()
+                .is_some_and(|row| matches!(row.block.content(), Block::CodeHeader(..)));
+            let full = code_first || ui.local(("thought-full", self.disclosure_epoch), || false);
+            let limit = if full { 384. } else { 180. } * scale;
+            let height = if self.viewport > 0. {
+                self.viewport.min(limit)
+            } else {
+                (content.rows.len() as f32 * 28. * scale).clamp(28. * scale, limit)
+            };
+            let mut action = None;
+            let fold = &mut self.fold;
+            crate::work_header::divider(ui);
+            ui.column()
+                .w_fill()
+                .pl(10)
+                .pr(14)
+                .pt(8)
+                .pb(10)
+                .gap(4)
+                .children(|ui| {
+                    let mut theme = ui.theme();
+                    theme.foreground = theme.foreground.mix(theme.muted_foreground, 0.65);
+                    ui.with_theme(theme, |ui| {
+                        let rows = &content.rows;
+                        ui.key(self.disclosure_epoch, |ui| {
+                            let measured = Self::thought_rows(
+                                ui,
+                                rows,
+                                (&mut action, fold, math, images),
+                                cwd,
+                                (group, ordinal),
+                                height,
+                                streaming,
+                            );
+                            let measured = measured.min(384. * scale);
+                            if measured > 0. && (measured - self.viewport).abs() > 0.01 {
+                                self.viewport = measured;
+                                ui.request_repaint_after(std::time::Duration::ZERO);
+                            }
+                        });
                     });
+                    if !code_first && self.viewport > 180. * scale {
+                        let label = assets::t(if full {
+                            "item.showLess"
+                        } else {
+                            "item.showFull"
+                        });
+                        if ui.button(label).small().ghost().clicked() {
+                            ui.local_mut(
+                                ("thought-full", self.disclosure_epoch),
+                                || false,
+                                |value| *value = !full,
+                            );
+                            ui.request_repaint();
+                        }
+                    }
                 });
-            });
-        action
+            action
+        })
     }
 
     /// Shows its text, as a click on its row does.
@@ -394,7 +412,7 @@ impl Thought {
         } else {
             ui.theme().muted_foreground
         };
-        let icon = step.then_some(("sparkles", ink));
+        let icon = Some(("sparkles", ink));
         let r = crate::work_header::Header {
             hint: Some(&self.preview),
             name: &label,
@@ -403,10 +421,17 @@ impl Thought {
             clock: self.clock.as_deref(),
         };
         let title = |ui: &mut Ui<'_>, ink| {
-            ui.text(caption).text_size(13.).text_color(ink).truncate();
+            if named.is_some() {
+                ui.text(assets::t("item.thought"))
+                    .text_size(13.)
+                    .text_color(ink);
+                ui.text(caption).text_size(12.5).muted().truncate();
+            } else {
+                ui.text(caption).text_size(13.).text_color(ink).truncate();
+            }
         };
-        let r = r.show(ui, 0., title, |ui| {
-            if !expanded && can_expand {
+        let r = r.show_step(ui, !step, 0., title, |ui| {
+            if !expanded && can_expand && named.is_none() {
                 ui.text(&self.preview)
                     .text_size(12.5)
                     .muted()

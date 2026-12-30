@@ -269,15 +269,16 @@ pub(crate) fn exit_code(call: &ToolCall) -> Option<i32> {
             arco_proto::ToolContent::Terminal { exit_code, .. } => *exit_code,
             _ => None,
         })
-        .or_else(|| {
-            let output = call.output.as_ref()?;
-            [output, &output["rawOutput"]].into_iter().find_map(|raw| {
-                raw["exit_code"]
-                    .as_i64()
-                    .or_else(|| raw["exitCode"].as_i64())
-                    .and_then(|code| i32::try_from(code).ok())
-            })
-        })
+        .or_else(|| call.output.as_ref().and_then(raw_exit))
+}
+
+pub(crate) fn raw_exit(output: &serde_json::Value) -> Option<i32> {
+    [output, &output["rawOutput"]].into_iter().find_map(|raw| {
+        raw["exit_code"]
+            .as_i64()
+            .or_else(|| raw["exitCode"].as_i64())
+            .and_then(|code| i32::try_from(code).ok())
+    })
 }
 
 /// A planner row can precede execution. Never infer duration from the next row.
@@ -612,7 +613,7 @@ fn described(text: &str) -> String {
     label
 }
 
-fn script(call: &ToolCall) -> Option<&str> {
+pub(crate) fn script(call: &ToolCall) -> Option<&str> {
     call.content
         .iter()
         .find_map(|part| match part {

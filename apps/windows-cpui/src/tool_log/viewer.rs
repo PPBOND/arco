@@ -177,6 +177,10 @@ impl Tool {
         self.prepare();
         if raw {
             self.show_raw(ui, &group);
+        } else if matches!(options.surface, Surface::Inline)
+            && self.call.kind == arco_proto::ToolKind::Execute
+        {
+            self.shell_command(ui);
         }
         let id = self.view.as_ref().unwrap().id;
         let mut result = ShowResult::default();
@@ -239,6 +243,8 @@ impl Tool {
         options: Options<'_>,
         result: &mut ShowResult,
     ) {
+        let console = matches!(options.surface, Surface::Inline)
+            && self.call.kind == arco_proto::ToolKind::Execute;
         let view = self.view.as_mut().unwrap();
         let id = view.id;
         if !view.content.contains_key(&i) && !view.budget.admit(ui.elapsed()) {
@@ -253,14 +259,31 @@ impl Tool {
             *content = prepared.finish(&self.call.content[i]);
         }
         ui.key(i, |ui| {
-            Self::paint_view(
-                ui,
-                content,
-                &self.call.content[i],
-                (group, "content", i, id),
-                options,
-                result,
-            )
+            let key = (group, "content", i, id);
+            if console {
+                let part = &self.call.content[i];
+                let output = match (&*content, part) {
+                    (View::Text(lines), ToolContent::Text { text }) => Some((lines, text, None)),
+                    (
+                        View::Terminal(terminal),
+                        ToolContent::Terminal {
+                            output, exit_code, ..
+                        },
+                    ) => Some((&terminal.lines, output, *exit_code)),
+                    _ => None,
+                };
+                if let Some((lines, text, exit)) = output {
+                    let code = exit.or_else(|| {
+                        self.call
+                            .output
+                            .as_ref()
+                            .and_then(crate::tool_terminal::raw_exit)
+                    });
+                    lines.shell_output(ui, text, code, options.running, key);
+                    return;
+                }
+            }
+            Self::paint_view(ui, content, &self.call.content[i], key, options, result)
         });
     }
     fn paint_view(

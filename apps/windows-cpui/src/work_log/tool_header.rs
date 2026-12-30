@@ -7,24 +7,55 @@ pub(super) fn toggle(
     ordinal: u64,
     (running, step): (bool, bool),
     state: &mut Disclosure,
-) -> Option<bool> {
+) -> bool {
     let command = tool.call.kind == ToolKind::Execute;
     let expandable = !tool.call.content.is_empty() && !completion_placeholder(&tool.call)
         || tool.call.input.is_some()
         || tool.call.output.is_some()
         || (command && !tool.call.title.is_empty());
-    let response = render(
-        ui,
-        tool,
-        projection,
-        ordinal,
-        (running, step),
-        expandable.then_some(state.expanded),
-    );
+    let expanded = expandable.then_some(state.expanded);
+    // Resolve the bounded summary and copy action together. Do not flatten
+    // a multiline script into a command the shell never actually ran.
+    let short = if command && expanded == Some(true) {
+        tool.short_command()
+    } else {
+        None
+    };
+    let line = match (command, expanded, short) {
+        (true, Some(true), Some(text)) => text,
+        (true, Some(true), None) => tool.caption(),
+        (true, _, _) if step => tool.command_line(),
+        _ => "",
+    };
+    let header = |ui: &mut Ui<'_>| {
+        render(
+            ui,
+            tool,
+            projection,
+            ordinal,
+            (running, step),
+            expanded,
+            line,
+        )
+    };
+    let response = if expanded == Some(true) {
+        ui.row().w_fill().gap(3).items_center().children(|ui| {
+            let response = ui.column().w_fill().children(header);
+            if let Some(text) = short {
+                ui.key("copy-command", |ui| crate::painting::copy_code(ui, text));
+            }
+            if tool.call.input.is_some() || tool.call.output.is_some() {
+                raw_toggle(ui, state);
+            }
+            response
+        })
+    } else {
+        header(ui)
+    };
     if response.clicked() && expandable {
         state.expanded = !state.expanded;
     }
-    (state.expanded && expandable).then_some(command)
+    state.expanded && expandable
 }
 fn identity(kind: ToolKind) -> &'static str {
     match kind {
@@ -48,6 +79,7 @@ fn render(
     ordinal: u64,
     (running, step): (bool, bool),
     expanded: Option<bool>,
+    line: &str,
 ) -> cpui::Response {
     let icon = identity(tool.call.kind);
     let failed = tool.call.status == ToolStatus::Failed;
@@ -77,27 +109,39 @@ fn render(
         running,
         exit,
     );
+    let mut hint = hint;
+    if !line.is_empty() && expanded == Some(true) {
+        hint.to_mut().push_str(" · ");
+        hint.to_mut().push_str(line);
+    }
     let header = crate::work_header::Header {
         hint: Some(&hint),
         name: &tool.call.title,
-        icon: step.then(|| (icon, icon_ink(ui, tool.call.status, running))),
+        icon: Some((icon, icon_ink(ui, tool.call.status, running))),
         expanded,
         clock: tool.clock.as_deref(),
     };
     let changed = summary.0 + summary.1 > 0;
     let after = if changed { 86. } else { 0. } + status_room(tool);
-    // A step says what it runs or which file it is about. Its icon says the rest.
-    let line = if step && command {
-        tool.command_line()
-    } else {
-        ""
-    };
     let file = if step { super::words::file(tool) } else { None };
-    let response = header.show(
+    let response = header.show_step(
         ui,
+        !step,
         after,
         |ui, ink| {
             if !line.is_empty() {
+                let verb = assets::t(if running { "now.run" } else { "group.ranName" });
+                if let Some(verb) = verb.strip_suffix("{name}") {
+                    // Reserve the verb before ellipsizing the script. Otherwise
+                    // flex layout wraps two CJK glyphs onto separate lines.
+                    let verb = verb.trim_end();
+                    let font = cpui::Font::ui(ui.theme().text_size(13.));
+                    let width = ui.font_system().measure(font, verb).ceil() + 2.;
+                    ui.column().w(width).min_w(width).children(|ui| {
+                        ui.text(verb).text_size(13.).line_height(20.).truncate();
+                    });
+                }
+                let quiet = ui.theme().muted_foreground;
                 ui.text(line)
                     .mono()
                     .text_size(12.5)
@@ -105,7 +149,7 @@ fn render(
                     .text_color(if failed {
                         crate::work_header::token("errorForeground")
                     } else {
-                        ink
+                        quiet
                     })
                     .truncate();
                 return;
@@ -272,52 +316,40 @@ pub(super) fn details(
     group: impl std::hash::Hash,
     load: Option<&ToolLoad>,
     options: crate::tool_log::Options<'_>,
-    (state, command): (&mut Disclosure, bool),
+    state: &Disclosure,
 ) -> BodyResult {
-    use crate::work_header::{STEP_INSET, TEXT};
-    let inset = TEXT * ui.theme().text_scale;
+    crate::work_header::divider(ui);
     ui.column()
         .w_fill()
-        .pl(inset + STEP_INSET)
-        .pr(STEP_INSET)
-        .pt(2)
-        .pb(5)
-        .gap(4)
+        .pl(10)
+        .pr(14)
+        .pt(8)
+        .pb(12)
+        .gap(10)
         .children(|ui| {
-            command_preview(ui, tool, command);
-            let result = body(ui, tool, &group, load, options, false);
-            raw_toggle(ui, tool, state, &group);
-            result
+            if state.raw && (tool.call.input.is_some() || tool.call.output.is_some()) {
+                tool.show_raw(ui, &group);
+                return BodyResult::default();
+            }
+            body(ui, tool, &group, load, options, false)
         })
 }
-fn command_preview(ui: &mut Ui<'_>, tool: &Tool, command: bool) {
-    // Some providers send only a title and output. Keep the script available
-    // on demand even when they omit the terminal command field.
-    if command && !tool.call.title.is_empty() && !tool.call.content.iter().any(|part|
-                        matches!(part, ToolContent::Terminal {command: Some(text), ..} if !text.is_empty())) {
-                        ui.text(&tool.call.title).mono().text_size(13.).line_height(21.).w_fill().selectable();
-                    }
-}
-fn raw_toggle(
-    ui: &mut Ui<'_>,
-    tool: &mut Tool,
-    state: &mut Disclosure,
-    group: &impl std::hash::Hash,
-) {
-    if tool.call.input.is_none() && tool.call.output.is_none() {
-        return;
-    }
-    // The way to the raw data stays behind the result it belongs to.
+fn raw_toggle(ui: &mut Ui<'_>, state: &mut Disclosure) {
     let mut theme = ui.theme();
-    theme.font_size_sm = 12.;
-    theme.control_height_sm = 22.;
-    theme.foreground = theme.muted_foreground;
+    theme.control_height_sm = 24.;
     let label = assets::t("item.raw");
-    let icon = assets::icon_color_at(ui, "code", false, theme.muted_foreground, 13.);
+    let ink = if state.raw {
+        theme.accent
+    } else {
+        theme.muted_foreground
+    };
+    let icon = assets::icon_color_at(ui, "code", false, ink, 14.);
     let clicked = ui.with_theme(theme, |ui| {
         ui.button(label)
             .icon(&icon)
-            .icon_size(13.)
+            .icon_size(14.)
+            .icon_only()
+            .tooltip(label)
             .ghost()
             .small()
             .expanded(state.raw)
@@ -326,8 +358,5 @@ fn raw_toggle(
     if clicked {
         state.raw = !state.raw;
         ui.request_repaint_after(std::time::Duration::ZERO);
-    }
-    if state.raw {
-        tool.show_raw(ui, group);
     }
 }

@@ -149,37 +149,37 @@ impl Tools<'_> {
             self.disclosures.entry(id.clone()).or_default()
         };
         let running = is_running(tool.call.status, ordinal, self.unobserved_before);
-        // The session that a step starts has the step's name, and its own line says how it goes.
-        let details = if crate::child::is_start(&tool.call) {
-            None
-        } else {
-            tool_header::toggle(ui, tool, projection, ordinal, (running, step), state)
-        };
-        let mut picture = None;
-        if let Some(command) = details {
-            let result = tool_header::details(
-                ui,
-                tool,
-                (self.selected, id, "inline"),
-                self.loads.get(id),
-                crate::tool_log::Options {
-                    cwd: self.cwd,
-                    wrap: self.wrap,
-                    connected: self.connected,
-                    running,
-                    surface: crate::tool_log::Surface::Inline,
-                },
-                (state, command),
-            );
-            if result.load {
-                self.loads.insert(id.clone(), ToolLoad::Loading);
-                self.requests.push((id.clone(), ordinal, tool.revision));
+        let picture = crate::work_header::step_card(ui, state.expanded, |ui| {
+            // The session that a step starts has the step's name, and its own line says how it goes.
+            let details = !crate::child::is_start(&tool.call)
+                && tool_header::toggle(ui, tool, projection, ordinal, (running, step), state);
+            let mut picture = None;
+            if details {
+                let result = tool_header::details(
+                    ui,
+                    tool,
+                    (self.selected, id, "inline"),
+                    self.loads.get(id),
+                    crate::tool_log::Options {
+                        cwd: self.cwd,
+                        wrap: self.wrap,
+                        connected: self.connected,
+                        running,
+                        surface: crate::tool_log::Surface::Inline,
+                    },
+                    state,
+                );
+                if result.load {
+                    self.loads.insert(id.clone(), ToolLoad::Loading);
+                    self.requests.push((id.clone(), ordinal, tool.revision));
+                }
+                picture = result.picture;
+                if result.open_file.is_some() {
+                    *self.open_file = result.open_file;
+                }
             }
-            picture = result.picture;
-            if result.open_file.is_some() {
-                *self.open_file = result.open_file;
-            }
-        }
+            picture
+        });
         if tool.call.child_thread_ids.is_empty() {
             return picture;
         }
@@ -337,7 +337,7 @@ pub(crate) fn group(
         expanded: Some(expanded),
         clock: None,
     }
-    .show(ui, 0., |ui, ink| summary.show(ui, ink), |_| {})
+    .show_step(ui, true, 0., |ui, ink| summary.show(ui, ink), |_| {})
     .clicked()
 }
 
