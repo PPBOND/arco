@@ -34,6 +34,64 @@ impl Conversation {
                 .scroll_history(ui, &list, leads, self.product.connected);
         });
         self.child.timeline.sync_document_selection(ui, document);
+        self.child_turn_status(ui);
+    }
+
+    // The projection folds the active item. Its live status must stay visible
+    // outside the scrolling list, including in a workflow preview.
+    fn child_turn_status(&mut self, ui: &mut Ui<'_>) {
+        if !self.product.connected {
+            ui.row().w_fill().px(16).py(6).children(|ui| {
+                ui.text(assets::t("native.reconnecting")).text_sm().muted();
+            });
+            return;
+        }
+        if !self.child.ready_to_send() {
+            return;
+        }
+        let Some(summary) = summary_for(&self.product, &self.catalog, &self.child.id) else {
+            return;
+        };
+        if summary.status == ThreadStatus::Running && summary.after_answer.is_none() {
+            let mut now = self.child.timeline.now();
+            if now.text == assets::t("now.work") {
+                now.text = assets::t("item.thinking").into();
+            }
+            let clocks = &mut self.product.catalogue.turn_clocks;
+            let clock = match clocks.get_mut(&self.child.id) {
+                Some(clock) => clock,
+                None => clocks.entry(self.child.id.clone()).or_default(),
+            };
+            let since = clock.child_since(&self.child.timeline, summary.parent_led);
+            if work_log::working(ui, 6., since, &now)
+                && let Some(ordinal) = now.step
+            {
+                if let Some(key) = self.child.timeline.open_step(ordinal) {
+                    self.child.disclosures.entry(key).or_default().expanded = true;
+                }
+                ui.request_repaint();
+            }
+            return;
+        }
+        let outcome = own_outcome(summary).or_else(|| self.child.timeline.actions.finished_child());
+        let label = summary
+            .after_answer
+            .as_deref()
+            .or_else(|| outcome.map(outcome_name));
+        if let Some(label) = label {
+            ui.row()
+                .w_fill()
+                .px(17)
+                .py(6)
+                .gap(6)
+                .items_center()
+                .children(|ui| {
+                    if let Some(outcome) = outcome.filter(|v| *v != Outcome::Running) {
+                        draw_outcome(ui, outcome, None, failure(Some(summary)), true);
+                    }
+                    ui.text(label).text_size(12.5).muted().w_fill().truncate();
+                });
+        }
     }
 
     fn render_child_rows(

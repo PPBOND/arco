@@ -7,8 +7,10 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod deferred;
 #[path = "image_worker.rs"]
 mod image_worker;
+pub(crate) use deferred::DeferredMarkdown;
 pub(crate) use image_worker::{Scaled, Thumbnails};
 #[path = "document_outline.rs"]
 mod outline;

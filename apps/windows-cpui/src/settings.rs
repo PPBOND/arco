@@ -532,7 +532,6 @@ mod voice_tests;
 
 #[path = "settings/about.rs"]
 mod about;
-pub(crate) use about::ReleaseNotes;
 #[path = "settings/controls.rs"]
 mod controls;
 #[path = "settings/general.rs"]

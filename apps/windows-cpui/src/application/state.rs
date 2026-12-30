@@ -160,7 +160,7 @@ pub(crate) struct Host {
 #[derive(Default)]
 pub(crate) struct Updates {
     pub status: Value,
-    pub notes: crate::settings::ReleaseNotes,
+    pub notes: crate::document::DeferredMarkdown,
     #[cfg(windows)]
     pub due: Option<std::time::Instant>,
     #[cfg(windows)]

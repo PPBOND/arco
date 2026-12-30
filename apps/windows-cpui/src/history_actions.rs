@@ -434,6 +434,30 @@ enum Incomplete {
 }
 
 impl Index {
+    /// Older summaries may omit the last turn. Never reuse an outcome from
+    /// before a newer user message when the child is still being restored.
+    pub(crate) fn finished_child(&self) -> Option<crate::child::Outcome> {
+        use crate::child::Outcome;
+        use arco_proto::StopReason;
+        let (&id, item) = self.ends.last_key_value()?;
+        if self
+            .users
+            .last_key_value()
+            .is_some_and(|(&user, _)| user > id)
+        {
+            return None;
+        }
+        let ItemKind::TurnEnd { stop_reason, .. } = &item.kind else {
+            return None;
+        };
+        Some(match stop_reason {
+            StopReason::EndTurn => Outcome::Completed,
+            StopReason::Cancelled => Outcome::Cancelled,
+            StopReason::Error => Outcome::ChildError,
+            StopReason::MaxTokens => Outcome::CutShort,
+            StopReason::Refusal => Outcome::Refused,
+        })
+    }
     // Inspect the indexed tail only. A progress update before the last command
     // is not a final answer, and older pages cannot displace the newest turn.
     fn incomplete(&self, last_work: Option<u64>, may_be_running: bool) -> Option<Incomplete> {

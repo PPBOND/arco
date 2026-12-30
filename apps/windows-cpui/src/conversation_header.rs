@@ -17,6 +17,13 @@ impl Default for TurnClock {
 }
 
 impl TurnClock {
+    pub(crate) fn child_since(&mut self, timeline: &Timeline, led: bool) -> Instant {
+        if !timeline.provisional {
+            self.reconcile(timeline, led);
+        }
+        self.since
+    }
+
     fn reconcile(&mut self, timeline: &Timeline, led: bool) {
         // A previous turn end can disappear from a short page and reappear on
         // paging back. Only an end beyond the observed tail starts a new clock.
