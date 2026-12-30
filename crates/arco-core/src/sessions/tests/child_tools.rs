@@ -631,6 +631,15 @@ async fn computer_grants_are_separate_and_end_with_the_turn() {
     assert!(server.url.ends_with("/api/computer-tools"));
     assert!(setup.core.child_tools.find(&server.token).is_none());
     let grant = setup.core.computer_tools.find(&server.token).unwrap();
+    for (asked, expected) in [("2025-11-25", "2025-11-25"), ("unknown", "2025-06-18")] {
+        let initialize = json!({"id":0,"method":"initialize","params":{"protocolVersion":asked}});
+        let reply = setup
+            .core
+            .answer_computer(&grant, initialize)
+            .await
+            .unwrap();
+        assert_eq!(reply["result"]["protocolVersion"], expected);
+    }
     let list = json!({"id":1,"method":"tools/list"});
     let reply = setup
         .core

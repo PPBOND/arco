@@ -34,10 +34,7 @@ impl Core {
                 {
                     *grant.relay.lock().unwrap() = Some(process);
                 }
-                let revision = match message["params"]["protocolVersion"].as_str() {
-                    Some(v @ ("2024-11-05" | "2025-03-26" | "2025-11-25")) => v,
-                    _ => "2025-06-18",
-                };
+                let revision = super::child_tools::protocol_revision(&message["params"]);
                 json!({"protocolVersion":revision,"capabilities":{"tools":{}},"serverInfo":{"name":ToolServer::COMPUTER_NAME,"version":env!("CARGO_PKG_VERSION")}})
             }
             "ping" => json!({}),

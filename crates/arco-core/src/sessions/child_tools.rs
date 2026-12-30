@@ -21,6 +21,14 @@ const ROW_WAIT: Duration = Duration::from_millis(1500);
 /// The revisions of the protocol in which these few messages are the same, the newest first.
 const REVISIONS: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 
+pub(super) fn protocol_revision(params: &Value) -> &'static str {
+    let asked = params["protocolVersion"].as_str().unwrap_or_default();
+    REVISIONS
+        .into_iter()
+        .find(|revision| *revision == asked)
+        .unwrap_or("2025-06-18")
+}
+
 #[derive(Default)]
 pub(crate) struct ChildTools {
     address: OnceLock<SocketAddr>,
@@ -382,16 +390,12 @@ impl Core {
         let id = message.get("id").filter(|id| !id.is_null())?.clone();
         let params = &message["params"];
         let result = match message["method"].as_str().unwrap_or_default() {
-            "initialize" => {
-                let asked = params["protocolVersion"].as_str().unwrap_or_default();
-                let known = REVISIONS.into_iter().find(|revision| *revision == asked);
-                Ok(json!({
-                    "protocolVersion": known.unwrap_or(REVISIONS[1]),
-                    "capabilities": {"tools": {}},
-                    "serverInfo": {"name": ToolServer::NAME, "version": env!("CARGO_PKG_VERSION")},
-                    "instructions": children::INSTRUCTIONS,
-                }))
-            }
+            "initialize" => Ok(json!({
+                "protocolVersion": protocol_revision(params),
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": ToolServer::NAME, "version": env!("CARGO_PKG_VERSION")},
+                "instructions": children::INSTRUCTIONS,
+            })),
             "ping" => Ok(json!({})),
             "tools/list" => {
                 let agents = format!(
