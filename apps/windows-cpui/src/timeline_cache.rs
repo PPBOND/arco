@@ -310,6 +310,10 @@ pub(super) fn estimate(timeline: &mut Timeline, limit: usize) -> Option<usize> {
             budget.add(stream.container_tail.cache_bytes(budget.remaining())?)?;
             budget.string(&stream.buffer)?;
             budget.string(&stream.tail_raw)?;
+            slots::<super::LiveFence>(&mut budget, stream.closed.capacity())?;
+            for fence in &stream.closed {
+                budget.string(&fence.language)?;
+            }
             optional(&mut budget, &stream.table)?;
         }
         if let Some((_, selection)) = &timeline.selection_snapshot {

@@ -190,13 +190,12 @@ impl StreamRows<'_> {
         }
     }
 
-    /// The unfinished line of an open code block, in its card and colors like the ones above it.
-    fn code_tail(&mut self, continued: bool) -> Block {
-        let state = &mut *self.state;
+    fn code_tail(&self, continued: bool) -> Block {
+        let state = &*self.state;
         if state.code_pending_len == 0 {
             return Block::Live(String::new());
         }
-        let mut block = state.syntax.as_mut().unwrap().unfinished(&state.tail_raw);
+        let mut block = crate::syntax::Code::unfinished(&state.tail_raw);
         if continued {
             block.ensure_markup().join_previous = true;
         }
@@ -281,6 +280,7 @@ impl StreamRows<'_> {
             block: Block::Live(String::new()),
         });
         self.state.physical_continuation = !text.ends_with('\n');
+        self.state.committed += text.len();
         if text.ends_with('\n') {
             self.state.table_fragments = false;
         }
@@ -324,13 +324,21 @@ impl StreamRows<'_> {
     }
 
     fn close_fence(&mut self, text: &str) -> Vec<Block> {
-        if let Some(Block::CodeHeader(_, code)) = self
-            .state
-            .header
-            .and_then(|part| self.rows.get_mut(self.first + part))
-            .map(|row| row.block.content_mut())
+        if let Some(header) = self.state.header
+            && let Some(Block::CodeHeader(language, code)) = self
+                .rows
+                .get_mut(self.first + header)
+                .map(|row| row.block.content_mut())
         {
             code.truncate(code.len().saturating_sub(text.len()));
+            if let Some(fence) = super::LiveFence::from_header(
+                language,
+                code,
+                self.state.committed,
+                header + 1..self.state.part,
+            ) {
+                self.state.closed.push(fence);
+            }
         }
         self.state.fence = None;
         self.state.syntax = None;

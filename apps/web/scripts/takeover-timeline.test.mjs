@@ -53,6 +53,59 @@ function assertStill(earlier, later, count = Object.keys(earlier).length) {
   for (const [text, top] of kept) assert(Math.abs(later[text] - top) <= 1, `"${text}" moved from ${top} to ${later[text]}`);
 }
 
+test("streaming code waits for highlighting and a corrected answer measures its new picture", options, async () => {
+  await open({ query: "&present=1" });
+  const sendAnswer = (type, text, streaming) => page.evaluate(`(() => {
+    const threadId = ${JSON.stringify(THIRD)};
+    const item = { id: "code", ordinal: 4, turnId: "code", type: "agent_message", text: ${JSON.stringify(text)}, streaming: ${streaming} };
+    host.threads.get(threadId)[4] = item;
+    host.emit({ event: "thread.event", data: { threadId, seq: ++host.seq, event: { type: "${type}", item } } });
+  })()`);
+  const code = "```rust\nlet n = 42;\n```";
+  const block = `document.querySelector("[data-item-id='code'] pre code")`;
+  await sendAnswer("item_added", code, true);
+  await page.until(`${block}?.textContent.includes('42')`, "plain code");
+  assert.equal(await page.evaluate(`${block}.querySelectorAll('span').length`), 0);
+  for (const name of ["before.png", "after.png"]) {
+    await sendAnswer("item_updated", code + "\n\n![pic](./" + name + ")", false);
+    await page.until(`host.calls.some(c => c.method === 'workspace.imageSizes' && c.params.paths.includes('${name}'))`, name);
+  }
+  await page.until(`${block}?.querySelector("span")`, "settled syntax colors");
+  assert.deepEqual(page.errors, []);
+});
+
+test("a long work group opens at its tail and keeps earlier steps available", options, async () => {
+  await open({ query: "&present=1" });
+  await page.evaluate(`(() => {
+    const threadId = ${JSON.stringify(THIRD)};
+    const items = host.threads.get(threadId);
+    for (let n = 0; n < 96; n++) {
+      const step = n === 8 ? { type: "notice", level: "info", text: "Needle step" } : { ...items[1], callId: "step-" + n };
+      const item = { ...step, id: "step-" + n, turnId: "many", ordinal: items.length };
+      items.push(item);
+      host.emit({ event: "thread.event", data: { threadId, seq: ++host.seq, event: { type: "item_added", item } } });
+    }
+  })()`);
+  const group = `document.querySelector("[data-row-id='group:step-0']")`;
+  await page.until(`${group}?.querySelector("[role=button]")`, "the work group");
+  await page.evaluate(`${group}.querySelector("[role=button]").click()`);
+  await page.until(`${group}?.querySelector("[data-item-id='step-95']")`, "the last step");
+  const count = `${group}.querySelectorAll(".work-steps > [data-item-id]").length`;
+  assert.equal(await page.evaluate(count), 32);
+  for (const expected of [64, 96]) {
+    await page.evaluate(`[...${group}.querySelectorAll("button")].find(b => b.innerText.includes("加载更早")).click()`);
+    await page.until(`${count} === ${expected}`, "another page of steps");
+  }
+  assert(await page.evaluate(`!!${group}.querySelector("[data-item-id='step-0']")`));
+  await page.evaluate(`${group}.querySelector("[role=button]").click()`);
+  await page.until(`!${group}.querySelector(".work-steps")`, "the collapsed group");
+  await page.evaluate("dispatchEvent(new KeyboardEvent('keydown', { key: 'f', ctrlKey: true, bubbles: true }))");
+  await page.until("document.querySelector('[role=search] input')", "the search");
+  await page.send("Input.insertText", { text: "Needle step" });
+  await page.until(has("Needle step"), "a search result outside the last page");
+  assert.deepEqual(page.errors, []);
+});
+
 test("scrolling up goes past both takeovers to the first message of the first model", options, async () => {
   await open();
   await up(has("Pi 已接手"));

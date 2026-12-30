@@ -58,6 +58,10 @@ impl Conversation {
         let at = ui.top_row(list);
         let place = self.place(viewport, &mut leads, at);
         let input = history_load::ScrollInput::for_list(ui, list, at.0 <= 1);
+        let mapped = self.timeline.code_restore.take();
+        if self.restore.is_none() {
+            self.restore = mapped;
+        }
         let wheeling = input.wheel != 0.;
         if wheeling {
             self.cancel_find_reveal();
@@ -158,6 +162,7 @@ impl Conversation {
         (at, place): ((usize, f32), Option<Place>),
     ) {
         if jump {
+            self.timeline.reading = None;
             self.cancel_find_reveal();
             self.restore = None;
             self.bookmarks.remove(&self.selected);
@@ -180,6 +185,7 @@ impl Conversation {
             self.find_reveal.take_if(|at| Some(*at) == sought.ordinal());
             place
         } else if ui.is_scrolled_to_end(list) {
+            self.timeline.reading = None;
             self.bookmarks.remove(&self.selected);
             return;
         } else if let Some(place) = place {
@@ -188,6 +194,7 @@ impl Conversation {
         } else {
             return;
         };
+        self.timeline.reading = Some(place);
         if let Some(kept) = self.bookmarks.get_mut(&self.selected) {
             *kept = place;
         } else {

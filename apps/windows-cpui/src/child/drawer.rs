@@ -476,7 +476,7 @@ impl Conversation {
             ui.request_repaint_after(std::time::Duration::ZERO);
         }
         if let Some((ordinal, part)) = self.child.timeline.user_folds.code.take() {
-            self.child.timeline.toggle_code(ordinal, part);
+            self.child.timeline.click_code(ordinal, part, ui.waker());
             ui.request_repaint_after(std::time::Duration::ZERO);
         }
         if older {

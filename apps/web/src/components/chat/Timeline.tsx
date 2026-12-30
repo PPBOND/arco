@@ -1,14 +1,14 @@
 import { AgentIcon } from "../AgentIcon";
 import { PicturesContext } from "../ui/ZoomableImage";
 import { GroupImages, isImageStep } from "./ImageStep";
-import { expectSizes } from "./inlineImages";
+import { expectSizes, type ImageSource } from "./inlineImages";
 import { replyPictures } from "./Markdown";
 import { AgentCards } from "./AgentCards";
 import { ChildNews } from "./MessageSource";
 import { conversationPictures } from "./pictures";
 import { foldedPreambleIds } from "./foldedPreambles";
 import { ArrowDownIcon, FilePenIcon, FileTextIcon, GlobeIcon, ImageIcon, SparklesIcon, TerminalIcon, WrenchIcon } from "~/components/icons";
-import { Fragment, memo, type ReactNode, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { createContext, Fragment, memo, type ReactNode, use, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { ContentBlock, Item, ItemOf, RewindFilesResult } from "~/api/types";
 import { type MessageKey, type Translate, useT } from "~/i18n";
 import { pageVisible } from "~/lib/pageVisible";
@@ -562,11 +562,35 @@ function workSummary(items: Item[], t: Translate): { icon?: ReactNode; text: Rea
   return parts;
 }
 
+const STEP_PAGE = 32;
+const FollowingTimeline = createContext(false);
+
 function GroupItems({ items, threadId }: { items: Item[]; threadId: string }) {
+  const t = useT();
+  const find = use(FindRevealContext);
+  const step = use(StepRevealContext);
+  // Keep inspected steps mounted when a live group grows or a page is prepended.
+  const following = use(FollowingTimeline);
+  const [first, setFirst] = useState<number>();
+  const tail = Math.max(0, items.length - STEP_PAGE);
+  let start = first === undefined ? tail : Math.min(tail, lowerBound(items, item => item.ordinal >= first));
+  if (start && (find || step)) {
+    const target = items.findIndex(item => item.id === find?.itemId || item.id === step?.id);
+    if (target >= 0 && target < start) start = target;
+  }
+  const visible = items[start]!.ordinal;
+  useLayoutEffect(() => {
+    if (!following || start < tail) setFirst(current => Math.min(current ?? visible, visible));
+  }, [following, start, tail, visible]);
   return (
     <StepsContext value={true}>
-      <div className="work-steps mb-1">
-        {items.map((item) => {
+      {start > 0 && (
+        <Button size="xs" variant="outline" onClick={() => setFirst(items[Math.max(0, start - STEP_PAGE)]!.ordinal)}>
+          {t("thread.loadOlder")}
+        </Button>
+      )}
+      <div className="work-steps mb-1" onFocusCapture={() => setFirst(visible)} onPointerDownCapture={() => setFirst(visible)}>
+        {(start ? items.slice(start) : items).map((item) => {
           const beside = item.type === "agent_message";
           return (
             <div
@@ -1148,19 +1172,27 @@ function ScrollingTimeline({
     return older.length ? [...older, ...page] : page;
   }, [dockRequests, thread?.items, thread?.pendingRequests, begins]);
   const cwd = thread?.summary.cwd ?? null;
-  const measuredRef = useRef(new Set<string>());
+  const measured = useMemo(() => ({ pages: new WeakSet<Item[]>(), replies: new WeakSet<Item>() }), [threadId, cwd]);
   // The pictures of a page have their room before the reader gets to them.
   useEffect(() => {
-    const sources = [];
-    for (const list of [...(history?.segments.map((segment) => segment.items) ?? []), items]) {
-      for (const item of list) {
-        if (item.type !== "agent_message" || item.streaming || measuredRef.current.has(item.id)) continue;
-        measuredRef.current.add(item.id);
+    const sources: ImageSource[] = [];
+    const scan = (list: Item[]) => {
+      if (measured.pages.has(list)) return;
+      const change = itemListChanges.get(list);
+      const previous = change?.previous.deref();
+      const start = change && previous && measured.pages.has(previous) ? Math.max(0, change.from) : 0;
+      for (let i = start; i < list.length; i++) {
+        const item = list[i]!;
+        if (item.type !== "agent_message" || item.streaming || measured.replies.has(item)) continue;
+        measured.replies.add(item);
         for (const picture of replyPictures(item.text, cwd)) sources.push(picture.source);
       }
-    }
+      measured.pages.add(list);
+    };
+    history?.segments.forEach(segment => scan(segment.items));
+    scan(items);
     if (sources.length) expectSizes(sources);
-  }, [history?.segments, items, cwd]);
+  }, [history?.segments, items, cwd, measured]);
   const scrollerRef = useRef<HTMLDivElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
   const [memory] = useState(() => scrollMemory.get(threadId));
@@ -2118,8 +2150,10 @@ function ScrollingTimeline({
                       next={earlier.parts[index + 1]?.segment} gap={index + 1 === earlier.parts.length ? gap : null} />
                   ) : null;
                 })}
-                <TimelineRows rows={rows} previous={pastCount + ownStart > firstRow ? segments[pastCount + ownStart - 1] : undefined}
-                  bottom={rowWindow.bottom} model={model} items={items} threadId={threadId} />
+                <FollowingTimeline value={followMode === "following"}>
+                  <TimelineRows rows={rows} previous={pastCount + ownStart > firstRow ? segments[pastCount + ownStart - 1] : undefined}
+                    bottom={rowWindow.bottom} model={model} items={items} threadId={threadId} />
+                </FollowingTimeline>
               </FindRevealContext>
             </Fragment>
           )}

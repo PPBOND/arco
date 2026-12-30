@@ -8,6 +8,22 @@ use std::borrow::Cow;
 /// shows nothing.
 pub(crate) fn unfinished(line: &str) -> Block {
     let text = line.trim_end_matches(['\r', '\n']);
+    // A growing sentence without Markdown delimiters is a single body run.
+    if text.starts_with(char::is_alphabetic)
+        && !text.ends_with(char::is_whitespace)
+        && text
+            .bytes()
+            .all(|b| !b.is_ascii() || b.is_ascii_alphanumeric() || b" .,!?;:()-".contains(&b))
+    {
+        return Block::Paragraph(
+            vec![super::Run {
+                text: text.into(),
+                ..Default::default()
+            }]
+            .into(),
+            crate::typography::BODY,
+        );
+    }
     if bare_mark(text) {
         return Block::Live(String::new());
     }
@@ -324,6 +340,41 @@ mod tests {
             close_marks(&format!("{prefix}{nested}[文档")),
             format!("{prefix}{nested}文档")
         );
+    }
+
+    #[test]
+    fn growing_sentences_match_the_markdown_parser_up_to_the_first_markup() {
+        for line in [
+            "Hello, world!",
+            "中文进度 123",
+            "URL: https://example.com",
+            "a **bold**",
+            "one &amp; two",
+            "外层\n# heading",
+        ] {
+            for (end, _) in line
+                .char_indices()
+                .skip(1)
+                .chain(std::iter::once((line.len(), ' ')))
+            {
+                let slice = &line[..end];
+                let expected = markdown(&closed(slice));
+                if let [Block::Paragraph(reference, size)] = expected.as_slice() {
+                    let Block::Paragraph(actual, actual_size) = unfinished(slice) else {
+                        panic!("{slice}")
+                    };
+                    assert_eq!(actual_size, *size);
+                    assert_eq!(actual.len(), reference.len(), "{slice}");
+                    for (a, b) in actual.iter().zip(reference.iter()) {
+                        assert_eq!(
+                            (&a.text, &a.link, a.bold, a.italic),
+                            (&b.text, &b.link, b.bold, b.italic),
+                            "{slice}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]

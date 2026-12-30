@@ -445,6 +445,8 @@ impl Cache {
     }
 
     pub(crate) fn put(&mut self, id: String, mut state: State, now: Instant) -> Vec<String> {
+        // A queued expansion must not grow a parked timeline after it has been measured.
+        state.timeline.cancel_code_expansion();
         let mut evicted = self.expire(now);
         evicted.retain(|expired| expired != &id);
         self.remove(&id);

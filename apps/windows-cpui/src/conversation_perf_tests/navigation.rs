@@ -1019,6 +1019,9 @@ fn perf_streaming() {
     for size in sizes() {
         let items = conversation_items(size, "tail-marker-stream");
         let mut samples = Samples::default();
+        let mut delta_ms = Vec::new();
+        let mut total_ms = Vec::new();
+        let chunks = stream_chunks();
         let mut bench = Bench::new(loaded(&items), true);
         for run in 0..RUNS {
             bench.reopen();
@@ -1035,10 +1038,14 @@ fn perf_streaming() {
             ));
             bench.settle(5, None);
             let mut text = String::new();
-            for chunk in stream_chunks().iter().take(200) {
+            for chunk in chunks.iter().take(200) {
+                let start = Instant::now();
                 bench.conversation().timeline.delta(&id, chunk);
+                let delta = start.elapsed();
                 text.push_str(chunk);
                 let (elapsed, phases, _) = bench.frame();
+                delta_ms.push(delta.as_secs_f64() * 1000.);
+                total_ms.push((delta + elapsed).as_secs_f64() * 1000.);
                 samples.push(elapsed, phases);
             }
             bench.conversation().timeline.set(item(
@@ -1050,7 +1057,15 @@ fn perf_streaming() {
                 },
             ));
         }
-        results.push(json!({"messages": size, "stream": report(&samples)}));
+        let worst = (0..total_ms.len())
+            .max_by(|&a, &b| total_ms[a].total_cmp(&total_ms[b]))
+            .unwrap();
+        let phases = &samples.phases[worst];
+        results.push(json!({"messages": size, "stream": report(&samples),
+            "delta_ms": stats(&delta_ms), "delta_and_frame_ms": stats(&total_ms),
+            "worst": {"sample": worst, "delta_ms": delta_ms[worst], "passes": phases.passes,
+                "build_us": phases.build.as_micros(), "layout_us": phases.layout.as_micros(),
+                "prepare_us": phases.prepare.as_micros(), "draw_us": phases.draw.as_micros()}}));
     }
     emit("streaming", json!(results));
 }

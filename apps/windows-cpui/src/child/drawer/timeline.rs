@@ -277,6 +277,10 @@ impl State {
             leads.place(Spot::Item(ordinal, part), at.1)
         });
         let input = crate::history_load::ScrollInput::for_list(ui, list, at.0 <= 1);
+        let mapped = child.timeline.code_restore.take();
+        if child.restore.is_none() {
+            child.restore = mapped;
+        }
         if input.wheel != 0. || ui.input().pressed && list.hovered() {
             child.restore = None;
         }
@@ -298,6 +302,7 @@ impl State {
                         .upward
                         .fill_short_page(child.history_before, || ui.request_repaint())));
         child.keep_place(ui, list, &mut leads, (at, place));
+        child.timeline.reading = child.bookmark;
         leads.end(ui, list);
         child.follow(ui, list);
         older || can_load && child.restore.is_some()

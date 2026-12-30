@@ -8,22 +8,31 @@ pub(super) fn markdown_impl<I>(
     review: bool,
     capture: Option<&mut stream::Capture>,
 ) -> (Vec<Block<I>>, Vec<(u32, u32)>) {
-    render(text, review, capture, false)
+    render(text, review, capture, false, None)
 }
 
 pub(crate) fn history_markdown(text: &str) -> Vec<PreparedBlock> {
-    render(text, false, None, true).0
+    render(text, false, None, true, None).0
 }
 
-fn render<I>(
+type ReuseCode<'a> = dyn FnMut(usize, std::ops::Range<usize>, &str, &str) -> bool + 'a;
+
+/// The caller supplies the existing rows for matched top-level fences before display.
+pub(crate) fn final_markdown<'a>(text: &str, reuse: &'a mut ReuseCode<'a>) -> Vec<PreparedBlock> {
+    render(text, false, None, true, Some(reuse)).0
+}
+
+fn render<'a, I>(
     text: &str,
     review: bool,
-    capture: Option<&mut stream::Capture>,
+    capture: Option<&'a mut stream::Capture>,
     folded_history: bool,
+    reuse: Option<&'a mut ReuseCode<'a>>,
 ) -> (Vec<Block<I>>, Vec<(u32, u32)>) {
     let links = text.contains("://");
     let mut renderer = Renderer::new(capture, review, links);
     renderer.folded_history = folded_history;
+    renderer.reuse = reuse;
     let mut ranges = Vec::new();
     let mut review_lines = review.then(|| ReviewLines::new(text));
     let events = Parser::new_ext(
@@ -121,6 +130,7 @@ fn extend_ranges(
 }
 
 struct Renderer<'a, I> {
+    reuse: Option<&'a mut ReuseCode<'a>>,
     links: bool,
     review: bool,
     structure: Structure<'a>,
@@ -149,6 +159,7 @@ struct Renderer<'a, I> {
 impl<'a, I> Renderer<'a, I> {
     fn new(capture: Option<&'a mut stream::Capture>, review: bool, links: bool) -> Self {
         Self {
+            reuse: None,
             links,
             review,
             structure: Structure {
@@ -434,6 +445,7 @@ impl<'a, I> Renderer<'a, I> {
     // Highlight the same complete source that copy and expansion use.
     fn finish_code(&mut self, text: &str, range: std::ops::Range<usize>) {
         let body_end = self.code_body_end.take();
+        let header_index = self.out.len().saturating_sub(1);
         let Some(header) = self.out.last_mut().map(Block::content_mut) else {
             return;
         };
@@ -452,6 +464,13 @@ impl<'a, I> Renderer<'a, I> {
             && closed()
         {
             *header = Block::Diagram(std::mem::take(source));
+            return;
+        }
+        if self.structure.path.is_empty()
+            && let Some(reuse) = self.reuse.as_mut()
+            && reuse(header_index, range, language, source)
+        {
+            self.out.push(Block::CodeEnd);
             return;
         }
         let lines = if self.folded_history {

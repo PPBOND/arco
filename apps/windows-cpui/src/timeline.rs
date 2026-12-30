@@ -7,6 +7,8 @@ pub(crate) mod cache;
 
 pub(crate) struct Prepared {
     blocks: Vec<crate::document::PreparedBlock>,
+    /// Final header index and the matching range of live code rows within this item.
+    reused: Vec<(usize, std::ops::Range<usize>)>,
     stream: Option<Stream>,
     tool_summary: Option<crate::tool_diff::Summary>,
     user_spans: Vec<(usize, usize, Vec<crate::user_message::Span>)>,
@@ -19,6 +21,7 @@ impl Prepared {
         );
         Self {
             blocks: self.blocks.clone(),
+            reused: Vec::new(),
             stream: None,
             tool_summary: None,
             user_spans: Vec::new(),
@@ -27,6 +30,10 @@ impl Prepared {
 }
 
 pub(crate) fn prepare_history(item: &Item) -> Prepared {
+    prepare_with_code(item, &[])
+}
+
+fn prepare_with_code(item: &Item, fences: &[LiveFence]) -> Prepared {
     if let ItemKind::AgentMessage {
         text,
         streaming: true,
@@ -36,6 +43,7 @@ pub(crate) fn prepare_history(item: &Item) -> Prepared {
         let stream = Stream::start(&mut rows, item.ordinal, text);
         Prepared {
             blocks: rows.into_iter().map(|row| detach(row.block)).collect(),
+            reused: Vec::new(),
             stream: Some(stream),
             tool_summary: None,
             user_spans: Vec::new(),
@@ -43,12 +51,31 @@ pub(crate) fn prepare_history(item: &Item) -> Prepared {
     } else if let ItemKind::ToolCall(call) = &item.kind {
         Prepared {
             blocks: Vec::new(),
+            reused: Vec::new(),
             stream: None,
             tool_summary: Some(crate::tool_diff::summarize(&call.content)),
             user_spans: Vec::new(),
         }
     } else {
+        let mut reused = Vec::new();
         let blocks = match &item.kind {
+            ItemKind::AgentMessage { text, .. } if !fences.is_empty() => {
+                let mut fences = fences.iter().peekable();
+                crate::document::final_markdown(text, &mut |header, range, language, source| {
+                    while fences.next_if(|f| f.body.start < range.start).is_some() {}
+                    let Some(fence) = fences.next_if(|f| f.body.start < range.end) else {
+                        return false;
+                    };
+                    if fence.body.end > range.end
+                        || fence.language != language
+                        || text.get(fence.body.clone()) != Some(source)
+                    {
+                        return false;
+                    }
+                    reused.push((header, fence.rows.clone()));
+                    true
+                })
+            }
             ItemKind::AgentMessage { text, .. } => crate::document::history_markdown(text),
             // These are localized or indexed directly from the original item.
             ItemKind::Reasoning { .. } | ItemKind::Request(_) => Vec::new(),
@@ -67,6 +94,7 @@ pub(crate) fn prepare_history(item: &Item) -> Prepared {
         }
         Prepared {
             blocks,
+            reused,
             stream: None,
             tool_summary: None,
             user_spans,
@@ -155,6 +183,9 @@ pub struct Timeline {
     /// never joins it.
     pub(crate) provisional: bool,
     code_open: CodeOpen,
+    pub(crate) reading: Option<crate::reading::Place>,
+    pub(crate) code_restore: Option<crate::reading::Place>,
+    expanding: Option<ExpandingCode>,
     selection: Option<TrackedSelection>,
     selection_snapshot: Option<(cpui::SelectionRange, String)>,
     selection_detach: Option<cpui::SelectionRange>,
@@ -165,8 +196,15 @@ pub struct Timeline {
     pub(crate) paced: bool,
 }
 
+struct ExpandingCode {
+    ordinal: u64,
+    fence: usize,
+    ready: std::sync::mpsc::Receiver<Vec<crate::document::PreparedBlock>>,
+}
+
 struct FinalMessage {
     item: std::sync::Arc<Item>,
+    fences: Option<std::sync::Arc<[LiveFence]>>,
     ready: Option<std::sync::mpsc::Receiver<Prepared>>,
     suffix: String,
 }
@@ -203,9 +241,37 @@ use selection::matching_selection;
 pub(crate) use selection::visit_cells;
 use selection::{TrackedSelection, remap_selection, selected_rows};
 
+#[derive(Clone)]
+struct LiveFence {
+    language: String,
+    body: std::ops::Range<usize>,
+    rows: std::ops::Range<usize>,
+}
+
+impl LiveFence {
+    fn from_header(
+        language: &str,
+        code: &str,
+        end: usize,
+        rows: std::ops::Range<usize>,
+    ) -> Option<Self> {
+        // A split physical line has a different syntax history from the canonical parser.
+        if rows.is_empty() || code.lines().count() != rows.len() {
+            return None;
+        }
+        Some(Self {
+            language: language.to_owned(),
+            body: end.checked_sub(code.len())?..end,
+            rows,
+        })
+    }
+}
+
 #[derive(Default)]
 struct Stream {
     ordinal: u64,
+    committed: usize,
+    closed: Vec<LiveFence>,
     part: usize,
     fence: Option<(u8, usize)>,
     syntax: Option<crate::syntax::Code>,

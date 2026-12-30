@@ -315,7 +315,7 @@ impl Conversation {
             ui.request_repaint_after(std::time::Duration::ZERO);
         }
         if let Some((ordinal, part)) = self.timeline.user_folds.code.take() {
-            self.timeline.toggle_code(ordinal, part);
+            self.timeline.click_code(ordinal, part, ui.waker());
             ui.request_repaint_after(std::time::Duration::ZERO);
         }
         for (id, ordinal, revision) in tool_requests {

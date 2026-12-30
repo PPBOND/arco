@@ -77,6 +77,9 @@ impl Reveal {
     }
 
     fn live_cut(&mut self, now: Instant) -> (usize, usize) {
+        if self.done.is_some() && self.waiting().len() >= CATCH_UP_BYTES {
+            return (self.waiting().len(), self.left);
+        }
         let since = self.at.replace(now).map_or(STEP, |at| now - at);
         let share = if self.done.is_some() {
             let due = self.due.get_or_insert(now + REST.saturating_sub(since));
@@ -126,6 +129,34 @@ impl Stream {
 }
 
 impl Timeline {
+    /// An agent can send the entire first packet as an item rather than a delta.
+    pub(super) fn pace_first(&mut self, item: &mut Item) -> bool {
+        let ItemKind::AgentMessage {
+            text,
+            streaming: true,
+        } = &mut item.kind
+        else {
+            return false;
+        };
+        if !self.paced()
+            || text.len() < CATCH_UP_BYTES
+            || self.ids.contains_key(&item.id)
+            || self.final_messages.contains_key(&item.id)
+        {
+            return false;
+        }
+        self.settle();
+        let text = std::mem::take(text);
+        self.reveal = Reveal {
+            id: item.id.clone(),
+            left: text.chars().count(),
+            text,
+            frame: self.reveal.frame,
+            ..Default::default()
+        };
+        true
+    }
+
     /// Tests see each piece at once unless they ask for the pace.
     fn paced(&self) -> bool {
         #[cfg(test)]
@@ -219,7 +250,11 @@ impl Timeline {
     /// Shows all that has arrived.
     pub(crate) fn settle(&mut self) {
         let waiting = self.reveal.take_pending();
-        if !waiting.text.is_empty() {
+        // The authoritative final already owns the suffix, including late deltas.
+        // Let its background parser handle a large backlog once.
+        if !waiting.text.is_empty()
+            && (waiting.done.is_none() || waiting.waiting().len() < CATCH_UP_BYTES)
+        {
             self.delta(&waiting.id, waiting.waiting());
         }
         if let Some(item) = waiting.done {
@@ -283,10 +318,21 @@ fn next_cut(text: &str, count: usize, share: f32) -> (usize, usize) {
     }
     let wanted = (count as f32 * share).ceil().max(2.) as usize;
     let mut before = None;
+    let mut lines = 0;
     for (n, (at, next)) in text.char_indices().enumerate() {
-        if n >= wanted && before.is_some_and(|before| !joined(before, next)) {
+        // A delayed frame or a single large agent packet must not turn into
+        // an unbounded number of Markdown rows in one layout pass.
+        if (n >= wanted || at >= CATCH_UP_BYTES || lines >= 128)
+            && before.is_some_and(|prev: char| {
+                !joined(prev, next)
+                    || at >= CATCH_UP_BYTES
+                        && prev.is_ascii_alphanumeric()
+                        && next.is_ascii_alphanumeric()
+            })
+        {
             return (at, n);
         }
+        lines += usize::from(next == '\n');
         before = Some(next);
     }
     (text.len(), count)
@@ -331,6 +377,40 @@ mod tests {
             .actions
             .streaming_text(1, "reply")
             .map_or(0, |text| text.chars().count())
+    }
+
+    #[test]
+    fn a_large_first_item_uses_the_same_bounded_path_as_a_delta() {
+        let mut t = Timeline {
+            paced: true,
+            ..Default::default()
+        };
+        let body = format!("```cpp\n{}```\n", "if(x){y++;}\n".repeat(3000));
+        let first = message(&body, true);
+        let ItemKind::AgentMessage { text, .. } = &first.kind else {
+            unreachable!()
+        };
+        let allocation = text.as_ptr();
+        t.set_live(first);
+        assert_eq!(t.reveal.text.as_ptr(), allocation);
+        assert_eq!(shown(&t), 0);
+        let now = Instant::now();
+        assert!(t.reveal(now));
+        let prefix = t.actions.streaming_text(1, "reply").unwrap();
+        assert!(prefix.lines().count() <= 128 && prefix.len() <= CATCH_UP_BYTES);
+        assert!(body.starts_with(prefix) && !prefix.is_empty());
+        t.set_live(message(&body, true));
+        t.receive("reply", "追加");
+        for i in 1..150 {
+            if !t.reveal(now + STEP * i) {
+                break;
+            }
+        }
+        assert_eq!(
+            t.actions.streaming_text(1, "reply"),
+            Some(format!("{body}追加").as_str())
+        );
+        assert!(t.reveal.waiting().is_empty());
     }
 
     #[test]
@@ -418,6 +498,76 @@ mod tests {
             }
             assert!(!timeline.has_stream("reply"));
         }
+    }
+
+    #[test]
+    #[ignore = "compare the first frame of a dense Markdown burst"]
+    fn perf_dense_burst() {
+        let text = "**line**\n\n".repeat(4096);
+        let mut wanted = (text.len() as f32 * share_after(STEP)).ceil() as usize;
+        while joined(
+            text.as_bytes()[wanted - 1] as char,
+            text.as_bytes()[wanted] as char,
+        ) {
+            wanted += 1;
+        }
+        for round in 0..7 {
+            for bounded in [round % 2 == 0, round % 2 != 0] {
+                let mut t = paced();
+                t.receive("reply", &text);
+                let start = Instant::now();
+                if bounded {
+                    t.reveal(start);
+                } else {
+                    // Same first-frame share without the row and byte limits.
+                    t.delta("reply", &text[..wanted]);
+                }
+                let elapsed = start.elapsed();
+                let shown = t.actions.streaming_text(1, "reply").unwrap();
+                assert!(text.starts_with(shown) && !shown.is_empty());
+                if round != 0 {
+                    eprintln!(
+                        "burst bounded={bounded} shown={} first_us={}",
+                        shown.len(),
+                        elapsed.as_micros()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_dense_burst_is_bounded_and_the_worker_keeps_late_text() {
+        let mut timeline = paced();
+        let text = "**中文**\n\n".repeat(4000);
+        let start = Instant::now();
+        timeline.receive("reply", &text);
+        assert!(timeline.reveal(start));
+        let prefix = timeline
+            .actions
+            .streaming_text(1, "reply")
+            .unwrap()
+            .to_owned();
+        assert!(prefix.lines().count() <= 128 && prefix.len() <= CATCH_UP_BYTES);
+        timeline.set_live(message(&text, false));
+        timeline.receive("reply", "late");
+        assert!(timeline.reveal(start + STEP));
+        assert_eq!(
+            timeline.actions.streaming_text(1, "reply"),
+            Some(prefix.as_str())
+        );
+        assert_eq!(
+            *timeline.final_messages["reply"].item,
+            message(&format!("{text}late"), false)
+        );
+        let waker = cpui::Waker::new(|| {});
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while timeline.has_pending_final() {
+            assert!(Instant::now() < deadline);
+            timeline.poll_final_messages(&waker);
+            std::thread::yield_now();
+        }
+        assert_eq!(timeline.last_text(), "late");
     }
 
     /// Counting and moving all that waits in every frame would read a long burst about six times.

@@ -77,6 +77,14 @@ pub(super) fn code_lines<I>(blocks: &[Block<I>]) -> usize {
 /// Opens or folds the code block whose control is `blocks[fold]` again, highlighting its lines
 /// anew from the header's text when opening. Returns the header's index.
 pub(crate) fn toggle_code<I>(blocks: &mut Vec<Block<I>>, fold: usize) -> Option<usize> {
+    toggle_code_with_lines(blocks, fold, None)
+}
+
+pub(crate) fn toggle_code_with_lines<I>(
+    blocks: &mut Vec<Block<I>>,
+    fold: usize,
+    prepared: Option<Vec<Block<I>>>,
+) -> Option<usize> {
     let Block::CodeFold(hidden) = blocks.get(fold)?.content() else {
         return None;
     };
@@ -96,7 +104,8 @@ pub(crate) fn toggle_code<I>(blocks: &mut Vec<Block<I>>, fold: usize) -> Option<
         let Block::CodeHeader(language, text) = blocks[header].content() else {
             return None;
         };
-        let mut lines = crate::syntax::Code::new(language).lines_as::<I>(text);
+        let mut lines =
+            prepared.unwrap_or_else(|| crate::syntax::Code::new(language).lines_as(text));
         for line in &mut lines {
             *line = beside(&blocks[fold], std::mem::replace(line, Block::CodeEnd));
         }

@@ -116,6 +116,132 @@ fn streamed_blocks_keep_cross_line_markdown_context_before_the_final_snapshot() 
 }
 
 #[test]
+fn final_code_moves_live_runs_and_preserves_only_inspected_fences() {
+    use crate::reading::Place;
+    let fence = format!("```rust\n{}```", "let x = 1;\n".repeat(21));
+    let source = format!("{fence}\n\n{fence}");
+    let mut t = Timeline::default();
+    t.set_live(item(1, true, &source));
+    let part = t
+        .rows
+        .iter()
+        .rfind(|r| matches!(r.block.content(), Block::Highlighted(_)))
+        .unwrap()
+        .part;
+    let runs_at = |timeline: &Timeline, i: usize| {
+        let Block::Highlighted(runs) = timeline.rows[i].block.content() else {
+            panic!()
+        };
+        runs.as_ptr()
+    };
+    let last = runs_at(&t, part);
+    t.reading = Some(Place::item(1, part, 3.5));
+    t.set_live(item(1, false, &source));
+    let folds = t
+        .rows
+        .iter()
+        .filter_map(|row| match row.block.content() {
+            Block::CodeFold(n) => Some(*n),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(folds, [9, 0]);
+    let new_part = t
+        .rows
+        .iter()
+        .rfind(|r| matches!(r.block.content(), Block::Highlighted(_)))
+        .unwrap()
+        .part;
+    assert_eq!(runs_at(&t, new_part), last);
+    assert_eq!(t.code_restore, Some(Place::item(1, new_part, 3.5)));
+    assert_eq!(t.code_open.len(), 1);
+    assert!(t.code_open.contains(&(1, 1)));
+    t.toggle_code(1, new_part + 1);
+    assert!(t.code_open.is_empty());
+}
+
+#[test]
+fn selected_code_survives_worker_handoff_and_corrected_code_is_reparsed() {
+    let source = format!("```rust\n{}```\n", "let word = 123;\n".repeat(400));
+    let mut t = Timeline::default();
+    t.set_live(item(3, true, &source));
+    t.set_live(item(3, false, &source));
+    let wake = cpui::Waker::new(|| {});
+    t.poll_final_messages(&wake);
+    let selected = range([3, 333, 0], 4, [3, 333, 0], 8);
+    t.track_selection(Some(selected));
+    t.set(item(2, false, "earlier"));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while t.has_pending_final() {
+        assert!(std::time::Instant::now() < deadline);
+        t.poll_final_messages(&wake);
+        std::thread::yield_now();
+    }
+    assert!(t.code_open.contains(&(3, 0)));
+    assert_eq!(t.selection_text(selected), "word");
+    assert_eq!(t.find_part(3, "word", 332), 333);
+    t.set_live(item(4, true, &source));
+    let corrected = item(4, false, "```text\nlet other = 1;\n```\n");
+    t.set_live(corrected);
+    assert!(
+        t.rows.iter().any(|r| r.ordinal == 4
+            && matches!(r.block.content(),
+        Block::Highlighted(lines) if lines[0].text == "let other = 1;" && lines[0].role.is_none()))
+    );
+}
+
+#[test]
+fn code_preview_is_plain_until_the_line_is_committed() {
+    let mut t = Timeline::default();
+    t.set(item(1, true, "```rust\n"));
+    t.delta("1", "let text = \"中文\";");
+    assert!(matches!(t.rows.back().unwrap().block.content(),
+        Block::Highlighted(runs) if runs.len() == 1 && runs[0].role.is_none() && runs[0].text == "let text = \"中文\";"));
+    t.delta("1", "\n");
+    assert!(t.rows.iter().any(|row| matches!(row.block.content(),
+        Block::Highlighted(runs) if runs.iter().any(|run| run.role.is_some_and(|r| r > 0)))));
+}
+
+#[test]
+fn large_code_clicks_expand_once_and_ignore_cancelled_or_replaced_rows() {
+    let source = format!("```rust\n{}```\n", "let x = 42;\n".repeat(400));
+    let mut t = Timeline::default();
+    t.set(item(1, false, &source));
+    let fold = t
+        .rows
+        .iter()
+        .find(|row| matches!(row.block.content(), Block::CodeFold(_)))
+        .unwrap()
+        .part;
+    let wake = cpui::Waker::new(|| {});
+    t.click_code(1, fold, wake.clone());
+    assert!(t.expanding.is_some());
+    t.click_code(1, fold, wake.clone());
+    assert!(t.expanding.is_none());
+    t.click_code(1, fold, wake.clone());
+    t.set(item(1, false, &source.replace("42", "43")));
+    assert!(t.expanding.is_none());
+    t.click_code(1, fold, wake.clone());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while t.expanding.is_some() {
+        assert!(std::time::Instant::now() < deadline);
+        t.poll_final_messages(&wake);
+        std::thread::yield_now();
+    }
+    let mut count = 0;
+    for row in &t.rows {
+        if let Block::Highlighted(runs) = row.block.content() {
+            assert_eq!(
+                runs.iter().map(|r| r.text.as_str()).collect::<String>(),
+                "let x = 43;"
+            );
+            count += 1;
+        }
+    }
+    assert_eq!(count, 400);
+}
+
+#[test]
 fn streamed_tables_and_code_rows_render_incrementally_with_copy_and_highlighting() {
     let mut t = Timeline::default();
     t.set(item(1, true, ""));

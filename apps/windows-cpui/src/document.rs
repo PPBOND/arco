@@ -519,7 +519,7 @@ pub(crate) use images::{localize, localize_user};
 #[path = "document/code.rs"]
 mod code;
 pub(crate) use code::fold_code;
-pub(crate) use code::toggle_code;
+pub(crate) use code::{toggle_code, toggle_code_with_lines};
 #[path = "document/preparation.rs"]
 mod preparation;
 pub(crate) use preparation::resolved_request;
@@ -529,5 +529,5 @@ mod unfinished;
 pub(crate) use unfinished::{close_marks, closed, table_rule, unfinished, unfinished_row};
 #[path = "document/markdown_parser.rs"]
 mod markdown_parser;
-pub(crate) use markdown_parser::history_markdown;
 use markdown_parser::*;
+pub(crate) use markdown_parser::{final_markdown, history_markdown};

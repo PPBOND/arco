@@ -181,16 +181,9 @@ impl Code {
         }
         self.line(last, true)
     }
-    /// The colors of a line that is still arriving. The next line starts as if it had not been read.
-    pub(crate) fn unfinished(&mut self, line: &str) -> Block {
-        if self.highlight.is_none() || line.len() >= self.remaining {
-            return Block::Highlighted(plain(line.strip_suffix('\r').unwrap_or(line)));
-        }
-        let mut copy = Self {
-            highlight: self.highlight.clone(),
-            ..*self
-        };
-        Block::Highlighted(copy.line(&format!("{line}\n"), true))
+    /// Only a complete line advances the parser. A preview can change on every frame.
+    pub(crate) fn unfinished(line: &str) -> Block {
+        Block::Highlighted(plain(line.strip_suffix('\r').unwrap_or(line)))
     }
     /// Advance the parser for one bounded line without building any display runs.
     pub(crate) fn advance_line(&mut self, line: &str) {
@@ -385,8 +378,10 @@ mod tests {
         let mut code = Code::new("rust");
         code.advance_line("/* open\n");
         let remaining = code.remaining;
-        let preview = code.unfinished("*/ let n = 1;");
-        assert!(runs(&preview).iter().any(|run| run.role == Some(2)));
+        let preview = Code::unfinished("*/ let n = 1;\r");
+        assert_eq!(runs(&preview).len(), 1);
+        assert_eq!(runs(&preview)[0].text, "*/ let n = 1;");
+        assert_eq!(runs(&preview)[0].role, None);
         assert_eq!(code.remaining, remaining);
         let rows = code.lines("still inside\n*/ let n = 1;\n");
         assert!(runs(&rows[0])[0].italic);

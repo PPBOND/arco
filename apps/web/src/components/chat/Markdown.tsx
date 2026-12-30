@@ -21,13 +21,16 @@ function reviewAttributes(range?: SourceRange) {
   return range ? { "data-review-start": range[0], "data-review-end": range[1] } : {};
 }
 
+const StreamingTail = createContext(false);
+
 function CodeBlock({ code, lang, plain = false, sourceLines }: {
   code: string; lang?: string; plain?: boolean; sourceLines?: number[];
 }) {
   const t = useT();
   const [copied, setCopied] = useState(false);
   const highlight = useHighlighter();
-  const html = useMemo(() => plain ? null : highlight?.(code, lang) ?? null, [highlight, code, lang, plain]);
+  const streaming = use(StreamingTail);
+  const html = useMemo(() => plain || streaming ? null : highlight?.(code, lang) ?? null, [highlight, code, lang, plain, streaming]);
   const reviewed = useMemo(() => {
     if (!sourceLines) return undefined;
     const text = code.split("\n");
@@ -781,7 +784,9 @@ export function StreamingMarkdown({ text, source, append, className }: {
   return (
     <>
       {state.rendered}
-      <Markdown key="stream-tail" text={state.pending} className={className} />
+      <StreamingTail key="stream-tail" value={true}>
+        <Markdown text={state.pending} className={className} />
+      </StreamingTail>
     </>
   );
 }

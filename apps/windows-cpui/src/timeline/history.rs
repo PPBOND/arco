@@ -18,9 +18,13 @@ impl Timeline {
     }
 
     pub(crate) fn set_live(&mut self, item: Item) {
-        let Some(item) = self.hold(item) else {
+        let Some(mut item) = self.hold(item) else {
             return;
         };
+        if self.pace_first(&mut item) {
+            self.set_inner(item, None);
+            return;
+        }
         // Some providers repeat the entire growing answer. Reuse the parser
         // and laid-out prefix only for an exact extension of the live tail.
         if let ItemKind::AgentMessage {
@@ -52,18 +56,58 @@ impl Timeline {
             ItemKind::ToolCall(call) => defer_tool_summary(call),
             _ => false,
         };
+        let fences = self.matching_stream(&item);
         if defer {
+            let fences = (!fences.is_empty()).then(|| std::sync::Arc::from(fences));
             self.final_messages.insert(
                 item.id.clone(),
                 FinalMessage {
                     item: std::sync::Arc::new(item),
+                    fences,
                     ready: None,
                     suffix: String::new(),
                 },
             );
+        } else if !fences.is_empty() {
+            let prepared = super::prepare_with_code(&item, &fences);
+            self.set_history(item, prepared);
         } else {
             self.set(item);
         }
+    }
+
+    fn matching_stream(&self, item: &Item) -> Vec<super::LiveFence> {
+        if let ItemKind::AgentMessage {
+            text,
+            streaming: false,
+        } = &item.kind
+            && let Some(stream) = self.streaming.get(&item.id)
+            && (!stream.closed.is_empty() || stream.header.is_some())
+            && stream.ordinal == item.ordinal
+            && self
+                .projection
+                .same_turn(item.ordinal, item.turn_id.as_deref())
+            && let Some(shown) = self.actions.streaming_text(item.ordinal, &item.id)
+            && text.starts_with(shown)
+        {
+            let mut fences = stream.closed.clone();
+            // A closing fence often arrives without its trailing newline.
+            if let Some(header) = stream.header
+                && stream.code_pending_len == 0
+                && let Some(row) = self.rows.get(self.bound(item.ordinal, false) + header)
+                && let Block::CodeHeader(language, code) = row.block.content()
+                && let Some(fence) = super::LiveFence::from_header(
+                    language,
+                    code,
+                    stream.committed,
+                    header + 1..stream.part,
+                )
+            {
+                fences.push(fence);
+            }
+            return fences;
+        }
+        Vec::new()
     }
 
     pub(crate) fn has_pending_final(&self) -> bool {
@@ -72,6 +116,7 @@ impl Timeline {
 
     pub(crate) fn poll_final_messages(&mut self, waker: &cpui::Waker) -> bool {
         use std::sync::{Arc, mpsc};
+        self.poll_code();
         let mut finished = None;
         let mut retry = false;
         for (id, pending) in &mut self.final_messages {
@@ -95,10 +140,12 @@ impl Timeline {
             }
             let (send, receiver) = mpsc::channel();
             let item = Arc::downgrade(&pending.item);
+            let fences = pending.fences.clone();
             let waker = waker.clone();
             if crate::history_load::background(move || {
                 if let Some(item) = item.upgrade() {
-                    let result = prepare_history(&item);
+                    let result =
+                        super::prepare_with_code(&item, fences.as_deref().unwrap_or_default());
                     drop(item);
                     let _ = send.send(result);
                     waker.wake();
@@ -150,6 +197,13 @@ impl Timeline {
     }
 
     fn set_inner(&mut self, mut item: Item, mut prepared: Option<Prepared>) {
+        if self
+            .expanding
+            .as_ref()
+            .is_some_and(|job| job.ordinal == item.ordinal)
+        {
+            self.expanding = None;
+        }
         if prepared.is_none()
             && let ItemKind::AgentMessage {
                 text,
@@ -245,7 +299,7 @@ impl Timeline {
     fn replace_rows(
         &mut self,
         item: Item,
-        prepared: Option<Prepared>,
+        mut prepared: Option<Prepared>,
         tool_summary: Option<crate::tool_diff::Summary>,
         metadata: crate::work_projection::Metadata,
         (start, end): (usize, usize),
@@ -256,6 +310,11 @@ impl Timeline {
             ordinal,
             (start..end).map(|at| &self.rows[at]),
         );
+        if let Some(prepared) = &mut prepared
+            && !prepared.reused.is_empty()
+        {
+            self.reuse_code_rows(ordinal, start, prepared);
+        }
         let suffix = (end < self.rows.len()).then(|| self.rows.split_off(end));
         self.rows.truncate(start);
         self.insert_item_rows(item, prepared, tool_summary);
@@ -267,6 +326,73 @@ impl Timeline {
             remap_selection(&mut self.selection, selected, &self.rows, start, end);
         }
         self.projection.set(ordinal, metadata, end - start);
+    }
+
+    /// Move syntax runs only after selection has captured the old text. A worker
+    /// holds item-relative offsets, never references into the live row vector.
+    fn reuse_code_rows(&mut self, ordinal: u64, start: usize, prepared: &mut Prepared) {
+        use crate::document::{CODE_FOLD, CODE_SHOWN};
+        use crate::reading::Spot;
+        let mut matches = std::mem::take(&mut prepared.reused).into_iter().peekable();
+        let mut fence = 0;
+        for (at, block) in std::mem::take(&mut prepared.blocks).into_iter().enumerate() {
+            let header = matches!(block.content(), Block::CodeHeader(..));
+            prepared.blocks.push(block);
+            if !header {
+                continue;
+            }
+            let key = (ordinal, fence);
+            fence += 1;
+            let Some((_, rows)) = matches.next_if(|(header, _)| *header == at) else {
+                continue;
+            };
+            let reading = self.reading.and_then(|place| match place.spot {
+                Spot::Item(id, part)
+                    if id == ordinal && (rows.start - 1..rows.end).contains(&part) =>
+                {
+                    Some((place, part))
+                }
+                _ => None,
+            });
+            let selected = self
+                .selection
+                .as_ref()
+                .and_then(|s| s.current)
+                .is_some_and(|s| {
+                    let a = [ordinal, rows.start as u64, 0];
+                    let b = [ordinal, rows.end as u64, 0];
+                    s.start.order.min(s.end.order) < b && s.start.order.max(s.end.order) >= a
+                });
+            if let Some((place, part)) = reading {
+                let mapped = prepared.blocks.len() + part - rows.start;
+                if mapped != part {
+                    self.code_restore = Some(place.remap(Spot::Item(ordinal, mapped)));
+                }
+            }
+            let count = rows.len();
+            let fold = count > CODE_FOLD;
+            if fold && (reading.is_some() || selected) {
+                self.code_open.insert(key);
+            }
+            let shown = if fold && !self.code_open.contains(&key) {
+                CODE_SHOWN
+            } else {
+                count
+            };
+            for part in rows.take(shown) {
+                let Block::Highlighted(runs) =
+                    self.rows.get_mut(start + part).unwrap().block.content_mut()
+                else {
+                    unreachable!("only complete code rows can be reused")
+                };
+                prepared
+                    .blocks
+                    .push(Block::Highlighted(std::mem::take(runs)));
+            }
+            if fold {
+                prepared.blocks.push(Block::CodeFold(count - shown));
+            }
+        }
     }
 
     fn update_message_actions(&mut self, item: &mut Item, prepared: Option<&Prepared>) {
@@ -532,8 +658,10 @@ impl Timeline {
                 for at in (0..parts.len()).rev() {
                     match parts[at].content() {
                         Block::CodeHeader(..) => fence -= 1,
-                        Block::CodeFold(_)
-                            if fence > 0 && self.code_open.contains(&(ordinal, fence - 1)) =>
+                        Block::CodeFold(hidden)
+                            if *hidden > 0
+                                && fence > 0
+                                && self.code_open.contains(&(ordinal, fence - 1)) =>
                         {
                             crate::document::toggle_code(parts, at);
                         }
@@ -620,12 +748,94 @@ impl Timeline {
         true
     }
 
+    pub(crate) fn cancel_code_expansion(&mut self) {
+        self.expanding = None;
+    }
+
+    /// Only an explicit click can wait for highlighting. Find needs its target immediately.
+    pub(crate) fn click_code(&mut self, ordinal: u64, part: usize, wake: cpui::Waker) {
+        let start = self.bound(ordinal, false);
+        let at = start + part;
+        if let Some(row) = self.rows.get(at).filter(|row| row.ordinal == ordinal)
+            && matches!(row.block.content(), Block::CodeFold(n) if *n > 0)
+            && let Some(header) = at
+                .checked_sub(crate::document::CODE_SHOWN + 1)
+                .filter(|i| *i >= start)
+            && let Block::CodeHeader(language, source) = self.rows[header].block.content()
+            && source.len() >= 4096
+        {
+            let fence = (start..header)
+                .filter(|&i| matches!(self.rows[i].block.content(), Block::CodeHeader(..)))
+                .count();
+            if self
+                .expanding
+                .as_ref()
+                .is_some_and(|job| (job.ordinal, job.fence) == (ordinal, fence))
+            {
+                self.expanding = None;
+                return;
+            }
+            if self.expanding.is_none() {
+                let (send, ready) = std::sync::mpsc::channel();
+                let (language, source) = (language.clone(), source.clone());
+                if crate::history_load::try_background(move || {
+                    let lines = crate::syntax::Code::new(&language).lines_as(&source);
+                    if send.send(lines).is_ok() {
+                        wake.wake();
+                    }
+                })
+                .is_ok()
+                {
+                    self.expanding = Some(super::ExpandingCode {
+                        ordinal,
+                        fence,
+                        ready,
+                    });
+                    return;
+                }
+            }
+        }
+        self.toggle_code(ordinal, part);
+    }
+
+    fn poll_code(&mut self) {
+        let Some(job) = &self.expanding else { return };
+        let lines = match job.ready.try_recv() {
+            Ok(lines) => Some(lines),
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => None,
+        };
+        let super::ExpandingCode { ordinal, fence, .. } = self.expanding.take().unwrap();
+        // Other folds may have moved the control while this job was queued.
+        let start = self.bound(ordinal, false);
+        if let Some(header) = (start..self.bound(ordinal, true))
+            .filter(|&i| matches!(self.rows[i].block.content(), Block::CodeHeader(..)))
+            .nth(fence)
+        {
+            let at = header + crate::document::CODE_SHOWN + 1;
+            if self.rows.get(at).is_some_and(|row| {
+                row.ordinal == ordinal
+                    && matches!(row.block.content(), Block::CodeFold(n) if *n > 0)
+            }) {
+                self.apply_code(
+                    ordinal,
+                    at - start,
+                    lines.map(|lines| lines.into_iter().map(crate::document::localize).collect()),
+                );
+            }
+        }
+    }
+
     /// Opens or folds the long code block whose control is the item's row `part`; only that
     /// item's rows are rebuilt.
     pub(crate) fn toggle_code(&mut self, ordinal: u64, part: usize) {
         if self.toggle_thought_code(ordinal, part) {
             return;
         }
+        self.apply_code(ordinal, part, None);
+    }
+
+    fn apply_code(&mut self, ordinal: u64, part: usize, lines: Option<Vec<Block>>) {
         let (start, end) = (self.bound(ordinal, false), self.bound(ordinal, true));
         if start + part >= end {
             return;
@@ -643,7 +853,7 @@ impl Timeline {
             .into_iter()
             .map(|row| row.block)
             .collect();
-        if let Some(header) = crate::document::toggle_code(&mut blocks, part) {
+        if let Some(header) = crate::document::toggle_code_with_lines(&mut blocks, part, lines) {
             let index = blocks[..header]
                 .iter()
                 .filter(|block| matches!(block.content(), Block::CodeHeader(..)))
