@@ -4,7 +4,7 @@
 use super::*;
 use crate::application::{Asked, answer};
 use arco_proto::{
-    AgentInfo, harness_of,
+    harness_of,
     rpc::{McpCheckResult, McpFailure, McpHostResult, McpInvalid as Invalid, McpServer, Settings},
 };
 use serde::Deserialize;
@@ -264,10 +264,6 @@ pub(crate) struct Center {
     page: page::Page,
 }
 
-fn takes_servers(agent: &AgentInfo) -> bool {
-    matches!(harness_of(&agent.id), "codex" | "claude")
-}
-
 impl Conversation {
     /// Why there is nothing to manage here now.
     fn mcp_closed(&self) -> Option<&'static str> {
@@ -383,6 +379,14 @@ fn column(ui: &mut Ui<'_>, gutter: f32, content: impl FnOnce(&mut Ui<'_>)) {
 }
 
 impl Center {
+    fn supports(&self, target: &Target, server: &McpServer) -> bool {
+        matches!(harness_of(&target.id), "codex" | "claude")
+            || self
+                .connector
+                .as_ref()
+                .is_some_and(|connector| same(connector, server))
+    }
+
     pub(crate) fn signing_in(&self) -> bool {
         self.accounts.signing_in()
     }
@@ -398,12 +402,10 @@ impl Center {
         }
         let revision = product.revisions.get("settings").copied();
         let revision = revision.unwrap_or_default();
+        let connector = self.connector.is_some();
         let agents = product.agents.iter().filter(|agent| {
-            if !takes_servers(agent) {
-                return false;
-            }
             let config = &product.settings["agents"][&agent.id];
-            agent.installed && config["enabled"] != false
+            agent.installed && (connector || config["enabled"] != false)
                 || config["mcpServers"]
                     .as_array()
                     .is_some_and(|servers| !servers.is_empty())
@@ -440,6 +442,7 @@ impl Center {
         }) {
             self.keys_asked = false;
         }
+        self.look |= self.runners.is_none() && self.host.is_none();
         self.revision = Some(revision);
         self.settings = settings;
         let mut before = std::mem::take(&mut self.targets);
@@ -627,7 +630,7 @@ impl Center {
                 let mut theme = control_theme(ui);
                 theme.control_height_sm = BAR;
                 theme.radius_sm = 9.;
-                ui.with_theme(theme, |ui| {
+                let input = ui.with_theme(theme, |ui| {
                     let width = if room < 420. { room } else { 200. };
                     ui.column().w_fill().min_w(width).children(|ui| {
                         ui.text_input(&mut self.search)
@@ -636,9 +639,16 @@ impl Center {
                             .icon(&icon)
                             .clearable()
                             .placeholder(assets::t("mcp.search"))
-                            .aria_label(assets::t("mcp.search"));
-                    });
+                            .aria_label(assets::t("mcp.search"))
+                            .response()
+                    })
                 });
+                if self.tab == Tab::Market {
+                    self.market
+                        .search_box(ui, &self.search, input.changed(), input.submitted());
+                } else {
+                    self.market.stop_search();
+                }
             });
     }
 }

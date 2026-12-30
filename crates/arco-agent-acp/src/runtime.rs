@@ -29,6 +29,7 @@ impl AcpAgent {
             dialect,
             name: name.into(),
             spec,
+            connector: None,
             version: OnceCell::new(),
             runtime: AsyncMutex::new(None),
             directories: Mutex::new(HashMap::new()),
@@ -358,7 +359,8 @@ impl AcpAgent {
                 .connection
                 .call_ordered(
                     "session/load",
-                    session_params(&native_id, &cwd, &runtime.capabilities),
+                    // Reading history must not start a user's MCP connector.
+                    session_params(&native_id, &cwd, &runtime.capabilities, None),
                     move |reply| {
                         if reply.is_ok()
                             && let Some(session) = capture.upgrade()
@@ -394,7 +396,7 @@ impl AcpAgent {
             .call(
                 "session/new",
                 with_permissions(
-                    json!({ "cwd": cwd, "mcpServers": tool_servers(&runtime.capabilities) }),
+                    json!({ "cwd": cwd, "mcpServers": tool_servers(&runtime.capabilities, self.connector.as_ref()) }),
                     permissions,
                 ),
             )

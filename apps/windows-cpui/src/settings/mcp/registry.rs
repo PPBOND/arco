@@ -23,6 +23,7 @@ pub(super) struct Search {
     pub found: Vec<Listing>,
     cursor: Option<String>,
     loading: Option<Receiver<Outcome<Page>>>,
+    cancel: Option<tokio::sync::oneshot::Sender<()>>,
     pub failed: bool,
 }
 
@@ -48,7 +49,12 @@ impl Search {
         }
         self.failed = false;
         let (words, cursor) = (words.to_owned(), self.cursor.clone());
-        self.loading = Some(worker(ui, move || search(&words, cursor.as_deref())));
+        // Replacing a search drops its sender and aborts the old HTTP request.
+        let (cancel, stopped) = tokio::sync::oneshot::channel();
+        self.cancel = Some(cancel);
+        self.loading = Some(worker(ui, move || {
+            search(&words, cursor.as_deref(), stopped)
+        }));
     }
 
     /// True when an answer came.
@@ -57,9 +63,13 @@ impl Search {
             return false;
         };
         self.loading = None;
+        self.cancel = None;
         match answer {
             Ok(page) => {
                 for item in page.items {
+                    if self.found.len() >= 200 {
+                        break;
+                    }
                     if self.found.iter().all(|known| known.id != item.id) {
                         self.found.push(item);
                     }
@@ -283,7 +293,7 @@ fn parse(v: Value) -> Load {
     })
 }
 
-fn search(query: &str, cursor: Option<&str>) -> Load {
+fn search(query: &str, cursor: Option<&str>, stopped: tokio::sync::oneshot::Receiver<()>) -> Load {
     if query.len() > 128 || query.chars().any(char::is_control) {
         return Err("Invalid query (128 bytes max)");
     }
@@ -301,28 +311,37 @@ fn search(query: &str, cursor: Option<&str>) -> Load {
         .build()
         .map_err(|_| "Runtime unavailable")?
         .block_on(async {
-            let client = reqwest::Client::builder()
-                .timeout(Duration::from_secs(12))
-                .redirect(reqwest::redirect::Policy::none())
-                .build()
-                .map_err(|_| "HTTP client unavailable")?;
-            let mut res = client
-                .get(url)
-                .send()
-                .await
-                .map_err(|_| "Registry unavailable")?;
-            if !res.status().is_success() {
-                return Err("Registry request failed");
+            tokio::select! {
+                biased;
+                _ = stopped => Err("Search cancelled"),
+                result = fetch(url) => result,
             }
-            let mut data = Vec::new();
-            while let Some(chunk) = res.chunk().await.map_err(|_| "Incomplete response")? {
-                if data.len() + chunk.len() > LARGEST {
-                    return Err("Registry response exceeds 1 MiB");
-                }
-                data.extend_from_slice(&chunk);
-            }
-            parse(serde_json::from_slice(&data).map_err(|_| "Invalid registry JSON")?)
         })
+}
+
+async fn fetch(url: reqwest::Url) -> Load {
+    let client = reqwest::Client::builder()
+        .user_agent("Arco MCP Marketplace")
+        .timeout(Duration::from_secs(12))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|_| "HTTP client unavailable")?;
+    let mut res = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|_| "Registry unavailable")?;
+    if !res.status().is_success() {
+        return Err("Registry request failed");
+    }
+    let mut data = Vec::new();
+    while let Some(chunk) = res.chunk().await.map_err(|_| "Incomplete response")? {
+        if data.len() + chunk.len() > LARGEST {
+            return Err("Registry response exceeds 1 MiB");
+        }
+        data.extend_from_slice(&chunk);
+    }
+    parse(serde_json::from_slice(&data).map_err(|_| "Invalid registry JSON")?)
 }
 
 #[cfg(test)]
@@ -433,7 +452,8 @@ mod tests {
     #[test]
     #[ignore = "queries the public MCP registry without starting any server"]
     fn a_live_search_finds_context7() {
-        let page = search("context7", None).unwrap();
+        let (_cancel, stopped) = tokio::sync::oneshot::channel();
+        let page = search("context7", None, stopped).unwrap();
         let known = page
             .items
             .iter()

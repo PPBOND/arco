@@ -1,6 +1,6 @@
 //! The market: Arco's own catalogue by category, and behind it the public registry. Only the
-//! cards in view are built. Nothing is sent before the user asks for the registry, and opening a
-//! card never starts a server.
+//! cards in view are built. Only edits on the market tab schedule an online
+//! search. Opening a card never starts a server.
 use super::*;
 use catalog::Group;
 
@@ -12,6 +12,8 @@ const FEW: usize = 6;
 #[derive(Default)]
 pub(super) struct Market {
     group: Option<Group>,
+    offline: bool,
+    due: Option<std::time::Instant>,
     pub registry: registry::Search,
     lines: Vec<Line>,
     /// What the lines were made for: the words, the category and the number of columns.
@@ -44,6 +46,48 @@ enum Line {
 }
 
 impl Market {
+    pub fn search_box(&mut self, ui: &mut Ui<'_>, query: &str, edited: bool, submitted: bool) {
+        let mut online = !self.offline;
+        let changed = ui
+            .switch(&mut online, assets::t("mcp.onlineSearch"))
+            .tooltip(assets::t("mcp.askHint"))
+            .changed();
+        if changed {
+            self.offline = !online;
+            self.stale();
+        }
+        let words = query.trim();
+        if !online || words.is_empty() {
+            self.due = None;
+            self.registry = Default::default();
+            return;
+        }
+        let now = std::time::Instant::now();
+        if edited || changed {
+            self.due =
+                (words.chars().count() >= 3).then(|| now + std::time::Duration::from_millis(260));
+        }
+        if submitted || self.due.is_some_and(|at| now >= at) {
+            if !ui.input().preedit.is_empty() {
+                ui.request_repaint_after(std::time::Duration::from_millis(100));
+                return;
+            }
+            self.due = None;
+            let words = words.to_lowercase();
+            if self.registry.asked.as_deref() != Some(&words) || self.registry.failed {
+                self.registry.ask(ui, &words);
+                self.stale();
+                ui.request_repaint();
+            }
+        } else if let Some(at) = self.due {
+            ui.request_repaint_after(at.saturating_duration_since(now));
+        }
+    }
+
+    pub fn stop_search(&mut self) {
+        self.due = None;
+    }
+
     /// Makes the lines again before they are shown next.
     pub fn stale(&mut self) {
         self.made = None;
@@ -87,11 +131,13 @@ impl Market {
                 .collect();
             found.sort_by_key(|(rank, _)| *rank);
             let found: Vec<_> = found.into_iter().map(|(_, at)| Card::Known(at)).collect();
-            if found.is_empty() {
+            if found.is_empty() && (self.offline || self.registry.asked.as_deref() != Some(words)) {
                 self.lines.push(Line::Nothing);
             }
             self.cards(&found, columns);
-            self.registry_lines(words, columns);
+            if !self.offline {
+                self.registry_lines(words, columns);
+            }
         } else if let Some(group) = self.group {
             let cards: Vec<_> = of_group(group).map(|(at, _)| Card::Known(at)).collect();
             self.cards(&cards, columns);
@@ -132,8 +178,8 @@ impl Market {
         self.lines.push(match () {
             () if self.registry.loading() => Line::Loading,
             () if self.registry.failed => Line::Failed,
-            () if found.is_empty() => Line::NoneFound,
             () if self.registry.has_more() => Line::More,
+            () if found.is_empty() => Line::NoneFound,
             () => return,
         });
     }
@@ -241,6 +287,7 @@ impl Center {
                 ui.request_repaint();
             }
             Some(Picked::Registry) => {
+                self.market.stop_search();
                 self.market.registry.ask(ui, &words);
                 self.market.stale();
                 ui.request_repaint();

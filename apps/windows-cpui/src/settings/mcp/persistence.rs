@@ -110,6 +110,9 @@ impl Center {
                         return Err(target.taken(server));
                     }
                     if server.enabled && !target.servers.contains(server) {
+                        if !self.supports(target, server) {
+                            return Err(Notice::new("mcp.unsupported"));
+                        }
                         target.takes(server, servers)?;
                     }
                 }

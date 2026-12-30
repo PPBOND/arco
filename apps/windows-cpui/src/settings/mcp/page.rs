@@ -173,14 +173,27 @@ impl Center {
             let blocked = target.native.as_ref();
             let blocked = blocked.and_then(|_| target.takes(server, &target.servers).err());
             let chosen = self.page.chosen.as_ref();
-            let chosen = chosen.is_none_or(|chosen| chosen.contains(&target.id));
+            let chosen = chosen.map_or_else(
+                || {
+                    self.settings
+                        .agents
+                        .get(&target.id)
+                        .is_none_or(|cfg| cfg.enabled)
+                },
+                |chosen| chosen.contains(&target.id),
+            );
             Use {
                 target: at,
                 on: chosen && blocked.is_none(),
                 blocked: blocked.map(|notice| notice.title),
             }
         };
-        self.targets.iter().enumerate().map(row).collect()
+        self.targets
+            .iter()
+            .enumerate()
+            .filter(|(_, target)| self.supports(target, server))
+            .map(row)
+            .collect()
     }
 
     fn add(&mut self, way: &Way, uses: &[Use], steps: &mut Vec<Step>) {
@@ -307,7 +320,14 @@ impl Center {
                 blocked: (!on && target.native.is_some()).then(refused).flatten(),
             }
         };
-        self.targets.iter().enumerate().map(row).collect()
+        self.targets
+            .iter()
+            .enumerate()
+            .filter(|(at, target)| {
+                self.supports(target, &server.server) || server.uses.iter().any(|(i, _)| i == at)
+            })
+            .map(row)
+            .collect()
     }
 
     /// The keys of an installed server: those of its entry that it reads, and the rest by name.
@@ -366,6 +386,13 @@ impl Center {
                     .filter(|(_, signs_in)| *signs_in && used.on)
                     .map(|(server, _)| self.accounts.get(server, &target.id));
                 let line = used.blocked.clone().map(|text| (text, Tone::Quiet));
+                let line = line.or_else(|| {
+                    self.settings
+                        .agents
+                        .get(&target.id)
+                        .filter(|cfg| !cfg.enabled)
+                        .map(|_| (assets::t("settings.disabled").to_owned(), Tone::Quiet))
+                });
                 let line = line.or_else(|| account.and_then(account_line));
                 ui.key(&target.id, |ui| {
                     agent_row(ui, target, line, |ui| {

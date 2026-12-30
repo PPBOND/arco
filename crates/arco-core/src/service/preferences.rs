@@ -70,11 +70,21 @@ struct Swap {
 
 impl Core {
     pub(crate) async fn update_settings(&self, params: SettingsUpdateParams) -> Result<Settings> {
+        self.update_settings_if(params, |_| Ok(())).await
+    }
+
+    /// Check choices made before a download under the same lock as the registry swap.
+    pub(super) async fn update_settings_if(
+        &self,
+        params: SettingsUpdateParams,
+        check: impl FnOnce(&Settings) -> Result<()>,
+    ) -> Result<Settings> {
         let agents_changed =
             params.patch.get("agents").is_some() || params.patch.get("customAcpAgents").is_some();
         let refresh = self.detection_refresh.lock().await;
         let registry = self.registry();
         let snapshot = self.home.settings_snapshot();
+        check(&snapshot)?;
         let targets = mcp_targets(&params.patch, &snapshot);
         let updated = super::Home::merged_settings(&snapshot, params.patch)?;
         crate::voice::validate_settings(&snapshot.voice, &updated.voice)?;

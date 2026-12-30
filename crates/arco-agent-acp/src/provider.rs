@@ -412,7 +412,12 @@ impl Agent for AcpAgent {
             .call_ordered(
                 method,
                 with_permissions(
-                    session_params(native_id, &cwd, &runtime.capabilities),
+                    session_params(
+                        native_id,
+                        &cwd,
+                        &runtime.capabilities,
+                        self.connector.as_ref(),
+                    ),
                     permissions.as_ref(),
                 ),
                 move |reply| {
@@ -457,7 +462,12 @@ impl Agent for AcpAgent {
         let cwd = self.stored_cwd(&runtime, native_id, cwd).await?;
         let _lifecycle = runtime.connection.lifecycle.lock().await;
         let _capture = runtime.connection.capture_new();
-        let mut params = session_params(native_id, &cwd, &runtime.capabilities);
+        let mut params = session_params(
+            native_id,
+            &cwd,
+            &runtime.capabilities,
+            self.connector.as_ref(),
+        );
         if let Some(turn) = turn_id {
             params["turnId"] = json!(turn);
         }
@@ -678,19 +688,61 @@ impl AcpAgent {
     }
 }
 
-/// Arco's child tools, for a session whose user allowed child sessions.
-pub(super) fn tool_servers(capabilities: &Capabilities) -> Value {
-    match ToolServer::offered().filter(|_| capabilities.tool_servers) {
-        Some(server) => json!([{
-            "type": "http", "name": ToolServer::NAME, "url": server.url,
-            "headers": [{"name": "Authorization", "value": server.authorization()}],
-        }]),
-        None => json!([]),
+impl AcpAgent {
+    pub fn with_connector(mut self, connector: Option<arco_proto::rpc::McpServer>) -> Self {
+        self.connector = connector;
+        self
     }
 }
 
-pub(super) fn session_params(id: &str, cwd: &Path, capabilities: &Capabilities) -> Value {
-    json!({ "sessionId": id, "cwd": cwd, "mcpServers": tool_servers(capabilities) })
+/// ACP stdio is independent of the optional HTTP transport for child tools.
+pub(super) fn tool_servers(
+    capabilities: &Capabilities,
+    connector: Option<&arco_proto::rpc::McpServer>,
+) -> Value {
+    let mut servers = Vec::new();
+    if let Some(server) = connector.filter(|s| s.enabled) {
+        servers.push(
+            json!({"name":server.name, "command":server.command, "args":server.args, "env":[]}),
+        );
+    }
+    if let Some(server) = ToolServer::offered().filter(|_| capabilities.tool_servers) {
+        servers.push(json!({
+            "type": "http", "name": ToolServer::NAME, "url": server.url,
+            "headers": [{"name": "Authorization", "value": server.authorization()}],
+        }));
+    }
+    Value::Array(servers)
+}
+
+pub(super) fn session_params(
+    id: &str,
+    cwd: &Path,
+    capabilities: &Capabilities,
+    connector: Option<&arco_proto::rpc::McpServer>,
+) -> Value {
+    json!({ "sessionId": id, "cwd": cwd, "mcpServers": tool_servers(capabilities, connector) })
+}
+
+#[test]
+fn the_selected_stdio_connector_does_not_require_http_or_child_tools() {
+    let caps = Capabilities::default();
+    let mut server = arco_proto::rpc::McpServer {
+        name: "hindsight-vm".into(),
+        enabled: true,
+        command: "python".into(),
+        args: vec!["-I".into(), "-B".into(), "connect.py".into()],
+        ..Default::default()
+    };
+    let servers = json!([{"name":"hindsight-vm","command":"python","args":["-I","-B","connect.py"],"env":[]}]);
+    assert_eq!(tool_servers(&caps, Some(&server)), servers);
+    assert_eq!(
+        session_params("session", Path::new("."), &caps, Some(&server))["mcpServers"],
+        servers
+    );
+    server.enabled = false;
+    assert_eq!(tool_servers(&caps, Some(&server)), json!([]));
+    assert_eq!(tool_servers(&caps, None), json!([]));
 }
 
 pub(super) fn with_permissions(mut params: Value, permissions: Option<&ConfigOption>) -> Value {

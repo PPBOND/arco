@@ -85,6 +85,7 @@ fn launch_options(options: &BTreeMap<String, String>) -> Result<(bool, BTreeMap<
 
 pub struct PiAgent {
     spec: SpawnSpec,
+    connector: Option<arco_proto::rpc::McpServer>,
     sessions_folder: PathBuf,
     sessions: Mutex<Vec<Weak<PiSession>>>,
     prepared: Mutex<Option<Prepared>>,
@@ -101,6 +102,7 @@ impl PiAgent {
     pub fn new(spec: SpawnSpec, sessions_folder: PathBuf) -> Self {
         Self {
             spec,
+            connector: None,
             sessions_folder,
             sessions: Mutex::default(),
             prepared: Mutex::default(),
@@ -115,6 +117,11 @@ impl PiAgent {
     /// Connects every process to these model services.
     pub fn with_services(mut self, services: Services) -> Self {
         self.services = services;
+        self
+    }
+
+    pub fn with_connector(mut self, connector: Option<arco_proto::rpc::McpServer>) -> Self {
+        self.connector = connector;
         self
     }
 
@@ -147,6 +154,18 @@ impl PiAgent {
         let mut spec = self.program()?;
         access::attach(&mut spec, self.services.folder())?;
         children::attach(&mut spec, self.services.folder())?;
+        if let Some(server) = self.connector.as_ref().filter(|s| s.enabled) {
+            let script = place(
+                self.services.folder(),
+                "connector.ts",
+                include_bytes!("connector.ts"),
+            )?;
+            spec.args.extend(["--extension".into(), script.into()]);
+            let config =
+                serde_json::json!({"name":server.name,"command":server.command,"args":server.args});
+            spec.env
+                .insert("ARCO_MCP_CONNECTOR".into(), config.to_string().into());
+        }
         self.services.attach(&mut spec)?;
         let names = self.services.names();
         let session = PiSession::launch(spec, cwd, mode, options, names, sink).await?;

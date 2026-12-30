@@ -1,7 +1,7 @@
 //! What this computer has for MCP servers besides the settings.
 use super::*;
 use arco_proto::rpc::{McpHostResult, McpNative, Settings};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 /// The runners of packages.
 const RUNNERS: [&str; 2] = ["npx", "uvx"];
@@ -31,28 +31,7 @@ pub(crate) fn describe(settings: &Settings, home: &Path, agents: Vec<String>) ->
     }
 }
 
-/// The connector of DevSessionArchive, when it is installed here.
-pub(super) fn connector() -> Option<McpServer> {
-    let root = PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("DevSessionArchive/connect");
-    let script = root.join("connect.py");
-    let interpreter = root.join("python.path");
-    if !script.is_file() || std::fs::metadata(&interpreter).ok()?.len() > 2048 {
-        return None;
-    }
-    let command = std::fs::read_to_string(interpreter).ok()?.trim().to_owned();
-    let exe = Path::new(&command);
-    if !exe.is_absolute() || !exe.is_file() || !exe.file_name()?.eq_ignore_ascii_case("python.exe")
-    {
-        return None;
-    }
-    Some(McpServer {
-        name: "hindsight-vm".into(),
-        command,
-        args: vec!["-I".into(), "-B".into(), script.to_str()?.into()],
-        enabled: true,
-        ..Default::default()
-    })
-}
+pub(super) use super::connector;
 
 pub(super) fn is_connector(server: &McpServer) -> bool {
     server

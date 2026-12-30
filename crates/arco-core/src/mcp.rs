@@ -21,6 +21,30 @@ pub(crate) use keys::{check_clashes, check_keys, gone, launch, left_out, owner};
 #[cfg(all(feature = "claude", feature = "codex"))]
 pub(crate) use keys::{is_kept, stored_key};
 
+/// The connector of DevSessionArchive, when it is installed here.
+pub(crate) fn connector() -> Option<McpServer> {
+    use std::path::{Path, PathBuf};
+    let root = PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("DevSessionArchive/connect");
+    let script = root.join("connect.py");
+    let interpreter = root.join("python.path");
+    if !script.is_file() || std::fs::metadata(&interpreter).ok()?.len() > 2048 {
+        return None;
+    }
+    let command = std::fs::read_to_string(interpreter).ok()?.trim().to_owned();
+    let exe = Path::new(&command);
+    if !exe.is_absolute() || !exe.is_file() || !exe.file_name()?.eq_ignore_ascii_case("python.exe")
+    {
+        return None;
+    }
+    Some(McpServer {
+        name: "hindsight-vm".into(),
+        command,
+        args: vec!["-I".into(), "-B".into(), script.to_str()?.into()],
+        enabled: true,
+        ..Default::default()
+    })
+}
+
 pub fn validate(servers: &[McpServer]) -> Result<(), Invalid> {
     let mut names = HashSet::new();
     let size = serde_json::to_vec(servers).map_or(usize::MAX, |json| json.len());
@@ -142,6 +166,9 @@ pub(crate) async fn check_native(
     previous: &arco_proto::rpc::Settings,
     current: &arco_proto::rpc::Settings,
 ) -> arco_agent_api::Result<()> {
+    if !matches!(arco_proto::harness_of(id), "codex" | "claude") {
+        return Ok(());
+    }
     let Some(next) = current.agents.get(id) else {
         return Ok(());
     };

@@ -146,6 +146,16 @@ fn batch(path: &std::path::Path) -> bool {
             .is_some_and(|ext| ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat"))
 }
 
+/// Only the connector selected for this account and still installed on the
+/// host may be passed to ACP or Pi. It has no keys or user-supplied flags.
+fn local_connector(settings: &Settings, id: &str) -> Option<arco_proto::rpc::McpServer> {
+    let servers = settings.agents.get(id)?.mcp_servers.as_deref()?;
+    let selected = servers
+        .iter()
+        .find(|s| s.enabled && s.name == "hindsight-vm")?;
+    crate::mcp::connector().filter(|known| known == selected)
+}
+
 pub(crate) fn validate_change(previous: &Settings, current: &Settings) -> Result<()> {
     for (id, cfg) in &current.agents {
         if previous.agents.get(id) == Some(cfg) {
@@ -156,10 +166,25 @@ pub(crate) fn validate_change(previous: &Settings, current: &Settings) -> Result
         let Some(servers) = cfg.mcp_servers.as_deref() else {
             continue;
         };
-        if !matches!(arco_proto::harness_of(id), "codex" | "claude") {
-            return Err(crate::bad_request("Unsupported MCP agent"));
-        }
         crate::mcp::validate(servers).map_err(|reason| crate::bad_request(reason.message()))?;
+        if !matches!(arco_proto::harness_of(id), "codex" | "claude") {
+            let previous = previous
+                .agents
+                .get(id)
+                .and_then(|a| a.mcp_servers.as_deref());
+            if previous != Some(servers) {
+                let connector = local_connector(current, id);
+                if servers
+                    .iter()
+                    .any(|s| s.enabled && Some(s) != connector.as_ref())
+                {
+                    return Err(crate::bad_request(
+                        "Only the installed Hindsight connector is supported on this agent",
+                    ));
+                }
+            }
+            continue;
+        }
         #[cfg(feature = "claude")]
         if crate::history::is_claude(id)
             && servers.iter().any(|s| s.enabled)
@@ -227,7 +252,11 @@ fn pi_agent(settings: &Settings, data: &std::path::Path) -> Arc<dyn Agent> {
         Arc::new(move |service| keys.get("pi", service)),
     );
     let agent = arco_agent_pi::PiAgent::new(launch_spec(program, config), pi_sessions(settings));
-    Arc::new(agent.with_services(services))
+    Arc::new(
+        agent
+            .with_services(services)
+            .with_connector(local_connector(settings, "pi")),
+    )
 }
 
 /// The program inherits Arco's environment. When the harness's own agent does not use the folder
@@ -330,6 +359,18 @@ impl Registry {
     // A server-list change cannot affect executable discovery or unrelated accounts.
     #[cfg(any(feature = "codex", feature = "claude"))]
     pub(crate) fn replace_mcp(&self, ids: &[String], settings: &Settings) -> Result<(Self, Self)> {
+        if ids
+            .iter()
+            .any(|id| !matches!(arco_proto::harness_of(id), "codex" | "claude"))
+        {
+            let fresh = Self::from_settings(settings, &self.data)?;
+            for id in ids {
+                self.get(id)?;
+                fresh.get(id)?;
+            }
+            let changed: Vec<_> = ids.iter().map(String::as_str).collect();
+            return Ok(self.replace(&changed, &fresh));
+        }
         let all = Folders::read(settings);
         let unavailable = || crate::bad_request("MCP agent unavailable");
         let mut agents = Vec::new();
@@ -407,7 +448,8 @@ fn add_builtin_acp(
                 spec.env.insert("MAGPIE_KEY_FILE".into(), "".into());
             }
         }
-        let mut agent = builtin_agent(builtin, builtin.id, builtin.name.into(), spec);
+        let mut agent = builtin_agent(builtin, builtin.id, builtin.name.into(), spec)
+            .with_connector(local_connector(settings, builtin.id));
         // Amp's adapter is an npm package of its own. A path the user picked is reported as it is.
         if builtin.id == "amp"
             && chosen_program(settings, builtin.id).is_none()
@@ -528,7 +570,9 @@ fn antigravity_agent(
     let name = accounts::harness(id)
         .filter(|_| added)
         .map_or_else(|| builtin.name.into(), |harness| harness.agent_name(folder));
-    let agent = builtin_agent(builtin, id, name, spec).with_folder(folder.into(), added);
+    let agent = builtin_agent(builtin, id, name, spec)
+        .with_folder(folder.into(), added)
+        .with_connector(local_connector(settings, id));
     Arc::new(antigravity::Antigravity::new(agent, home.to_owned()))
 }
 
@@ -577,7 +621,8 @@ fn add_custom_acp(agents: &mut Vec<Arc<dyn Agent>>, settings: &Settings) {
                             | "cmd"
                     )
                 });
-        let agent = AcpAgent::new(&custom.id, &custom.name, spec);
+        let agent = AcpAgent::new(&custom.id, &custom.name, spec)
+            .with_connector(local_connector(settings, &custom.id));
         agents.push(Arc::new(if wrapped {
             agent.with_handshake_version()
         } else {

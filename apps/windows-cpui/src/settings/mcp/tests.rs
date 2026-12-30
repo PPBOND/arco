@@ -243,6 +243,97 @@ impl Scene {
 }
 
 #[test]
+fn hindsight_targets_installed_accounts_even_when_the_agent_is_disabled() {
+    let mut scene = Scene::open(json!({"codex":[],"claude":[]}), "mcp");
+    let app = &mut scene.driver.app.app;
+    app.product.settings["agents"]["claude"]["enabled"] = json!(false);
+    for id in ["magpie", "pi", "antigravity", "goose", "custom-test"] {
+        let mut agent = app
+            .product
+            .agents
+            .iter()
+            .find(|a| a.id == "kiro")
+            .unwrap()
+            .clone();
+        agent.installed = true;
+        agent.id = id.into();
+        agent.name = id.into();
+        app.product.agents.push(agent);
+    }
+    scene.host.connector = Some(McpServer {
+        name: "hindsight-vm".into(),
+        command: "python.exe".into(),
+        args: vec!["connect.py".into()],
+        enabled: true,
+        ..Default::default()
+    });
+    scene.settle();
+    scene.driver.app.app.product.settings_page = Some("mcp/market/hindsight-vm".into());
+    scene.save("hindsight-agents");
+    assert!(scene.has("已停用"));
+    scene.click(Role::Switch, "Claude Code");
+    scene.click(Role::Switch, "goose");
+    scene.click(Role::Button, "添加");
+    let requests = scene.requests();
+    let [("settings.update", params)] = &requests[..] else {
+        panic!("{requests:?}")
+    };
+    let agents = &params["patch"]["agents"];
+    for id in [
+        "codex",
+        "claude",
+        "magpie",
+        "pi",
+        "antigravity",
+        "custom-test",
+    ] {
+        assert_eq!(agents[id]["mcpServers"][0]["name"], "hindsight-vm", "{id}");
+    }
+    assert!(agents["claude"].get("enabled").is_none());
+    assert!(agents.get("goose").is_none() && agents.get("kiro").is_none());
+}
+
+#[test]
+fn online_search_can_be_disabled_before_typing() {
+    let mut scene = Scene::open(json!({"codex":[],"claude":[]}), "mcp");
+    scene.center().unwrap().tab = Tab::Market;
+    scene.settle();
+    scene.click(Role::Switch, "联网搜索");
+    scene.fill(Role::TextInput, "搜索 MCP 服务", "github");
+    scene.driver.key(cpui::Key::Enter);
+    scene.settle();
+    assert!(scene.center().unwrap().market.registry.asked.is_none());
+}
+
+#[test]
+#[ignore = "queries the public MCP Registry without installing a server"]
+fn typing_in_the_market_searches_the_live_registry() {
+    let mut scene = Scene::open(json!({"codex":[],"claude":[]}), "mcp");
+    scene.center().unwrap().tab = Tab::Market;
+    scene.settle();
+    scene.fill(Role::TextInput, "搜索 MCP 服务", "context7");
+    let start = std::time::Instant::now();
+    loop {
+        scene.settle();
+        let registry = &scene.center().unwrap().market.registry;
+        assert!(!registry.failed);
+        if !registry.loading() && registry.asked.as_deref() == Some("context7") {
+            assert!(
+                registry
+                    .found
+                    .iter()
+                    .any(|entry| entry.id == "io.github.upstash/context7")
+            );
+            break;
+        }
+        assert!(start.elapsed().as_secs() < 20);
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    scene.save("registry-live");
+    assert!(scene.requests().is_empty());
+}
+
+#[test]
 fn a_server_goes_to_every_agent_and_its_key_goes_first() {
     let mut scene = Scene::open(json!({"codex": [], "claude": []}), "mcp");
     scene.save("empty");

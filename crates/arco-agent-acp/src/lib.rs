@@ -42,6 +42,7 @@ pub struct AcpAgent {
     dialect: Dialect,
     name: String,
     spec: SpawnSpec,
+    connector: Option<arco_proto::rpc::McpServer>,
     steering: bool,
     magpie_history: std::sync::atomic::AtomicBool,
     handshake_version_only: bool,

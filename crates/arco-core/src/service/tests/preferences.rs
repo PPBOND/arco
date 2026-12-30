@@ -412,6 +412,46 @@ async fn the_answer_to_a_change_has_what_changed_meanwhile() {
     assert_eq!(renamed.idle_release_minutes, 77);
 }
 
+#[cfg(all(feature = "claude", feature = "codex", feature = "acp", feature = "pi"))]
+#[tokio::test]
+async fn connector_settings_reconfigure_acp_and_pi_without_granting_other_commands() {
+    const FIXTURE: &str = "ARCO_CONNECTOR_TEST_HOME";
+    let Some(root) = std::env::var_os(FIXTURE).map(PathBuf::from) else {
+        let dir = tempfile::tempdir().unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "service::tests::preferences::connector_settings_reconfigure_acp_and_pi_without_granting_other_commands"])
+            .env(FIXTURE, dir.path()).env("LOCALAPPDATA",dir.path())
+            .env("HOME",dir.path()).env("USERPROFILE",dir.path()).env("PATH","")
+            .env("CODEX_HOME",dir.path().join("codex")).env("CLAUDE_CONFIG_DIR",dir.path().join("claude"))
+            .status().unwrap();
+        assert!(status.success());
+        return;
+    };
+    let folder = root.join("DevSessionArchive/connect");
+    std::fs::create_dir_all(&folder).unwrap();
+    let python = root.join("python.exe");
+    std::fs::write(&python, b"fixture").unwrap();
+    std::fs::write(folder.join("python.path"), python.to_str().unwrap()).unwrap();
+    std::fs::write(folder.join("connect.py"), b"fixture").unwrap();
+    let connector = crate::mcp::connector().unwrap();
+    let core = with_servers(&root, [&json!([]), &json!([])], &[]);
+    for id in ["pi", "goose"] {
+        let patch = json!({"agents":{(id):{"enabled":true,"mcpServers":[connector]}}});
+        let saved = core
+            .update_settings(SettingsUpdateParams { patch })
+            .await
+            .unwrap();
+        assert_eq!(
+            saved.agents[id].mcp_servers.as_ref().unwrap(),
+            &[connector.clone()]
+        );
+        let mut other = connector.clone();
+        other.args.push("--extra".into());
+        assert!(save_servers(&core, id, json!([other])).await.is_err());
+        save_servers(&core, id, json!([])).await.unwrap();
+    }
+}
+
 /// Codex and Claude Code with these MCP servers and keys. Nothing starts them.
 #[cfg(all(feature = "claude", feature = "codex"))]
 fn with_servers(root: &Path, [codex, claude]: [&Value; 2], keys: &[[&str; 3]]) -> Arc<Core> {
