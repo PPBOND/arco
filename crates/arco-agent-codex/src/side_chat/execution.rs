@@ -23,6 +23,42 @@ impl SideChat for Side {
         }
     }
 
+    async fn control(&self, action: &arco_proto::rpc::SideChatAction) -> Result<()> {
+        use arco_proto::rpc::SideChatAction;
+        self.app.check_side_account(self.account.revision)?;
+        let turn = {
+            let state = self.state.lock().unwrap();
+            state
+                .turn
+                .as_ref()
+                .filter(|t| !state.closed && t.answer.is_some())
+                .and_then(|t| t.id.clone())
+                .ok_or_else(|| {
+                    AgentError::new(ErrorCode::Busy, "The side turn is not running yet")
+                })?
+        };
+        let _slot = self.app.side_request_slot()?;
+        match action {
+            SideChatAction::Steer { text } => {
+                self.app
+                    .call(
+                        "turn/steer",
+                        json!({
+                            "threadId": self.id, "expectedTurnId": turn,
+                            "input": [{"type":"text", "text":text, "text_elements":[]}]
+                        }),
+                    )
+                    .await?;
+            }
+            SideChatAction::Interrupt => {
+                self.app
+                    .call("turn/interrupt", json!({"threadId":self.id,"turnId":turn}))
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
     async fn ask(
         &self,
         question: &str,
@@ -304,6 +340,11 @@ impl Side {
             let answer = turn.answer.take().unwrap();
             let result = if turn_info["status"] == "completed" {
                 turn.answer_text()
+            } else if turn_info["status"] == "interrupted" {
+                Err(AgentError::new(
+                    ErrorCode::Busy,
+                    arco_proto::rpc::SIDE_INTERRUPTED,
+                ))
             } else {
                 Err(unavailable(
                     nonempty(&turn_info["error"]["message"])

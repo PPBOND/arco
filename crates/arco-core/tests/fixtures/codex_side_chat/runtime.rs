@@ -61,10 +61,27 @@ impl SideServer {
                 return;
             }
             "turn/start" if params["threadId"] == PARENT => self.start_parent(params),
+            "turn/steer" if params["threadId"] == "side-1" => {
+                assert_eq!(params["expectedTurnId"], "side-turn-6");
+                assert_eq!(
+                    params["input"],
+                    json!([{"type":"text","text":"only this side","text_elements":[]}])
+                );
+                json!({"turnId":"side-turn-6"})
+            }
             "turn/steer" => self.advance_parent(params),
             "thread/settings/update" => Self::update_settings(params),
             "turn/start" => {
                 self.ask(params, &request["id"]);
+                return;
+            }
+            "turn/interrupt" if params["turnId"] == "side-turn-6" => {
+                assert_eq!(params["threadId"], "side-1");
+                emit(json!({"id":request["id"],"result":{}}));
+                notify(
+                    "turn/completed",
+                    json!({"threadId":"side-1","turn":{"id":"side-turn-6","status":"interrupted"}}),
+                );
                 return;
             }
             "turn/interrupt" => Self::interrupt(params),
@@ -293,7 +310,10 @@ impl SideServer {
                         "tokenUsage":{"total":{"inputTokens":900000}}}),
             );
         }
-        if !matches!(question, "keep side active" | "disconnect while asking") {
+        if !matches!(
+            question,
+            "keep side active" | "control side" | "disconnect while asking"
+        ) {
             notify(
                 "item/agentMessage/delta",
                 json!({"threadId":"side-1","turnId":turn,
@@ -313,8 +333,8 @@ impl SideServer {
     }
     fn interrupt(params: &Value) -> Value {
         match params["threadId"].as_str() {
-            Some("side-1") => assert_eq!(params["turnId"], "side-turn-6"),
-            Some("side-4") => assert_eq!(params["turnId"], "side-turn-7"),
+            Some("side-1") => assert_eq!(params["turnId"], "side-turn-7"),
+            Some("side-4") => assert_eq!(params["turnId"], "side-turn-8"),
             _ => panic!("unexpected interrupt {params}"),
         }
         json!({})

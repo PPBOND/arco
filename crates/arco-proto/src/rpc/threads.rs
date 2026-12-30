@@ -320,6 +320,9 @@ pub struct ThreadSideQuestionResult {
     pub answer: String,
 }
 
+/// The original question confirms cancellation separately from the control receipt.
+pub const SIDE_INTERRUPTED: &str = "Side turn interrupted";
+
 /// The side chat RPCs are for the native desktop connection. IDs increase on that connection.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -334,12 +337,32 @@ pub struct SideChatParams {
     #[serde(flatten)]
     pub id: SideChatId,
     pub question: String,
+    /// Optional for older clients. Controls require a positive, increasing ID per chat.
+    #[serde(default)]
+    pub question_id: u64,
     pub follow: bool,
     /// Reject a continuation whose connection-scoped handle has been lost.
     #[serde(default)]
     pub require_existing: bool,
     #[serde(default)]
     pub inference: SideChatOptions,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SideChatControlParams {
+    #[serde(flatten)]
+    pub id: SideChatId,
+    pub question_id: u64,
+    #[serde(flatten)]
+    pub action: SideChatAction,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "camelCase", deny_unknown_fields)]
+pub enum SideChatAction {
+    Steer { text: String },
+    Interrupt,
 }
 
 /// Turn-local choices in the desktop side pane. An absent choice follows the parent.

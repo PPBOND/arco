@@ -127,9 +127,20 @@ fn client_message_key(
     Ok(id.map(|id| (client.device_key().to_owned(), id)))
 }
 
+pub(super) enum SideRequest {
+    Ask(Question),
+    Control(tokio::sync::oneshot::Receiver<Result<()>>),
+}
+
 impl Connection {
-    pub(super) fn prepare_side_chat(&mut self, params: Value) -> Result<Question> {
-        self.side_chat.prepare(parse(params)?)
+    pub(super) fn prepare_side_chat(&mut self, method: &str, params: Value) -> Result<SideRequest> {
+        if method == "threads.controlSideChat" {
+            self.side_chat
+                .control(parse(params)?)
+                .map(SideRequest::Control)
+        } else {
+            self.side_chat.prepare(parse(params)?).map(SideRequest::Ask)
+        }
     }
 
     /// Apply the same subscription filter and projection to live and replayed events.
@@ -317,10 +328,19 @@ pub(super) async fn dispatch(
 pub(super) async fn answer_side_chat(
     core: &Arc<crate::Core>,
     id: u64,
-    question: Result<Question>,
+    question: Result<SideRequest>,
 ) -> Response {
     let result = match question {
-        Ok(question) => question.run(core).await.and_then(output),
+        Ok(SideRequest::Ask(question)) => question.run(core).await.and_then(output),
+        Ok(SideRequest::Control(reply)) => reply
+            .await
+            .unwrap_or_else(|_| {
+                Err(AgentError::new(
+                    ErrorCode::DeliveryUnknown,
+                    "The side question ended before confirmation",
+                ))
+            })
+            .and_then(|()| output(Empty {})),
         Err(error) => Err(error),
     };
     Response::new(id, result)

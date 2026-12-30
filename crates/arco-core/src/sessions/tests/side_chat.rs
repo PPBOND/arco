@@ -177,6 +177,7 @@ async fn a_side_chat_attaches_a_resting_conversation_unless_it_moves_to_another_
     let mut ask = || {
         chats
             .prepare(SideChatParams {
+                question_id: 0,
                 id: SideChatId {
                     thread_id: thread_id.clone(),
                     chat_id: 1,
@@ -197,4 +198,12 @@ async fn a_side_chat_attaches_a_resting_conversation_unless_it_moves_to_another_
     assert_eq!(ask().await.unwrap_err().code, ErrorCode::BadRequest);
     assert_eq!(agent.0.load(Ordering::SeqCst), 1);
     assert!(thread.state.lock().unwrap().session.is_some());
+    let (refreshed, _) = core.registry().replace(&[], &Default::default());
+    core.install_registry(refreshed);
+    assert_eq!(ask().await.unwrap_err().code, ErrorCode::BadRequest);
+    assert_eq!(agent.0.load(Ordering::SeqCst), 1);
+    let replacement: Arc<dyn arco_agent_api::Agent> =
+        Arc::new(SavedContextAgent(AtomicU64::new(0)));
+    core.install_registry(crate::registry::Registry::new([replacement]).unwrap());
+    assert_eq!(ask().await.unwrap_err().code, ErrorCode::HistoryChanged);
 }

@@ -419,7 +419,11 @@ impl SocketSession<'_> {
             self.revoked = self_revoke && response.error.is_none();
             self.outgoing.push_back(DesktopFrame::reply(response));
         } else if self.active_requests.len()
-            >= MAX_REQUESTS + usize::from(matches!(method, "threads.interrupt" | "threads.respond"))
+            >= MAX_REQUESTS
+                + usize::from(matches!(
+                    method,
+                    "threads.interrupt" | "threads.respond" | "threads.controlSideChat"
+                ))
         {
             self.outgoing.push_back(DesktopFrame::busy(
                 request.id,
@@ -461,9 +465,13 @@ impl SocketSession<'_> {
         let search_cancel = (request.method == "search.threads"
             && request.params["interactive"] == true)
             .then(|| self.interactive_search.replace());
-        let side_chat = (request.method == "threads.sideChat").then(|| {
+        let side_chat = matches!(
+            request.method.as_str(),
+            "threads.sideChat" | "threads.controlSideChat"
+        )
+        .then(|| {
             self.connection
-                .prepare_side_chat(std::mem::take(&mut request.params))
+                .prepare_side_chat(&request.method, std::mem::take(&mut request.params))
         });
         let trace = self.trace;
         let tasks = if relay

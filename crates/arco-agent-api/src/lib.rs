@@ -461,6 +461,10 @@ pub trait SideChat: Send + Sync + 'static {
     fn service_tier(&self) -> Option<&str>;
     fn account(&self) -> &SideChatAccount;
     fn can_continue(&self) -> bool;
+    /// Only for an active isolated turn. Never fall back to the parent session.
+    async fn control(&self, _action: &arco_proto::rpc::SideChatAction) -> Result<()> {
+        Err(side_fork_unsupported())
+    }
     async fn ask(
         &self,
         question: &str,

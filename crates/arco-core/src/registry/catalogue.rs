@@ -177,6 +177,13 @@ impl Registry {
         Ok(Some((next, retired)))
     }
 
+    pub(crate) fn same_registration(&self, other: &Self, id: &str) -> bool {
+        self.agents
+            .get(id)
+            .zip(other.agents.get(id))
+            .is_some_and(|(a, b)| Arc::ptr_eq(a, b))
+    }
+
     pub fn get(&self, id: &str) -> Result<Arc<dyn Agent>> {
         self.agents
             .get(id)

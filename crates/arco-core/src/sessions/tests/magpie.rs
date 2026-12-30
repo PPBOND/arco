@@ -36,7 +36,7 @@ async fn magpie_steering_and_queue() {
         post(move || {
             let (release, wait) = oneshot::channel::<()>();
             requests.send(release).unwrap();
-            let stop_mid_reply = calls.fetch_add(1, Ordering::Relaxed) == 3;
+            let stop_mid_reply = calls.fetch_add(1, Ordering::Relaxed) == 4;
             async move {
                 let body = if stop_mid_reply {
                     let (start, _) = ANSWER.split_once("event: content_block_stop").unwrap();
@@ -109,12 +109,55 @@ async fn magpie_steering_and_queue() {
             .unwrap()
     }
     let first = next(&mut incoming).await;
-    let side = {
-        let thread = thread.clone();
-        tokio::spawn(async move { thread.side_question("independent question").await })
+    use arco_proto::rpc::{SideChatAction, SideChatControlParams, SideChatId, SideChatParams};
+    let mut chats = super::super::side_chat::Slot::default();
+    let id = SideChatId {
+        thread_id: summary.id.clone(),
+        chat_id: 1,
     };
+    let ask = |question_id, question: &str| SideChatParams {
+        id: id.clone(),
+        question_id,
+        question: question.into(),
+        follow: true,
+        require_existing: question_id > 1,
+        inference: Default::default(),
+    };
+    let launch = |q: super::super::side_chat::Question| {
+        let core = core.clone();
+        tokio::spawn(async move { q.run(&core).await })
+    };
+    let pending = launch(chats.prepare(ask(1, "cancel only this")).unwrap());
+    let blocked = next(&mut incoming).await;
+    let control = |action| SideChatControlParams {
+        id: id.clone(),
+        question_id: 1,
+        action,
+    };
+    let steer = chats
+        .control(control(SideChatAction::Steer {
+            text: "never steer parent".into(),
+        }))
+        .unwrap();
+    assert_eq!(
+        steer.await.unwrap().unwrap_err().code,
+        ErrorCode::BadRequest
+    );
+    chats
+        .control(control(SideChatAction::Interrupt))
+        .unwrap()
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        pending.await.unwrap().unwrap_err().message,
+        arco_proto::rpc::SIDE_INTERRUPTED
+    );
+    assert!(thread.state.lock().unwrap().active());
+    let side = launch(chats.prepare(ask(2, "independent question")).unwrap());
     next(&mut incoming).await.send(()).unwrap();
-    assert_eq!(side.await.unwrap().unwrap(), "done");
+    assert_eq!(side.await.unwrap().unwrap().answer, "done");
+    drop(blocked);
     assert!(thread.state.lock().unwrap().active());
     let queued = || thread.state.lock().unwrap().queue.clone();
     for body in ["later", "discard", "guide"] {

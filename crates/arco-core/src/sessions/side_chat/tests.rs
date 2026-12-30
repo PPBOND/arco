@@ -160,6 +160,7 @@ fn progress_reference_limits_rows_bytes_and_serializes_history_as_data() {
 #[test]
 fn close_cancels_only_matching_connection_chat_and_rejects_late_admission() {
     let params = |chat_id| SideChatParams {
+        question_id: 0,
         id: SideChatId {
             thread_id: "codex:test".into(),
             chat_id,
@@ -274,6 +275,7 @@ async fn slow_answers_keep_the_same_fork_until_explicit_close() {
         None,
     ));
     let mut params = SideChatParams {
+        question_id: 0,
         id: SideChatId {
             thread_id: state.summary.id.clone(),
             chat_id: 1,

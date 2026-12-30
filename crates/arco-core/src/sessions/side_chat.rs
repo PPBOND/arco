@@ -11,9 +11,12 @@ use arco_agent_api::{
 };
 use arco_proto::{
     ContentBlock, Item, ItemKind, ThreadSummary,
-    rpc::{ErrorCode, SideChatId, SideChatOptions, SideChatParams, ThreadSideQuestionResult},
+    rpc::{
+        ErrorCode, SideChatAction, SideChatControlParams, SideChatId, SideChatOptions,
+        SideChatParams, ThreadSideQuestionResult,
+    },
 };
-use tokio::sync::{Mutex, OwnedMutexGuard, OwnedRwLockReadGuard, watch};
+use tokio::sync::{Mutex, OwnedMutexGuard, OwnedRwLockReadGuard, mpsc, oneshot, watch};
 
 use super::{SideQuestion, Thread, Timeline};
 use crate::{Core, bad_request, history::is_codex, registry::Registry};
@@ -39,10 +42,18 @@ struct Active {
     id: SideChatId,
     close: watch::Sender<()>,
     chat: Arc<Mutex<Chat>>,
+    last_question: u64,
+    controls: Option<mpsc::Sender<Control>>,
+}
+
+struct Control {
+    action: SideChatAction,
+    reply: oneshot::Sender<Result<()>>,
 }
 
 pub(crate) struct Question {
     closed: watch::Receiver<()>,
+    controls: mpsc::Receiver<Control>,
     chat: OwnedMutexGuard<Chat>,
     params: SideChatParams,
 }
@@ -210,7 +221,8 @@ impl Slot {
         if params.question.trim().is_empty() || params.question.len() > QUESTION_BYTES {
             return Err(bad_request("Enter a side question of at most 8 KiB"));
         }
-        let active = if let Some(active) = self.active.iter().find(|a| same(&a.id, &params.id)) {
+        let active = if let Some(active) = self.active.iter_mut().find(|a| same(&a.id, &params.id))
+        {
             active
         } else {
             if params.require_existing {
@@ -231,8 +243,10 @@ impl Slot {
                 id: params.id.clone(),
                 close: watch::channel(()).0,
                 chat: Arc::default(),
+                last_question: 0,
+                controls: None,
             });
-            self.active.last().unwrap()
+            self.active.last_mut().unwrap()
         };
         let chat = active.chat.clone().try_lock_owned().map_err(|_| {
             AgentError::new(
@@ -240,11 +254,44 @@ impl Slot {
                 "Wait for the current side question to finish",
             )
         })?;
+        if params.question_id != 0 && params.question_id <= active.last_question {
+            return Err(bad_request("Stale side question"));
+        }
+        // Never carry a control across a turn boundary, even on the same fork.
+        let (sender, controls) = mpsc::channel(1);
+        active.last_question = active.last_question.max(params.question_id);
+        active.controls = (params.question_id != 0).then_some(sender);
         Ok(Question {
+            controls,
             closed: active.close.subscribe(),
             chat,
             params,
         })
+    }
+
+    pub(crate) fn control(
+        &self,
+        params: SideChatControlParams,
+    ) -> Result<oneshot::Receiver<Result<()>>> {
+        if let SideChatAction::Steer { text } = &params.action
+            && (text.trim().is_empty() || text.len() > QUESTION_BYTES)
+        {
+            return Err(bad_request("Enter side guidance of at most 8 KiB"));
+        }
+        let sender = self
+            .active
+            .iter()
+            .find(|a| same(&a.id, &params.id) && a.last_question == params.question_id)
+            .and_then(|a| a.controls.as_ref())
+            .ok_or_else(|| bad_request("No matching side question"))?;
+        let (reply, result) = oneshot::channel();
+        sender
+            .try_send(Control {
+                action: params.action,
+                reply,
+            })
+            .map_err(|_| AgentError::new(ErrorCode::Busy, "Side question control unavailable"))?;
+        Ok(result)
     }
 
     pub(crate) fn close(&mut self, id: &SideChatId) {
@@ -272,7 +319,7 @@ impl Question {
         let result = tokio::select! {
             biased;
             _ = self.closed.changed() => Err(AgentError::new(ErrorCode::Busy, "The side chat closed")),
-            result = self.chat.ask(core, &self.params) => result,
+            result = self.chat.ask(core, &self.params, &mut self.controls) => result,
         };
         result
             .map(|answer| ThreadSideQuestionResult { answer })

@@ -34,6 +34,7 @@ impl Chat {
         &mut self,
         core: &Arc<Core>,
         params: &SideChatParams,
+        controls: &mut mpsc::Receiver<Control>,
     ) -> Result<String> {
         if self.ended {
             return Err(side_ended());
@@ -41,9 +42,27 @@ impl Chat {
         let source = self.resolve_source(core, params)?;
         let _work = source.thread.begin_side_chat();
         if is_codex(&source.summary.agent_id) {
-            self.ask_fork(core, &source, params).await
+            self.ask_fork(core, &source, params, controls).await
         } else {
-            self.ask_control(core, &source, params).await
+            // Native controls (including Magpie) cancel by dropping this specific
+            // request. Session-level steering would write to the main conversation.
+            let answer = self.ask_control(core, &source, params);
+            tokio::pin!(answer);
+            loop {
+                tokio::select! {
+                    biased;
+                    result = &mut answer => break result,
+                    Some(control) = controls.recv() => match control.action {
+                        SideChatAction::Interrupt => {
+                            let _ = control.reply.send(Ok(()));
+                            break Err(AgentError::new(ErrorCode::Busy, arco_proto::rpc::SIDE_INTERRUPTED));
+                        }
+                        SideChatAction::Steer { .. } => {
+                            let _ = control.reply.send(Err(bad_request("This side chat cannot be steered")));
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -72,17 +91,17 @@ impl Chat {
             thread.check_side_options(&params.inference, None)?;
         }
         let registry = core.registry();
-        if self
-            .registry
-            .as_ref()
-            .is_some_and(|old| !Arc::ptr_eq(old, &registry))
-        {
+        // Discovery and settings refreshes publish a new registry even for an
+        // unrelated agent. Only replacing the source registration ends this chat.
+        if self.registry.as_ref().is_some_and(|old| {
+            !Arc::ptr_eq(old, &registry) && !old.same_registration(&registry, &summary.agent_id)
+        }) {
             return Err(AgentError::new(
                 ErrorCode::AuthRequired,
                 "The side chat account or runtime changed. Reopen the side chat.",
             ));
         }
-        self.registry.get_or_insert_with(|| registry.clone());
+        self.registry = Some(registry.clone());
         Ok(Source {
             thread,
             summary,
@@ -182,6 +201,7 @@ impl Chat {
         core: &Arc<Core>,
         source: &Source,
         params: &SideChatParams,
+        controls: &mut mpsc::Receiver<Control>,
     ) -> Result<String> {
         let Source {
             thread,
@@ -221,11 +241,20 @@ impl Chat {
         }
         let trace = Arc::new(SubmissionTrace::default());
         fork.submitting = true;
-        let answer = Charge::submit(
-            charge,
-            trace.clone(),
-            fork.session.ask(question, &reference, &inference),
-        )
+        let answer = Charge::submit(charge, trace.clone(), async {
+            let drive = async {
+                while let Some(control) = controls.recv().await {
+                    let result = fork.session.control(&control.action).await;
+                    let _ = control.reply.send(result);
+                }
+                std::future::pending::<()>().await
+            };
+            tokio::select! {
+                biased;
+                _ = drive => unreachable!(),
+                result = fork.session.ask(question, &reference, &inference) => result,
+            }
+        })
         .await;
         fork.submitting = false;
         if answer.is_ok() || (trace.turn.get().is_some() && fork.session.can_continue()) {

@@ -132,6 +132,7 @@ pub async fn exercise() {
     assert_rejection(&mut client, &parent, &log).await;
     refuse_dynamic_tool(&mut client, &parent, &log).await;
     // The same chat still asks after the refused tool, so the refusal kept its handle.
+    control_running_chat(&mut client, &parent, &log).await;
     close_running_chat(&mut client, &parent, &log).await;
     reject_late_forks(&mut client, &parent, &log).await;
     disconnect_while_asking(client, &parent, thread, &log).await;
@@ -345,6 +346,38 @@ async fn refuse_dynamic_tool(client: &mut Client, parent: &str, log: &std::path:
             "Tools are disabled in this side chat. Nothing ran. ",
             "Answer from the conversation without tools."
         )}], "success": false})
+    );
+}
+async fn control_running_chat(client: &mut Client, parent: &str, log: &Path) {
+    let mut ask = side(parent, 1, "control side", true);
+    ask["questionId"] = json!(8);
+    client.send(60, "threads.sideChat", ask).await;
+    observed(log, |row| {
+        row["params"]["input"].to_string().contains("control side")
+    })
+    .await;
+    let control = |id| json!({"threadId":parent,"chatId":1,"questionId":id,"action":"interrupt"});
+    assert_eq!(
+        client.call(61, "threads.controlSideChat", control(7)).await,
+        Err(ErrorCode::BadRequest)
+    );
+    let steer = json!({"threadId":parent,"chatId":1,"questionId":8,"action":"steer","text":"only this side"});
+    client
+        .call(62, "threads.controlSideChat", steer)
+        .await
+        .unwrap();
+    client
+        .call(63, "threads.controlSideChat", control(8))
+        .await
+        .unwrap();
+    observed(log, |row| {
+        row["method"] == "turn/interrupt" && row["params"]["turnId"] == "side-turn-6"
+    })
+    .await;
+    assert!(
+        wire(log)
+            .iter()
+            .any(|row| row["method"] == "turn/steer" && row["params"]["threadId"] == "side-1")
     );
 }
 async fn close_running_chat(client: &mut Client, parent: &str, log: &std::path::Path) {
