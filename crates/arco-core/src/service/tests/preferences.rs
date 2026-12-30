@@ -443,7 +443,7 @@ async fn connector_settings_reconfigure_acp_and_pi_without_granting_other_comman
             .unwrap();
         assert_eq!(
             saved.agents[id].mcp_servers.as_ref().unwrap(),
-            &[connector.clone()]
+            std::slice::from_ref(&connector)
         );
         let mut other = connector.clone();
         other.args.push("--extra".into());
