@@ -112,7 +112,7 @@ export const workflowActions = {
     }
   },
 
-  start(template: WorkflowTemplate, cwd: string, task: string, isolateParallel: boolean) {
+  start(template: WorkflowTemplate, cwd: string, task: string | { shared: string | null; steps: Record<string, string> }, isolateParallel: boolean) {
     return withRun(client().request("workflows.start", { templateId: template.id, templateUpdatedAt: template.updatedAt, cwd, task: task || undefined, isolateParallel }));
   },
   decide(runId: string, stepId: string, decision: WorkflowDecision, note?: string) {

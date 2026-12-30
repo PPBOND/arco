@@ -27,7 +27,7 @@ use arco_proto::{
         CreateWorktreeParams, ErrorCode, ServerEvent, ThreadStartParams, ThreadUpdateParams,
         WorkflowArchiveParams, WorkflowDecideParams, WorkflowRun, WorkflowRunStatus,
         WorkflowRunsParams, WorkflowRunsResult, WorkflowSetLimitParams, WorkflowStartParams,
-        WorkflowStepKind, WorkflowStepParams, WorkflowStepState, WorkflowStepStatus,
+        WorkflowStepKind, WorkflowStepParams, WorkflowStepState, WorkflowStepStatus, WorkflowTask,
         WorkflowTemplate, WorkflowTemplatesResult,
     },
 };
@@ -440,7 +440,31 @@ impl Core {
     }
 }
 
-fn new_run(template: WorkflowTemplate, cwd: String, task: Option<String>) -> Result<WorkflowRun> {
+fn new_run(
+    template: WorkflowTemplate,
+    cwd: String,
+    task: Option<WorkflowTask>,
+) -> Result<WorkflowRun> {
+    let (task, step_tasks) = match task {
+        None => (None, None),
+        Some(WorkflowTask::Shared(text)) => (Some(text), None),
+        Some(WorkflowTask::Scoped { shared, mut steps }) => {
+            if steps.len() > template.steps.len()
+                || steps.keys().any(|id| {
+                    !template
+                        .steps
+                        .iter()
+                        .any(|s| s.id == *id && s.kind == WorkflowStepKind::Agent)
+                })
+            {
+                return Err(bad_request(
+                    "Choose an existing model step for each instruction",
+                ));
+            }
+            steps.retain(|_, text| !text.trim().is_empty());
+            (shared, (!steps.is_empty()).then_some(steps))
+        }
+    };
     let steps = template
         .steps
         .iter()
@@ -463,6 +487,7 @@ fn new_run(template: WorkflowTemplate, cwd: String, task: Option<String>) -> Res
         template,
         cwd,
         task: task.filter(|t| !t.trim().is_empty()),
+        step_tasks,
         status: WorkflowRunStatus::Running,
         steps,
         send_backs: BTreeMap::new(),

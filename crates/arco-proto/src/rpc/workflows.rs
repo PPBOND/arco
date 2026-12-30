@@ -176,6 +176,10 @@ pub struct WorkflowRun {
     pub cwd: String,
     /// Optional task text the user gave when starting the run; every agent step receives it.
     pub task: Option<String>,
+    /// Private to each step's initial instruction, keyed by stable step ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub step_tasks: Option<BTreeMap<String, String>>,
     pub status: WorkflowRunStatus,
     pub steps: Vec<WorkflowStepState>,
     /// Send-backs per edge, keyed `from>to`.
@@ -210,6 +214,18 @@ pub struct WorkflowTemplateIdParams {
     pub template_id: String,
 }
 
+/// Older hosts reject the object form instead of ignoring its per-step instructions.
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(untagged, deny_unknown_fields)]
+#[ts(export)]
+pub enum WorkflowTask {
+    Shared(String),
+    Scoped {
+        shared: Option<String>,
+        steps: BTreeMap<String, String>,
+    },
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export, optional_fields)]
@@ -219,7 +235,7 @@ pub struct WorkflowStartParams {
     #[ts(type = "number")]
     pub template_updated_at: Option<i64>,
     pub cwd: String,
-    pub task: Option<String>,
+    pub task: Option<WorkflowTask>,
     /// Run each parallel agent branch in its own detached worktree. The client lists the
     /// worktrees and asks the user before setting this.
     pub isolate_parallel: Option<bool>,

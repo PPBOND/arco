@@ -537,7 +537,7 @@ impl Fixture {
                 template_id: template.id,
                 template_updated_at: None,
                 cwd: self.project.path().to_string_lossy().into_owned(),
-                task: Some("Add retries".into()),
+                task: Some(WorkflowTask::Shared("Add retries".into())),
                 isolate_parallel: None,
             })
             .await
@@ -884,6 +884,57 @@ fn a_manual_return_only_reschedules_the_selected_branch_even_after_raising_the_l
     assert_eq!(m.run.send_backs["review>proto"], 1);
     assert!(!m.run.send_backs.contains_key("review>code"));
     assert_eq!(state(m.run, "code").status, WorkflowStepStatus::Done);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn step_supplements_are_scoped_even_across_parallel_branches_and_retries() {
+    let fail = verdict(false, &[("code", "improve")]);
+    let pass = verdict(true, &[]);
+    let f = fixture(&[
+        ("Design", &[Some("plan")]),
+        ("Code", &[Some("1"), Some("2")]),
+        ("Proto", &[Some("p")]),
+        ("Review", &[Some(&fail), Some(&pass)]),
+    ]);
+    let template = parallel_review(3);
+    f.core.save_workflow_template(template.clone()).unwrap();
+    let params = WorkflowStartParams {
+        template_id: template.id.clone(),
+        template_updated_at: None,
+        cwd: f.project.path().to_string_lossy().into_owned(),
+        task: Some(WorkflowTask::Scoped {
+            shared: Some("shared note".into()),
+            steps: BTreeMap::from([
+                ("code".into(), "code only".into()),
+                ("proto".into(), "proto only".into()),
+            ]),
+        }),
+        isolate_parallel: None,
+    };
+    let run = f.core.start_workflow(params).await.unwrap();
+    let run = f.wait(&run.id, is(WorkflowRunStatus::Done)).await;
+    assert_eq!(run.step_tasks.unwrap()["code"], "code only");
+    assert_eq!(run.template.steps, template.steps);
+    for name in ["Design", "Code", "Proto", "Review"] {
+        for (n, message) in f.received(name).iter().enumerate() {
+            assert_eq!(message.contains("shared note"), n == 0);
+            assert_eq!(message.contains("code only"), n == 0 && name == "Code");
+            assert_eq!(message.contains("proto only"), n == 0 && name == "Proto");
+        }
+    }
+}
+
+#[test]
+fn invalid_supplement_targets_are_rejected() {
+    let mut template = parallel_review(3);
+    template.steps[3].kind = WorkflowStepKind::Human;
+    for id in ["review", "unknown"] {
+        let task = WorkflowTask::Scoped {
+            shared: None,
+            steps: BTreeMap::from([(id.into(), "test".into())]),
+        };
+        assert!(new_run(template.clone(), "/repo".into(), Some(task)).is_err());
+    }
 }
 
 #[test]

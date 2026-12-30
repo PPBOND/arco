@@ -405,6 +405,11 @@ impl<'a> Machine<'a> {
                 &context,
                 &def.prompt,
                 self.run.task.as_deref(),
+                self.run
+                    .step_tasks
+                    .as_ref()
+                    .and_then(|notes| notes.get(&def.id))
+                    .map(String::as_str),
             );
         }
         if self.has_feedback(&def.id) {

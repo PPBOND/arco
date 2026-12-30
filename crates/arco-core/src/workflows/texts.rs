@@ -46,12 +46,21 @@ pub(super) fn first_message(
     c: &Context<'_>,
     prompt: &str,
     task: Option<&str>,
+    supplement: Option<&str>,
 ) -> String {
     let mut text = header(lang, c);
     text.push_str(prompt.trim());
     if let Some(task) = task.map(str::trim).filter(|t| !t.is_empty()) {
         let title = pick(lang, "任务说明", "Task");
         let _ = write!(text, "\n\n{title}：\n{task}");
+    }
+    if let Some(extra) = supplement.filter(|s| !s.trim().is_empty()) {
+        let title = pick(
+            lang,
+            "本步补充要求",
+            "Additional instructions for this step",
+        );
+        let _ = write!(text, "\n\n{title}：\n{extra}");
     }
     append_upstream(lang, &mut text, c);
     append_review(lang, &mut text, c);

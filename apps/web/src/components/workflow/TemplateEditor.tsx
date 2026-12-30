@@ -536,7 +536,11 @@ export function StartPanel({ template, save, initialCwd, onClose }: {
   const projects = useStore((s) => s.projects).filter((p) => p.exists && !p.hidden);
   const isolates = useFullAccess();
   const [cwd, setCwd] = useState(() => projects.find((p) => p.path === initialCwd)?.path ?? projects[0]?.path ?? "");
-  const [task, setTask] = useState("");
+  const agents = template.steps.filter((s) => s.kind === "agent");
+  const [scope, setScope] = useState(agents[0]?.id ?? "");
+  const [drafts, setDrafts] = useState<Map<string,string>>(() => new Map());
+  const task = drafts.get(scope) ?? "";
+  const addressed = agents.filter((s) => drafts.get(s.id)?.trim());
   const [isolate, setIsolate] = useState(false);
   const parallel = useMemo(() => parallelTitles(template.steps), [template.steps]);
   const [busy, setBusy] = useState(false);
@@ -551,7 +555,9 @@ export function StartPanel({ template, save, initialCwd, onClose }: {
     try {
       const saved = save ? await save(false) : template;
       if (!saved || !live.current) return;
-      const run = await workflowActions.start(saved, cwd, task, isolate && isolates && parallel.length > 0);
+      const shared = drafts.get("") ?? "";
+      const steps = Object.fromEntries(addressed.map((s) => [s.id, drafts.get(s.id)!]));
+      const run = await workflowActions.start(saved, cwd, addressed.length ? {shared: shared || null, steps} : shared, isolate && isolates && parallel.length > 0);
       if (run && live.current) actions.navigate({ view: "workflow", runId: run.id, templateId: null });
     } finally {
       setBusy(false);
@@ -572,11 +578,20 @@ export function StartPanel({ template, save, initialCwd, onClose }: {
             </select>
             {cwd && <span dir="auto" title={cwd} className="truncate text-xs font-normal text-muted-foreground">{cwd}</span>}
           </Label>
-          <Label className="flex flex-col gap-1.5">
-            {t("workflow.runTask")}
-            <Textarea autoFocus rows={4} className="min-h-24 resize-y" disabled={busy} value={task} onChange={(e) => setTask(e.target.value)} />
-            <span className="text-xs text-muted-foreground">{t("workflow.runHint")}</span>
-          </Label>
+          {agents.length > 0 && <div className="flex flex-col gap-2">
+            <label className="text-xs font-medium" htmlFor="step-scope">{t("workflow.runTask")}</label>
+            <div className="flex flex-wrap gap-1.5">
+              {[...agents.map((s) => [s.id,s.title] as const), ["",t("workflow.everyAgent")] as const].map(([id,name]) =>
+                <Button key={id} size="xs" variant={scope === id ? "default" : "outline"} disabled={busy}
+                  aria-pressed={id === scope} onClick={() => setScope(id)}>{name}{drafts.get(id)?.trim() ? " •" : ""}</Button>)}
+            </div>
+            <Textarea id="step-scope" autoFocus rows={3} className="min-h-20 resize-y" disabled={busy} value={task}
+              onChange={(e) => setDrafts(new Map(drafts).set(scope,e.target.value))} />
+            <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+              <span>{scope ? t("workflow.stepHint") : t("workflow.runHint")}</span>
+              {scope && drafts.get("")?.trim() && <span className="rounded-md bg-muted px-2 py-1">{t("workflow.everyAgent")} · {t("workflow.supplemented")}</span>}
+            </div>
+          </div>}
           {parallel.length && isolates ? (
             <Label className="flex items-center justify-between gap-2 rounded-xl bg-muted/50 p-3">
               <span>

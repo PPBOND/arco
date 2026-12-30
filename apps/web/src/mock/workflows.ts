@@ -138,7 +138,8 @@ export class MockWorkflows {
       id: `${now}-${Math.random().toString(16).slice(2, 10)}`,
       template: structuredClone(template),
       cwd: params.cwd,
-      task: params.task ?? null,
+      task: typeof params.task === "object" ? params.task.shared : params.task ?? null,
+      stepTasks: typeof params.task === "object" ? params.task.steps : undefined,
       status: "running",
       steps: template.steps.map((s) => ({ stepId: s.id, status: "pending", threadId: null, cwd: null, rounds: 0, sentBack: 0, sendBackUsed: 0, feedback: [], result: null })),
       sendBacks: {},
@@ -181,7 +182,8 @@ export class MockWorkflows {
       }
       state.rounds += 1;
       state.status = "running";
-      state.threadId ??= this.host.startThread(def.agentId ?? "codex", run.cwd, `[Workflow "${run.template.name}" · Step "${def.title}"]\n${def.prompt}`, def.options, {
+      const prompt = [def.prompt, run.task, run.stepTasks?.[def.id]].filter(Boolean).join("\n\n");
+      state.threadId ??= this.host.startThread(def.agentId ?? "codex", run.cwd, `[Workflow "${run.template.name}" · Step "${def.title}"]\n${prompt}`, def.options, {
         runId: run.id,
         stepId: def.id,
         title: `${def.title} · ${run.template.name}`,
