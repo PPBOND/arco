@@ -117,6 +117,23 @@ impl Conversation {
         );
     }
 
+    fn harness_action(&mut self, harness: &HarnessInfo, action: HarnessAction) {
+        if action == HarnessAction::Update && harness.id == "codex" {
+            // The version manager verifies the CLI and preserves the previous
+            // installation. Never replace a global npm copy from this shortcut.
+            self.codex_manager.offer_release(harness.latest.as_deref());
+            self.open_settings("harnesses/codex".into());
+        } else if action == HarnessAction::Update && harness.managed_update {
+            let Some(path) = &harness.path else { return };
+            let params = json!({"harness":harness.id,"action":action,"replaceProgram":path});
+            let message = assets::t("harness.switchMagpie")
+                .replace("{version}", harness.latest.as_deref().unwrap_or_default());
+            self.product.dialogs.confirm = Some(("harnesses.run", params, message));
+        } else {
+            self.run_harness(&harness.id, action);
+        }
+    }
+
     /// The page's own action, beside its title.
     pub(super) fn harness_check_button(&mut self, ui: &mut Ui<'_>) {
         let harnesses = &self.product.harnesses;
@@ -177,15 +194,15 @@ impl Conversation {
                             open = Some(harness.id.clone());
                         }
                         if let Some(action) = wanted {
-                            run = Some((harness.id.clone(), action));
+                            run = Some((harness, action));
                         }
                     });
                 }
             });
         }
         self.custom_agents_ui(ui, read_only);
-        if let Some((id, action)) = run {
-            self.run_harness(&id, action);
+        if let Some((harness, action)) = run {
+            self.harness_action(harness, action);
         }
         if let Some(id) = open {
             self.open_settings(format!("harnesses/{id}"));
@@ -329,6 +346,9 @@ impl Conversation {
             && !read_only
             && let Some(agent) = codex.filter(|agent| agent.installed).cloned()
         {
+            if harness.outdated {
+                self.codex_manager.offer_release(harness.latest.as_deref());
+            }
             let disabled = !self.agent_enabled("codex");
             let zh = assets::language(&self.product.prefs).starts_with("zh");
             group(ui, |ui| self.codex_manager.panel(ui, &agent, disabled, zh));
@@ -386,7 +406,10 @@ impl Conversation {
                 },
                 hint.as_deref(),
                 |ui| {
-                    if harness.command.is_none() || read_only || !wanted {
+                    if (harness.command.is_none() && !(harness.managed_update && harness.outdated))
+                        || read_only
+                        || !wanted
+                    {
                         return;
                     }
                     let button = ui.button(assets::t(match action {
@@ -411,7 +434,7 @@ impl Conversation {
             {
                 row_divider(ui);
                 command_row(ui, command, harness.installed);
-            } else if harness.outdated && harness.command.is_none() {
+            } else if harness.outdated && harness.command.is_none() && !harness.managed_update {
                 row_divider(ui);
                 ui.column().w_fill().px(16).py(11).children(|ui| {
                     ui.text(assets::t("harness.manual"))
@@ -423,7 +446,7 @@ impl Conversation {
             }
         });
         if let Some(action) = run {
-            self.run_harness(&harness.id, action);
+            self.harness_action(harness, action);
         }
         if cancel {
             self.action("harnesses.cancel", json!({"harness": harness.id}));
@@ -665,12 +688,16 @@ fn harness_row(
     let action = match (harness.installed, harness.outdated) {
         _ if harness.removed => Some((HarnessAction::Restore, "settings.enabled")),
         (false, _) => Some((HarnessAction::Install, "harness.install")),
-        // Codex moves between versions on its own page.
-        (true, true) if harness.id != "codex" => Some((HarnessAction::Update, "harness.update")),
+        (true, true) => Some((HarnessAction::Update, "harness.update")),
         _ => None,
     };
     let action = action.filter(|_| {
-        (harness.removed || harness.command.is_some()) && harness.task.is_none() && !read_only
+        (harness.removed
+            || harness.command.is_some()
+            || harness.managed_update
+            || harness.id == "codex" && harness.installed && harness.latest.is_some())
+            && harness.task.is_none()
+            && !read_only
     });
     let row = item::Row {
         mark: item::Mark::Agent(&harness.id),

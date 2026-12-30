@@ -116,6 +116,19 @@ impl Running {
 }
 
 impl Manager {
+    pub(crate) fn offer_release(&mut self, latest: Option<&str>) {
+        if let Some(latest) = latest
+            && self
+                .panel
+                .latest
+                .as_deref()
+                .is_none_or(|known| arco_core::updater::is_newer_version(known, latest))
+        {
+            self.panel.latest = Some(latest.to_owned());
+            self.rescan();
+        }
+    }
+
     pub(crate) fn rescan(&mut self) {
         self.next_scan = None;
         self.next_poll = None;

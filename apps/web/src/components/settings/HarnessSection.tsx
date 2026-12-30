@@ -37,6 +37,17 @@ function run(harness: string, action: HarnessAction) {
   client().request("harnesses.run", { harness, action }).catch((error) => toast.error(errorMessage(error)));
 }
 
+function canRun(harness: HarnessInfo) {
+  return !!(harness.command || (harness.managedUpdate && harness.path && harness.outdated));
+}
+
+function runVersion(harness: HarnessInfo, action: HarnessAction, t: Translate) {
+  if (action !== "update" || !harness.managedUpdate) return run(harness.id, action);
+  if (!harness.path || !harness.latest || !window.confirm(t("harness.switchMagpie", { version: harness.latest }) + "\n\n" + harness.path)) return;
+  client().request("harnesses.run", { harness: harness.id, action, replaceProgram: harness.path })
+    .catch((error) => toast.error(errorMessage(error)));
+}
+
 /** The harnesses, and asking their makers for newer versions. */
 function useHarnesses() {
   const harnesses = useStore((s) => s.harnesses);
@@ -128,7 +139,7 @@ function HarnessRow({ harness, readOnly }: { harness: HarnessInfo; readOnly: boo
     : harness.installed
       ? [harness.version, sourceText(harness, t), harness.agents.length > 1 ? t("harness.agentCount", { n: harness.agents.length }) : undefined]
       : [harness.vendor];
-  const button = action && (harness.command || harness.removed) && !task && !readOnly;
+  const button = action && (canRun(harness) || harness.removed) && !task && !readOnly;
   const label = t(harness.removed ? "settings.enabled" : action === "install" ? "harness.install" : "harness.update");
   const newer = harness.outdated ? t("harness.newer", { version: harness.latest ?? "" }) : null;
   return (
@@ -142,7 +153,7 @@ function HarnessRow({ harness, readOnly }: { harness: HarnessInfo; readOnly: boo
         : newer ? <Badge variant="warning" className={button ? "hidden sm:inline-flex" : undefined}>{newer}</Badge>
           : harness.installed && harness.latest && harness.version ? <span className="shrink-0 text-xs text-muted-foreground">{t("harness.current")}</span> : undefined}
       button={button ? (
-        <Button size="sm" variant="outline" aria-label={`${label} ${harness.name}`} onClick={() => run(harness.id, action)}>
+        <Button size="sm" variant="outline" aria-label={`${label} ${harness.name}`} onClick={() => runVersion(harness, action, t)}>
           {label}
         </Button>
       ) : undefined}
@@ -203,8 +214,8 @@ function HarnessPage({ harness, readOnly }: { harness: HarnessInfo; readOnly: bo
               <div className="truncate text-sm font-medium tabular-nums">{harness.installed ? harness.version ?? t("harness.unknown") : t("harness.notInstalled")}</div>
               {harness.installed && harness.latest && harness.version ? <div className="text-xs text-muted-foreground">{harness.outdated ? t("harness.newer", { version: harness.latest }) : t("harness.current")}</div> : null}
             </div>
-            {harness.removed && !readOnly ? <Button size="sm" onClick={() => run(harness.id, "restore")}>{t("settings.enabled")}</Button> : harness.command && wanted && !readOnly ? (
-              <Button size="sm" variant={harness.outdated || !harness.installed ? "default" : "outline"} onClick={() => run(harness.id, action)}>
+            {harness.removed && !readOnly ? <Button size="sm" onClick={() => run(harness.id, "restore")}>{t("settings.enabled")}</Button> : canRun(harness) && wanted && !readOnly ? (
+              <Button size="sm" variant={harness.outdated || !harness.installed ? "default" : "outline"} onClick={() => runVersion(harness, action, t)}>
                 {t(action === "install" ? "harness.install" : "harness.update")}
               </Button>
             ) : null}
@@ -212,7 +223,7 @@ function HarnessPage({ harness, readOnly }: { harness: HarnessInfo; readOnly: bo
         )}
         {task && !task.error ? null : harness.command && wanted && !readOnly ? (
           <CopyRow text={harness.command} hint={t(harness.installed ? "harness.commandHint" : "harness.installHint")} />
-        ) : harness.outdated && !harness.command ? (
+        ) : harness.outdated && !canRun(harness) ? (
           <p className="px-4 py-3 text-xs text-muted-foreground">{t("harness.manual")}</p>
         ) : null}
       </Group>

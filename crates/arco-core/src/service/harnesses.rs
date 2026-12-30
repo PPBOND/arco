@@ -156,7 +156,18 @@ impl Core {
                 };
                 let (latest, checked_at) = state.latest.get(&agent.id).cloned().unzip();
                 let latest = latest.flatten();
+                #[cfg(all(windows, target_arch = "x86_64", feature = "acp"))]
+                let managed_update = agent.id == "magpie"
+                    && manual
+                    && !custom.iter().any(|entry| entry.id == "magpie")
+                    && program.is_some_and(|path| {
+                        harness::magpie::Previous::eligible(path) && !harness::managed_magpie(path)
+                    })
+                    && harness::magpie::program().is_some();
+                #[cfg(not(all(windows, target_arch = "x86_64", feature = "acp")))]
+                let managed_update = false;
                 HarnessInfo {
+                    managed_update,
                     uninstall_command,
                     removed: false,
                     id: agent.id.clone(),
@@ -251,7 +262,16 @@ impl Core {
         let HarnessRunParams {
             harness: id,
             action,
+            replace_program,
         } = params;
+        if let Some(path) = replace_program {
+            #[cfg(all(windows, target_arch = "x86_64", feature = "acp"))]
+            if id == "magpie" && action == HarnessAction::Update {
+                return self.switch_magpie(path).await;
+            }
+            let _ = path;
+            return Err(bad_request("Unsupported managed update"));
+        }
         if is_added_agent(&id) {
             return Err(bad_request("Choose a harness, not an account"));
         }
@@ -349,6 +369,98 @@ impl Core {
         Ok(())
     }
 
+    #[cfg(all(windows, target_arch = "x86_64", feature = "acp"))]
+    async fn switch_magpie(self: &Arc<Self>, path: String) -> Result<()> {
+        let changed = || bad_request("Magpie selection changed. Check for updates again.");
+        let original = self.home.settings_snapshot();
+        let item = self
+            .harnesses()
+            .await
+            .into_iter()
+            .find(|item| {
+                item.id == "magpie"
+                    && item.managed_update
+                    && item.outdated
+                    && item.path.as_deref() == Some(path.as_str())
+            })
+            .ok_or_else(changed)?;
+        let version = item.latest.ok_or_else(changed)?;
+        if self.sessions.agent_busy("magpie") {
+            return Err(AgentError::new(
+                ErrorCode::Busy,
+                "Wait for Magpie to finish its work",
+            ));
+        }
+        let (serial, stopped) = self
+            .harnesses
+            .0
+            .lock()
+            .unwrap()
+            .start("magpie", HarnessAction::Update)?;
+        self.publish_harnesses().await;
+        let core = self.clone();
+        tokio::spawn(async move {
+            // A running executable on Windows can block removal. Use the
+            // same idle-session shutdown and exclusive lease as other updates.
+            let users = ["magpie".to_owned()];
+            let leases = match core.release_agents(&users).await {
+                Ok(leases) => leases,
+                Err(error) => {
+                    core.harnesses.0.lock().unwrap().finish(
+                        "magpie",
+                        serial,
+                        Some(error.to_string()),
+                    );
+                    core.publish_harnesses().await;
+                    return;
+                }
+            };
+            let result = tokio::select! {
+                biased;
+                _ = stopped => {
+                    core.renew_agents(&users, leases).await;
+                    return;
+                },
+                result = harness::magpie::prepare_switch(Path::new(&path), &version) => result,
+            };
+            // Cancellation can discard the download, but must not interrupt a settings commit.
+            let error = match result {
+                Err(error) => {
+                    core.renew_agents(&users, leases).await;
+                    Some(error.to_string())
+                }
+                Ok(old) => {
+                    // The settings swap takes its own lease and rechecks active work.
+                    drop(leases);
+                    let patch = serde_json::json!({"agents":{"magpie":{"binaryPath":null}}});
+                    core.update_settings_if(SettingsUpdateParams { patch }, |current| {
+                        if core.is_shutting_down()
+                            || current.agents.get("magpie") != original.agents.get("magpie")
+                            || current
+                                .custom_acp_agents
+                                .iter()
+                                .any(|agent| agent.id == "magpie")
+                        {
+                            return Err(changed());
+                        }
+                        Ok(())
+                    })
+                    .await
+                    .and_then(|_| old.remove().map_err(internal))
+                    .err()
+                    .map(|error| error.to_string())
+                }
+            };
+            core.harnesses
+                .0
+                .lock()
+                .unwrap()
+                .finish("magpie", serial, error);
+            core.publish_harnesses().await;
+        });
+        Ok(())
+    }
+
     /// Stops a running command, or puts the words of a failed one away.
     pub(crate) async fn cancel_harness(self: &Arc<Self>, id: &str) {
         let task = self.harnesses.0.lock().unwrap().tasks.remove(id);
@@ -411,6 +523,7 @@ impl Core {
                 || core
                     .run_harness(HarnessRunParams {
                         harness: "magpie".into(),
+                        replace_program: None,
                         action: HarnessAction::Update,
                     })
                     .await
@@ -645,6 +758,7 @@ async fn magpie_never_installs_over_a_manual_choice() {
             let err = core
                 .run_harness(HarnessRunParams {
                     harness: "magpie".into(),
+                    replace_program: None,
                     action,
                 })
                 .await
@@ -689,6 +803,19 @@ async fn magpie_one_click_without_powershell() {
     assert_eq!(path, root.join("local/Programs/ArcoMagpie/arco-magpie.exe"));
     assert!(!path.exists());
     let home = Home::open(root.join("arco"), root.clone()).unwrap();
+    // Reconfiguring Magpie rebuilds the registry. This fixture must not
+    // discover and start other installed CLIs in the test profile.
+    let mut agents = serde_json::json!({});
+    for agent in Registry::from_settings(&Settings::default(), home.root())
+        .unwrap()
+        .all()
+    {
+        if agent.id() != "magpie" {
+            agents[agent.id()] = serde_json::json!({"enabled":false});
+        }
+    }
+    home.update_settings(serde_json::json!({"agents":agents}), |_, _| Ok(()))
+        .unwrap();
     let mut spec = arco_agent_api::process::SpawnSpec::new(path.clone());
     spec.args.push("acp".into());
     let agent: Arc<dyn arco_agent_api::Agent> =
@@ -698,6 +825,7 @@ async fn magpie_one_click_without_powershell() {
     assert!(!before.installed && before.command.is_some() && !path.exists());
     core.run_harness(HarnessRunParams {
         harness: "magpie".into(),
+        replace_program: None,
         action: HarnessAction::Install,
     })
     .await
@@ -732,8 +860,11 @@ async fn magpie_one_click_without_powershell() {
     assert!(!core.harnesses().await[0].installed);
     std::fs::rename(&moved, &path).unwrap();
     assert!(core.harnesses().await[0].installed);
+    let manual = root.join("arco-magpie.exe");
+    std::fs::copy(&path, &manual).unwrap();
     core.run_harness(HarnessRunParams {
         harness: "magpie".into(),
+        replace_program: None,
         action: HarnessAction::Uninstall,
     })
     .await
@@ -753,4 +884,73 @@ async fn magpie_one_click_without_powershell() {
     .await
     .unwrap();
     assert!(!path.exists() && !path.with_file_name("release.json").exists());
+
+    // Only a successful switch removes the selected executable.
+    println!("Testing the selected Magpie installation");
+    let patch = serde_json::json!({"agents":{"magpie":{"enabled":true,"binaryPath":manual}}});
+    core.update_settings(SettingsUpdateParams { patch })
+        .await
+        .unwrap();
+    let mut agent = core
+        .agents(false)
+        .await
+        .into_iter()
+        .find(|a| a.id == "magpie")
+        .unwrap();
+    println!("Selected the isolated Magpie program");
+    agent.version = Some("0.8.1".into());
+    core.replace_agent_info(agent).await;
+    let latest = harness::latest(harness::maker("magpie").unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    core.harnesses
+        .0
+        .lock()
+        .unwrap()
+        .latest
+        .insert("magpie".into(), (Some(latest.clone()), now()));
+    let entry = core
+        .harnesses()
+        .await
+        .into_iter()
+        .find(|h| h.id == "magpie")
+        .unwrap();
+    assert!(entry.outdated && entry.managed_update && entry.command.is_none());
+    let request = |replace_program| HarnessRunParams {
+        harness: "magpie".into(),
+        action: HarnessAction::Update,
+        replace_program,
+    };
+    assert!(core.run_harness(request(None)).await.is_err());
+    assert!(
+        core.run_harness(request(Some("old-path.exe".into())))
+            .await
+            .is_err()
+    );
+    assert!(!path.exists());
+    println!("Replacing the isolated Magpie program");
+    core.run_harness(request(entry.path)).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(165), async {
+        loop {
+            let entry = core
+                .harnesses()
+                .await
+                .into_iter()
+                .find(|h| h.id == "magpie")
+                .unwrap();
+            let Some(task) = entry.task else {
+                assert_eq!(entry.version.as_deref(), Some(latest.as_str()));
+                assert_eq!(entry.path.as_deref().map(Path::new), Some(path.as_path()));
+                assert!(!entry.managed_update && entry.command.is_some());
+                break;
+            };
+            assert!(task.error.is_none(), "{:?}", task.error);
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(!manual.exists());
+    println!("Verified GitHub switch to Magpie {latest} and removal of the old executable");
 }

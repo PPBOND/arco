@@ -92,7 +92,9 @@ pub(super) fn release(
             ui.text(format!("{}  {version}", tr("官方稳定版", "Latest stable")))
                 .w_fill()
                 .text_size(13.);
-            if current_version == Some(version.as_str()) {
+            if current_version.is_some_and(|current| {
+                current == version || arco_core::updater::is_newer_version(version, current)
+            }) {
                 ui.text(tr("已是当前版本", "Up to date"))
                     .text_size(12.)
                     .muted();

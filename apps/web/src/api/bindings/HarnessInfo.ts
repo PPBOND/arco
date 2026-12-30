@@ -32,4 +32,4 @@ custom: boolean,
 /**
  * Present only when Arco knows how to uninstall this exact copy.
  */
-uninstallCommand?: string, removed?: boolean, task: HarnessTask | null, };
+uninstallCommand?: string, managedUpdate?: boolean, removed?: boolean, task: HarnessTask | null, };

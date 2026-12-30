@@ -1,4 +1,52 @@
 use super::*;
+use crate::document::{Block, PreparedBlock};
+use std::sync::mpsc::{self, TryRecvError};
+
+#[derive(Default)]
+pub(crate) enum ReleaseNotes {
+    #[default]
+    Empty,
+    Preparing(mpsc::Receiver<Vec<PreparedBlock>>),
+    Ready(Vec<Block>),
+}
+
+impl ReleaseNotes {
+    fn blocks(&mut self, ui: &mut Ui<'_>, text: &str) -> Option<&[Block]> {
+        match self {
+            Self::Empty => {
+                let (send, receive) = mpsc::channel();
+                let wake = ui.waker();
+                let source = text.to_owned();
+                if crate::history_load::background(move || {
+                    if send.send(crate::document::prepare_answer(&source)).is_ok() {
+                        wake.wake();
+                    }
+                })
+                .is_ok()
+                {
+                    *self = Self::Preparing(receive);
+                } else {
+                    ui.request_repaint_after(std::time::Duration::from_millis(100));
+                }
+                None
+            }
+            Self::Preparing(rx) => match rx.try_recv() {
+                Ok(blocks) => {
+                    *self =
+                        Self::Ready(blocks.into_iter().map(crate::document::localize).collect());
+                    self.blocks(ui, text)
+                }
+                Err(TryRecvError::Empty) => None,
+                Err(TryRecvError::Disconnected) => {
+                    *self = Self::Empty;
+                    ui.request_repaint();
+                    None
+                }
+            },
+            Self::Ready(blocks) => Some(blocks),
+        }
+    }
+}
 
 impl Conversation {
     pub(super) fn about_settings(&mut self, ui: &mut Ui<'_>) {
@@ -169,9 +217,46 @@ impl Conversation {
                         open = Some(url.to_owned());
                     }
                 });
-                if let Some(notes) = update["notes"].as_str() {
-                    ui.scroll().w_fill().max_h(288).children(|ui| {
-                        ui.text(notes).w_fill().selectable();
+                if let Some(notes) = update["notes"].as_str().filter(|s| !s.is_empty()) {
+                    let Some(blocks) = self.product.updates.notes.blocks(ui, notes) else {
+                        crate::activity::loading(ui, 14.);
+                        return;
+                    };
+                    let group = ("release-notes", crate::instance::scope(), latest);
+                    ui.key(group, |ui| {
+                        ui.scroll().w_fill().max_h(288).gap(0).children(|ui| {
+                            for (i, block) in blocks.iter().enumerate() {
+                                let gap = if i == 0
+                                    || block.markup().is_some_and(|m| m.before.is_some())
+                                {
+                                    0.
+                                } else {
+                                    crate::document::block_gap(&blocks[i - 1], block)
+                                };
+                                ui.selection_block(group, [0, i as u64, 0], |ui| {
+                                    ui.column().w_fill().pt(gap).children(|ui| {
+                                        // Release text is external and has no workspace context.
+                                        if let Block::InlineImage { alt, .. } = block.content() {
+                                            ui.text(alt).text_sm().muted().selectable().w_fill();
+                                        } else if let Some(crate::PaintAction::Link(link)) =
+                                            crate::paint_block(
+                                                ui,
+                                                block,
+                                                &mut self.math,
+                                                &mut self.inline_images,
+                                                "",
+                                            )
+                                            && link.starts_with("https://")
+                                        {
+                                            open = Some(link);
+                                        }
+                                    });
+                                });
+                            }
+                        });
+                        if let Some(range) = ui.take_selection_copy(group) {
+                            ui.copy_text(crate::Timeline::selected_blocks(blocks, range));
+                        }
                     });
                 }
             });

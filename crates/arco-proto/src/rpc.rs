@@ -518,6 +518,10 @@ pub struct HarnessInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub uninstall_command: Option<String>,
+    // Can replace the selected program with a managed installation after confirmation.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(as = "Option<bool>", optional)]
+    pub managed_update: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     #[ts(as = "Option<bool>", optional)]
     pub removed: bool,
@@ -567,6 +571,10 @@ pub struct HarnessesResult {
 pub struct HarnessRunParams {
     pub harness: String,
     pub action: HarnessAction,
+    // Explicit consent to remove this exact executable after switching to a managed installation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub replace_program: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]

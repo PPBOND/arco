@@ -262,12 +262,81 @@ fn lock(dir: &Path) -> Result<fs::File> {
 
 pub(crate) async fn run(action: HarnessAction) -> Result<()> {
     let path = program().context("Missing LocalAppData directory")?;
-    apply(&path, action).await
+    apply(&path, action, None).await
 }
 
-async fn apply(path: &Path, action: HarnessAction) -> Result<()> {
+/// Keep the exact file open across the download. Dropping the handle on
+/// failure or cancellation never deletes anything.
+#[cfg(feature = "acp")]
+pub(crate) struct Previous(fs::File);
+
+#[cfg(feature = "acp")]
+impl Previous {
+    pub(crate) fn eligible(path: &Path) -> bool {
+        path.is_absolute()
+            && path.file_name().is_some_and(|name| {
+                name.eq_ignore_ascii_case(EXE) || name.eq_ignore_ascii_case("magpie.exe")
+            })
+    }
+
+    fn open(path: &Path) -> Result<Self> {
+        use windows_sys::Win32::Storage::FileSystem::{
+            DELETE, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+        };
+        ensure!(Self::eligible(path), "Expected a Magpie executable");
+        let file = fs::OpenOptions::new()
+            .access_mode(DELETE | FILE_READ_ATTRIBUTES)
+            .share_mode(FILE_SHARE_READ)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+            .context("Cannot lock the old Magpie program for replacement")?;
+        let meta = file.metadata()?;
+        ensure!(
+            meta.is_file() && meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0,
+            "Expected a regular Magpie executable"
+        );
+        Ok(Self(file))
+    }
+
+    pub(crate) fn remove(self) -> Result<()> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_DISPOSITION_INFO, FileDispositionInfo, SetFileInformationByHandle,
+        };
+        let info = FILE_DISPOSITION_INFO { DeleteFile: true };
+        // SAFETY: Both the file and the correctly sized disposition record
+        // remain live until the synchronous call returns.
+        let ok = unsafe {
+            SetFileInformationByHandle(
+                self.0.as_raw_handle(),
+                FileDispositionInfo,
+                (&raw const info).cast(),
+                std::mem::size_of_val(&info) as u32,
+            )
+        };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error())
+                .context("Updated Magpie but could not remove the old executable");
+        }
+        Ok(())
+    }
+}
+
+#[cfg(feature = "acp")]
+pub(crate) async fn prepare_switch(selected: &Path, version: &str) -> Result<Previous> {
+    let path = program().context("Missing LocalAppData directory")?;
+    ensure!(
+        crate::files::normalize(selected) != crate::files::normalize(&path),
+        "The selected file is already in the managed directory"
+    );
+    let old = Previous::open(selected)?;
+    apply(&path, HarnessAction::Update, Some(version)).await?;
+    Ok(old)
+}
+
+async fn apply(path: &Path, action: HarnessAction, switch: Option<&str>) -> Result<()> {
     let dir = path.parent().context("Invalid Magpie directory")?;
-    if action == HarnessAction::Install {
+    if action == HarnessAction::Install || switch.is_some() {
         tokio::fs::create_dir_all(dir).await?;
     }
     let _lock = lock(dir)?;
@@ -279,7 +348,10 @@ async fn apply(path: &Path, action: HarnessAction) -> Result<()> {
     let installed = previous.version.as_deref();
     match action {
         HarnessAction::Install => ensure!(installed.is_none(), "Magpie is already installed"),
-        HarnessAction::Update => ensure!(installed.is_some(), "Magpie has been removed"),
+        HarnessAction::Update => ensure!(
+            switch.is_some() || installed.is_some(),
+            "Magpie has been removed"
+        ),
         HarnessAction::Uninstall => {
             ensure!(installed.is_some(), "Magpie has been removed");
             return publish(path, &previous, None);
@@ -287,8 +359,28 @@ async fn apply(path: &Path, action: HarnessAction) -> Result<()> {
         _ => anyhow::bail!("Unsupported Magpie action"),
     }
     let url = format!("https://api.github.com/repos/{REPO}/releases/latest");
-    let doc = registry_document(url).await.ok();
-    let asset = Asset::select(doc.as_ref(), installed)?;
+    let latest = registry_document(url).await;
+    let asset = if let Some(version) = switch {
+        let asset = Asset::parse(&latest.map_err(|err| anyhow::anyhow!("{err}"))?)?;
+        ensure!(
+            asset.receipt.version == version,
+            "Magpie release changed. Check for updates again."
+        );
+        ensure!(
+            installed.is_none_or(|v| !newer(v, version)),
+            "A newer managed Magpie is already installed"
+        );
+        if installed == Some(version) {
+            ensure!(
+                file_digest(path)? == asset.receipt.digest,
+                "Managed Magpie does not match the GitHub release"
+            );
+            return Ok(());
+        }
+        asset
+    } else {
+        Asset::select(latest.ok().as_ref(), installed)?
+    };
     if installed.is_some_and(|v| !newer(&asset.receipt.version, v)) {
         return Ok(());
     }
@@ -351,6 +443,23 @@ fn publish(path: &Path, previous: &Current, update: Option<(TempPath, Receipt)>)
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[cfg(feature = "acp")]
+    #[test]
+    fn only_a_committed_switch_removes_the_confirmed_program() {
+        let root = tempfile::tempdir().unwrap();
+        let old = root.path().join(EXE);
+        let other = root.path().join("other.exe");
+        fs::write(&old, b"old").unwrap();
+        fs::write(&other, b"other").unwrap();
+        assert!(Previous::open(&other).is_err());
+        let pending = Previous::open(&old).unwrap();
+        assert!(fs::rename(&old, root.path().join("moved.exe")).is_err());
+        drop(pending);
+        assert_eq!(fs::read(&old).unwrap(), b"old");
+        Previous::open(&old).unwrap().remove().unwrap();
+        assert!(!old.exists() && other.exists());
+    }
 
     #[test]
     fn one_stable_asset_with_an_exact_size_and_digest() {
@@ -484,12 +593,12 @@ mod tests {
             HarnessAction::Update,
             HarnessAction::Uninstall,
         ] {
-            assert!(apply(&file, op).await.is_err());
+            assert!(apply(&file, op, None).await.is_err());
             assert_eq!(fs::read(&file).unwrap(), b"mine");
         }
         let wrong = json!({"version":"1.0.0","digest":"a".repeat(64)}).to_string();
         fs::write(&record, &wrong).unwrap();
-        assert!(apply(&file, HarnessAction::Uninstall).await.is_err());
+        assert!(apply(&file, HarnessAction::Uninstall, None).await.is_err());
         assert_eq!(fs::read(&file).unwrap(), b"mine");
         assert_eq!(fs::read_to_string(record).unwrap(), wrong);
     }

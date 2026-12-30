@@ -205,6 +205,10 @@ impl Conversation {
 
     fn update_available(&mut self, value: Value) {
         let changed = self.product.updates.status["latestVersion"] != value["latestVersion"];
+        if changed || self.product.updates.status["notes"] != value["notes"] {
+            // Dropping the receiver also discards a late result for the old release.
+            self.product.updates.notes = Default::default();
+        }
         let progress = self.product.updates.status["progress"].take();
         self.product.updates.finish_check(true);
         self.product.updates.status = value;

@@ -864,6 +864,77 @@ fn a_manual_harness_check_covers_the_first_automatic_check() {
 }
 
 #[test]
+fn harness_updates_expose_codex_and_require_consent_to_switch_manual_magpie() {
+    let mut scene = Scene::open("harnesses");
+    let mut items = harnesses();
+    let rows = items.as_array_mut().unwrap();
+    let codex = rows.iter_mut().find(|row| row["id"] == "codex").unwrap();
+    codex["latest"] = json!("0.181.0");
+    codex["outdated"] = json!(true);
+    codex["command"] = Value::Null;
+    rows.push(
+        json!({"id":"magpie","name":"Magpie","installed":true,"path":"D:/manual/magpie.exe",
+        "version":"0.8.1","source":"native","outdated":true,"latest":"0.9.0","managedUpdate":true,
+        "agents":["magpie"],"custom":false}),
+    );
+    scene
+        .app()
+        .product
+        .harnesses
+        .replace(serde_json::from_value(items).unwrap());
+    scene.save("available-updates");
+    scene.click(Role::Button, "更新 Magpie");
+    assert!(scene.requests().is_empty());
+    scene.save("switch-magpie");
+    scene.click(Role::Button, "取消");
+    assert!(scene.requests().is_empty());
+    scene.click(Role::Button, "更新 Magpie");
+    scene.click(Role::Button, "确认");
+    assert_eq!(
+        scene.requests(),
+        [(
+            "harnesses.run",
+            json!({
+                "harness":"magpie","action":"update","replaceProgram":"D:/manual/magpie.exe"
+            })
+        )]
+    );
+    scene.click(Role::Button, "更新 Codex");
+    assert_eq!(scene.page(), "harnesses/codex");
+    assert!(scene.has("安装并切换"));
+    assert!(scene.requests().is_empty());
+}
+
+#[test]
+fn about_renders_markdown_and_replaces_the_notes_on_recheck() {
+    let mut scene = Scene::open("about");
+    for (i, heading) in ["会话与工作流", "修复更新提示"].iter().enumerate() {
+        let notes = format!(
+            "### {heading}\n\n- 支持 **多文件** 粘贴。\n- 选择 `工作流`，再点击 [查看说明](https://example.invalid/release)。"
+        );
+        let app = scene.app();
+        app.fetch("app.checkUpdate", json!({}), "update");
+        app.receive_reply(app.product.next, json!({
+            "available":true,"latestVersion":"1.1.20","releaseUrl":"https://example.invalid/release",
+            "canAutoInstall":true,"notes":notes
+        }));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !scene.has(heading) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "missing heading {heading}"
+            );
+            scene.settle();
+        }
+        assert!(!scene.has(&notes));
+        if i == 1 {
+            assert!(!scene.has("会话与工作流"));
+        }
+        scene.save(&format!("release-notes-{i}"));
+    }
+}
+
+#[test]
 fn harnesses_say_what_is_newer_and_run_only_what_the_user_starts() {
     let mut scene = Scene::open("harnesses");
     scene.save("list");

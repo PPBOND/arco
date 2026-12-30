@@ -37,6 +37,8 @@ impl Conversation {
             let zh = assets::language(prefs).starts_with("zh");
             if quit {
                 crate::quit::details(ui, params, zh);
+            } else if *method == "harnesses.run" && let Some(path) = params["replaceProgram"].as_str() {
+                ui.text(path).mono().text_sm().muted().selectable().w_fill();
             } else if *method == "threads.setDeleted"
                 && let Some(id) = params["threadId"].as_str()
             {
