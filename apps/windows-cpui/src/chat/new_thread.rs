@@ -101,10 +101,18 @@ impl Conversation {
     }
 
     pub(crate) fn workflow_entry_available(&mut self) -> bool {
-        self.selected.is_empty()
-            && self.product.new_thread_open
-            && self.product.new_parent().is_none()
-            && !self.creating_worktree()
+        if self.selected.is_empty() {
+            self.product.new_thread_open
+                && self.product.new_parent().is_none()
+                && !self.creating_worktree()
+        } else {
+            self.product
+                .thread
+                .as_ref()
+                .is_some_and(|t| t.id == self.selected && t.resumable)
+                && !self.guided_child()
+                && !self.workflows_open()
+        }
     }
 
     fn new_title(&self, ui: &mut Ui<'_>, inset: f32) {

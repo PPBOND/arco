@@ -8,6 +8,8 @@ pub(crate) struct LaunchDraft {
     view: u64,
     id: String,
     task: String,
+    scope: Option<String>,
+    supplements: BTreeMap<String, String>,
     cwd: String,
     isolate: bool,
     revision: i64,
@@ -36,6 +38,14 @@ impl Conversation {
             return false;
         };
         let mut editor = Box::new(Editor::new(Some(template.clone())));
+        if let Some(thread) = self
+            .product
+            .thread
+            .as_ref()
+            .filter(|t| t.id == self.selected)
+        {
+            editor.cwd = thread.cwd.clone().unwrap_or_default();
+        }
         if let Some(at) = state
             .quick_drafts
             .iter()
@@ -43,6 +53,8 @@ impl Conversation {
             && let Some(draft) = state.quick_drafts.remove(at)
         {
             editor.task = draft.task;
+            editor.scope = draft.scope;
+            editor.supplements = draft.supplements;
             editor.cwd = draft.cwd;
             editor.isolate = draft.isolate && draft.revision == template.updated_at;
         }
@@ -70,37 +82,41 @@ impl Conversation {
         if trigger.clicked() {
             self.load_workflow_choices();
         }
-        let mut choice = None;
-        let mut create = false;
-        let mut retry = false;
         ui.dropdown_menu(&trigger)
             .side(cpui::Side::Top)
-            .children(|ui| {
-                let state = &self.product.workflows;
-                match state.templates_load {
-                    Load::Loading | Load::Idle => {
-                        ui.menu_label(assets::t("common.loading"));
-                    }
-                    Load::Failed => retry = ui.menu_item(assets::t("common.retry")).clicked(),
-                    Load::Ready => {
-                        for template in &state.templates {
-                            if ui.key(&template.id, |ui| {
-                                ui.menu_item(&template.name).icon(&icon).clicked()
-                            }) {
-                                choice = Some(template.id.clone());
-                            }
-                        }
-                        if !state.templates.is_empty() {
-                            ui.menu_separator();
-                        }
+            .children(|ui| self.workflow_menu(ui));
+    }
+
+    pub(crate) fn workflow_menu(&mut self, ui: &mut Ui<'_>) {
+        self.load_workflow_choices();
+        let icon = assets::icon_color_at(ui, "git-fork", false, ui.theme().muted_foreground, 16.);
+        let mut choice = None;
+        let mut retry = false;
+        let state = &self.product.workflows;
+        match state.templates_load {
+            Load::Loading | Load::Idle => {
+                ui.menu_label(assets::t("common.loading"));
+            }
+            Load::Failed => retry = ui.menu_item(assets::t("common.retry")).clicked(),
+            Load::Ready => {
+                for template in &state.templates {
+                    if ui.key(&template.id, |ui| {
+                        ui.menu_item(&template.name).icon(&icon).clicked()
+                    }) {
+                        choice = Some(template.id.clone());
                     }
                 }
-                let plus = assets::icon(ui, "plus", false);
-                create = ui
-                    .menu_item(assets::t("workflow.newTemplate"))
-                    .icon(&plus)
-                    .clicked();
-            });
+                if !state.templates.is_empty() {
+                    ui.menu_separator();
+                }
+            }
+        }
+        let plus = assets::icon(ui, "plus", false);
+        let create = ui
+            .menu_item(assets::t("workflow.newTemplate"))
+            .icon(&plus)
+            .clicked();
+
         if retry {
             self.fetch_templates();
         }
@@ -147,6 +163,8 @@ impl Conversation {
                 view,
                 id: editor.template.id.clone(),
                 task: editor.task,
+                scope: editor.scope,
+                supplements: editor.supplements,
                 cwd: editor.cwd,
                 isolate: editor.isolate,
                 revision: editor.template.updated_at,
@@ -170,7 +188,7 @@ impl Conversation {
         ready: bool,
         editing: bool,
     ) -> bool {
-        let projects: Vec<_> = self
+        let mut projects: Vec<_> = self
             .product
             .catalogue
             .projects
@@ -178,6 +196,17 @@ impl Conversation {
             .filter(|p| p.exists && !p.hidden)
             .map(|p| (p.path.as_str(), p.name.as_str()))
             .collect();
+        if let Some(cwd) = self
+            .product
+            .thread
+            .as_ref()
+            .filter(|t| !editing && t.id == self.selected)
+            .and_then(|t| t.cwd.as_deref())
+            .filter(|cwd| !cwd.is_empty())
+            && !projects.iter().any(|(path, _)| *path == cwd)
+        {
+            projects.insert(0, (cwd, cwd.rsplit(['/', '\\']).next().unwrap_or(cwd)));
+        }
         if editor.cwd.is_empty() && !projects.is_empty() {
             let current = crate::sidebar::path_key(&self.product.cwd);
             editor.cwd = projects
@@ -190,7 +219,7 @@ impl Conversation {
         if editor.parallel.is_none() {
             editor.parallel = Some(editor.parallel_titles());
         }
-        let parallel = editor.parallel.as_deref().unwrap_or_default();
+
         let theme = ui.theme();
         let pending = !editing && self.workflow_start_pending();
         let mut submit = false;
@@ -273,60 +302,10 @@ impl Conversation {
                             cancel |= assets::button(ui, "x", assets::t("common.cancel"));
                         }
                     });
-                    let label = assets::t("workflow.runTask");
-                    let enter = editor.run_field.as_ref().is_some_and(|f| ui.is_focused(f))
-                        && !ui.has_overlay()
-                        && !ui.input().shift
-                        && ui.input().preedit.is_empty()
-                        && ui.take_key(cpui::Key::Enter);
-                    let field = ui
-                        .textarea(&mut editor.task)
-                        .aria_label(label)
-                        .placeholder(label)
-                        .multiline(if compact { 1 } else { 2 })
-                        .max_rows(if compact { 3 } else { 6 })
-                        .unframed()
-                        .w_fill()
-                        .disabled(pending)
-                        .response();
-                    if std::mem::take(&mut editor.focus_run) {
-                        ui.focus(&field);
-                    }
-                    editor.run_field = Some(field);
-                    let count = editor.template.steps.len();
-                    let cap = if ui.available_width() < 440. { 2 } else { 4 };
-                    ui.row().w_fill().gap(6).items_center().children(|ui| {
-                        for (i, step) in editor.template.steps.iter().take(cap).enumerate() {
-                            if i > 0 {
-                                let previous = &editor.template.steps[i - 1];
-                                let glyph = if previous.next.contains(&step.id) {
-                                    "chevron-right"
-                                } else {
-                                    "git-branch"
-                                };
-                                ui.image(&assets::icon_color_at(
-                                    ui,
-                                    glyph,
-                                    false,
-                                    theme.muted_foreground,
-                                    13.,
-                                ))
-                                .size(13, 13);
-                            }
-                            ui.row().w_fill().gap(5).items_center().children(|ui| {
-                                canvas::sized_mark(ui, step.agent_id.as_deref(), 16.);
-                                ui.text(&step.title)
-                                    .text_size(12.)
-                                    .muted()
-                                    .w_fill()
-                                    .truncate()
-                                    .tooltip(&step.title);
-                            });
-                        }
-                        if count > cap {
-                            ui.text(format_args!("+{}", count - cap)).text_sm().muted();
-                        }
+                    let enter = ui.key("instructions", |ui| {
+                        editor.instructions(ui, pending, compact)
                     });
+                    let parallel = editor.parallel.as_deref().unwrap_or_default();
                     if self.full_access() && !parallel.is_empty() {
                         ui.switch(&mut editor.isolate, assets::t("workflow.isolate"));
                         if !compact {
@@ -342,10 +321,29 @@ impl Conversation {
                         .any(|(path, _)| !path.is_empty() && *path == editor.cwd);
                     let can_run = valid && ready && self.product.connected && !pending;
                     ui.row().w_fill().gap(10).items_center().children(|ui| {
-                        ui.text(assets::t("workflow.runHint"))
-                            .text_size(12.)
-                            .muted()
-                            .w_fill();
+                        let shared = editor.scope.as_deref() == Some("");
+                        ui.column().w_fill().gap(2).children(|ui| {
+                            if editor.scope.is_some() {
+                                ui.text(assets::t(if shared {
+                                    "workflow.runHint"
+                                } else {
+                                    "workflow.stepHint"
+                                }))
+                                .text_size(12.)
+                                .muted()
+                                .w_fill();
+                            }
+                            if !shared && !editor.task.trim().is_empty() {
+                                ui.text(format_args!(
+                                    "{} · {}",
+                                    assets::t("workflow.everyAgent"),
+                                    assets::t("workflow.supplemented")
+                                ))
+                                .text_size(11.5)
+                                .text_color(theme.accent)
+                                .w_fill();
+                            }
+                        });
                         if pending {
                             crate::activity::loading(ui, 16.);
                         }
@@ -403,5 +401,178 @@ impl Conversation {
             return false;
         }
         submit
+    }
+}
+
+impl Editor {
+    /// Empty ID is the shared field. Only an explicit user choice selects it.
+    fn instructions(&mut self, ui: &mut Ui<'_>, pending: bool, compact: bool) -> bool {
+        let steps = &self.template.steps;
+        let agents = steps.iter().filter(|s| s.kind == WorkflowStepKind::Agent);
+        let Some(first) = agents.clone().next() else {
+            self.scope = None;
+            return false;
+        };
+        if self
+            .scope
+            .as_ref()
+            .is_none_or(|id| !id.is_empty() && !agents.clone().any(|s| s.id == *id))
+        {
+            self.scope = Some(first.id.clone());
+        }
+        let scope = self.scope.as_deref().unwrap();
+        let theme = ui.theme();
+        let mut chosen = None;
+        let marked = |id: &str| {
+            if id.is_empty() {
+                !self.task.trim().is_empty()
+            } else {
+                self.supplements
+                    .get(id)
+                    .is_some_and(|v| !v.trim().is_empty())
+            }
+        };
+        let count = agents.clone().count();
+        let choices = agents.clone().map(Some).chain(std::iter::once(None));
+        let narrow = ui.available_width() < (count + 1) as f32 * 112. * theme.text_scale;
+        if narrow {
+            let labels: Vec<_> = choices
+                .map(|s| {
+                    let id = s.map_or("", |s| s.id.as_str());
+                    (
+                        id,
+                        format!(
+                            "{}{}",
+                            s.map_or(assets::t("workflow.everyAgent"), |step| step.title.as_str()),
+                            if marked(id) { "  •" } else { "" }
+                        ),
+                    )
+                })
+                .collect();
+            let options: Vec<_> = labels.iter().map(|(id, s)| (*id, s.as_str())).collect();
+            let mut current = scope;
+            if ui
+                .select(&mut current, &options)
+                .w_fill()
+                .small()
+                .disabled(pending)
+                .aria_label(assets::t("workflow.onlyTo"))
+                .changed()
+            {
+                chosen = Some(current.to_owned());
+            }
+        } else {
+            ui.row()
+                .w_fill()
+                .gap(5)
+                .items_center()
+                .disabled(pending)
+                .children(|ui| {
+                    for s in choices {
+                        let id = s.map_or("", |s| s.id.as_str());
+                        let selected = id == scope;
+                        let name = s.map_or(assets::t("workflow.everyAgent"), |s| s.title.as_str());
+                        ui.column().w_fill().children(|ui| {
+                            let response = ui.key(id, |ui| {
+                                ui.action_row(name, None, |ui, r| {
+                                    let bg = if selected {
+                                        theme.accent.alpha(0.10)
+                                    } else if r.hovered() || r.focused() {
+                                        theme.muted
+                                    } else {
+                                        theme.background
+                                    };
+                                    ui.row()
+                                        .w_fill()
+                                        .h(32)
+                                        .rounded(9)
+                                        .bg(bg)
+                                        .px(8)
+                                        .gap(6)
+                                        .items_center()
+                                        .children(|ui| {
+                                            if let Some(s) = s {
+                                                canvas::sized_mark(ui, s.agent_id.as_deref(), 17.);
+                                            } else {
+                                                ui.image(&assets::icon(ui, "layers", false))
+                                                    .size(14, 14);
+                                            }
+                                            ui.text(name)
+                                                .text_size(12.5)
+                                                .text_color(if selected {
+                                                    theme.accent
+                                                } else {
+                                                    theme.foreground
+                                                })
+                                                .w_fill()
+                                                .truncate();
+                                            if marked(id) {
+                                                ui.column()
+                                                    .size(6, 6)
+                                                    .rounded_full()
+                                                    .bg(theme.accent)
+                                                    .children(|_| {});
+                                            }
+                                        });
+                                })
+                            });
+                            if marked(id) {
+                                ui.tooltip(
+                                    &response,
+                                    format_args!(
+                                        "{} · {}",
+                                        name,
+                                        assets::t("workflow.supplemented")
+                                    ),
+                                );
+                            } else {
+                                ui.tooltip(&response, name);
+                            }
+                            if response.clicked() {
+                                chosen = Some(id.to_owned());
+                            }
+                        });
+                    }
+                });
+        }
+        if let Some(id) = chosen
+            && id != scope
+        {
+            self.scope = Some(id);
+            self.focus_run = true;
+            self.run_field = None;
+            ui.request_repaint();
+        }
+        let scope = self.scope.as_deref().unwrap();
+        let enter = self.run_field.as_ref().is_some_and(|f| ui.is_focused(f))
+            && !ui.has_overlay()
+            && !ui.input().shift
+            && ui.input().preedit.is_empty()
+            && ui.take_key(cpui::Key::Enter);
+        let draft = if scope.is_empty() {
+            &mut self.task
+        } else {
+            if !self.supplements.contains_key(scope) {
+                self.supplements.insert(scope.to_owned(), String::new());
+            }
+            self.supplements.get_mut(scope).unwrap()
+        };
+        let label = assets::t("workflow.runTask");
+        let field = ui.key(("step-task", scope), |ui| {
+            ui.textarea(draft)
+                .aria_label(label)
+                .placeholder(label)
+                .multiline(if compact { 1 } else { 2 })
+                .max_rows(if compact { 3 } else { 6 })
+                .unframed()
+                .w_fill()
+                .disabled(pending)
+                .response()
+        });
+        if std::mem::take(&mut self.focus_run) {
+            ui.focus(&field);
+        }
+        self.run_field = Some(field);
+        enter
     }
 }

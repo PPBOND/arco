@@ -59,7 +59,7 @@ impl Conversation {
             self.product.completions = state;
             return;
         }
-        if trigger.command && trigger.start == 0 && self.workflow_entry_available() {
+        if (trigger.command || !trigger.query.is_empty()) && self.workflow_entry_available() {
             self.load_workflow_choices();
         }
         let (can_target, use_native) = self.fetch_completions(ui, &mut state, &owner, &trigger);
@@ -284,7 +284,7 @@ impl Conversation {
 
 impl State {
     pub(crate) fn workflow_choices_changed(&mut self) {
-        if self.trigger.as_ref().is_some_and(|t| t.command) {
+        if self.trigger.is_some() {
             self.dirty = true;
         }
     }

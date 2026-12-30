@@ -177,12 +177,18 @@ impl Conversation {
                                 .response()
                         })
                 });
-                ui.dropdown_menu(&add)
-                    .side(cpui::Side::Top)
-                    .children(|ui| self.attachment_menu(ui, frame));
                 let mut space = available - 30.;
-                if !frame.switching && self.workflow_entry_available() {
-                    let compact = space < 315.;
+                let workflow = !frame.switching && self.workflow_entry_available();
+                let in_menu = space < 185. * theme.text_scale;
+                ui.dropdown_menu(&add).side(cpui::Side::Top).children(|ui| {
+                    self.attachment_menu(ui, frame);
+                    if workflow && in_menu && self.product.connected {
+                        ui.submenu(assets::t("workflow.templates"))
+                            .children(|ui| self.workflow_menu(ui));
+                    }
+                });
+                if workflow && !in_menu {
+                    let compact = !self.selected.is_empty() || space < 315.;
                     self.new_workflow_button(ui, compact);
                     space -= if compact { 32. } else { 86. };
                 }

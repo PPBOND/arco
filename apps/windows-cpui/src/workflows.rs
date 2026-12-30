@@ -232,7 +232,7 @@ impl Conversation {
         self.fetch_runs(None);
     }
 
-    pub(crate) fn workflow_updated(&mut self, run: WorkflowRun) {
+    pub(crate) fn workflow_updated(&mut self, mut run: WorkflowRun) {
         let runs = &mut self.product.workflows.runs;
         if runs
             .get(&run.id)
@@ -279,6 +279,25 @@ impl Conversation {
         } else {
             None
         };
+        // Older templates can still carry the editor placeholder after a
+        // role change. Localize only the display snapshot, never the store.
+        let lang = assets::language(&self.product.prefs);
+        let locale = &assets::product()["locales"][lang];
+        for (index, step) in run.template.steps.iter_mut().enumerate() {
+            if let Some(key) = placeholder(&step.title) {
+                let label = |k: &'static str| locale[k].as_str().unwrap_or_else(|| assets::t(k));
+                step.title = if step.kind == arco_proto::rpc::WorkflowStepKind::Human {
+                    label("workflow.approval").into()
+                } else {
+                    let role = if key == "workflow.parallelStep" {
+                        "workflow.branch"
+                    } else {
+                        "workflow.agentStep"
+                    };
+                    format!("{} {}", label(role), index + 1)
+                };
+            }
+        }
         runs.insert(run.id.clone(), Arc::new(run));
         self.product.workflows.sidebar = None;
         if let Some(id) = next {
@@ -383,8 +402,11 @@ impl Conversation {
                             }
                             Request::StartedFromChat(view) => {
                                 view == self.view
-                                    && self.selected.is_empty()
-                                    && self.product.new_thread_open
+                                    && (self.product.new_thread_open || !self.selected.is_empty())
+                                    && state
+                                        .quick
+                                        .as_ref()
+                                        .is_some_and(|(owner, _)| *owner == view)
                                     && state.page.is_none()
                             }
                             _ => false,
@@ -543,9 +565,27 @@ impl Conversation {
                         .replace("{n}", &groups[2].len().to_string());
                     if ui
                         .action_row(&label, None, |ui, _| {
-                            ui.row().px(8).children(|ui| {
-                                ui.text(&label).text_size(11.).muted();
-                            });
+                            ui.row()
+                                .w_fill()
+                                .h(25)
+                                .px(9)
+                                .items_center()
+                                .gap(6)
+                                .children(|ui| {
+                                    ui.text(&label).text_size(11.5).muted().font_medium();
+                                    let mark = assets::icon_color_at(
+                                        ui,
+                                        if show_recent {
+                                            "chevron-down"
+                                        } else {
+                                            "chevron-right"
+                                        },
+                                        false,
+                                        theme.muted_foreground,
+                                        12.,
+                                    );
+                                    ui.image(&mark).size(12, 12);
+                                });
                         })
                         .clicked()
                     {
@@ -766,7 +806,7 @@ impl Conversation {
 
     fn run_page(&mut self, ui: &mut Ui<'_>, id: &str) {
         let state = &mut self.product.workflows;
-        if state.step_view.is_some() {
+        if state.step_view.as_ref().is_some_and(|view| !view.peek) {
             self.workflow_session_page(ui);
             return;
         }
@@ -795,7 +835,42 @@ impl Conversation {
             });
             run_bar(ui, run, &mut acts, connected);
         });
+        // A card opened from the canvas never tears down the scrolling board.
+        let preview = acts.iter().any(|a| matches!(a, Act::OpenStep(_)));
         self.apply_workflow_acts(acts);
+        if preview && let Some(view) = self.product.workflows.step_view.as_mut() {
+            view.peek = true;
+            view.follow = false;
+            self.product.workflows.reveal_step = false;
+            ui.open_dialog("step-preview");
+        }
+        if let Some(view) = self.product.workflows.step_view.as_ref().filter(|v| v.peek) {
+            if !ui.is_dialog_open("step-preview") {
+                self.close_step_session();
+                return;
+            }
+            let (width, height) = ui.window_size();
+            let full = view.full;
+            let w = (width - 40.).clamp(270., if full { 1100. } else { 740. });
+            let h = (height - 84.).clamp(180., if full { 1100. } else { 610. });
+            let mut theme = ui.theme();
+            theme.scrim =
+                cpui::Color::hex(0x121928).alpha(if theme.is_dark() { 0.5 } else { 0.20 });
+            theme.radius_lg = 20.;
+            ui.with_theme(theme, |ui| {
+                ui.dialog("step-preview")
+                    .compact()
+                    .title(assets::t("workflow.openFull"))
+                    .w(w)
+                    .children(|ui| {
+                        ui.column()
+                            .w_fill()
+                            .h(h)
+                            .gap(0)
+                            .children(|ui| self.workflow_session_page(ui))
+                    });
+            });
+        }
     }
 
     fn apply_workflow_acts(&mut self, acts: Vec<Act>) {
@@ -841,6 +916,24 @@ impl Conversation {
             }
         }
     }
+}
+
+fn placeholder(title: &str) -> Option<&'static str> {
+    if title.trim().is_empty() {
+        return Some("workflow.newStep");
+    }
+    let locales = assets::product()["locales"].as_object()?;
+    [
+        "workflow.newStep",
+        "workflow.parallelStep",
+        "workflow.humanStep",
+    ]
+    .into_iter()
+    .find(|key| {
+        locales
+            .values()
+            .any(|locale| locale[*key].as_str() == Some(title))
+    })
 }
 
 fn new_button(ui: &mut Ui<'_>) -> bool {
@@ -904,10 +997,10 @@ fn run_row(
             acts.push(Act::Expand((!expanded).then(|| run.id.clone())));
         }
         let clicked = ui
-            .action_row(&run.template.name, None, |ui, response| {
+            .action_row(&run.template.name, Some(open), |ui, response| {
                 ui.row()
                     .w_fill()
-                    .h(28)
+                    .h(if tree.is_some() { 46. } else { 36. })
                     .px(8)
                     .gap(8)
                     .items_center()
@@ -918,16 +1011,48 @@ fn run_row(
                         hover.alpha(0.)
                     })
                     .children(|ui| {
-                        ui.canvas(8, 8)
-                            .paint(|p| p.rounded(cpui::Rect::new(0., 0., 8., 8.), 4., dot));
-                        ui.text(&run.template.name)
-                            .text_size(13.)
-                            .truncate()
-                            .w_fill();
-                        ui.text(format!("{done}/{}", run.steps.len()))
-                            .text_size(11.)
-                            .muted()
-                            .tabular_nums(true);
+                        let glyph = match run.status {
+                            WorkflowRunStatus::Done => "circle-check",
+                            WorkflowRunStatus::Running => "history",
+                            WorkflowRunStatus::Stopped => "ban",
+                            WorkflowRunStatus::NeedsAttention => "circle-alert",
+                        };
+                        ui.image(&assets::icon_color_at(ui, glyph, false, dot, 16.))
+                            .size(16, 16);
+                        ui.column().w_fill().gap(1).children(|ui| {
+                            ui.text(&run.template.name)
+                                .text_size(13.)
+                                .font_medium()
+                                .w_fill()
+                                .truncate();
+                            if tree.is_some() {
+                                let folder = run
+                                    .cwd
+                                    .trim_end_matches(['/', '\\'])
+                                    .rsplit(['/', '\\'])
+                                    .next()
+                                    .unwrap_or_default();
+                                let task = run.task.as_deref().or_else(|| {
+                                    run.step_tasks.as_ref()?.values().next().map(String::as_str)
+                                });
+                                let detail = task
+                                    .map(|s| &s[..s.floor_char_boundary(s.len().min(140))])
+                                    .and_then(|s| s.lines().next())
+                                    .unwrap_or(folder);
+                                ui.text(detail).text_size(11.5).muted().w_fill().truncate();
+                            }
+                        });
+                        ui.row()
+                            .rounded(7)
+                            .px(6)
+                            .py(2)
+                            .bg(dot.alpha(0.09))
+                            .children(|ui| {
+                                ui.text(format_args!("{done}/{}", run.steps.len()))
+                                    .text_size(11.)
+                                    .text_color(dot.mix(theme.foreground, 0.22))
+                                    .tabular_nums(true);
+                            });
                     });
             })
             .clicked();

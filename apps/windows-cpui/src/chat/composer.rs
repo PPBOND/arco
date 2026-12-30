@@ -44,6 +44,13 @@ impl Conversation {
             self.read_only_footer(ui, inset);
             return;
         }
+        if !self.selected.is_empty()
+            && self.workflow_entry_available()
+            && self.workflow_launch(ui, inset)
+        {
+            ui.column().w_fill().h(12).children(|_| {});
+            return;
+        }
         // Keep the turn status outside both scroll areas, including while history opens.
         let status_height = if let Some(since) = self.working_since() {
             let now = self.timeline.now();

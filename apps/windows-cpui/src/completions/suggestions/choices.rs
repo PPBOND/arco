@@ -87,20 +87,10 @@ impl Conversation {
                 state.tab = 0;
             }
         }
-        order_choices(state, trigger, accepted);
-    }
-    fn command_choices(
-        &self,
-        choices: &mut Vec<Choice>,
-        commands: &[arco_proto::SlashCommand],
-        trigger: &Trigger,
-        agent_name: &str,
-        slash_skills: &mut std::collections::HashSet<&str>,
-    ) {
-        if trigger.start == 0
-            && self.selected.is_empty()
-            && self.product.new_thread_open
-            && self.product.new_parent().is_none()
+        if ((!self.selected.is_empty() && !self.guided_child())
+            || (self.product.new_thread_open && self.product.new_parent().is_none()))
+            && !state.pasted
+            && (trigger.command || !trigger.query.is_empty())
         {
             let all = "workflow".starts_with(&trigger.query)
                 || assets::t("workflow.templates")
@@ -108,8 +98,12 @@ impl Conversation {
                     .contains(&trigger.query);
             for template in &self.product.workflows.templates {
                 if all || template.name.to_lowercase().contains(&trigger.query) {
-                    choices.push(Choice {
-                        label: format!("/{}", template.name),
+                    state.choices.push(Choice {
+                        label: format!(
+                            "{}{}",
+                            if trigger.command { "/" } else { "@" },
+                            template.name
+                        ),
                         detail: template
                             .steps
                             .iter()
@@ -123,6 +117,16 @@ impl Conversation {
                 }
             }
         }
+        order_choices(state, trigger, accepted);
+    }
+    fn command_choices(
+        &self,
+        choices: &mut Vec<Choice>,
+        commands: &[arco_proto::SlashCommand],
+        trigger: &Trigger,
+        agent_name: &str,
+        slash_skills: &mut std::collections::HashSet<&str>,
+    ) {
         let mut seen = std::collections::HashSet::new();
         for cmd in commands {
             let name = cmd.name.trim_start_matches('/');

@@ -65,6 +65,8 @@ pub(crate) struct Editor {
     start_open: bool,
     cwd: String,
     task: String,
+    scope: Option<String>,
+    supplements: BTreeMap<String, String>,
     isolate: bool,
 }
 
@@ -102,6 +104,8 @@ impl Editor {
             start_open: false,
             cwd: String::new(),
             task: String::new(),
+            scope: None,
+            supplements: BTreeMap::new(),
             isolate: false,
         }
     }
@@ -178,11 +182,15 @@ impl Editor {
         self.removed = None;
         self.gesture = Default::default();
         let title = if kind == WorkflowStepKind::Human {
-            "workflow.humanStep"
+            assets::t("workflow.approval").to_owned()
         } else {
-            "workflow.newStep"
+            format!(
+                "{} {}",
+                assets::t("workflow.agentStep"),
+                self.template.steps.len() + 1
+            )
         };
-        let mut step = Self::blank(kind, agent, assets::t(title));
+        let mut step = Self::blank(kind, agent, &title);
         let id = step.id.clone();
         if let Some(anchor) = self.selected.clone().and_then(|a| {
             self.step_mut(&a)
@@ -206,7 +214,11 @@ impl Editor {
                 .agent_id
                 .clone()
                 .or_else(|| fallback.map(str::to_owned)),
-            assets::t("workflow.parallelStep"),
+            &format!(
+                "{} {}",
+                assets::t("workflow.branch"),
+                self.template.steps.len() + 1
+            ),
         );
         step.next = anchor.next.clone();
         step.options = anchor.options.clone();
@@ -941,11 +953,28 @@ fn header(
 
 impl Editor {
     fn run_params(&self, isolates: bool) -> Value {
+        let steps: BTreeMap<_, _> = self
+            .supplements
+            .iter()
+            .filter(|(id, text)| {
+                !text.trim().is_empty()
+                    && self
+                        .template
+                        .steps
+                        .iter()
+                        .any(|s| s.id == id.as_str() && s.kind == WorkflowStepKind::Agent)
+            })
+            .collect();
+        let task = if steps.is_empty() {
+            json!(self.task)
+        } else {
+            json!({"shared":(!self.task.trim().is_empty()).then_some(&self.task),"steps":steps})
+        };
         json!({
             "templateId": self.template.id,
             "templateUpdatedAt": self.template.updated_at,
             "cwd": self.cwd,
-            "task": self.task,
+            "task": task,
             "isolateParallel": isolates && self.isolate && !self.parallel_titles().is_empty()
         })
     }

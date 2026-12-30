@@ -8,7 +8,10 @@ use serde_json::json;
 
 #[derive(Default)]
 pub(crate) struct StepView {
-    full: bool,
+    pub(super) full: bool,
+    pub(super) peek: bool,
+    stages: Vec<Vec<usize>>,
+    previews: std::collections::HashMap<usize, ResultPreview>,
     overlay: bool,
     pub(super) follow: bool,
     input: Option<cpui::Response>,
@@ -17,6 +20,16 @@ pub(crate) struct StepView {
 }
 
 pub(super) fn landing_step(run: &WorkflowRun) -> Option<&str> {
+    if run.status == arco_proto::rpc::WorkflowRunStatus::Done
+        && let Some(accept) = run
+            .template
+            .steps
+            .iter()
+            .rev()
+            .find(|s| s.kind == WorkflowStepKind::Human && s.next.is_empty())
+    {
+        return Some(&accept.id);
+    }
     let step = run
         .steps
         .iter()
@@ -135,10 +148,15 @@ impl Conversation {
         };
         let mut next = None;
         ui.column().fill().gap(0).children(|ui| {
-            super::run_header(ui, &run, &mut acts, connected);
+            if !view.peek {
+                super::run_header(ui, &run, &mut acts, connected);
+            }
             ui.column().fill().px(inset).gap(0).children(|ui| {
-                if !view.full {
-                    next = step_strip(ui, &run, index);
+                if !view.full && !view.peek {
+                    if view.stages.is_empty() {
+                        view.stages = canvas::stages(&run.template.steps);
+                    }
+                    next = step_strip(ui, &run, index, &view.stages);
                 }
                 let nested = step
                     .thread_id
@@ -156,6 +174,9 @@ impl Conversation {
                                 self.attach_step_thread(parent);
                             }
                             ui.text(&def.title).w_fill().truncate();
+                            if view.peek {
+                                close = assets::button(ui, "x", assets::t("common.close"));
+                            }
                         });
                 } else {
                     close = view.header(ui, def, step);
@@ -180,7 +201,7 @@ impl Conversation {
                                     );
                                 });
                             }
-                            self.session_composer(ui, &mut view, &run, step);
+                            self.session_composer(ui, &mut view, &run, step, def, &mut next);
                         }
                     } else {
                         ui.scroll().fill().children(|ui| {
@@ -211,29 +232,47 @@ impl Conversation {
                                             .and_then(|s| s.result.as_deref())
                                             .filter(|r| !r.is_empty())
                                         {
-                                            ui.row().w_fill().gap(8).items_center().children(
-                                                |ui| {
-                                                    canvas::sized_mark(
-                                                        ui,
-                                                        source.agent_id.as_deref(),
-                                                        19.,
-                                                    );
-                                                    ui.text(&source.title)
-                                                        .font_semibold()
-                                                        .truncate()
-                                                        .w_fill();
-                                                    if assets::button(
-                                                        ui,
-                                                        "arrow-right",
-                                                        &source.title,
-                                                    ) {
-                                                        next = Some(n);
-                                                    }
-                                                },
-                                            );
-                                            ui.text(result).w_fill().selectable();
+                                            let preview = view.previews.entry(n).or_default();
+                                            if self
+                                                .review_preview(ui, &run, source, result, preview)
+                                            {
+                                                next = Some(n);
+                                            }
                                         }
                                     }
+                                }
+                                let finished = matches!(step.status, S::Done | S::Stopped);
+                                if finished && def.kind == WorkflowStepKind::Human {
+                                    let theme = ui.theme();
+                                    ui.row()
+                                        .w_fill()
+                                        .items_center()
+                                        .gap(7)
+                                        .py(6)
+                                        .children(|ui| {
+                                            let done = step.status == S::Done;
+                                            let glyph = if done { "circle-check" } else { "ban" };
+                                            let ink = if done {
+                                                theme.success
+                                            } else {
+                                                theme.muted_foreground
+                                            };
+                                            ui.image(&assets::icon_color_at(
+                                                ui, glyph, false, ink, 16.,
+                                            ))
+                                            .size(16, 16);
+                                            ui.text(assets::t(canvas::status_key(step.status)))
+                                                .text_color(ink)
+                                                .text_size(13.);
+                                            if !def.prompt.trim().is_empty() {
+                                                ui.text(&def.prompt)
+                                                    .text_sm()
+                                                    .muted()
+                                                    .w_fill()
+                                                    .truncate();
+                                            }
+                                        });
+                                    return;
                                 }
                                 let theme = ui.theme();
                                 ui.column()
@@ -305,11 +344,22 @@ impl Conversation {
         view.overlay = ui.has_overlay();
         self.product.workflows.step_view = Some(view);
         if close {
+            ui.close_dialog("step-preview");
             self.close_step_session();
         } else if let Some(i) = next {
+            let peek = self
+                .product
+                .workflows
+                .step_view
+                .as_ref()
+                .is_some_and(|v| v.peek);
             self.open_step_session(run.template.steps[i].id.clone());
             if let Some(view) = self.product.workflows.step_view.as_mut() {
                 view.follow = false;
+                view.peek = peek;
+                if peek {
+                    self.product.workflows.reveal_step = false;
+                }
             }
         }
         self.apply_workflow_acts(acts);
@@ -321,6 +371,8 @@ impl Conversation {
         view: &mut StepView,
         run: &WorkflowRun,
         step: &WorkflowStepState,
+        target: &WorkflowStep,
+        next: &mut Option<usize>,
     ) {
         let thread = self.child.id.clone();
         let summary = self
@@ -456,12 +508,13 @@ impl Conversation {
                 });
                 let focused = view.input.as_ref().is_some_and(|f| ui.is_focused(f));
                 let enter = focused
-                    && !ui.has_overlay()
+                    && (view.peek || !ui.has_overlay())
                     && ui.input().preedit.is_empty()
                     && !ui.input().shift
                     && ui.take_key(cpui::Key::Enter);
                 let alternate = ui.input().command;
                 let mut empty = String::new();
+                let rows = if ui.window_size().1 < 650. { 1 } else { 2 };
                 let draft = self.drafts.get_mut(&thread).unwrap_or(&mut empty);
                 let mut changed = false;
                 ui.column()
@@ -482,10 +535,52 @@ impl Conversation {
                     .px(12)
                     .py(10)
                     .children(|ui| {
+                        ui.row().w_fill().items_center().gap(6).children(|ui| {
+                            let mut chip = theme;
+                            chip.secondary = theme.accent.alpha(0.08);
+                            chip.secondary_foreground = theme.accent;
+                            chip.radius_sm = 9.;
+                            let arrow =
+                                assets::icon_color_at(ui, "chevron-down", false, theme.accent, 13.);
+                            let label =
+                                format!("{} · {}", assets::t("workflow.onlyTo"), target.title);
+                            let trigger = ui.with_theme(chip, |ui| {
+                                ui.button(&label)
+                                    .icon_end(&arrow)
+                                    .icon_end_size(13.)
+                                    .small()
+                                    .response()
+                            });
+                            ui.dropdown_menu(&trigger)
+                                .side(cpui::Side::Top)
+                                .children(|ui| {
+                                    for (i, def) in run.template.steps.iter().enumerate() {
+                                        if def.kind != WorkflowStepKind::Agent {
+                                            continue;
+                                        }
+                                        let Some(state) = super::step_state(run, i, def) else {
+                                            continue;
+                                        };
+                                        let label = format!(
+                                            "{} · {}",
+                                            def.title,
+                                            assets::t(canvas::status_key(state.status))
+                                        );
+                                        if ui.key(&def.id, |ui| {
+                                            ui.menu_item(label)
+                                                .checked(def.id == target.id)
+                                                .disabled(state.thread_id.is_none())
+                                                .clicked()
+                                        }) {
+                                            *next = Some(i);
+                                        }
+                                    }
+                                });
+                        });
                         let field = ui
                             .textarea(draft)
                             .w_fill()
-                            .multiline(if view.full { 3 } else { 2 })
+                            .multiline(rows)
                             .max_rows(6)
                             .aria_label(label)
                             .placeholder(label)
@@ -497,52 +592,49 @@ impl Conversation {
                         view.input = Some(field);
                         let options = &self.child.options;
                         let has_access = options.iter().any(super::access_option);
-                        if has_access || dormant.is_some() {
-                            ui.row()
-                                .w_fill()
-                                .items_center()
-                                .gap(5)
-                                .flex_wrap()
-                                .disabled(!ready)
-                                .children(|ui| {
-                                    if dormant.is_some() {
-                                        load = ui
-                                            .button(assets::t("composer.loadOptions"))
-                                            .small()
-                                            .ghost()
-                                            .clicked();
-                                    }
-                                    for option in options.iter().filter(|o| super::access_option(o))
-                                    {
-                                        if let Some(picked) = ui.key(&option.id, |ui| {
-                                            crate::chat::access_picker(ui, option)
-                                        }) {
-                                            change = Some(picked);
-                                        }
-                                    }
-                                    if changing {
-                                        crate::activity::loading(ui, 14.);
-                                    }
-                                });
-                        }
-                        let can_send =
-                            ready && change.is_none() && !load && !draft.trim().is_empty();
-                        if can_send && enter {
-                            send = Some(if alternate && steer {
-                                if default == "queue" { "steer" } else { "queue" }
-                            } else {
-                                default
-                            });
-                        }
+                        let can_send = ready && !draft.trim().is_empty();
                         ui.row().w_fill().items_center().gap(5).children(|ui| {
+                            if has_access || dormant.is_some() {
+                                ui.row()
+                                    .w_fill()
+                                    .items_center()
+                                    .gap(5)
+                                    .flex_wrap()
+                                    .disabled(!ready)
+                                    .children(|ui| {
+                                        if dormant.is_some() {
+                                            load = ui
+                                                .button(assets::t("composer.loadOptions"))
+                                                .small()
+                                                .ghost()
+                                                .clicked();
+                                        }
+                                        for option in
+                                            options.iter().filter(|o| super::access_option(o))
+                                        {
+                                            if let Some(picked) = ui.key(&option.id, |ui| {
+                                                crate::chat::access_picker(ui, option)
+                                            }) {
+                                                change = Some(picked);
+                                            }
+                                        }
+                                        if changing {
+                                            crate::activity::loading(ui, 14.);
+                                        }
+                                    });
+                            } else {
+                                ui.spacer();
+                            }
+                            let can_send = can_send && change.is_none() && !load && next.is_none();
+                            if can_send && enter {
+                                send = Some(if alternate && steer {
+                                    if default == "queue" { "steer" } else { "queue" }
+                                } else {
+                                    default
+                                });
+                            }
                             if !self.product.connected {
                                 ui.text(assets::t("native.reconnecting")).text_sm().muted();
-                            } else {
-                                ui.text(assets::t("workflow.sendHint"))
-                                    .text_size(11.)
-                                    .muted()
-                                    .w_fill()
-                                    .truncate();
                             }
                             if pending {
                                 crate::activity::loading(ui, 14.);
@@ -654,11 +746,19 @@ impl Conversation {
     }
 }
 
-fn step_strip(ui: &mut Ui<'_>, run: &WorkflowRun, selected: usize) -> Option<usize> {
+fn step_strip(
+    ui: &mut Ui<'_>,
+    run: &WorkflowRun,
+    selected: usize,
+    stages: &[Vec<usize>],
+) -> Option<usize> {
     let theme = ui.theme();
     let mut next = None;
     let steps = &run.template.steps;
-    let compact = ui.available_width() < steps.len() as f32 * 126. * theme.text_scale + 36.;
+    let current_stage = stages.iter().find(|stage| stage.contains(&selected));
+    let compact = ui.available_width() < stages.len() as f32 * 156. * theme.text_scale + 36.
+        || stages.iter().any(|g| g.len() > 4)
+        || ui.window_size().1 < 590.;
     ui.column().w_fill().px(16).pt(6).pb(4).children(|ui| {
         ui.row()
             .w_fill()
@@ -681,6 +781,15 @@ fn step_strip(ui: &mut Ui<'_>, run: &WorkflowRun, selected: usize) -> Option<usi
                                 .gap(7)
                                 .h(30)
                                 .children(|ui| {
+                                    if let Some(group) = current_stage.filter(|g| g.len() > 1) {
+                                        ui.text(format_args!(
+                                            "{} ×{}",
+                                            assets::t("workflow.parallel"),
+                                            group.len()
+                                        ))
+                                        .text_size(12.)
+                                        .text_color(theme.accent);
+                                    }
                                     ui.text(format_args!("{} / {}", selected + 1, steps.len()))
                                         .text_size(12.)
                                         .muted();
@@ -716,58 +825,140 @@ fn step_strip(ui: &mut Ui<'_>, run: &WorkflowRun, selected: usize) -> Option<usi
                         next = Some(selected + 1);
                     }
                 } else {
-                    for (i, def) in steps.iter().enumerate() {
-                        let status =
-                            super::step_state(run, i, def).map_or(S::Pending, |s| s.status);
-                        let ink = canvas::status_color(&theme, status);
-                        let glyph = match status {
-                            S::Done => "circle-check",
-                            S::AwaitingDecision | S::AwaitingInput | S::NeedsAttention => {
-                                "circle-alert"
-                            }
-                            S::Running | S::Queued => "history",
-                            _ => "circle-help",
+                    for (rank, group) in stages.iter().enumerate() {
+                        if rank > 0 {
+                            ui.image(&assets::icon_color_at(
+                                ui,
+                                "arrow-right",
+                                false,
+                                theme.muted_foreground,
+                                16.,
+                            ))
+                            .size(16, 16);
+                        }
+                        let parallel = group.len() > 1;
+                        let joined = group.len() == 1
+                            && steps
+                                .iter()
+                                .filter(|s| s.next.contains(&steps[group[0]].id))
+                                .take(2)
+                                .count()
+                                == 2;
+                        let active = group.contains(&selected);
+                        let edge = if parallel {
+                            theme.accent.alpha(if active { 0.18 } else { 0.1 })
+                        } else {
+                            theme.border
                         };
-                        ui.column().w_fill().children(|ui| {
-                            ui.key(&def.id, |ui| {
-                                let response = ui.action_row(&def.title, None, |ui, r| {
-                                    let fill = if selected == i {
-                                        theme.accent.alpha(0.10)
-                                    } else if r.hovered() || r.focused() {
-                                        theme.muted
+                        ui.column()
+                            .w_fill()
+                            .gap(3)
+                            .p(5)
+                            .rounded(11)
+                            .border(1, edge)
+                            .bg(if parallel {
+                                theme.accent.alpha(0.045)
+                            } else {
+                                theme.surface
+                            })
+                            .children(|ui| {
+                                if parallel || joined {
+                                    let ink = if parallel {
+                                        theme.accent
                                     } else {
-                                        theme.surface
+                                        theme.muted_foreground
                                     };
                                     ui.row()
                                         .w_fill()
-                                        .px(10)
-                                        .h(32)
-                                        .gap(7)
-                                        .rounded(9)
-                                        .bg(fill)
                                         .items_center()
+                                        .px(6)
+                                        .gap(5)
+                                        .h(21)
                                         .children(|ui| {
                                             ui.image(&assets::icon_color_at(
-                                                ui, glyph, false, ink, 15.,
+                                                ui,
+                                                if parallel { "git-fork" } else { "layers" },
+                                                false,
+                                                ink,
+                                                14.,
                                             ))
-                                            .size(15, 15);
-                                            ui.text(&def.title)
-                                                .text_size(13.)
-                                                .text_color(if selected == i {
-                                                    theme.accent
-                                                } else {
-                                                    theme.foreground
-                                                })
-                                                .w_fill()
-                                                .truncate();
+                                            .size(14, 14);
+                                            if parallel {
+                                                ui.text(format_args!(
+                                                    "{} × {}",
+                                                    assets::t("workflow.parallel"),
+                                                    group.len()
+                                                ))
+                                                .text_size(11.5)
+                                                .font_medium()
+                                                .text_color(ink);
+                                            } else {
+                                                ui.text(assets::t("workflow.join"))
+                                                    .text_size(11.5)
+                                                    .text_color(ink);
+                                            }
                                         });
-                                });
-                                ui.tooltip(&response, assets::t(canvas::status_key(status)));
-                                if response.clicked() {
-                                    next = Some(i);
+                                }
+                                for &i in group {
+                                    let def = &steps[i];
+                                    let status = super::step_state(run, i, def)
+                                        .map_or(S::Pending, |s| s.status);
+                                    let face = canvas::status_color(&theme, status);
+                                    let picked = i == selected;
+                                    let action = ui.key(&def.id, |ui| {
+                                        ui.action_row(&def.title, None, |ui, response| {
+                                            let bg = if picked {
+                                                theme.accent.alpha(0.12)
+                                            } else if response.hovered() || response.focused() {
+                                                theme.muted
+                                            } else {
+                                                theme.surface.alpha(0.)
+                                            };
+                                            ui.row()
+                                                .w_fill()
+                                                .items_center()
+                                                .px(7)
+                                                .h(30)
+                                                .rounded(8)
+                                                .gap(7)
+                                                .bg(bg)
+                                                .children(|ui| {
+                                                    canvas::sized_mark(
+                                                        ui,
+                                                        def.agent_id.as_deref(),
+                                                        18.,
+                                                    );
+                                                    ui.text(&def.title)
+                                                        .text_size(13.)
+                                                        .font_medium()
+                                                        .text_color(if picked {
+                                                            theme.accent
+                                                        } else {
+                                                            theme.foreground
+                                                        })
+                                                        .w_fill()
+                                                        .truncate();
+                                                    if status == S::Done {
+                                                        ui.image(&assets::icon_color_at(
+                                                            ui, "check", false, face, 14.,
+                                                        ))
+                                                        .size(14, 14);
+                                                    } else {
+                                                        ui.column()
+                                                            .size(7, 7)
+                                                            .rounded_full()
+                                                            .bg(face)
+                                                            .children(|_| {});
+                                                    }
+                                                });
+                                        })
+                                    });
+                                    ui.tooltip(&action, assets::t(canvas::status_key(status)));
+                                    if action.clicked() {
+                                        next = Some(i);
+                                    }
                                 }
                             });
-                        });
                     }
                 }
             });
@@ -844,6 +1035,10 @@ impl StepView {
                         self.full = !self.full;
                     }
                 }
+                if self.peek {
+                    close = assets::button(ui, "x", assets::t("common.close"));
+                    return;
+                }
                 let label = assets::t("workflow.backToCanvas");
                 let icon =
                     assets::icon_color_at(ui, "git-fork", false, theme.muted_foreground, 15.);
@@ -855,5 +1050,109 @@ impl StepView {
                 };
             });
         close
+    }
+}
+
+#[derive(Default)]
+struct ResultPreview {
+    revision: Option<i64>,
+    text: String,
+    markdown: crate::document::DeferredMarkdown,
+}
+
+// Only remove a final machine verdict on a review step. Preserve unrecognized
+// output, especially comments that may require a human decision.
+fn readable_result(result: &str, review: bool) -> &str {
+    if review
+        && let Some((body, tail)) = result.rsplit_once("```arco-review")
+        && let Some(json) = tail.trim_end().strip_suffix("```")
+        && let Ok(value) = serde_json::from_str::<serde_json::Value>(json)
+        && value["pass"] == true
+        && value
+            .get("comments")
+            .is_none_or(|v| v.as_array().is_some_and(Vec::is_empty))
+    {
+        return body.trim_end();
+    }
+    result
+}
+
+impl Conversation {
+    fn review_preview(
+        &mut self,
+        ui: &mut Ui<'_>,
+        run: &WorkflowRun,
+        source: &WorkflowStep,
+        result: &str,
+        preview: &mut ResultPreview,
+    ) -> bool {
+        if preview.revision != Some(run.updated_at) {
+            let body = readable_result(result, !source.send_back.is_empty());
+            if body != preview.text {
+                preview.text = body.to_owned();
+                preview.markdown = Default::default();
+            }
+            preview.revision = Some(run.updated_at);
+        }
+        let theme = ui.theme();
+        let mut open = false;
+        let key = ("review-summary", &run.id, &source.id);
+        ui.key(key, |ui| {
+            ui.column()
+                .w_fill()
+                .gap(10)
+                .p(15)
+                .rounded(14)
+                .bg(theme.surface)
+                .border(1, theme.border)
+                .children(|ui| {
+                    ui.row().w_fill().items_center().gap(8).children(|ui| {
+                        canvas::sized_mark(ui, source.agent_id.as_deref(), 22.);
+                        ui.text(&source.title).font_semibold().w_fill().truncate();
+                        open = assets::button(ui, "arrow-right", &source.title);
+                    });
+                    if preview.text.is_empty() {
+                        return;
+                    }
+                    let Some(blocks) = preview.markdown.blocks(ui, &preview.text) else {
+                        crate::activity::loading(ui, 14.);
+                        return;
+                    };
+                    ui.column().w_fill().gap(0).children(|ui| {
+                        for (i, block) in blocks.iter().enumerate() {
+                            let gap =
+                                if i == 0 || block.markup().is_some_and(|m| m.before.is_some()) {
+                                    0.
+                                } else {
+                                    crate::document::block_gap(&blocks[i - 1], block)
+                                };
+                            ui.selection_block(key, [0, i as u64, 0], |ui| {
+                                ui.column().w_fill().pt(gap).children(|ui| {
+                                    if let crate::document::Block::InlineImage { alt, .. } =
+                                        block.content()
+                                    {
+                                        ui.text(alt).text_sm().muted().selectable().w_fill();
+                                    } else if let Some(crate::PaintAction::Link(url)) =
+                                        crate::paint_block(
+                                            ui,
+                                            block,
+                                            &mut self.math,
+                                            &mut self.inline_images,
+                                            "",
+                                        )
+                                        && url.starts_with("https://")
+                                    {
+                                        self.open_link(&url);
+                                    }
+                                });
+                            });
+                        }
+                    });
+                    if let Some(range) = ui.take_selection_copy(key) {
+                        ui.copy_text(crate::Timeline::selected_blocks(blocks, range));
+                    }
+                });
+        });
+        open
     }
 }

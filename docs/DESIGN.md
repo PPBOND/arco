@@ -27,6 +27,8 @@ Start with the [product rules](../AGENTS.md) and inspect the surrounding surface
 - In the native shell card, show a short command once. Put a longer script in its own section. Start with the final 12 lines of output and offer earlier lines on demand. Copy the entire output even while folded. Preserve the original payload in the raw inspector.
 - Never show the raw marks of unfinished Markdown in a streaming reply. Draw an open code block, table or emphasis as if it were closed. A large piece of text flows in within a moment, and small pieces show as they arrive.
 
+Workflow runs group parallel steps by dependency rank and mark joins. An inline step composer names one recipient. Switching recipients switches the visible thread and preserves its draft. A canvas preview leaves the board mounted, never follows another step, and closes with Escape or the close button. Show child activity outside the scrolling history, using the child’s clock and status.
+
 ## Composer and approvals
 
 Keep available agents in the `@` menu. Show a completed leading call as the agent icon and short model name. Its tooltip and accessible name identify the full account, model and effort. A click reopens the choice. Preserve the full call in drafts and sent messages. After the final choice, dismiss the panel and return focus to the message. Arrow keys can still browse efforts before Enter confirms. Where the user has switched child sessions off, a draft that calls an agent says so and offers to allow them.

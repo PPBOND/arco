@@ -157,10 +157,10 @@ fn step_view_expands_in_place_and_a_completed_step_accepts_followups() {
     d.click(Role::MultilineTextInput, editor);
     d.type_text("还覆盖了哪些失败场景？");
     d.frame();
-    save(&d.r, "workflow-session-inline");
+    save(&d.r, "workflow-session-peek");
     assert_eq!(d.app.0.drafts["claude:step"], "还覆盖了哪些失败场景？");
     assert!(
-        !d.nodes()
+        d.nodes()
             .iter()
             .any(|(_, node)| node.role() == Role::Dialog)
     );
@@ -170,7 +170,7 @@ fn step_view_expands_in_place_and_a_completed_step_accepts_followups() {
     }
     save(&d.r, "workflow-session-full");
     assert!(
-        !d.nodes()
+        d.nodes()
             .iter()
             .any(|(_, node)| node.role() == Role::Dialog)
     );
@@ -1071,14 +1071,17 @@ fn graph_starter_shows_both_ports_and_the_limit_without_a_panel() {
     for _ in 0..3 {
         d.frame();
     }
-    d.node(Role::Button, assets::t("workflow.newStep"));
+    d.node(
+        Role::Button,
+        &format!("{} 4", assets::t("workflow.agentStep")),
+    );
     assert!(!visible(&d, &next));
     select(&mut d, "workflow.diagnose");
     d.click(Role::Button, &beside);
     for _ in 0..3 {
         d.frame();
     }
-    d.node(Role::Button, assets::t("workflow.parallelStep"));
+    d.node(Role::Button, &format!("{} 5", assets::t("workflow.branch")));
     save(&d.r, "workflow-added");
 }
 
@@ -1308,7 +1311,12 @@ fn workflow_entry_and_creation_work_with_both_sidebar_widths() {
         );
         d.click(Role::Button, assets::t("workflow.run"));
         d.frame();
-        d.node(Role::MultilineTextInput, assets::t("workflow.runTask"));
+        // The second fixture consists solely of a human decision: no model
+        // should be offered as a recipient.
+        let field = labels(&d.ctx, Role::MultilineTextInput)
+            .iter()
+            .any(|label| label == assets::t("workflow.runTask"));
+        assert_eq!(field, !collapsed);
         save(
             &d.r,
             if collapsed {
@@ -1386,7 +1394,7 @@ fn a_new_chat_can_launch_a_saved_workflow_without_changing_the_draft() {
         .unwrap();
     assert_eq!(
         params,
-        json!({"templateId":"flow","templateUpdatedAt":1,"task":"Inspect the diff","cwd":"C:/demo/Beacon","isolateParallel":false})
+        json!({"templateId":"flow","templateUpdatedAt":1,"task":{"shared":null,"steps":{"design":"Inspect the diff"}},"cwd":"C:/demo/Beacon","isolateParallel":false})
     );
     d.app.0.receive_reply(request, json!({"run":paused_run()}));
     assert!(matches!(d.app.0.product.workflows.page, Some(Page::Run(_))));
@@ -1590,7 +1598,7 @@ fn slash_selection_and_enter_keep_the_chat_and_workflow_drafts_separate() {
     let [("workflows.start", params)] = calls.as_slice() else {
         panic!("{calls:?}")
     };
-    assert_eq!(params["task"], "本次要求");
+    assert_eq!(params["task"]["steps"]["design"], "本次要求");
 }
 
 #[test]
@@ -1616,6 +1624,9 @@ fn selecting_a_different_step_ignores_the_previous_history_and_keeps_its_draft()
     for _ in 0..3 {
         d.frame();
     }
+    d.click(Role::Button, assets::t("common.close"));
+    d.frame();
+    assert!(!d.app.0.child.visible());
     d.click(Role::Button, "Proto");
     for _ in 0..3 {
         d.frame();
@@ -1702,4 +1713,265 @@ fn run_follows_a_finished_step_unless_it_holds_a_draft() {
             d.node(cpui::accesskit::Role::Button, assets::t("workflow.approve"));
         }
     }
+}
+
+fn three_reviews() -> WorkflowRun {
+    use arco_proto::rpc::{WorkflowRunStatus, WorkflowStepStatus};
+    let mut run = paused_run();
+    run.attention.clear();
+    run.status = WorkflowRunStatus::Running;
+    run.template.name = "并行评审".into();
+    run.task = Some("评审当前未提交的改动".into());
+    for (n, title) in ["代码评审", "架构评审", "测试评审", "汇总意见", "人工验收"]
+        .into_iter()
+        .enumerate()
+    {
+        let def = &mut run.template.steps[n];
+        def.title = title.into();
+        if n < 3 {
+            def.next = vec!["review".into()];
+            def.prompt = format!("完成{title}，列出风险与建议。");
+            run.steps[n].thread_id = Some(format!("codex:review{n}"));
+            run.steps[n].status = WorkflowStepStatus::Running;
+        } else {
+            run.steps[n].status = WorkflowStepStatus::Pending;
+        }
+    }
+    run
+}
+
+#[test]
+fn parallel_steps_send_to_one_thread_and_the_canvas_preview_stays_put() {
+    use crate::backend::{Backend, Command};
+    use cpui::accesskit::Role;
+    let mut app = fixture();
+    let run = three_reviews();
+    app.0.product.agents.push(serde_json::from_value(json!({
+        "id":"codex","name":"Codex","kind":"codex","installed":true,"auth":{"state":"ok","methods":[]},
+        "capabilities":{"imageInput":true,"midTurnInput":true,"resume":true,"listSessions":true}
+    })).unwrap());
+    app.0.workflow_updated(run.clone());
+    app.0.product.connected = true;
+    app.0.open_workflows(Page::Run("run-1".into()));
+    let (backend, mut wire) = Backend::recording();
+    app.0.backend = Some(backend);
+    let mut d = crate::test_driver::Driver::with_size(app, 1370., 920.);
+    for _ in 0..4 {
+        d.frame();
+    }
+    d.click(
+        Role::Button,
+        &format!("{} · 代码评审", assets::t("workflow.onlyTo")),
+    );
+    for _ in 0..3 {
+        d.frame();
+    }
+    d.click(
+        Role::MenuItemCheckBox,
+        &format!("测试评审 · {}", assets::t("workflow.status.running")),
+    );
+    for _ in 0..3 {
+        d.frame();
+    }
+    let id = std::iter::from_fn(|| wire.try_recv().ok())
+        .find_map(|cmd| match cmd {
+            Command::Rpc(id, "threads.open", p) if p["threadId"] == "codex:review2" => Some(id),
+            _ => None,
+        })
+        .unwrap();
+    let mut history = step_view_history("running");
+    history["thread"]["id"] = json!("codex:review2");
+    history["thread"]["agentId"] = json!("codex");
+    history["thread"]["title"] = json!("测试评审");
+    history["items"][0]["content"][0]["text"] =
+        json!("【工作流「并行评审」· 步骤「测试评审」】\n检查本次改动的测试覆盖。");
+    history["items"][1]["text"] = json!("已找到相关测试，正在核对失败分支和重试路径。");
+    history["options"] = step_access();
+    d.app.0.receive_reply(id, history);
+    d.app.0.finish_history_for_test();
+    for _ in 0..4 {
+        d.frame();
+    }
+    d.click(
+        Role::MultilineTextInput,
+        assets::t("workflow.steerPlaceholder"),
+    );
+    d.type_text("重点看取消后的回调");
+    d.frame();
+    save(&d.r, "parallel-target");
+    assert!(
+        d.nodes()
+            .iter()
+            .any(|(_, n)| n.label() == Some(assets::t("item.thinking"))
+                || n.value() == Some(assets::t("item.thinking")))
+    );
+    d.key(cpui::Key::Enter);
+    let sent: Vec<_> = std::iter::from_fn(|| wire.try_recv().ok())
+        .filter_map(|cmd| match cmd {
+            Command::Rpc(_, "threads.send", p) => Some(p),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0]["threadId"], "codex:review2");
+    assert_eq!(sent[0]["mode"], "steer");
+    d.click(Role::Button, assets::t("workflow.backToCanvas"));
+    for _ in 0..5 {
+        d.frame();
+    }
+    let original = d.node(Role::Button, "代码评审").bounds().unwrap();
+    for label in ["代码评审", "架构评审"] {
+        d.click(Role::Button, label);
+        for _ in 0..4 {
+            d.frame();
+        }
+        d.first(Role::Dialog);
+        let mut answer = step_view_history("running");
+        answer["thread"]["id"] = json!(d.app.0.child.id);
+        answer["thread"]["agentId"] = json!("codex");
+        answer["thread"]["title"] = json!(label);
+        answer["items"][0]["content"][0]["text"] = json!(format!(
+            "【工作流「并行评审」· 步骤「{label}」】\n检查这次变更对模块边界的影响。"
+        ));
+        answer["items"][1]["text"] = json!("已核对接口和依赖关系，正在检查回调的生命周期。");
+        d.app.0.receive_reply(d.app.0.product.next, answer);
+        d.app.0.finish_history_for_test();
+        for _ in 0..4 {
+            d.frame();
+        }
+        save(&d.r, "canvas-preview");
+        d.click(Role::Button, assets::t("common.close"));
+        for _ in 0..4 {
+            d.frame();
+        }
+        assert!(!d.app.0.child.visible());
+        assert_eq!(d.node(Role::Button, "代码评审").bounds().unwrap(), original);
+    }
+}
+
+#[test]
+fn starting_parallel_run_keeps_separate_notes_for_each_recipient() {
+    use crate::backend::{Backend, Command};
+    use cpui::accesskit::Role;
+    let mut app = fixture();
+    super::files::gallery_settings(&mut app.0);
+    let (backend, mut wire) = Backend::recording();
+    app.0.backend = Some(backend);
+    app.0.new_thread(Some("C:/demo/Beacon".into()));
+    app.0.workflow_reply(
+        crate::workflows::Request::Templates,
+        json!({"templates":[three_reviews().template]}),
+    );
+    assert!(app.0.choose_workflow("flow"));
+    let mut d = crate::test_driver::Driver::with_size(app, 1320., 860.);
+    for _ in 0..4 {
+        d.frame();
+    }
+    let field = assets::t("workflow.runTask");
+    d.click(Role::MultilineTextInput, field);
+    d.type_text("只检查锁顺序");
+    d.click(Role::Button, "测试评审");
+    d.frame();
+    d.click(Role::MultilineTextInput, field);
+    d.type_text("补充异常路径的测试建议");
+    d.click(Role::Button, "代码评审");
+    d.frame();
+    assert_eq!(
+        d.node(Role::MultilineTextInput, field).value(),
+        Some("只检查锁顺序")
+    );
+    d.frame();
+    save(&d.r, "parallel-supplements");
+    d.click(Role::Button, assets::t("workflow.run"));
+    let payload = std::iter::from_fn(|| wire.try_recv().ok())
+        .find_map(|cmd| match cmd {
+            Command::Rpc(_, "workflows.start", params) => Some(params),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(
+        payload["task"],
+        json!({"shared":null,"steps":{"design":"只检查锁顺序","proto":"补充异常路径的测试建议"}})
+    );
+}
+
+#[test]
+fn completed_human_step_uses_real_title_and_formatted_result() {
+    use arco_proto::rpc::WorkflowStepStatus as S;
+    let mut run = three_reviews();
+    run.status = arco_proto::rpc::WorkflowRunStatus::Done;
+    run.template.steps[4].title = "新步骤".into();
+    run.template.steps[4].prompt.clear();
+    for step in &mut run.steps {
+        step.status = S::Done;
+    }
+    run.steps[3].result=Some("**已接受评审结果**\n\n通过 `ctest` 测试。\n\n```arco-review\n{\"pass\":true,\"comments\":[]}\n```".into());
+    let mut app = fixture();
+    app.0.workflow_updated(run);
+    app.0.open_workflows(Page::Run("run-1".into()));
+    let mut d = crate::test_driver::Driver::with_size(app, 1380., 820.);
+    for _ in 0..8 {
+        d.frame();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let label = assets::t("workflow.groupRecent").replace("{n}", "1");
+    d.click(cpui::accesskit::Role::Button, &label);
+    for _ in 0..4 {
+        d.frame();
+    }
+    save(&d.r, "approval-result");
+    let values = d
+        .nodes()
+        .into_iter()
+        .map(|(_, node)| node.value().or(node.label()).unwrap_or_default().to_owned())
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        values.contains("已接受评审结果") && values.contains("人工验收"),
+        "{values}"
+    );
+    assert!(
+        !values.contains("新步骤") && !values.contains("arco-review") && !values.contains("**")
+    );
+}
+
+#[test]
+fn workflow_mention_in_an_existing_chat_keeps_the_original_conversation() {
+    use cpui::{Key, accesskit::Role};
+    let mut app = fixture();
+    super::files::gallery_settings(&mut app.0);
+    let owner = app.0.selected.clone();
+    assert!(!owner.is_empty());
+    app.0.product.connected = true;
+    app.0.snapshot_ready = true;
+    app.0.workflow_reply(
+        crate::workflows::Request::Templates,
+        json!({"templates":[three_reviews().template]}),
+    );
+    let (backend, mut wire) = crate::backend::Backend::recording();
+    app.0.backend = Some(backend);
+    let mut d = crate::test_driver::Driver::with_size(app, 1330., 910.);
+    for _ in 0..4 {
+        d.frame();
+    }
+    d.click(Role::MultilineTextInput, assets::t("native.messageLabel"));
+    d.type_text("保留草稿 @工作流");
+    for _ in 0..4 {
+        d.frame();
+    }
+    save(&d.r, "existing-mention");
+    d.key(Key::Enter);
+    for _ in 0..4 {
+        d.frame();
+    }
+    save(&d.r, "existing-launch");
+    d.node(Role::MultilineTextInput, assets::t("workflow.runTask"));
+    assert_eq!(d.app.0.drafts[&owner], "保留草稿 ");
+    assert_eq!(d.app.0.selected, owner);
+    assert!(
+        !std::iter::from_fn(|| wire.try_recv().ok()).any(|c| matches!(
+            c,
+            crate::backend::Command::Rpc(_, "workflows.start" | "threads.send", _)
+        ))
+    );
 }

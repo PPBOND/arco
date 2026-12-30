@@ -123,11 +123,8 @@ pub(super) struct Layout<'a> {
 }
 
 /// Rows by longest path along `next`, so a merge sits below all of its branches.
-pub(super) fn layout<'a>(
-    steps: &'a [WorkflowStep],
-    run: Option<&WorkflowRun>,
-    available: f32,
-) -> Layout<'a> {
+/// Ranks follow dependency edges only. Return edges never create stages.
+pub(super) fn stages(steps: &[WorkflowStep]) -> Vec<Vec<usize>> {
     let mut rank: HashMap<&str, usize> = steps.iter().map(|s| (s.id.as_str(), 0)).collect();
     // `next` is acyclic (the core checks it), so steps.len() passes settle every rank.
     for _ in 0..steps.len() {
@@ -152,6 +149,15 @@ pub(super) fn layout<'a>(
     for (index, step) in steps.iter().enumerate() {
         by_row[rank[step.id.as_str()]].push(index);
     }
+    by_row
+}
+
+pub(super) fn layout<'a>(
+    steps: &'a [WorkflowStep],
+    run: Option<&WorkflowRun>,
+    available: f32,
+) -> Layout<'a> {
+    let by_row = stages(steps);
     let widest = by_row.iter().map(Vec::len).max().unwrap_or(1).max(1) as f32;
     // Reserve the outer lanes before sizing the cards. On smaller canvases the
     // badges sit in the row gap, so the inspector never covers the second branch.

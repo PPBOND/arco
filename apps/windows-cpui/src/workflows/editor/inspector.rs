@@ -425,6 +425,25 @@ fn identity(ui: &mut Ui<'_>, step: &mut WorkflowStep, agents: &[(String, String)
                 .icon(&human_icon);
         })
     {
+        if super::super::placeholder(&step.title).is_some()
+            || [
+                assets::t("workflow.agentStep"),
+                assets::t("workflow.branch"),
+            ]
+            .iter()
+            .any(|prefix| {
+                step.title
+                    .strip_prefix(prefix)
+                    .is_some_and(|tail| tail.trim().parse::<usize>().is_ok())
+            })
+        {
+            step.title = assets::t(if step.kind == WorkflowStepKind::Human {
+                "workflow.approval"
+            } else {
+                "workflow.agentStep"
+            })
+            .to_owned();
+        }
         step.agent_id = if step.kind == WorkflowStepKind::Agent {
             agents.first().map(|a| a.0.clone())
         } else {
