@@ -50,6 +50,7 @@ pub(crate) struct ClaudeSession {
     weak: Weak<Self>,
     id: String,
     process: Process,
+    _batch_config: Option<transport::BatchConfig>,
     sink: Mutex<EventSink>,
     state: Mutex<State>,
     writes: AsyncMutex<()>,

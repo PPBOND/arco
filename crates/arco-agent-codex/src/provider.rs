@@ -398,6 +398,7 @@ impl App {
             params["runtimeWorkspaceRoots"] = crate::session::child_roots(policy, &req.cwd);
             params["modelProvider"] = policy["modelProvider"].clone();
         }
+        crate::runtime::offer_computer(&mut params);
         let response = app.call("thread/start", params).await?;
         let id = mapping::string(&response["thread"], "id")
             .ok_or_else(|| unavailable("Codex returned a thread without an id"))?;

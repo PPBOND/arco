@@ -328,7 +328,7 @@ fn setting_glyph(key: &str) -> Option<&'static str> {
         "settings.tailscale" | "settings.lan" => "broadcast",
         "settings.version" => "info",
         "settings.dataDir" => "folder",
-        "settings.host" => "monitor",
+        "settings.host" | "settings.computerUse" => "monitor",
         "settings.protocol" => "server",
         _ => return None,
     })

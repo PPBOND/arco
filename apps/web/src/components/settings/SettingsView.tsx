@@ -1040,6 +1040,14 @@ function ThreadsSection() {
             ]}
           />
         </Row>
+        <Row label={t("settings.computerUse")} hint={t("settings.computerUseHint")}>
+          <Switch
+            checked={settings?.computerUse ?? false}
+            disabled={readOnly || !settings}
+            aria-label={t("settings.computerUse")}
+            onCheckedChange={(computerUse) => void update({ computerUse })}
+          />
+        </Row>
         <Row label={t("settings.childSessions")} hint={t("settings.childSessionsHint")}>
           <Switch
             checked={settings?.childSessions ?? false}

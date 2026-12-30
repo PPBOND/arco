@@ -10,6 +10,7 @@ impl Server {
         let address = listener.local_addr().map_err(internal)?;
         let (stop, stopping) = watch::channel(false);
         core.child_tools.listen(address);
+        core.computer_tools.listen(address);
         let state = Arc::new(HttpState {
             core,
             auth: auth::Auth::new(),
@@ -59,6 +60,10 @@ impl Server {
             .route("/api/auth/session", get(auth::session))
             .route("/api/ws", get(upgrade))
             .route(crate::sessions::CHILD_TOOLS_PATH, post(child_tools))
+            .route(
+                crate::computer::PATH,
+                post(computer_tools).layer(axum::extract::DefaultBodyLimit::max(256 * 1024)),
+            )
             .fallback(static_ui)
             .layer(middleware::from_fn_with_state(state.clone(), check_origin))
             .with_state(self.state);
@@ -76,12 +81,16 @@ impl Server {
             let state = state.clone();
             async move { state.auth.resume(&state).await }
         });
+        let stopping_core = core.clone();
         let result = axum::serve(
             self.listener,
             app.into_make_service_with_connect_info::<SocketAddr>(),
         )
         .with_graceful_shutdown(async move {
             shutdown.await;
+            // Graceful shutdown waits for HTTP responses. Stop any approval,
+            // download or driver exchange that is keeping a response open.
+            stopping_core.begin_shutdown();
             self.stop.send_replace(true);
         })
         .await;
@@ -193,6 +202,40 @@ pub(super) fn authority(headers: &HeaderMap) -> Option<Authority> {
     }
     let host: Authority = headers.get(header::HOST)?.to_str().ok()?.parse().ok()?;
     (!host.as_str().contains('@')).then_some(host)
+}
+
+async fn computer_tools(
+    State(state): State<Arc<HttpState>>,
+    axum::Extension(host): axum::Extension<RequestHost>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    let token = headers
+        .get(header::AUTHORIZATION)
+        .filter(|_| matches!(host, RequestHost::Local))
+        .and_then(|v| v.to_str().ok()?.strip_prefix("Bearer "));
+    let Some(grant) = token.and_then(|s| state.core.computer_tools.find(s)) else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
+    let Ok(message) = serde_json::from_slice(&body) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    match state.core.answer_computer(&grant, message).await {
+        // Serializing a full-window PNG can monopolize a runtime worker.
+        Some(result)
+            if result["result"]["content"].as_array().is_some_and(|items| {
+                items
+                    .iter()
+                    .any(|item| item["data"].as_str().is_some_and(|s| s.len() > 128 * 1024))
+            }) =>
+        {
+            tokio::task::spawn_blocking(move || Json(result).into_response())
+                .await
+                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+        }
+        Some(result) => Json(result).into_response(),
+        None => StatusCode::ACCEPTED.into_response(),
+    }
 }
 
 /// The child tools, for agents that Arco started on this computer.

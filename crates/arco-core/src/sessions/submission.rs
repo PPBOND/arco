@@ -802,7 +802,7 @@ impl Thread {
                     // Something else came first. The message waits for that and is not lost.
                     let works = was_active || session.has_active_turn();
                     if generation == state.generation && !works {
-                        state.relay.turn = None;
+                        state.relay.end();
                         // No turn has run, so a failure from before is still one, seen or not.
                         let (status, last_turn, unseen) = before;
                         state.status = status;

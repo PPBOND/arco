@@ -1497,6 +1497,7 @@ export const settings: Settings = {
   customAcpAgents: [{ id: "goose", name: "Goose", command: "goose", args: ["acp"], env: {} }],
   idleReleaseMinutes: 15,
   childSessions: true,
+  computerUse: true,
   childLimits: { working: 8, wakes: 20, open: 0 },
   closeToTray: true,
   remoteResume: false,

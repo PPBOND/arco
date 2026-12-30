@@ -53,7 +53,11 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>
 fn main() -> ExitCode {
     #[cfg(windows)]
     arco_agent_api::process::handle_packaged_launch();
-    start(Cli::parse())
+    match arco_core::computer::entry() {
+        Ok(true) => ExitCode::SUCCESS,
+        Ok(false) => start(Cli::parse()),
+        Err(_) => ExitCode::FAILURE,
+    }
 }
 
 #[tokio::main]

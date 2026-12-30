@@ -6,7 +6,6 @@ use super::{
     Session, SessionEvent, SlashCommand, StartRequest, Thread, ThreadForkParams, ThreadStartParams,
     ThreadStatus, ThreadSummary, Timeline, internal, mpsc, new_summary,
 };
-use arco_agent_api::children::ToolServer;
 
 impl Core {
     pub(crate) async fn start(
@@ -96,10 +95,10 @@ impl Core {
         .map_err(internal)??;
         let (sink, events) = mpsc::unbounded_channel();
         // A child leaves new tasks to its parent.
-        let tools = if params.parent_id.is_none() {
+        let mut tools = if params.parent_id.is_none() {
             self.tools_for_start(&params.agent_id, &mut params.options)?
         } else {
-            Default::default()
+            Allowance::default()
         };
         // Takeovers, hosted children and workflow steps already chose their access.
         if !managed && call_id.is_none() && waiter.is_none() {
@@ -113,18 +112,18 @@ impl Core {
                 content: params.content.clone(),
                 options: params.options.clone(),
             };
-            ToolServer::offer(tools.server(), agent.start(request, sink.clone()))
+            self.launch_with_tools(&tools, agent.start(request, sink.clone()))
         };
         // Keep the registry lease until the session is visible to the busy check.
         let _lease = registry.enter(&params.agent_id, true).await?;
-        let session = if let Some((owner, turn)) = owner {
+        let (session, computer) = if let Some((owner, turn)) = owner {
             let req = StartRequest {
                 cwd: cwd.clone(),
                 content: params.content.clone(),
                 options: params.options.clone(),
             };
             self.submit_guarded(&params.agent_id, || {
-                owner.start_child(turn, req, sink.clone())
+                self.launch_with_tools(&tools, owner.start_child(turn, req, sink.clone()))
             })
             .await?
         } else if managed || arco_agent_api::HOSTED_PARENT.try_with(|_| ()).is_ok() {
@@ -133,6 +132,7 @@ impl Core {
             self.call_guarded(&registry, &params.agent_id, start)
                 .await?
         };
+        tools.computer = computer;
         drop(sink);
         if session.native_id().is_empty() {
             session.detach().await;
@@ -296,7 +296,7 @@ impl Core {
                     params.turn_id.as_deref(),
                     sink.clone(),
                 );
-                ToolServer::offer(tools.server(), copy)
+                tools.offer(copy)
             })
             .await?;
         drop(sink);

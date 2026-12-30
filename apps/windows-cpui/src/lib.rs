@@ -354,6 +354,9 @@ pub fn run() -> anyhow::Result<()> {
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--browser-mcp")) {
         return browser::mcp::serve();
     }
+    if arco_core::computer::entry()? {
+        return Ok(());
+    }
     startup_trace::process_mark("run-entered");
     #[cfg(windows)]
     let _instance = match shell::SingleInstance::acquire()? {

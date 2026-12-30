@@ -109,7 +109,7 @@ impl Thread {
                 state.relay.check_turn(&params)?;
             }
             let held = held.unwrap_or_else(|| self.stop_takeover());
-            state.relay.turn = None;
+            state.relay.end();
             if held {
                 let notice = state.notice_with_level(
                     NoticeLevel::Warning,

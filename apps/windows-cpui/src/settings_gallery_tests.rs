@@ -694,6 +694,30 @@ fn settings_navigation_uses_one_sidebar_and_preserves_chat_preferences() {
 }
 
 #[test]
+fn computer_use_can_be_disabled_from_thread_settings() {
+    use crate::backend::{Backend, Command};
+    use cpui::accesskit::Role;
+    let mut app = app("zh", false, 1.);
+    let (backend, mut commands) = Backend::recording();
+    app.backend = Some(backend);
+    app.product.settings_page = Some("threads".into());
+    app.product.settings["computerUse"] = json!(true);
+    let mut d = crate::test_driver::Driver::with_size(Gallery { app, open: vec![] }, 1080., 800.);
+    for _ in 0..4 {
+        d.frame();
+    }
+    crate::render_tests::save(&d.r, "computer-use");
+    d.click(Role::Switch, "电脑操作 · Computer Use");
+    while let Ok(command) = commands.try_recv() {
+        if let Command::Rpc(_, "settings.update", params) = command {
+            assert_eq!(params["patch"], json!({"computerUse":false}));
+            return;
+        }
+    }
+    panic!("Missing settings update");
+}
+
+#[test]
 fn usage_mode_click_persists_one_consistent_snapshot() {
     use crate::backend::{Backend, Command};
     use cpui::accesskit::Role;

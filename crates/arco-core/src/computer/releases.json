@@ -1,0 +1,30 @@
+{
+  "version": "0.5.2",
+  "targets": {
+    "windows-x86_64": {
+      "asset": "deskdive-x86_64-pc-windows-msvc.zip",
+      "archive": "87f4403df4c82e10c890abe1c32ebd64fa3e3fb4b57b97002eb52a923bbed8b1",
+      "binary": "96de540863c14b409aa19baa416d54d327b4364c24f34cf6990cf51af9ae289e"
+    },
+    "linux-x86_64": {
+      "asset": "deskdive-x86_64-unknown-linux-gnu.tar.gz",
+      "archive": "7d0dbf0ce487d5c3bfec9e60d16b667a182611da053cceac690e192612a143ab",
+      "binary": "0320f9597fde6ab68ec900ec0217d9a8eb98436bac6f1c9a110be427a1b81927"
+    },
+    "linux-aarch64": {
+      "asset": "deskdive-aarch64-unknown-linux-gnu.tar.gz",
+      "archive": "77a6618c8ab9582ea781f0b810acf1bae6b96976a5f5be42e274575368e75295",
+      "binary": "d667c62688f17beef99696f106e978795382c0bb45e625f0ddbad131a87ad02f"
+    },
+    "macos-x86_64": {
+      "asset": "deskdive-x86_64-apple-darwin.tar.gz",
+      "archive": "da8342d9b557eac54a4fb33fe9269ab3785e5fabfff35c1ecfdcd38ab3b09b1c",
+      "binary": "1a26f16cbff8dbcf00d913abb5a915cd5453cdbde9e81fb2928c8b64a1fe8cf0"
+    },
+    "macos-aarch64": {
+      "asset": "deskdive-aarch64-apple-darwin.tar.gz",
+      "archive": "39b7b4b2f4fc6ee54da388e56c8c6b6402d407b6d9d515e7a324ca4485aea660",
+      "binary": "0d6f5c4cbd15a966b28c4ee655887aaac4c98fe873fc2bc8d66335fe2dffdefb"
+    }
+  }
+}

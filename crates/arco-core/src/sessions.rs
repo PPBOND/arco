@@ -212,6 +212,7 @@ use child_news::ChildNews;
 pub(crate) use child_news::KeptNews;
 mod child_reports;
 mod child_tools;
+mod computer;
 pub(crate) use child_tools::{ChildTools, PATH as CHILD_TOOLS_PATH};
 mod family;
 mod hosted_children;

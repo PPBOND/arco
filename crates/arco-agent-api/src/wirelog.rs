@@ -158,10 +158,26 @@ impl WireLog {
         self.state.lock().unwrap().file_error.clone()
     }
 
-    pub fn record(&self, direction: RawDirection, mut text: String) {
-        if !(self.filter)(&text) {
+    pub fn record(&self, direction: RawDirection, text: String) {
+        self.record_line(direction, text);
+    }
+
+    pub(crate) fn record_line(
+        &self,
+        direction: RawDirection,
+        text: impl AsRef<str> + Into<String>,
+    ) {
+        if !(self.filter)(text.as_ref()) {
             return;
         }
+        if direction == RawDirection::Received
+            && text.as_ref().len().saturating_add(size_of::<RawEntry>()) > self.max_bytes
+            && self.routing.is_none()
+            && self.state.lock().unwrap().file.is_none()
+        {
+            return;
+        }
+        let mut text = text.into();
         text.shrink_to_fit();
         let mut entry = RawEntry {
             ts: SystemTime::now()
@@ -203,12 +219,33 @@ impl WireLog {
     }
 }
 
+/// A launcher can echo its configuration in an error. Keep the JSON and IDs
+/// needed for routing intact, and replace the credential in place.
+pub(crate) fn redact_computer_token(text: &mut String) {
+    use crate::children::ToolServer;
+    const MASK: &str = "****************************************************************";
+    let mut at = 0;
+    while let Some(index) = text[at..].find(ToolServer::COMPUTER_PREFIX) {
+        at += index + ToolServer::COMPUTER_PREFIX.len();
+        let end = at + MASK.len();
+        if text
+            .get(at..end)
+            .is_some_and(|v| v.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            text.replace_range(at..end, MASK);
+            at = end;
+        }
+    }
+}
+
 /// Agents receive tool servers together with the tokens for them.
 fn hide_tool_servers(entry: &mut RawEntry) {
+    redact_computer_token(&mut entry.text);
+    if entry.direction != RawDirection::Sent {
+        return;
+    }
     let names = |mark: &str| entry.text.contains(mark);
-    if entry.direction != RawDirection::Sent
-        || !(names("\"mcpServers\":[{") || names("\"mcp_servers."))
-    {
+    if !(names("\"mcpServers\":[{") || names("\"mcp_servers.")) {
         return;
     }
     let Ok(mut message) = serde_json::from_str::<Value>(&entry.text) else {
@@ -227,6 +264,25 @@ fn hide_tool_servers(entry: &mut RawEntry) {
     if hidden {
         entry.text = message.to_string();
     }
+}
+
+// Only notifications may bypass request/reply correlation. Extra fields (including
+// any id), escaped identifiers and other envelope shapes take the general path.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Notification<'a> {
+    #[serde(rename = "jsonrpc")]
+    _version: Option<&'a str>,
+    method: &'a str,
+    #[serde(borrow)]
+    params: NotificationTarget<'a>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct NotificationTarget<'a> {
+    session_id: Option<&'a str>,
+    thread_id: Option<&'a str>,
 }
 
 impl Routing {
@@ -261,6 +317,23 @@ impl Routing {
             RawDirection::Received => false,
             RawDirection::Stderr => return,
         };
+        if !sent
+            && let Ok(update) = serde_json::from_str::<Notification>(&entry.text)
+            && matches!(
+                update.method,
+                "session/update"
+                    | "item/agentMessage/delta"
+                    | "item/reasoning/textDelta"
+                    | "item/reasoning/summaryTextDelta"
+                    | "item/commandExecution/outputDelta"
+            )
+            && let Some(id) = update.params.session_id.or(update.params.thread_id)
+        {
+            if !self.push(id, entry) {
+                self.buffer_early(id, entry);
+            }
+            return;
+        }
         let Ok(message) = serde_json::from_str::<Value>(&entry.text) else {
             return;
         };
@@ -317,20 +390,25 @@ impl Routing {
                 if self.push(session, entry) {
                     return Some(Route::Session(session.to_owned()));
                 }
-                if !sent
-                    && self
-                        .sent
-                        .values()
-                        .any(|route| matches!(route, Route::Create(_)))
-                    && entry_size(entry) <= 16 * 1024
-                {
-                    if self.early.len() == 64 {
-                        self.early.pop_front();
-                    }
-                    self.early.push_back((session.to_owned(), entry.clone()));
+                if !sent {
+                    self.buffer_early(session, entry);
                 }
                 None
             }),
+        }
+    }
+
+    fn buffer_early(&mut self, session: &str, entry: &RawEntry) {
+        if entry_size(entry) <= 16 * 1024
+            && self
+                .sent
+                .values()
+                .any(|route| matches!(route, Route::Create(_)))
+        {
+            if self.early.len() == 64 {
+                self.early.pop_front();
+            }
+            self.early.push_back((session.to_owned(), entry.clone()));
         }
     }
 
@@ -404,6 +482,29 @@ fn append(file: &mut File, entry: &RawEntry) -> io::Result<()> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn routed_deltas_keep_request_correlation_and_session_isolation() {
+        let log = WireLog::default().multiplexed();
+        let first = log.session("first");
+        let second = log.session("second");
+        let mut message = json!({"method":"session/update","params":{
+            "sessionId":"first","threadId":"second","update":{"id":12,"text":"中文"}}});
+        log.record(RawDirection::Received, message.to_string());
+        message["id"] = json!(3);
+        log.record(RawDirection::Received, message.to_string());
+        log.record(RawDirection::Sent, json!({"id":3,"result":{}}).to_string());
+        assert_eq!(first.snapshot(), log.snapshot());
+        assert!(second.snapshot().is_empty());
+        log.record(
+            RawDirection::Received,
+            json!({"method":"item/agentMessage/delta",
+            "params":{"threadId":"second","delta":"more"}})
+            .to_string(),
+        );
+        assert_eq!(second.snapshot().len(), 1);
+        assert_eq!(first.snapshot().len(), 3);
+    }
 
     #[test]
     fn scoped_prefix_survives_rollover_and_unrelated_calls() {
@@ -496,6 +597,24 @@ mod tests {
         let none = r#"{"id":2,"method":"session/new","params":{"mcpServers":[]}}"#;
         log.record(RawDirection::Sent, none.into());
         assert_eq!(log.snapshot().last().unwrap().text, none);
+    }
+
+    #[test]
+    fn computer_credentials_are_hidden_in_launcher_diagnostics() {
+        let log = WireLog::default();
+        let token = format!("arco_cu_{}", "abc0".repeat(16));
+        for direction in [RawDirection::Stderr, RawDirection::Received] {
+            log.record(
+                direction,
+                format!("Bearer {token} ARCO_COMPUTER_TOKEN={token}"),
+            );
+        }
+        for e in log.snapshot() {
+            assert!(!e.text.contains(&token));
+            assert!(e.text.contains("ARCO_COMPUTER_TOKEN="));
+        }
+        let error = crate::AgentError::new(arco_proto::rpc::ErrorCode::Internal, token.clone());
+        assert!(!error.message.contains(&token));
     }
 
     #[test]

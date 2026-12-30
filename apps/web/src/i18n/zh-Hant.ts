@@ -1265,6 +1265,8 @@ export const zhHant: Record<MessageKey, string> = {
   "child.done": "這個子工作階段沒有在執行",
   "child.doneHint": "它由主工作階段安排任務。想讓它繼續，可以去主工作階段裡說，也可以複製成獨立工作階段接著聊。",
   "child.copy": "複製後繼續聊",
+  "settings.computerUse": "電腦操作 · Computer Use",
+  "settings.computerUseHint": "內建 DeskDive，經本機確認後可查看螢幕、操作前景應用程式。可見內容可能傳送給模型。",
   "settings.childSessions": "子工作階段",
   "settings.childSessionsHint": "允許智慧體把任務交給其他智慧體。新工作階段按這裡的選擇開始，每個工作階段裡也可以單獨修改。",
   "settings.childWorking": "同時工作的子工作階段",

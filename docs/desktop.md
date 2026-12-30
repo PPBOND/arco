@@ -47,7 +47,7 @@ A second launch normally focuses the existing window. Use `--new-instance`, `ARC
 
 ### Windows
 
-Follow the [Windows build guide](../apps/windows-cpui/README.md#build-from-source) for the pinned CPUI SDK, embedded browser assets and x64 MSVC product build. Run the [packaging script](../apps/windows-cpui/installer/package.ps1) with the compiled executable and stock NSIS 3. The [installer](../apps/windows-cpui/installer/Arco.nsi) includes CPUI and font licenses, preserves the per-user installation path and accepts `/P /UPDATE /R` from the native updater. Older builds without a graceful exit handler must be closed manually. Check both the portable ZIP and the installed application.
+Follow the [Windows build guide](../apps/windows-cpui/README.md#build-from-source) for the pinned CPUI SDK, embedded browser assets and x64 MSVC product build. Run the [packaging script](../apps/windows-cpui/installer/package.ps1) with the compiled executable and stock NSIS 3. The [installer](../apps/windows-cpui/installer/Arco.nsi) includes CPUI and font licenses, preserves the per-user installation path and accepts `/P /UPDATE /R` from the native updater. Older builds without a graceful exit handler must be closed manually. Check both the portable ZIP and the installed application. Verify that each contains the pinned `DeskDive.zip` next to the program and that first-use extraction works offline with a disposable home.
 
 During an interactive upgrade, Setup asks to close the current user's Arco.
 Confirm active work in Arco itself. Setup waits for the process to exit and

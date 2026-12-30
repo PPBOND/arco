@@ -189,7 +189,7 @@ fn hand_off(mut args: impl Iterator<Item = OsString>) -> io::Result<()> {
         io::stdout().as_raw_handle(),
         io::stderr().as_raw_handle(),
     ];
-    let (pid, process, thread) = create(spec, handles, None)?;
+    let (pid, process, thread) = create(spec, handles, None, false)?;
     let start = || -> io::Result<()> {
         let mut out = io::stdout().lock();
         out.write_all(&pid.to_le_bytes())?;

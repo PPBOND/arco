@@ -165,6 +165,8 @@ impl Conversation {
                 &[("queue", "composer.queue"), ("steer", "composer.steer")],
             );
             row_divider(ui);
+            self.bool_setting(ui, "computerUse", "settings.computerUse");
+            row_divider(ui);
             self.bool_setting(ui, "childSessions", "settings.childSessions");
             self.child_limits(ui);
         });

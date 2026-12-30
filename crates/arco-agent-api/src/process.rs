@@ -61,6 +61,44 @@ pub type Stdout = mpsc::Receiver<io::Result<String>>;
 /// A live process identity: its id and a platform start marker that guards against id reuse.
 pub type ProcessIdentity = (u32, u64);
 
+/// Bind local desktop approvals to the actual process, including its creation time.
+#[cfg(windows)]
+fn desktop_process(pid: u32) -> Option<(PathBuf, u64)> {
+    let birth = platform::live_start(pid).ok()??;
+    Some((platform::image_path(pid)?, birth))
+}
+
+// A stdio-only ACP agent can discover the relay after the first prompt.
+// Exclude only the verified relay itself, never its descendants or a reused PID.
+static RELAYS: std::sync::LazyLock<Mutex<HashSet<ProcessIdentity>>> =
+    std::sync::LazyLock::new(Default::default);
+
+pub struct RelayProcess(ProcessIdentity);
+impl RelayProcess {
+    pub fn register(pid: u32) -> Option<Self> {
+        if pid == 0 || pid == std::process::id() {
+            return None;
+        }
+        #[cfg(windows)]
+        let (image, birth) = desktop_process(pid)?;
+        #[cfg(unix)]
+        let (image, birth) = platform::relay_image(pid)?;
+        if image != std::env::current_exe().ok()? || birth == 0 {
+            return None;
+        }
+        let identity = (pid, birth);
+        let inserted = RELAYS.lock().unwrap().insert(identity);
+        // Dropping a guard acquires RELAYS. Never construct it for a duplicate.
+        inserted.then(|| Self(identity))
+    }
+}
+
+impl Drop for RelayProcess {
+    fn drop(&mut self) {
+        RELAYS.lock().unwrap().remove(&self.0);
+    }
+}
+
 struct WriteLine {
     text: String,
     done: oneshot::Sender<io::Result<()>>,
@@ -109,13 +147,19 @@ impl Process {
             })
             .to_string(),
         );
-        Self::start_transport(spec, log, MAX_LINE, 128)
+        Self::start_transport(spec, log, MAX_LINE, 128, false)
     }
 
     /// Probes never publish a transcript. Bound each line before allocating a
     /// complete response and keep at most two unread messages in the channel.
     pub fn spawn_probe(spec: SpawnSpec) -> io::Result<(Self, Stdout)> {
-        Self::start_transport(spec, Arc::new(WireLog::new(0)), PROBE_LINE, 2)
+        Self::start_transport(spec, Arc::new(WireLog::new(0)), PROBE_LINE, 2, false)
+    }
+
+    /// A private tool may return screenshots. Do not inherit the agent's credentials or
+    /// retain any protocol traffic in the wire log.
+    pub fn spawn_isolated(spec: SpawnSpec) -> io::Result<(Self, Stdout)> {
+        Self::start_transport(spec, Arc::new(WireLog::new(0)), TOOL_LINE, 2, true)
     }
 
     fn start_transport(
@@ -123,8 +167,9 @@ impl Process {
         log: Arc<WireLog>,
         line_limit: usize,
         capacity: usize,
+        isolated: bool,
     ) -> io::Result<(Self, Stdout)> {
-        let child = platform::spawn(spec)?;
+        let child = platform::spawn(spec, isolated)?;
         let tree = Arc::new(child.tree);
         let (stdin, writes) = mpsc::channel(32);
         let (stdout, lines) = mpsc::channel(capacity);
@@ -213,7 +258,8 @@ impl Process {
             return Some(Vec::new());
         }
         let mut members = self.tree.members(self.pid).ok()?;
-        members.retain(|(pid, _)| *pid != self.pid);
+        let relays = RELAYS.lock().unwrap();
+        members.retain(|id| id.0 != self.pid && !relays.contains(id));
         Some(members)
     }
 
@@ -437,7 +483,8 @@ async fn write_lines(
     stalled: Duration,
 ) {
     while let Some(WriteLine { text, done }) = writes.recv().await {
-        let mut bytes = text.as_bytes().to_vec();
+        let mut bytes = Vec::with_capacity(text.len() + 1);
+        bytes.extend_from_slice(text.as_bytes());
         bytes.push(b'\n');
         log.record(RawDirection::Sent, text);
         let result = async {
@@ -460,6 +507,7 @@ async fn write_lines(
 }
 
 /// The longest stdout line kept, far above any image or tool result an agent sends in one message.
+const TOOL_LINE: usize = 24 << 20;
 const PROBE_LINE: usize = (2 << 20) + 1;
 const MAX_LINE: usize = 256 << 20;
 /// The longest stderr line kept. Progress output that never ends a line stays within this.
@@ -474,6 +522,7 @@ async fn read_lines(
     direction: RawDirection,
     limit: usize,
 ) {
+    let strict = matches!(limit, PROBE_LINE | TOOL_LINE);
     let mut reader = BufReader::new(reader);
     let mut bytes = Vec::new();
     loop {
@@ -486,7 +535,7 @@ async fn read_lines(
             .as_ref()
             .is_ok_and(|&count| count == limit && bytes.last() != Some(&b'\n'))
         {
-            if limit == PROBE_LINE {
+            if strict {
                 if let Some(sender) = stdout {
                     let _ = sender
                         .send(Err(io::Error::new(
@@ -515,10 +564,17 @@ async fn read_lines(
                 bytes.pop();
             }
         }
-        let text = String::from_utf8_lossy(&bytes).into_owned();
+        // Keep small buffers for the next line, but don't pin a tool's peak output
+        // for the rest of every active agent's lifetime.
+        let text = if strict || bytes.capacity() > 64 * 1024 {
+            String::from_utf8(std::mem::take(&mut bytes))
+                .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned())
+        } else {
+            String::from_utf8_lossy(&bytes).into_owned()
+        };
         if let Some(sender) = &stdout {
-            if limit != PROBE_LINE {
-                log.record(direction, text.clone());
+            if !strict {
+                log.record_line(direction, text.as_str());
             }
             if sender.send(Ok(text)).await.is_err() {
                 stdout = None;
@@ -609,6 +665,51 @@ fn redact_stderr_line(line: &str) -> String {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    #[ignore = "local agent transport timing"]
+    async fn perf_session_updates() {
+        for (count, size) in [(8192, 24), (16, 1024 * 1024)] {
+            let update = if size == 24 {
+                json!({"sessionUpdate":"agent_message_chunk","messageId":"turn:answer:0",
+                    "content":{"type":"text","text":"x".repeat(size)}})
+            } else {
+                json!({"sessionUpdate":"tool_call_update","toolCallId":"read",
+                    "status":"completed","content":[{"type":"content","content":{"type":"text","text":"x".repeat(size)}}]})
+            };
+            let line = json!({"jsonrpc":"2.0","method":"session/update",
+                "params":{"sessionId":"main","update":update}})
+            .to_string();
+            let data = format!("{line}\n").repeat(count);
+            let log = Arc::new(WireLog::default().multiplexed());
+            let session = log.session("main");
+            let (send, mut receive) = mpsc::channel(128);
+            let start = std::time::Instant::now();
+            let (_, seen) = tokio::join!(
+                read_lines(
+                    data.as_bytes(),
+                    Some(send),
+                    log,
+                    RawDirection::Received,
+                    MAX_LINE
+                ),
+                async {
+                    let mut seen = 0;
+                    while let Some(Ok(line)) = receive.recv().await {
+                        std::hint::black_box(
+                            serde_json::from_str::<serde_json::Value>(&line).unwrap(),
+                        );
+                        seen += 1;
+                    }
+                    seen
+                }
+            );
+            let elapsed = start.elapsed();
+            assert_eq!(seen, count);
+            assert_eq!(session.snapshot().last().unwrap().text, line);
+            eprintln!("transport {count} x {size}: {} us", elapsed.as_micros());
+        }
+    }
+
     #[test]
     fn mcp_launch_values_are_opaque_in_logs() {
         let args = vec![
@@ -622,6 +723,26 @@ mod tests {
         let logged = logged_args(&args);
         assert!(!logged.join(" ").contains("private"));
         assert_eq!(logged.last().unwrap(), "--verbose");
+    }
+
+    #[tokio::test]
+    async fn large_agent_lines_preserve_framing_and_redaction_boundaries() {
+        let first = "大".repeat(40_000);
+        let data = format!("{first}\r\nnext\n");
+        let log = Arc::new(WireLog::new(128));
+        let (send, mut receive) = mpsc::channel(2);
+        read_lines(
+            data.as_bytes(),
+            Some(send),
+            log.clone(),
+            RawDirection::Received,
+            MAX_LINE,
+        )
+        .await;
+        assert_eq!(receive.recv().await.unwrap().unwrap(), first);
+        assert_eq!(receive.recv().await.unwrap().unwrap(), "next");
+        assert_eq!(log.snapshot().len(), 1);
+        assert_eq!(log.snapshot()[0].text, "next");
     }
 
     #[tokio::test]

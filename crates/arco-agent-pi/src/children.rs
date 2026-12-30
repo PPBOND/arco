@@ -1,19 +1,27 @@
-//! Gives a Pi process Arco's child tools, through an extension that registers their server.
+//! Register child and computer tools independently through a single Pi extension.
 use super::*;
 use arco_agent_api::children::ToolServer;
 
 const SCRIPT: &str = include_str!("children.ts");
 const URL: &str = "ARCO_CHILD_TOOLS_URL";
 
-/// Has the process load the extension when it starts, if the user allowed child sessions.
+/// The extension removes both credentials before Pi launches user commands.
 pub(crate) fn attach(spec: &mut SpawnSpec, folder: &Path) -> Result<()> {
-    let Some(server) = ToolServer::offered().filter(|_| !folder.as_os_str().is_empty()) else {
+    let child = ToolServer::offered();
+    let computer = ToolServer::computer();
+    if folder.as_os_str().is_empty() || (child.is_none() && computer.is_none()) {
         return Ok(());
-    };
+    }
     let script = place(folder, "children.ts", SCRIPT.as_bytes())?;
     spec.args.extend(["--extension".into(), script.into()]);
-    spec.env.insert(URL.into(), server.url.into());
-    spec.env
-        .insert(ToolServer::TOKEN.into(), server.token.into());
+    for (server, url, token) in [
+        (child, URL, ToolServer::TOKEN),
+        (computer, "ARCO_COMPUTER_URL", ToolServer::COMPUTER_TOKEN),
+    ] {
+        if let Some(server) = server {
+            spec.env.insert(url.into(), server.url.into());
+            spec.env.insert(token.into(), server.token.into());
+        }
+    }
     Ok(())
 }

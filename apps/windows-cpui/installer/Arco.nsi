@@ -123,6 +123,11 @@ Section "Arco"
   File "/oname=$TempExe" "${WEBVIEW2_LOADER}"
   Call ReplaceLoader
 !endif
+!ifdef DESKDIVE_ARCHIVE
+  GetTempFileName $TempExe "$INSTDIR"
+  File "/oname=$TempExe" "${DESKDIVE_ARCHIVE}"
+  Call ReplaceDeskDive
+!endif
   GetTempFileName $TempExe "$INSTDIR"
   File "/oname=$TempExe" "${PROGRAM}"
   Call ReplaceArco
@@ -199,6 +204,7 @@ Section "Uninstall"
   Delete "$INSTDIR\Arco-notification.png"
 ; The browser loader ships beside the executable.
   Delete "$INSTDIR\WebView2Loader.dll"
+  Delete "$INSTDIR\DeskDive.zip"
   Delete "$INSTDIR\licenses\cpui\LICENSE"
   Delete "$INSTDIR\licenses\cpui\NOTICE"
   Delete "$INSTDIR\licenses\cpui\README.md"

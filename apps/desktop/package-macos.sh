@@ -18,6 +18,7 @@ app="$tmp/Arco.app"
 mkdir -p "$app/Contents/"{MacOS,Resources}
 install -m 755 "$target/release/arco-desktop" "$app/Contents/MacOS/arco-desktop"
 cp apps/desktop/icons/icon.icns "$app/Contents/Resources/"
+node apps/desktop/bundle-deskdive.mjs "$app/Contents/Resources"
 python3 - "$app" "$version" <<'PY'
 from pathlib import Path
 import plistlib, sys

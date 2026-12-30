@@ -88,7 +88,7 @@ pub(crate) struct AcpSession {
     state: Mutex<State>,
     initial_options: OnceLock<AgentOptions>,
     /// Names the tool server that it was started with.
-    pub tools: Option<String>,
+    pub tools: children::PreparedTools,
     log: Arc<WireLog>,
 }
 
@@ -158,6 +158,7 @@ struct Turn {
     stopping: bool,
     reply_closed: bool,
     settle_gen: u64,
+    settle_timer: Option<tokio::sync::watch::Sender<Deadline>>,
     active_tools: HashSet<String>,
     user: Option<Vec<ContentBlock>>,
     user_item_id: Option<String>,
@@ -165,7 +166,20 @@ struct Turn {
     steering: Steering,
 }
 
+type Deadline = (u64, tokio::time::Instant);
+
 impl Turn {
+    // A burst only moves one deadline. Dropping the turn closes its channel.
+    fn arm_timer(&mut self, deadline: Deadline) -> Option<tokio::sync::watch::Receiver<Deadline>> {
+        if let Some(timer) = &self.settle_timer {
+            timer.send_replace(deadline);
+            return None;
+        }
+        let (timer, deadlines) = tokio::sync::watch::channel(deadline);
+        self.settle_timer = Some(timer);
+        Some(deadlines)
+    }
+
     /// Whether a message can join it. The agent would go on with one that comes after the stop, or
     /// drop it with the turn.
     fn takes_input(&self) -> bool {

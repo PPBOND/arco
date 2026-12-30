@@ -105,7 +105,7 @@ fn open_process(pid: u32) -> io::Result<OwnedHandle> {
     Ok(unsafe { OwnedHandle::from_raw_handle(process) })
 }
 
-fn live_start(pid: u32) -> io::Result<Option<u64>> {
+pub(super) fn live_start(pid: u32) -> io::Result<Option<u64>> {
     let process = match open_process(pid) {
         Err(e) if e.raw_os_error() == Some(87) => return Ok(None), // ERROR_INVALID_PARAMETER: PID no longer exists
         other => other?,
@@ -143,7 +143,7 @@ pub(super) fn launch(pid: u32, birth: u64) -> Option<(String, i64)> {
     ))
 }
 
-fn image_path(pid: u32) -> Option<std::path::PathBuf> {
+pub(super) fn image_path(pid: u32) -> Option<std::path::PathBuf> {
     let handle = open_process(pid).ok()?;
     let mut path = [0u16; 1024];
     let mut len = path.len() as u32;
@@ -209,12 +209,13 @@ pub(super) struct Spawned<Wait> {
 
 pub(super) fn spawn(
     spec: SpawnSpec,
+    isolated: bool,
 ) -> io::Result<Spawned<impl Future<Output = io::Result<ExitStatus>>>> {
     let job = create_job()?;
     let (child_stdin, mut stdin) = io::pipe()?;
     let (mut stdout, child_stdout) = io::pipe()?;
     let (stderr, child_stderr) = io::pipe()?;
-    let (pid, process) = if packaged::is_packaged(&spec.program) {
+    let (pid, process) = if !isolated && packaged::is_packaged(&spec.program) {
         packaged::launch(
             spec,
             &job,
@@ -230,7 +231,7 @@ pub(super) fn spawn(
             child_stdout.as_raw_handle(),
             child_stderr.as_raw_handle(),
         ];
-        let (pid, process, _thread) = create(spec, handles, Some(&job))?;
+        let (pid, process, _thread) = create(spec, handles, Some(&job), isolated)?;
         (pid, process)
     };
     Ok(Spawned {
@@ -247,6 +248,7 @@ fn create(
     spec: SpawnSpec,
     handles: [HANDLE; 3],
     job: Option<&OwnedHandle>,
+    isolated: bool,
 ) -> io::Result<(u32, OwnedHandle, OwnedHandle)> {
     let root = ROOT_JOB
         .get_or_init(|| create_job().map_err(|error| error.raw_os_error().unwrap()))
@@ -257,7 +259,7 @@ fn create(
         .cwd
         .map(|path| terminated(path.as_os_str()))
         .transpose()?;
-    let env = environment(spec.env.into_iter().collect())?;
+    let env = environment(spec.env.into_iter().collect(), isolated)?;
     let jobs = job.map(|job| [root.as_raw_handle(), job.as_raw_handle()]);
     let mut attrs = inherit_handles(&handles, jobs.as_ref())?;
     let startup = startup_info(handles, &mut attrs);
@@ -607,11 +609,15 @@ fn command_line(program: &OsStr, args: &[OsString]) -> io::Result<Vec<u16>> {
     Ok(command)
 }
 
-fn environment(overrides: Vec<(OsString, OsString)>) -> io::Result<Option<Vec<u16>>> {
-    if overrides.is_empty() {
+fn environment(
+    overrides: Vec<(OsString, OsString)>,
+    isolated: bool,
+) -> io::Result<Option<Vec<u16>>> {
+    if !isolated && overrides.is_empty() {
         return Ok(None);
     }
     let mut vars = std::env::vars_os()
+        .filter(|_| !isolated)
         .map(|(name, value)| Ok((wide(&name)?, wide(&value)?)))
         .collect::<io::Result<Vec<_>>>()?;
     for (name, value) in overrides {
@@ -631,6 +637,9 @@ fn environment(overrides: Vec<(OsString, OsString)>) -> io::Result<Option<Vec<u1
         block.extend(key);
         block.push(b'=' as u16);
         block.extend(value);
+        block.push(0);
+    }
+    if block.is_empty() {
         block.push(0);
     }
     block.push(0);

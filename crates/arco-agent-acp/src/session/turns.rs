@@ -2,7 +2,7 @@ use super::*;
 
 impl State {
     pub(super) fn is_late_terminal_tool_update(&self, value: &Value) -> bool {
-        let Some(call_id) = string(value, "toolCallId") else {
+        let Some(call_id) = value["toolCallId"].as_str() else {
             return false;
         };
         let Some(draft) = self.tools.get(&format!("tool:{call_id}")) else {
@@ -33,6 +33,7 @@ impl State {
             stopping: false,
             reply_closed: false,
             settle_gen: 0,
+            settle_timer: None,
             active_tools: HashSet::new(),
             user: None,
             user_item_id: None,
@@ -49,7 +50,7 @@ impl State {
     pub(super) fn schedule_autonomous_settle(
         &mut self,
         update: Option<&str>,
-    ) -> Option<(String, u64, Duration)> {
+    ) -> Option<(u64, Duration)> {
         {
             let open_message = self.open.is_some();
             let interactions_empty = self.interactions.is_empty();
@@ -92,7 +93,7 @@ impl State {
             } else {
                 timings.tool_quiet
             };
-            Some((turn.id.clone(), turn.settle_gen, delay))
+            Some((turn.settle_gen, delay))
         }
     }
 
@@ -206,17 +207,25 @@ impl State {
     }
 
     pub(super) fn upsert(&mut self, draft: ItemDraft) {
-        if let Some(replay) = &mut self.replay {
-            if let Some(index) = replay.index.get(&draft.id) {
-                replay.transcript.items[*index] = draft.clone();
-            } else {
-                replay
-                    .index
-                    .insert(draft.id.clone(), replay.transcript.items.len());
-                replay.transcript.items.push(draft.clone());
-            }
+        let Some(replay) = &mut self.replay else {
+            self.emit(SessionEvent::Item(draft));
+            return;
+        };
+        let event = self
+            .sink
+            .as_ref()
+            .map(|_| SessionEvent::Item(draft.clone()));
+        if let Some(index) = replay.index.get(&draft.id) {
+            replay.transcript.items[*index] = draft;
+        } else {
+            replay
+                .index
+                .insert(draft.id.clone(), replay.transcript.items.len());
+            replay.transcript.items.push(draft);
         }
-        self.emit(SessionEvent::Item(draft));
+        if let Some(event) = event {
+            self.emit(event);
+        }
     }
 
     pub(super) fn emit_options(&self) {
@@ -338,16 +347,15 @@ impl State {
                 return;
             }
         }
-        let native_id = string(value, "messageId");
+        let native_id = value["messageId"].as_str();
         let is_same_message = self.open_message(role, native_id, value);
         self.append_message(block, is_same_message)
     }
 
-    fn open_message(&mut self, role: Role, native_id: Option<String>, value: &Value) -> bool {
-        let is_same_message = self
-            .open
-            .as_ref()
-            .is_some_and(|message| message.role == role && message.native_id == native_id);
+    fn open_message(&mut self, role: Role, native_id: Option<&str>, value: &Value) -> bool {
+        let is_same_message = self.open.as_ref().is_some_and(|message| {
+            message.role == role && message.native_id.as_deref() == native_id
+        });
         if !is_same_message {
             self.end_message();
             let echoed_id = if role == Role::User && self.replay.is_none() {
@@ -362,7 +370,7 @@ impl State {
                 {
                     return id;
                 }
-                let Some(id) = &native_id else {
+                let Some(id) = native_id else {
                     return self.id("message");
                 };
                 // Goose forwards provider response IDs. Some endpoints reuse them across
@@ -407,7 +415,7 @@ impl State {
             draft.ts = draft.ts.or_else(|| mapping::update_timestamp(value));
             self.open = Some(Message {
                 role,
-                native_id,
+                native_id: native_id.map(str::to_owned),
                 draft,
             });
         }
@@ -436,13 +444,11 @@ impl State {
             }
             _ => return,
         };
-        let draft = message.draft.clone();
         if let Some(delta) = delta.filter(|_| is_same_message && self.replay.is_none()) {
-            self.emit(SessionEvent::TextDelta {
-                item_id: draft.id,
-                delta,
-            });
+            let item_id = message.draft.id.clone();
+            self.emit(SessionEvent::TextDelta { item_id, delta });
         } else {
+            let draft = message.draft.clone();
             self.upsert(draft);
         }
     }
@@ -464,7 +470,7 @@ impl State {
     }
 
     pub(super) fn tool(&mut self, value: &Value, announced: bool, agent: &str) {
-        let Some(call_id) = string(value, "toolCallId") else {
+        let Some(call_id) = value["toolCallId"].as_str() else {
             arco_agent_api::drift::report(
                 agent,
                 "ACP tool without id",
@@ -486,7 +492,10 @@ impl State {
                 }
                 _ => id.clone(),
             };
-            self.draft(item_id, ItemKind::ToolCall(mapping::new_tool(call_id)))
+            self.draft(
+                item_id,
+                ItemKind::ToolCall(mapping::new_tool(call_id.to_owned())),
+            )
         });
         draft.ts = draft.ts.or_else(|| mapping::update_timestamp(value));
         if let ItemKind::ToolCall(tool) = &mut draft.kind {

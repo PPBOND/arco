@@ -1265,6 +1265,8 @@ export const es: Record<MessageKey, string> = {
   "child.done": "Esta sesión secundaria no está trabajando",
   "child.doneHint": "La sesión principal le asigna el trabajo. Para continuar, pídelo allí o cópiala como sesión independiente.",
   "child.copy": "Continuar en una copia",
+  "settings.computerUse": "Control del equipo",
+  "settings.computerUseHint": "DeskDive viene incluido. Con confirmación local puede ver la pantalla y controlar aplicaciones en primer plano. El modelo puede recibir el contenido visible.",
   "settings.childSessions": "Sesiones secundarias",
   "settings.childSessionsHint": "Los agentes pueden encargar tareas a otros agentes. Las conversaciones nuevas empiezan con esta opción y puedes cambiarla en cada una.",
   "settings.childWorking": "Sesiones secundarias en marcha",

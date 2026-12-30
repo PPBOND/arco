@@ -233,7 +233,7 @@ impl Agent for AcpAgent {
             Some((created, session))
                 if session.cwd == cwd
                     && created.elapsed() < PREPARED_TTL
-                    && ToolServer::fits(session.tools.as_deref()) =>
+                    && session.tools.fits() =>
             {
                 session
             }
@@ -327,8 +327,9 @@ impl Agent for AcpAgent {
                     if session.cwd == cwd
                         && created.elapsed() < PREPARED_TTL
                         && uses_default_permissions
-                        && ToolServer::fits(session.tools.as_deref()) =>
+                        && session.tools.fits() =>
                 {
+                    session.tools.activate();
                     session.activate(&Value::Null, sink);
                     (session, true)
                 }
@@ -706,6 +707,18 @@ pub(super) fn tool_servers(
             json!({"name":server.name, "command":server.command, "args":server.args, "env":[]}),
         );
     }
+    if let Some(server) = ToolServer::computer() {
+        if capabilities.tool_servers {
+            servers.push(
+                json!({"type":"http","name":ToolServer::COMPUTER_NAME,"url":server.url,
+                "headers":[{"name":"Authorization","value":server.authorization()}]}),
+            );
+        } else if let Ok(exe) = std::env::current_exe() {
+            servers.push(json!({"name":ToolServer::COMPUTER_NAME,"command":exe,
+                "args":["--computer-mcp",server.url],
+                "env":[{"name":ToolServer::COMPUTER_TOKEN,"value":server.token}]}));
+        }
+    }
     if let Some(server) = ToolServer::offered().filter(|_| capabilities.tool_servers) {
         servers.push(json!({
             "type": "http", "name": ToolServer::NAME, "url": server.url,
@@ -722,6 +735,40 @@ pub(super) fn session_params(
     connector: Option<&arco_proto::rpc::McpServer>,
 ) -> Value {
     json!({ "sessionId": id, "cwd": cwd, "mcpServers": tool_servers(capabilities, connector) })
+}
+
+#[tokio::test]
+async fn computer_use_prefers_http_and_preserves_stdio_connectors() {
+    let local = arco_proto::rpc::McpServer {
+        name: "hindsight-vm".into(),
+        command: "python".into(),
+        enabled: true,
+        ..Default::default()
+    };
+    let computer = ToolServer {
+        url: "http://127.0.0.1:4777/api/computer-tools".into(),
+        token: "test-token".into(),
+    };
+    ToolServer::with_computer(
+        Some(children::ComputerServer::new(computer, Arc::new(()))),
+        async {
+            let mut caps = Capabilities::default();
+            let servers = tool_servers(&caps, Some(&local));
+            assert_eq!(servers[0]["name"], "hindsight-vm");
+            assert_eq!(servers[1]["args"][0], "--computer-mcp");
+            assert_eq!(servers[1]["env"][0]["value"], "test-token");
+            assert!(!servers[1]["args"].to_string().contains("test-token"));
+            caps.tool_servers = true;
+            let params = session_params("existing", Path::new("."), &caps, Some(&local));
+            assert_eq!(params["mcpServers"][1]["type"], "http");
+            assert_eq!(
+                params["mcpServers"][1]["headers"][0]["value"],
+                "Bearer test-token"
+            );
+            assert!(ToolServer::offered().is_none());
+        },
+    )
+    .await;
 }
 
 #[test]

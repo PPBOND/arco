@@ -440,7 +440,7 @@ impl Thread {
         let ended = {
             let mut state = self.state.lock().unwrap();
             if state.relay.turn.as_ref() == Some(&turn) {
-                state.relay.turn = None;
+                state.relay.end();
             }
             if let Some(index) = state.queue.iter().position(|q| q.id == queue_id)
                 && index > 0

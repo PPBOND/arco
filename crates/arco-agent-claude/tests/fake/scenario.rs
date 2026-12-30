@@ -177,6 +177,15 @@ async fn child_tools(agent: &ClaudeAgent, root: &Path) {
         session.detach().await;
     }
     // What was prepared with the tools of a conversation serves this one, and no other.
+    let desktop = |token: &str| {
+        Some(arco_agent_api::children::ComputerServer::new(
+            ToolServer {
+                url: "http://127.0.0.1:4777/api/computer-tools".into(),
+                token: token.into(),
+            },
+            std::sync::Arc::new(()),
+        ))
+    };
     let ready = root.join("warm-session-id");
     fs::write(&ready, "").unwrap();
     let server = Some(ToolServer {
@@ -185,7 +194,12 @@ async fn child_tools(agent: &ClaudeAgent, root: &Path) {
     });
     for same in [true, false] {
         let warm = agent.warm_draft(Some(root), None, &allowed);
-        ToolServer::offer(server.clone(), warm).await.unwrap();
+        ToolServer::with_computer(
+            desktop("warm-fixture"),
+            ToolServer::offer(server.clone(), warm),
+        )
+        .await
+        .unwrap();
         let prepared = fs::read_to_string(&ready).unwrap();
         let request = StartRequest {
             cwd: root.into(),
@@ -195,7 +209,21 @@ async fn child_tools(agent: &ClaudeAgent, root: &Path) {
         let (sink, _events) = unbounded_channel();
         let start = agent.start(request, sink);
         let session = ToolServer::offer(server.clone().filter(|_| same), start);
-        let session = session.await.unwrap();
+        let (session, actual) = ToolServer::launch(desktop("fresh-fixture"), session).await;
+        let session = session.unwrap();
+        let expected = if same {
+            "warm-fixture"
+        } else {
+            "fresh-fixture"
+        };
+        assert_eq!(actual.unwrap().server.token, expected);
+        assert!(
+            session
+                .wire_log()
+                .snapshot()
+                .iter()
+                .all(|entry| !entry.text.contains(expected))
+        );
         assert_eq!(session.native_id() == prepared, same);
         session.detach().await;
     }

@@ -40,7 +40,7 @@ struct Prepared {
     cwd: PathBuf,
     options: BTreeMap<String, String>,
     /// Names the tool server that it was started with.
-    tools: Option<String>,
+    tools: arco_agent_api::children::PreparedTools,
     ready: tokio::sync::oneshot::Receiver<ReadySession>,
 }
 
@@ -49,7 +49,7 @@ impl Prepared {
         self.created.elapsed() < DRAFT_TTL
             && self.cwd == cwd
             && &self.options == options
-            && ToolServer::fits(self.tools.as_deref())
+            && self.tools.fits()
     }
 }
 
@@ -297,7 +297,7 @@ impl Agent for ClaudeAgent {
         };
         let mut found = match known() {
             Some(options) => options,
-            None => ToolServer::offer(None, self.probe(cwd, &selected)).await?.1,
+            None => ToolServer::probe(self.probe(cwd, &selected)).await?.1,
         };
         children::show(&mut found.options, allowed);
         Ok(found)
@@ -355,7 +355,7 @@ impl Agent for ClaudeAgent {
                 created: Instant::now(),
                 cwd: cwd.to_owned(),
                 options: options.clone(),
-                tools: ToolServer::offered().map(|server| server.token),
+                tools: arco_agent_api::children::PreparedTools::current(),
                 ready,
             });
         }
@@ -381,10 +381,15 @@ impl Agent for ClaudeAgent {
         let (_, options) = children::take(&req.options)?;
         let prepared = self.prepared.lock().unwrap().take();
         let ready = match prepared {
-            Some(p) if p.matches(&req.cwd, &options) => p.ready.await.ok(),
+            Some(p) if p.matches(&req.cwd, &options) => p
+                .ready
+                .await
+                .ok()
+                .filter(|(session, _)| !session.closed())
+                .inspect(|_| p.tools.activate()),
             _ => None,
         };
-        let session = if let Some((session, events)) = ready.filter(|(s, _)| !s.closed()) {
+        let session = if let Some((session, events)) = ready {
             session.activate(sink, events);
             session
         } else {

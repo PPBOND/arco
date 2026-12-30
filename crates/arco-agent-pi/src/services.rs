@@ -92,9 +92,28 @@ pub(super) fn place(folder: &Path, name: &str, content: &[u8]) -> Result<PathBuf
     }
     let write = || -> io::Result<()> {
         fs::create_dir_all(folder)?;
-        let fresh = folder.join(format!("{name}.{}", std::process::id()));
-        fs::write(&fresh, content)?;
-        fs::rename(&fresh, &path)
+        // Concurrent workflow steps can install the same extension in this process.
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let fresh = folder.join(format!(
+            "{name}.{}.{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        use std::io::Write;
+        let mut file = fs::File::create_new(&fresh)?;
+        let result = file.write_all(content);
+        drop(file);
+        result
+            .and_then(|_| fs::rename(&fresh, &path))
+            .or_else(|error| {
+                let _ = fs::remove_file(&fresh);
+                if fs::read(&path).is_ok_and(|there| there == content) {
+                    Ok(())
+                } else {
+                    Err(error)
+                }
+            })
     };
     write().map_err(internal)?;
     Ok(path)

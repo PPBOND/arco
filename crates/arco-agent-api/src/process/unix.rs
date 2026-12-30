@@ -13,6 +13,29 @@ use super::SpawnSpec;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod descendants;
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(super) fn relay_image(pid: u32) -> Option<(std::path::PathBuf, u64)> {
+    let birth = descendants::birth(pid)?;
+    #[cfg(target_os = "linux")]
+    let path = std::fs::read_link(format!("/proc/{pid}/exe")).ok()?;
+    #[cfg(target_os = "macos")]
+    let path = {
+        use std::os::unix::ffi::OsStrExt;
+        let mut buf = [0u8; 4096];
+        let size = unsafe { libc::proc_pidpath(pid as _, buf.as_mut_ptr().cast(), buf.len() as _) };
+        if size <= 0 {
+            return None;
+        }
+        std::path::PathBuf::from(std::ffi::OsStr::from_bytes(&buf[..size as usize]))
+    };
+    Some((path, birth))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(super) fn relay_image(_: u32) -> Option<(std::path::PathBuf, u64)> {
+    None
+}
+
 pub(super) struct Tree(Mutex<Option<PipeWriter>>);
 
 #[cfg(target_os = "linux")]
@@ -119,6 +142,7 @@ pub(super) struct Spawned<Wait> {
 
 pub(super) fn spawn(
     spec: SpawnSpec,
+    isolated: bool,
 ) -> io::Result<Spawned<impl Future<Output = io::Result<ExitStatus>>>> {
     let (watchdog, lifetime) = io::pipe()?;
     let watchdog_fd = unsafe { libc::fcntl(watchdog.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 3) };
@@ -140,6 +164,9 @@ pub(super) fn spawn(
         && let Some(extended) = path_with_node(&path, &node)
     {
         command.env("PATH", extended);
+    }
+    if isolated {
+        command.env_clear();
     }
     command
         .args(spec.args)

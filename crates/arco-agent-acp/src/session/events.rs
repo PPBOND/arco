@@ -2,21 +2,13 @@ use super::*;
 
 impl AcpSession {
     pub fn update(self: &Arc<Self>, value: &Value) {
-        let schedule = {
-            let mut state = self.state.lock().unwrap();
-            if state.closed {
-                return;
-            }
-            let update = value["sessionUpdate"].as_str();
-            if !Self::prepare_event(&mut state, update, value) {
-                return;
-            }
-            self.apply_event(&mut state, update, value);
-            state.schedule_autonomous_settle(update)
-        };
-        if let Some((turn_id, generation, delay)) = schedule {
-            Self::spawn_autonomous_settle(self, turn_id, generation, delay);
+        let mut state = self.state.lock().unwrap();
+        let update = value["sessionUpdate"].as_str();
+        if state.closed || !Self::prepare_event(&mut state, update, value) {
+            return;
         }
+        self.apply_event(&mut state, update, value);
+        self.arm_settle(&mut state, update);
     }
 
     fn prepare_event(state: &mut State, update: Option<&str>, value: &Value) -> bool {
@@ -215,32 +207,49 @@ impl AcpSession {
         Ok(None)
     }
 
-    pub(super) fn spawn_autonomous_settle(
-        session: &Arc<Self>,
-        turn_id: String,
-        expected_gen: u64,
-        delay: Duration,
-    ) {
-        let weak = Arc::downgrade(session);
+    pub(super) fn arm_settle(self: &Arc<Self>, state: &mut State, update: Option<&str>) {
+        let Some((generation, delay)) = state.schedule_autonomous_settle(update) else {
+            return;
+        };
+        let deadline = (generation, tokio::time::Instant::now() + delay);
+        let Some(mut deadlines) = state.turn.as_mut().unwrap().arm_timer(deadline) else {
+            return;
+        };
+        let weak = Arc::downgrade(self);
         tokio::spawn(async move {
-            tokio::time::sleep(delay).await;
-            let Some(session) = weak.upgrade() else {
+            loop {
+                let (generation, at) = *deadlines.borrow_and_update();
+                match tokio::time::timeout_at(at, deadlines.changed()).await {
+                    Ok(Ok(())) => continue,
+                    Ok(Err(_)) => return,
+                    Err(_) => {}
+                }
+                let Some(session) = weak.upgrade() else {
+                    return;
+                };
+                let mut state = session.state.lock().unwrap();
+                // Check identity under the same lock that replaces the turn.
+                match deadlines.has_changed() {
+                    Err(_) => return,
+                    Ok(true) => continue,
+                    Ok(false) => {}
+                }
+                let idle = !state.closed && state.interactions.is_empty();
+                let Some(turn) = state.turn.as_mut() else {
+                    return;
+                };
+                turn.settle_timer = None;
+                if idle
+                    && turn.autonomous
+                    && turn.pending == 0
+                    && turn.settle_gen == generation
+                    && turn.active_tools.is_empty()
+                {
+                    Self::finish_prompt(&mut state, StopReason::EndTurn);
+                    drop(state);
+                    session.refresh_quota();
+                }
                 return;
-            };
-            let mut state = session.state.lock().unwrap();
-            if !state.closed
-                && state.interactions.is_empty()
-                && state.turn.as_ref().is_some_and(|turn| {
-                    turn.id == turn_id
-                        && turn.autonomous
-                        && turn.pending == 0
-                        && turn.settle_gen == expected_gen
-                        && turn.active_tools.is_empty()
-                })
-            {
-                Self::finish_prompt(&mut state, StopReason::EndTurn);
-                drop(state);
-                session.refresh_quota();
             }
         });
     }

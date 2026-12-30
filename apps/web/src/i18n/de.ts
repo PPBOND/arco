@@ -1265,6 +1265,8 @@ export const de: Record<MessageKey, string> = {
   "child.done": "Diese Untersitzung arbeitet gerade nicht",
   "child.doneHint": "Die übergeordnete Sitzung gibt ihr Arbeit. Bitte dort darum oder kopiere sie als eigene Sitzung.",
   "child.copy": "In einer Kopie weiterführen",
+  "settings.computerUse": "Computersteuerung",
+  "settings.computerUseHint": "Das integrierte DeskDive kann nach lokaler Bestätigung den Bildschirm sehen und Apps im Vordergrund steuern. Sichtbare Inhalte können an das Modell gelangen.",
   "settings.childSessions": "Untersitzungen",
   "settings.childSessionsHint": "Agenten dürfen anderen Agenten Aufgaben geben. Neue Unterhaltungen beginnen mit dieser Einstellung, und du kannst sie in jeder ändern.",
   "settings.childWorking": "Untersitzungen gleichzeitig",

@@ -111,6 +111,9 @@ impl Core {
             None
         };
         self.home.commit_settings(&snapshot, &updated)?;
+        if snapshot.computer_use && !updated.computer_use {
+            self.revoke_computer.send_replace(());
+        }
         #[cfg(any(feature = "claude", feature = "codex"))]
         self.forget_mcp_keys(&snapshot, &updated).await;
         match swap {

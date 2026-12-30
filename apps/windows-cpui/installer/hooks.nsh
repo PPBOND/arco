@@ -127,6 +127,9 @@ retry:
 FunctionEnd
 !macroend
 !insertmacro ArcoReplaceFile ReplaceArco "arco-desktop.exe"
+!ifdef DESKDIVE_ARCHIVE
+!insertmacro ArcoReplaceFile ReplaceDeskDive "DeskDive.zip"
+!endif
 !ifdef WEBVIEW2_LOADER
 !insertmacro ArcoReplaceFile ReplaceLoader "WebView2Loader.dll"
 !endif

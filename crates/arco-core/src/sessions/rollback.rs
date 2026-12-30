@@ -1,5 +1,3 @@
-use arco_agent_api::children::ToolServer;
-
 use super::{
     AgentError, Arc, ErrorCode, ItemKind, NoticeLevel, Path, Result, RewindFilesResult,
     ServerEvent, SideQuestion, Thread, ThreadOpenResult, ThreadSummary, bad_request, now,
@@ -45,7 +43,7 @@ impl Thread {
                 &last_seen_native_id,
             );
             // Codex keeps the conversation loaded, with the tools that it gets here.
-            ToolServer::offer(tools.server(), edit)
+            tools.offer(edit)
         })
         .await?;
         if let Err(error) = core.home.change_state(|state| {

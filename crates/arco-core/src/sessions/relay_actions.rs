@@ -6,6 +6,7 @@ use std::collections::HashMap;
 pub(super) struct Guards {
     incarnation: Option<String>,
     pub(super) turn: Option<String>,
+    pub(super) computer: Option<crate::computer::Connection>,
     actions: HashMap<String, Action>,
 }
 struct Action {
@@ -32,12 +33,17 @@ impl Guards {
     pub(super) fn attach(&mut self, running: bool) {
         self.incarnation = crate::home::secret(16).ok();
         self.actions.clear();
-        self.turn = None;
+        self.end();
         if running {
             self.start();
         }
     }
+    pub(super) fn end(&mut self) {
+        self.turn = None;
+        self.computer = None;
+    }
     pub(super) fn start(&mut self) {
+        self.computer = None;
         self.turn = crate::home::secret(16).ok();
     }
     pub(super) fn request(&mut self, id: &str) {

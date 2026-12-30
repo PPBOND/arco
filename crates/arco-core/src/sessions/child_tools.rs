@@ -7,7 +7,7 @@ use super::{
     Arc, ConfigOption, Core, Duration, HashMap, HashSet, ItemKind, Mutex, Result, Thread,
     ThreadSummary, ToolStatus, Weak, bad_request,
 };
-use arco_agent_api::children::{self, ToolServer};
+use arco_agent_api::children::{self, ComputerServer, ToolServer};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, net::SocketAddr, sync::OnceLock};
 use tokio::sync::{Semaphore, watch};
@@ -37,13 +37,24 @@ pub(crate) struct ChildTools {
 pub(crate) struct Grant {
     token: String,
     url: String,
-    thread: OnceLock<String>,
+    pub(super) thread: OnceLock<String>,
+    pub(super) relay: Mutex<Option<arco_agent_api::process::RelayProcess>>,
     starting: Arc<Semaphore>,
     /// The tool calls of the conversation that a request was matched with.
     rows: Mutex<HashSet<String>>,
 }
 
 impl Grant {
+    fn computer_server(self: &Arc<Self>) -> ComputerServer {
+        ComputerServer::new(
+            ToolServer {
+                url: self.url.clone(),
+                token: self.token.clone(),
+            },
+            self.clone(),
+        )
+    }
+
     /// Names this session among the turns that Arco remembers calls by.
     fn key(&self) -> &str {
         &self.token[..8]
@@ -75,9 +86,17 @@ pub(super) struct Allowance {
     pub(super) allowed: bool,
     /// None also if the agent has the tools already.
     grant: Option<Arc<Grant>>,
+    pub(super) computer: Option<Arc<Grant>>,
 }
 
 impl Allowance {
+    pub(super) fn offer<T>(&self, future: impl Future<Output = T>) -> impl Future<Output = T> {
+        ToolServer::with_computer(
+            self.computer.as_ref().map(|g| g.computer_server()),
+            ToolServer::offer(self.server(), future),
+        )
+    }
+
     pub(super) fn server(&self) -> Option<ToolServer> {
         self.grant.as_ref().map(|grant| ToolServer {
             url: grant.url.clone(),
@@ -93,18 +112,33 @@ impl ChildTools {
     }
 
     fn open(&self) -> Result<Option<Arc<Grant>>> {
+        self.open_at(PATH)
+    }
+
+    fn open_at(&self, path: &'static str) -> Result<Option<Arc<Grant>>> {
         let Some(address) = self.address.get() else {
             return Ok(None);
         };
+        let mut token = crate::home::secret(32)?;
+        if path == crate::computer::PATH {
+            token.insert_str(0, ToolServer::COMPUTER_PREFIX);
+        }
         let grant = Arc::new(Grant {
-            token: crate::home::secret(32)?,
-            url: format!("http://{address}{PATH}"),
+            token,
+            url: format!("http://{address}{path}"),
             thread: OnceLock::new(),
+            relay: Mutex::default(),
             starting: Arc::new(Semaphore::new(STARTING_CHILDREN)),
             rows: Mutex::default(),
         });
         let mut grants = self.grants.lock().unwrap();
-        grants.retain(|_, grant| grant.strong_count() > 0);
+        // Sweep only at growth boundaries. Keeping a large number of live
+        // sessions must not make every new grant scan all previous grants.
+        if grants.len() == grants.capacity() {
+            grants.retain(|_, grant| grant.strong_count() > 0);
+            let reserve = grants.len() / 2 + 4;
+            grants.reserve(reserve);
+        }
         grants.insert(grant.token.clone(), Arc::downgrade(&grant));
         Ok(Some(grant))
     }
@@ -184,6 +218,34 @@ impl Core {
         Ok(chosen.unwrap_or_else(|| self.home.settings_snapshot().child_sessions))
     }
 
+    pub(crate) fn computer_draft(&self, agent: &str) -> Result<Option<ComputerServer>> {
+        if crate::history::is_codex(agent) {
+            return Ok(None);
+        }
+        Ok(self.new_computer()?.map(|g| g.computer_server()))
+    }
+
+    pub(super) fn new_computer(&self) -> Result<Option<Arc<Grant>>> {
+        if !self.home.settings_snapshot().computer_use {
+            return Ok(None);
+        }
+        self.computer_tools.open_at(crate::computer::PATH)
+    }
+
+    /// Every launch attempt gets its own credential, even if authentication
+    /// needs a retry. Only the process that took the prompt may bind its grant.
+    pub(super) async fn launch_with_tools<T>(
+        &self,
+        tools: &Allowance,
+        start: impl Future<Output = Result<T>>,
+    ) -> Result<(T, Option<Arc<Grant>>)> {
+        let fresh = self.new_computer()?.map(|g| g.computer_server());
+        let (result, selected) =
+            ToolServer::launch(fresh, ToolServer::offer(tools.server(), start)).await;
+        let grant = selected.and_then(|s| self.computer_tools.find(&s.server.token));
+        Ok((result?, grant))
+    }
+
     /// The tools for a session that an agent prepares before there is a conversation.
     pub(crate) fn tools_for_draft(
         &self,
@@ -197,6 +259,7 @@ impl Core {
         Ok(Allowance {
             allowed: true,
             grant,
+            computer: None,
         }
         .server())
     }
@@ -217,7 +280,11 @@ impl Core {
             let prepared = self.child_tools.drafts.lock().unwrap().remove(agent);
             prepared.map_or_else(|| self.child_tools.open(), |grant| Ok(Some(grant)))?
         };
-        Ok(Allowance { allowed, grant })
+        Ok(Allowance {
+            allowed,
+            grant,
+            computer: None,
+        })
     }
 
     /// The tools for a conversation that is taken up again with these options.
@@ -240,7 +307,14 @@ impl Core {
             None if allowed => self.missing_tools(thread).await?,
             None => None,
         };
-        let tools = Allowance { allowed, grant };
+        // Each attachment receives a fresh desktop credential. A released process
+        // must never regain access just because the conversation is open again.
+        let computer = self.new_computer()?;
+        let tools = Allowance {
+            allowed,
+            grant,
+            computer,
+        };
         self.bind_tools(&tools, thread);
         Ok(tools)
     }
@@ -254,7 +328,11 @@ impl Core {
         } else {
             None
         };
-        Ok(Allowance { allowed, grant })
+        Ok(Allowance {
+            allowed,
+            grant,
+            computer: self.new_computer()?,
+        })
     }
 
     async fn missing_tools(&self, thread: &ThreadSummary) -> Result<Option<Arc<Grant>>> {
@@ -270,6 +348,9 @@ impl Core {
 
     /// Says which conversation the session belongs to that was given the tools.
     pub(super) fn bind_tools(&self, tools: &Allowance, thread: &ThreadSummary) {
+        if let Some(grant) = &tools.computer {
+            let _ = grant.thread.set(thread.id.clone());
+        }
         let Some(grant) = &tools.grant else {
             return;
         };

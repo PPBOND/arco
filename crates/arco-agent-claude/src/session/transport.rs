@@ -3,6 +3,42 @@ use super::*;
 /// The longest that a few words of a child wait for more before they show.
 pub(super) const TEXT_DELAY: Duration = Duration::from_millis(250);
 
+/// cmd.exe cannot transport JSON quotes. Pass a private file containing
+/// environment references only, and keep it until the CLI has exited.
+pub(super) struct BatchConfig(PathBuf);
+
+impl Drop for BatchConfig {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn batch_config(spec: &mut SpawnSpec, config: &Value) -> Result<Option<BatchConfig>> {
+    if !cfg!(windows)
+        || !spec
+            .program
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat"))
+    {
+        return Ok(None);
+    }
+    let root = std::env::var_os("ARCO_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::home_dir().map(|h| h.join(".arco")))
+        .ok_or_else(|| bad_request("Missing Arco home"))?;
+    let dir = std::path::absolute(root).map_err(io_error)?.join("mcp");
+    std::fs::create_dir_all(&dir).map_err(io_error)?;
+    let path = dir.join(format!("session-{}.json", uuid()?));
+    let mut file = std::fs::File::create_new(&path).map_err(io_error)?;
+    let guard = BatchConfig(path);
+    use std::io::Write;
+    file.write_all(config.to_string().as_bytes())
+        .map_err(io_error)?;
+    spec.args
+        .extend(["--mcp-config".into(), guard.0.clone().into_os_string()]);
+    Ok(Some(guard))
+}
+
 impl ClaudeSession {
     pub async fn launch(
         mut spec: SpawnSpec,
@@ -24,6 +60,10 @@ impl ClaudeSession {
             spec.env.insert(ENABLE_CHECKPOINTING.into(), "true".into());
         }
         let extra_args = std::mem::take(&mut spec.args);
+        if let Some((node, script)) = arco_agent_api::detection::npm_script(&spec.program) {
+            spec.program = node;
+            spec.args.push(script.into());
+        }
         Self::configure_launch(&mut spec, &mode, &id);
         Self::spawn_session(choices, spec, extra_args, id, sink).await
     }
@@ -60,21 +100,39 @@ impl ClaudeSession {
             spec.args.push(value.into());
         }
         let tools = ToolServer::offered();
-        if let Some(server) = &tools {
-            let token = format!("Bearer ${{{}}}", ToolServer::TOKEN);
-            // Claude shows only the names of tools that come from servers and has the model look
-            // for the rest. These are few, and the model is to know that they are there.
-            let config = json!({"mcpServers": {ToolServer::NAME: {
-                "type": "http", "url": server.url, "headers": {"Authorization": token},
-                "alwaysLoad": true,
-            }}});
-            spec.env
-                .insert(ToolServer::TOKEN.into(), server.token.clone().into());
-            spec.args.extend([
-                format!("--mcp-config={config}").into(),
-                // The option for child sessions allows these.
-                format!("--allowedTools=mcp__{}", ToolServer::NAME).into(),
-            ]);
+        let mut config = json!({"mcpServers":{}});
+        for (name, variable, server) in [
+            (
+                ToolServer::COMPUTER_NAME,
+                ToolServer::COMPUTER_TOKEN,
+                ToolServer::computer(),
+            ),
+            (ToolServer::NAME, ToolServer::TOKEN, tools.clone()),
+        ] {
+            let Some(server) = server else { continue };
+            let token = format!("Bearer ${{{variable}}}");
+            config["mcpServers"][name] =
+                json!({"type":"http","url":server.url,"headers":{"Authorization":token}});
+            spec.env.insert(variable.into(), server.token.into());
+        }
+        // Claude may discover desktop tools on demand. Only child tools are
+        // always loaded and pre-approved by the user's child-session choice.
+        if tools.is_some() {
+            config["mcpServers"][ToolServer::NAME]["alwaysLoad"] = json!(true);
+        }
+        let mut batch_config_file = None;
+        if config["mcpServers"]
+            .as_object()
+            .is_some_and(|s| !s.is_empty())
+        {
+            batch_config_file = batch_config(&mut spec, &config)?;
+            if batch_config_file.is_none() {
+                spec.args.push(format!("--mcp-config={config}").into());
+            }
+        }
+        if tools.is_some() {
+            spec.args
+                .push(format!("--allowedTools=mcp__{}", ToolServer::NAME).into());
         }
         spec.args.extend(extra_args);
         let (process, stdout) = Process::start(
@@ -99,6 +157,7 @@ impl ClaudeSession {
             weak: weak.clone(),
             id,
             process,
+            _batch_config: batch_config_file,
             sink: Mutex::new(sink),
             state: Mutex::new(state),
             writes: AsyncMutex::new(()),

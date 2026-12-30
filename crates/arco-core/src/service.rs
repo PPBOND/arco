@@ -57,6 +57,8 @@ pub struct Core {
     pub(crate) store: Arc<Index>,
     pub(crate) sessions: Sessions,
     pub(crate) child_tools: crate::sessions::ChildTools,
+    pub(crate) computer_tools: crate::sessions::ChildTools,
+    pub(crate) revoke_computer: watch::Sender<()>,
     pub(crate) workflows: crate::workflows::Workflows,
     pub(crate) ledger_store: crate::conversation::Ledger,
     mention_cache: std::sync::Mutex<MentionCache>,
@@ -221,6 +223,8 @@ impl Core {
             store: Arc::new(store),
             sessions: Sessions::default(),
             child_tools: Default::default(),
+            computer_tools: Default::default(),
+            revoke_computer: watch::channel(()).0,
             workflows: Default::default(),
             history_edits: tokio::sync::RwLock::default(),
             history_edit_generation: AtomicU64::new(0),
@@ -572,8 +576,13 @@ impl Core {
         self.sessions.has_active_work()
     }
 
-    pub async fn shutdown(&self) {
+    pub(crate) fn begin_shutdown(&self) {
         self.shutting_down.store(true, Ordering::Release);
+        self.revoke_computer.send_replace(());
+    }
+
+    pub async fn shutdown(&self) {
+        self.begin_shutdown();
         for actor in self.sessions.snapshot() {
             actor.wake_route_waiter();
         }

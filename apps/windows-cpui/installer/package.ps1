@@ -5,7 +5,8 @@ param(
     [string] $OutputDirectory = (Join-Path $PSScriptRoot '../../../target/windows-bundle'),
     [string] $MakeNsis = 'makensis.exe',
     [string] $WebView2Loader,
-    [string] $CertificateThumbprint
+    [string] $CertificateThumbprint,
+    [string] $DeskDiveArchive
 )
 $ErrorActionPreference = 'Stop'
 $program = Get-Item -LiteralPath $Executable
@@ -40,6 +41,12 @@ $dll = Resolve-ArcoWebViewLoader $program.FullName $WebView2Loader
 $loader = Join-Path $dir 'WebView2Loader.dll'
 if ($dll.FullName -ne $loader) { Copy-Item -LiteralPath $dll.FullName -Destination $loader -Force }
 $defines += "/DWEBVIEW2_LOADER=$loader"
+$deskDive = Join-Path $dir 'DeskDive.zip'
+$bundleArgs = @((Join-Path $PSScriptRoot '../../desktop/bundle-deskdive.mjs'), $dir, 'windows-x86_64')
+if ($DeskDiveArchive) { $bundleArgs += (Get-Item -LiteralPath $DeskDiveArchive).FullName }
+& node @bundleArgs
+if ($LASTEXITCODE -or !(Test-Path -LiteralPath $deskDive -PathType Leaf)) { throw 'DeskDive packaging failed.' }
+$defines += "/DDESKDIVE_ARCHIVE=$deskDive"
 Copy-Item -LiteralPath $program.FullName -Destination $standalone -Force
 if ($CertificateThumbprint) {
     if ($CertificateThumbprint -notmatch '^[a-fA-F0-9]{40}$') { throw 'Invalid signing certificate thumbprint.' }
@@ -53,13 +60,13 @@ if ($CertificateThumbprint) {
     Invoke-ArcoSignature $standalone
     $defines += @("/DSIGNTOOL=$signTool", "/DTHUMBPRINT=$CertificateThumbprint")
 }
-$defines += "/DSIZE_KIB=$([Math]::Ceiling((Get-Item -LiteralPath $standalone).Length / 1KB))"
+$defines += "/DSIZE_KIB=$([Math]::Ceiling(((Get-Item -LiteralPath $standalone).Length + (Get-Item -LiteralPath $loader).Length + (Get-Item -LiteralPath $deskDive).Length) / 1KB))"
 & $compiler /NOCONFIG /V3 @defines (Join-Path $PSScriptRoot 'Arco.nsi')
 if ($LASTEXITCODE -or !(Test-Path -LiteralPath $installer -PathType Leaf)) { throw 'NSIS build failed.' }
 if ($CertificateThumbprint) { Invoke-ArcoSignature $installer }
 $portable = Join-Path $dir "Arco-$version-windows-x64-portable.zip"
-Compress-Archive -LiteralPath $standalone, $loader -DestinationPath $portable -Force
-$artifacts = @($installer, $standalone, $loader, $portable)
+Compress-Archive -LiteralPath $standalone, $loader, $deskDive -DestinationPath $portable -Force
+$artifacts = @($installer, $standalone, $loader, $deskDive, $portable)
 $hashes = foreach ($file in $artifacts) {
     $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $file).Hash.ToLowerInvariant()
     "$hash  $([IO.Path]::GetFileName($file))"

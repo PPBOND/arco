@@ -131,7 +131,7 @@ impl Timeline {
                 });
             if update_turn_status {
                 if !from_history {
-                    self.relay.turn = None;
+                    self.relay.end();
                     // A normal end retires its stop signal. A winning stop still owns late Unread.
                     if !self.guidance.workflow_cancelled() {
                         self.guidance.workflow = Default::default();
@@ -270,6 +270,12 @@ impl Timeline {
 
     /// Options the agent's session reported; they are remembered for the thread.
     pub(super) fn set_options(&mut self, options: &[ConfigOption]) {
+        if let Some(connection) = &mut self.relay.computer
+            && arco_agent_api::reviewed_access(&self.options)
+                != arco_agent_api::reviewed_access(options)
+        {
+            connection.stop();
+        }
         self.show_options(options);
         arco_agent_api::children::mark(&mut self.options, self.child_tools.allowed);
         self.options_live = true;
@@ -336,6 +342,9 @@ impl Timeline {
     }
 
     pub(super) fn update_status(&mut self) {
+        if !self.active() || self.session.is_none() {
+            self.relay.computer = None;
+        }
         self.wake_route_if_ready();
         self.settle_last_turn();
         if self.status != ThreadStatus::Error {

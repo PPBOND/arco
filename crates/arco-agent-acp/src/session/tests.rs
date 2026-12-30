@@ -137,6 +137,26 @@ fn acp_speed_requires_an_active_turn_and_valid_native_counts() {
 }
 
 #[test]
+fn autonomous_burst_reuses_one_timer_and_closes_it_with_the_turn() {
+    let (mut state, _events) = autonomous_state();
+    state.start_autonomous_turn();
+    let turn = state.turn.as_mut().unwrap();
+    let now = tokio::time::Instant::now();
+    let mut deadlines = turn.arm_timer((0, now + Duration::from_secs(1))).unwrap();
+    for _ in 0..8192 {
+        turn.settle_gen += 1;
+        assert!(
+            turn.arm_timer((turn.settle_gen, now + Duration::from_millis(20)))
+                .is_none()
+        );
+    }
+    assert_eq!(deadlines.borrow_and_update().0, 8192);
+    AcpSession::finish_prompt(&mut state, StopReason::EndTurn);
+    state.start_autonomous_turn();
+    assert!(deadlines.has_changed().is_err());
+}
+
+#[test]
 fn autonomous_settle_tracks_tools_and_usage_updates() {
     let (mut state, mut events) = autonomous_state();
     state.update_usage(&json!({ "used": 10, "size": 100 }));
@@ -202,7 +222,7 @@ fn assert_tool_activity(state: &mut State) {
     let first = state
         .schedule_autonomous_settle(Some("tool_call_update"))
         .unwrap();
-    assert_eq!(first.2, Duration::from_millis(100));
+    assert_eq!(first.1, Duration::from_millis(100));
 
     state.message(
         Role::Agent,
@@ -212,14 +232,14 @@ fn assert_tool_activity(state: &mut State) {
     let second = state
         .schedule_autonomous_settle(Some("agent_message_chunk"))
         .unwrap();
-    assert_eq!(second.2, Duration::from_millis(60));
-    assert!(second.1 > first.1);
+    assert_eq!(second.1, Duration::from_millis(60));
+    assert!(second.0 > first.0);
 
     state.update_usage(&json!({ "used": 20, "size": 100 }));
     let third = state
         .schedule_autonomous_settle(Some("usage_update"))
         .unwrap();
-    assert_eq!(third.2, Duration::from_millis(20));
+    assert_eq!(third.1, Duration::from_millis(20));
 
     // Mid-continuation tool after usage_update cancels reply_closed fast-settle.
     state.tool(
@@ -244,7 +264,71 @@ fn assert_tool_activity(state: &mut State) {
     let fourth = state
         .schedule_autonomous_settle(Some("usage_update"))
         .unwrap();
-    assert!(fourth.1 > third.1);
+    assert!(fourth.0 > third.0);
+}
+
+#[test]
+fn consecutive_chunks_keep_the_final_snapshot_and_replay() {
+    for replay in [false, true] {
+        let (mut state, mut events) = autonomous_state();
+        state.replay = replay.then(Replay::default);
+        for role in [Role::Agent, Role::Thought] {
+            for text in ["first", " 后"] {
+                state.message(
+                    role,
+                    &json!({"messageId":"same","content":{"type":"text","text":text}}),
+                    "magpie",
+                );
+            }
+            state.end_message();
+            let SessionEvent::Item(first) = events.try_recv().unwrap() else {
+                panic!()
+            };
+            let next = events.try_recv().unwrap();
+            let SessionEvent::Item(last) = events.try_recv().unwrap() else {
+                panic!()
+            };
+            assert_eq!(first.id, last.id);
+            assert!(matches!(&last.kind,
+                ItemKind::AgentMessage { text, streaming: false } |
+                ItemKind::Reasoning { text, streaming: false } if text == "first 后"));
+            if let Some(replay) = &state.replay {
+                assert!(matches!(next, SessionEvent::Item(_)));
+                assert_eq!(replay.transcript.items.last(), Some(&last));
+            } else {
+                assert_eq!(
+                    next,
+                    SessionEvent::TextDelta {
+                        item_id: last.id,
+                        delta: " 后".into()
+                    }
+                );
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore]
+fn perf_acp_chunks() {
+    for size in [8, 24] {
+        let part = json!({"messageId":"answer","content":{"type":"text","text":"a".repeat(size)}});
+        let (mut state, mut events) = autonomous_state();
+        let count = 65536_usize.div_ceil(size);
+        let start = std::time::Instant::now();
+        for _ in 0..count {
+            state.message(Role::Agent, &part, "magpie");
+        }
+        let elapsed = start.elapsed();
+        state.end_message();
+        assert_eq!(events.len(), count + 1);
+        assert!(
+            matches!(std::iter::from_fn(|| events.try_recv().ok()).last(),
+            Some(SessionEvent::Item(ItemDraft { kind: ItemKind::AgentMessage { text, .. }, .. }))
+            if text.len() == size * count)
+        );
+        eprintln!("ACP {count} x {size} bytes in {elapsed:?}");
+    }
 }
 
 #[test]
@@ -388,5 +472,5 @@ fn late_terminal_tool_update_and_dangling_usage_settle_safely() {
     let fallback = state
         .schedule_autonomous_settle(Some("usage_update"))
         .unwrap();
-    assert_eq!(fallback.2, Duration::from_millis(100));
+    assert_eq!(fallback.1, Duration::from_millis(100));
 }

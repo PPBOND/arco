@@ -524,6 +524,7 @@ impl AcpSession {
                 stopping: false,
                 reply_closed: false,
                 settle_gen: 0,
+                settle_timer: None,
                 active_tools: HashSet::new(),
                 user: Some(content),
                 user_item_id: None,

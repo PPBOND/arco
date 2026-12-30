@@ -2,7 +2,7 @@
 
 ## How Arco connects
 
-Arco starts the installed, unmodified Antigravity CLI with `agy acp` over stdio in the project directory. The agent, its tools, its sign-in and its settings are Antigravity's own. Arco forwards what the user typed and renders what comes back. It supplies the local Hindsight MCP connector only when the user enables it for this account. It adds no system prompt or replayed history and never reads or stores Antigravity credentials.
+Arco starts the installed, unmodified Antigravity CLI with `agy acp` over stdio in the project directory. The agent, its tools, its sign-in and its settings are Antigravity's own. Arco forwards what the user typed and renders what comes back. It offers Arco's [Computer Use tools](../ARCHITECTURE.md#computer-use) and supplies the local Hindsight MCP connector only when the user enables that connector for this account. It adds no system prompt or replayed history and never reads or stores Antigravity credentials.
 
 Settings → Agents can add further accounts from version 1.5.16. Each has a `.gemini` folder of its own, which `agy acp --gemini-dir` takes, and keeps its sign-in in a file there instead of the system's keychain. Signing out of an added account deletes that file and leaves the first account alone. The policy below applies to every account.
 

@@ -171,10 +171,9 @@ pub struct AgentError {
 
 impl AgentError {
     pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
-        Self {
-            code,
-            message: message.into(),
-        }
+        let mut message = message.into();
+        wirelog::redact_computer_token(&mut message);
+        Self { code, message }
     }
 }
 

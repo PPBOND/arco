@@ -8,7 +8,7 @@ use arco_proto::{
     ToolCall, ToolKind, rpc::ErrorCode,
 };
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::{cell::RefCell, collections::BTreeMap, sync::Arc};
 
 mod manage;
 pub use manage::{REPLACES, SPEED, WORKTREE};
@@ -19,6 +19,60 @@ pub struct ToolServer {
     pub url: String,
     /// Good for this one session, and only as long as it lives.
     pub token: String,
+}
+
+/// The core owns the credential. A prepared process keeps its unbound
+/// grant alive until it is discarded or handed over to the first send.
+#[derive(Clone)]
+pub struct ComputerServer {
+    pub server: ToolServer,
+    _lease: Arc<dyn Send + Sync>,
+}
+
+impl ComputerServer {
+    pub fn new(server: ToolServer, lease: Arc<dyn Send + Sync>) -> Self {
+        Self {
+            server,
+            _lease: lease,
+        }
+    }
+}
+
+/// Kept by one agent instance, alongside the directory and launch options.
+pub struct PreparedTools {
+    child: Option<String>,
+    computer: Option<ComputerServer>,
+}
+
+impl PreparedTools {
+    pub fn current() -> Self {
+        Self {
+            child: ToolServer::offered().map(|s| s.token),
+            computer: COMPUTER
+                .try_with(|slot| slot.borrow().clone())
+                .ok()
+                .flatten(),
+        }
+    }
+
+    pub fn fits(&self) -> bool {
+        // Compare borrowed values without copying both credentials on a cache hit.
+        let child_matches = OFFERED
+            .try_with(|s| s.as_ref().map(|s| &s.token) == self.child.as_ref())
+            .unwrap_or(self.child.is_none());
+        child_matches
+            && COMPUTER
+                .try_with(|slot| {
+                    slot.borrow().as_ref().map(|s| &s.server.url)
+                        == self.computer.as_ref().map(|s| &s.server.url)
+                })
+                .unwrap_or(self.computer.is_none())
+    }
+
+    /// Call only after successfully taking a matching live process.
+    pub fn activate(&self) {
+        let _ = COMPUTER.try_with(|slot| slot.replace(self.computer.clone()));
+    }
 }
 
 impl ToolServer {
@@ -37,11 +91,39 @@ impl ToolServer {
         OFFERED.scope(server, start).await
     }
 
-    /// Whether a session that was prepared with the server of `token`, or with none, is the one
-    /// that this task may start.
-    pub fn fits(token: Option<&str>) -> bool {
-        Self::offered().as_ref().map(|server| server.token.as_str()) == token
+    pub fn computer() -> Option<Self> {
+        COMPUTER
+            .try_with(|slot| slot.borrow().as_ref().map(|s| s.server.clone()))
+            .ok()
+            .flatten()
     }
+
+    pub async fn with_computer<T>(
+        server: Option<ComputerServer>,
+        start: impl Future<Output = T>,
+    ) -> T {
+        COMPUTER.scope(RefCell::new(server), start).await
+    }
+
+    /// The adapter may claim a warm session instead of launching a new process.
+    pub async fn launch<T>(
+        server: Option<ComputerServer>,
+        start: impl Future<Output = T>,
+    ) -> (T, Option<ComputerServer>) {
+        Self::with_computer(server, async {
+            let result = start.await;
+            (result, COMPUTER.with(RefCell::take))
+        })
+        .await
+    }
+
+    pub async fn probe<T>(probe: impl Future<Output = T>) -> T {
+        Self::with_computer(None, Self::offer(None, probe)).await
+    }
+
+    pub const COMPUTER_PREFIX: &'static str = "arco_cu_";
+    pub const COMPUTER_NAME: &'static str = "arco-computer";
+    pub const COMPUTER_TOKEN: &'static str = "ARCO_COMPUTER_TOKEN";
 
     pub fn authorization(&self) -> String {
         format!("Bearer {}", self.token)
@@ -49,6 +131,7 @@ impl ToolServer {
 }
 
 tokio::task_local! {
+    static COMPUTER: RefCell<Option<ComputerServer>>;
     static OFFERED: Option<ToolServer>;
 }
 

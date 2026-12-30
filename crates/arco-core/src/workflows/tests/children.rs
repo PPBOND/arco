@@ -379,6 +379,9 @@ async fn hosted_child_prompt_needs_the_parents_current_turn_and_access() {
 async fn a_conversation_starts_children_unless_the_user_turned_that_off() {
     for enabled in [false, true] {
         let f = fixture(&[("", &[None, None])]);
+        f.core
+            .computer_tools
+            .listen("127.0.0.1:4777".parse().unwrap());
         let params = ThreadStartParams {
             agent_id: AGENT.into(),
             parent_id: None,
@@ -396,7 +399,13 @@ async fn a_conversation_starts_children_unless_the_user_turned_that_off() {
         };
         let (parent, _) = f.core.start(params).await.unwrap();
         let result = child_result(&f).await;
+        let tokens = f.script.lock().unwrap().computers.clone();
+        assert_eq!(tokens.len(), if enabled { 2 } else { 1 });
         if enabled {
+            assert_ne!(tokens[0], tokens[1]);
+            for token in &tokens {
+                assert!(f.core.computer_tools.find(token).is_some());
+            }
             // The newer turn already has a durable claim. Deliver the old task after it, then replay the new call.
             let sink = f.script.lock().unwrap().child_caller.take().unwrap();
             for (turn, reason) in [("old", "turn changed"), ("t1", "already handled")] {

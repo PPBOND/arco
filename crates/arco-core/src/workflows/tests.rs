@@ -34,6 +34,7 @@ struct Script {
     sent: Vec<String>,
     sessions: usize,
     started_with: Vec<BTreeMap<String, String>>,
+    computers: Vec<String>,
     restricted: bool,
     options_unavailable: bool,
     interrupts: usize,
@@ -162,6 +163,9 @@ impl Agent for ScriptAgent {
         let native = {
             let mut script = self.0.lock().unwrap();
             script.sessions += 1;
+            if let Some(server) = arco_agent_api::children::ToolServer::computer() {
+                script.computers.push(server.token);
+            }
             script.started_with.push(request.options.clone());
             format!("session-{}", script.sessions)
         };
@@ -703,6 +707,46 @@ async fn dormant_step_keeps_its_own_report_without_borrowing_a_new_threads_acces
     let (cached, own) = f.core.cached_thread_options(&step);
     assert!(own);
     assert_eq!(cached.options, [legacy]);
+}
+
+#[tokio::test]
+async fn computer_grant_is_bound_to_the_workflow_step() {
+    let f = fixture(&[("Build", &[None])]);
+    f.core
+        .computer_tools
+        .listen("127.0.0.1:4777".parse().unwrap());
+    let mut template = parallel_review(3);
+    template.steps = vec![agent("build", "Build", &[])];
+    let run = f.start(template).await;
+    let run = f
+        .wait(&run.id, |r| state(r, "build").thread_id.is_some())
+        .await;
+    let token = f.script.lock().unwrap().computers[0].clone();
+    let grant = f.core.computer_tools.find(&token).unwrap();
+    let reply = f
+        .core
+        .answer_computer(
+            &grant,
+            serde_json::json!({
+                "id": 1, "method":"tools/call", "params":{"name":"session_status","arguments":{}}
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(
+        reply["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("desktop_observe")
+    );
+    let id = state(&run, "build").thread_id.as_deref().unwrap();
+    f.core
+        .control_thread(id)
+        .await
+        .unwrap()
+        .interrupt()
+        .await
+        .unwrap();
 }
 
 #[tokio::test]

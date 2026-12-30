@@ -73,7 +73,12 @@ impl Fake {
         // The test reads what each process was started with.
         if let Some(log) = env::var_os("FAKE_ARGS") {
             let mut line = args.join(" ");
-            for name in ["ARCO_CHILD_TOOLS_URL", ToolServer::TOKEN] {
+            for name in [
+                "ARCO_CHILD_TOOLS_URL",
+                ToolServer::TOKEN,
+                "ARCO_COMPUTER_URL",
+                ToolServer::COMPUTER_TOKEN,
+            ] {
                 if let Ok(value) = env::var(name) {
                     line = format!("{line} {name}={value}");
                 }
@@ -1190,6 +1195,33 @@ async fn child_tools_come_with_the_session(place: &Place) {
         assert!(log.iter().all(|entry| !entry.text.contains("token-of")));
         session.detach().await;
     }
+    let desktop = |token: &str| {
+        Some(arco_agent_api::children::ComputerServer::new(
+            ToolServer {
+                url: "http://127.0.0.1:4777/api/computer-tools".into(),
+                token: token.into(),
+            },
+            std::sync::Arc::new(()),
+        ))
+    };
+    // A probe while a prepared session is live must receive neither token.
+    let empty = BTreeMap::new();
+    for _ in 0..2 {
+        ToolServer::with_computer(desktop("warm-fixture"), agent.options(Some(folder), &empty))
+            .await
+            .unwrap();
+    }
+    let started = place.started();
+    assert!(started[started.len() - 2].contains("ARCO_COMPUTER_TOKEN=warm-fixture"));
+    assert!(!started.last().unwrap().contains("ARCO_COMPUTER_"));
+    let ((session, _), selected) = ToolServer::launch(
+        desktop("fresh-fixture"),
+        start(&agent, folder, text("/greet")),
+    )
+    .await;
+    assert_eq!(selected.unwrap().server.token, "warm-fixture");
+    assert_eq!(place.started().len(), started.len());
+    session.detach().await;
     // What was prepared with the tools of a conversation serves this one, and no other.
     let server = |token: &str| {
         Some(ToolServer {

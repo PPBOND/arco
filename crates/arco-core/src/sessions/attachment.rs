@@ -5,7 +5,6 @@ use super::{
 
 use super::{ConfigOption, Core, ThreadSummary};
 use crate::registry::Registry;
-use arco_agent_api::children::ToolServer;
 
 /// Whether an option of an agent applies only to a session that starts with it.
 pub(super) fn needs_restart(agent: &dyn arco_agent_api::Agent, option: &str) -> bool {
@@ -240,7 +239,7 @@ impl Thread {
                     launch.clone(),
                     sink.clone(),
                 );
-                ToolServer::offer(tools.server(), attach)
+                tools.offer(attach)
             })
             .await;
         if let Err(error) = &result

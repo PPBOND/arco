@@ -21,6 +21,7 @@ pub(super) struct World {
     pub(super) started: Mutex<Vec<Started>>,
     sinks: Mutex<HashMap<String, EventSink>>,
     servers: Mutex<HashMap<String, ToolServer>>,
+    computers: Mutex<HashMap<String, ToolServer>>,
     /// What began a turn, by session.
     pub(super) sent: Mutex<Vec<(String, String)>>,
     /// What joined one.
@@ -112,6 +113,13 @@ fn said(content: &[ContentBlock]) -> String {
 
 impl Fake {
     fn open(&self, id: String, options: &BTreeMap<String, String>, sink: EventSink) -> Arc<Live> {
+        if let Some(server) = ToolServer::computer() {
+            self.world
+                .computers
+                .lock()
+                .unwrap()
+                .insert(id.clone(), server);
+        }
         if let Some(server) = ToolServer::offered() {
             self.world
                 .servers
@@ -495,6 +503,177 @@ pub(super) fn words(text: &str) -> Vec<ContentBlock> {
 
 pub(super) fn report(text: &str) -> Value {
     serde_json::from_str(text).unwrap()
+}
+
+#[tokio::test]
+async fn computer_endpoint_authenticates_and_does_not_launch_a_driver_on_discovery() {
+    let setup = Setup::new();
+    let listener = crate::server::Server::bind(setup.core.clone(), Some(0))
+        .await
+        .unwrap();
+    let (done, stop) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn(listener.serve(async move {
+        let _ = stop.await;
+    }));
+    let _parent = setup.parent("default").await;
+    let server = setup.world.computers.lock().unwrap()["s1"].clone();
+    let child = setup.world.servers.lock().unwrap()["s1"].clone();
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let list = json!({"jsonrpc":"2.0","id":1,"method":"tools/list"});
+    for token in ["invalid", child.token.as_str()] {
+        let result = client
+            .post(&server.url)
+            .bearer_auth(token)
+            .json(&list)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(result.status(), 403);
+    }
+    let response = client
+        .post(&server.url)
+        .bearer_auth(server.token)
+        .json(&list)
+        .send()
+        .await
+        .unwrap();
+    let data: Value = response.json().await.unwrap();
+    assert_eq!(data["result"]["tools"].as_array().unwrap().len(), 6);
+    assert!(!setup.core.home.root().join("computer-use").exists());
+    drop(client);
+    let _ = done.send(());
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn computer_credentials_follow_the_actual_process_across_accounts_fork_and_resume() {
+    let work = "claude-0123456789abcdef";
+    let setup = Setup::with(&["claude", work]);
+    let core = &setup.core;
+    core.home
+        .update_settings(
+            json!({"agents":{work:{"enabled":true,"name":"Work"}}}),
+            |_, _| Ok(()),
+        )
+        .unwrap();
+    core.computer_tools
+        .listen("127.0.0.1:4777".parse().unwrap());
+    let warm = core.computer_draft("claude").unwrap().unwrap();
+    let draft = core.computer_draft("claude").unwrap().unwrap();
+    assert_ne!(warm.server.token, draft.server.token);
+    let stale = core.computer_tools.find(&warm.server.token).unwrap();
+    let source = start_with(&setup, &[("arcoChildSessions", "disabled")]).await;
+    let id = source.state.lock().unwrap().summary.id.clone();
+    let read = |id: &str| setup.world.computers.lock().unwrap()[id].token.clone();
+    let first = read("s1");
+    assert_ne!(first, warm.server.token);
+    assert_ne!(first, draft.server.token);
+    assert!(stale.thread.get().is_none());
+    source.detach(true).await.unwrap();
+    assert!(core.computer_tools.find(&first).is_none());
+    source.attach(None).await.unwrap();
+    let resumed = read("s1");
+    assert_ne!(first, resumed);
+    let (summary, _copy) = core
+        .fork_thread(serde_json::from_value(json!({"threadId":id})).unwrap())
+        .await
+        .unwrap();
+    let fork = read(&summary.native_id);
+    assert_ne!(resumed, fork);
+    assert_eq!(
+        core.computer_tools.find(&fork).unwrap().thread.get(),
+        Some(&summary.id)
+    );
+    let (other, _) = core
+        .start(ThreadStartParams {
+            agent_id: work.into(),
+            parent_id: None,
+            cwd: setup.project.path().to_string_lossy().into_owned(),
+            content: words("Work"),
+            options: BTreeMap::new(),
+            client_message_id: None,
+            recover_only: None,
+        })
+        .await
+        .unwrap();
+    let own = read(&other.native_id);
+    assert!(![first, resumed, fork].contains(&own));
+    let grant = core.computer_tools.find(&own).unwrap();
+    assert_eq!(grant.thread.get(), Some(&other.id));
+    let call =
+        json!({"id":1,"method":"tools/call","params":{"name":"session_status","arguments":{}}});
+    let reply = core.answer_computer(&grant, call.clone()).await.unwrap();
+    assert!(
+        reply["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("desktop_observe")
+    );
+    core.begin_shutdown();
+    let reply = core.answer_computer(&grant, call).await.unwrap();
+    assert!(
+        reply["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("off")
+    );
+}
+
+#[tokio::test]
+async fn computer_grants_are_separate_and_end_with_the_turn() {
+    let setup = Setup::new();
+    setup
+        .core
+        .computer_tools
+        .listen("127.0.0.1:4777".parse().unwrap());
+    let parent = setup.parent("default").await;
+    let server = setup.world.computers.lock().unwrap()["s1"].clone();
+    assert!(server.url.ends_with("/api/computer-tools"));
+    assert!(setup.core.child_tools.find(&server.token).is_none());
+    let grant = setup.core.computer_tools.find(&server.token).unwrap();
+    let list = json!({"id":1,"method":"tools/list"});
+    let reply = setup
+        .core
+        .answer_computer(&grant, list.clone())
+        .await
+        .unwrap();
+    assert_eq!(reply["result"]["tools"].as_array().unwrap().len(), 6);
+    let thread = setup.core.sessions.get(&parent.id).unwrap();
+    let call =
+        json!({"id":2,"method":"tools/call","params":{"name":"session_status","arguments":{}}});
+    let reply = setup
+        .core
+        .answer_computer(&grant, call.clone())
+        .await
+        .unwrap();
+    assert!(
+        reply["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("desktop_observe"),
+        "{reply}"
+    );
+    thread.state.lock().unwrap().relay.end();
+    let reply = setup.core.answer_computer(&grant, call).await.unwrap();
+    assert!(
+        reply["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("No active turn"),
+        "{reply}"
+    );
+    setup
+        .core
+        .update_settings(arco_proto::rpc::SettingsUpdateParams {
+            patch: json!({"computerUse":false}),
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        setup.core.answer_computer(&grant, list).await.unwrap()["result"]["tools"],
+        json!([])
+    );
+    assert!(setup.core.new_computer().unwrap().is_none());
 }
 
 #[tokio::test]

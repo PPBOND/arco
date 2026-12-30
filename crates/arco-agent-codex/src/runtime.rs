@@ -553,9 +553,16 @@ pub(super) async fn call(peer: &Peer, method: &str, params: Value) -> Result<Val
         .map_err(transport_error)
 }
 
-/// Codex keeps the tools that a conversation was created with, and a copy has those of its source.
-/// One without the child tools gets them from a server, beside the servers that the user has. The
-/// option for child sessions allows them, so Codex does not ask about each call.
+/// Per-thread configuration keeps desktop credentials out of the shared app-server.
+pub(super) fn offer_computer(params: &mut Value) {
+    if let Some(server) = ToolServer::computer() {
+        let name = format!("mcp_servers.{}", ToolServer::COMPUTER_NAME);
+        params["config"][name] =
+            json!({"url":server.url,"http_headers":{"Authorization":server.authorization()}});
+    }
+}
+
+/// Resumed conversations without native child tools get them over MCP.
 pub(super) fn offer_tools(params: &mut Value) {
     if let Some(server) = ToolServer::offered() {
         let name = format!("mcp_servers.{}", ToolServer::NAME);
@@ -565,4 +572,45 @@ pub(super) fn offer_tools(params: &mut Value) {
             "default_tools_approval_mode": "approve",
         }});
     }
+    offer_computer(params);
+}
+
+#[tokio::test]
+async fn computer_access_is_separate_from_child_tools_and_home_settings() {
+    let server = ToolServer {
+        url: "http://127.0.0.1:4777/api/computer-tools".into(),
+        token: "sample".into(),
+    };
+    ToolServer::with_computer(
+        Some(arco_agent_api::children::ComputerServer::new(
+            server,
+            Arc::new(()),
+        )),
+        async {
+            let mut params = json!({"threadId":"resumed"});
+            offer_tools(&mut params);
+            assert_eq!(
+                params["config"]["mcp_servers.arco-computer"]["http_headers"]["Authorization"],
+                "Bearer sample"
+            );
+            assert!(params["config"].get("mcp_servers.arco").is_none());
+            let child = ToolServer {
+                url: "http://127.0.0.1:4777/api/child-tools".into(),
+                token: "separate".into(),
+            };
+            ToolServer::offer(Some(child), async {
+                offer_tools(&mut params);
+                assert_eq!(
+                    params["config"]["mcp_servers.arco"]["http_headers"]["Authorization"],
+                    "Bearer separate"
+                );
+                assert_eq!(
+                    params["config"]["mcp_servers.arco-computer"]["http_headers"]["Authorization"],
+                    "Bearer sample"
+                );
+            })
+            .await;
+        },
+    )
+    .await;
 }

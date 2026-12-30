@@ -4,6 +4,7 @@ use arco_agent_api::AgentError;
 use arco_proto::rpc::ErrorCode;
 
 mod access;
+pub mod computer;
 mod conversation;
 pub mod files;
 mod git;

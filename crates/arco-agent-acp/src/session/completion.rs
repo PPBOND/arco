@@ -243,17 +243,10 @@ impl AcpSession {
             )
         };
         self.connection.respond(wire_id, Ok(reply)).await?;
-        let schedule = {
-            let mut state = self.state.lock().unwrap();
-            state.resolve_interaction(id, resolution);
-            if state.interactions.is_empty() {
-                state.schedule_autonomous_settle(Some("tool_call_update"))
-            } else {
-                None
-            }
-        };
-        if let Some((turn_id, generation, delay)) = schedule {
-            Self::spawn_autonomous_settle(self, turn_id, generation, delay);
+        let mut state = self.state.lock().unwrap();
+        state.resolve_interaction(id, resolution);
+        if state.interactions.is_empty() {
+            self.arm_settle(&mut state, Some("tool_call_update"));
         }
         Ok(())
     }

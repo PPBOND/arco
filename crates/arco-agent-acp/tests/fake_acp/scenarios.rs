@@ -811,6 +811,15 @@ async fn dynamic_options() {
 
 /// The fake checks that only the second session comes with the tools.
 async fn child_tools_come_with_the_session() {
+    let desktop = |token: &str| {
+        Some(arco_agent_api::children::ComputerServer::new(
+            ToolServer {
+                url: "http://127.0.0.1:4777/api/computer-tools".into(),
+                token: token.into(),
+            },
+            std::sync::Arc::new(()),
+        ))
+    };
     let agent = agent("child-tools");
     let choice = |options: &[arco_proto::ConfigOption]| {
         let mut options = options.iter();
@@ -830,7 +839,10 @@ async fn child_tools_come_with_the_session() {
         let (sink, mut events) = mpsc::unbounded_channel();
         let start = agent.start(request, sink);
         let session = ToolServer::offer(allow.then_some(server), start);
-        let session = session.await.unwrap();
+        let session =
+            ToolServer::with_computer(allow.then(|| desktop("acp-fixture")).flatten(), session)
+                .await
+                .unwrap();
         until_end(&mut events).await;
         let shown = choice(&session.current_options().unwrap());
         session.detach().await;
@@ -841,7 +853,10 @@ async fn child_tools_come_with_the_session() {
     // The next conversation starts without them.
     assert_eq!(start(false).await, "disabled");
     let log = agent.wire_log().await.unwrap().snapshot();
-    assert!(log.iter().all(|entry| !entry.text.contains(TOKEN)));
+    assert!(
+        log.iter()
+            .all(|entry| !entry.text.contains(TOKEN) && !entry.text.contains("acp-fixture"))
+    );
     agent.shutdown().await;
     // What was prepared with the tools of a conversation serves this one, and no other.
     let agent = self::agent("child-tools");
@@ -861,11 +876,19 @@ async fn child_tools_come_with_the_session() {
     agent.prepare_options(None, &BTreeMap::new()).await.unwrap();
     let none = BTreeMap::new();
     let prepare = agent.prepare_options(None, &none);
-    ToolServer::offer(server.clone(), prepare).await.unwrap();
+    ToolServer::with_computer(
+        desktop("acp-fixture"),
+        ToolServer::offer(server.clone(), prepare),
+    )
+    .await
+    .unwrap();
     assert_eq!(sessions().await, 2);
     let (sink, mut events) = mpsc::unbounded_channel();
     let start = agent.start(request(vec![text("hi")]), sink);
-    let session = ToolServer::offer(server, start).await.unwrap();
+    let (session, selected) =
+        ToolServer::launch(desktop("new-fixture"), ToolServer::offer(server, start)).await;
+    let session = session.unwrap();
+    assert_eq!(selected.unwrap().server.token, "acp-fixture");
     until_end(&mut events).await;
     assert_eq!(sessions().await, 2);
     // The user is not asked about these tools again, but about one that another server names alike.

@@ -27,6 +27,12 @@ pub(super) unsafe fn snapshot(leader: pid_t) -> Vec<(u32, u64)> {
     }
 }
 
+pub(super) fn birth(pid: u32) -> Option<u64> {
+    // SAFETY: process reads the kernel record of a single positive PID.
+    let pid = pid_t::try_from(pid).ok().filter(|pid| *pid > 0)?;
+    unsafe { process(pid) }.map(|(id, _)| id.birth)
+}
+
 impl Tracker {
     pub(super) unsafe fn new(leader: pid_t) -> Self {
         unsafe {

@@ -30,7 +30,7 @@ impl AcpSession {
             steer_pending: tokio::sync::Notify::new(),
             responses: AsyncMutex::new(()),
             initial_options: OnceLock::new(),
-            tools: ToolServer::offered().map(|server| server.token),
+            tools: children::PreparedTools::current(),
             log,
             state: Mutex::new(State {
                 sink,

@@ -11,6 +11,7 @@ trap 'rm -rf -- "$tmp"' EXIT
 root="$tmp/Arco.AppDir"
 test "$(uname -m)" = x86_64
 install -Dm755 "$target/release/arco-desktop" "$root/usr/bin/arco-desktop"
+node apps/desktop/bundle-deskdive.mjs "$root/usr/share/arco" linux-x86_64
 install -Dm644 apps/desktop/icons/128x128.png "$root/usr/share/icons/hicolor/128x128/apps/arco.png"
 mkdir -p "$root/usr/share/applications" "$tmp/deb/DEBIAN"
 cat > "$root/usr/share/applications/arco.desktop" <<'DESKTOP'
@@ -32,7 +33,7 @@ Priority: optional
 Architecture: amd64
 Maintainer: Arco contributors <noreply@users.noreply.github.com>
 Depends: libc6, libgcc-s1, libssl3, libfontconfig1, libxkbcommon0, libxkbcommon-x11-0, libxcb1, libx11-6, libxcursor1, libxi6, libxrandr2
-Recommends: xdg-utils, fonts-dejavu-core
+Recommends: xdg-utils, fonts-dejavu-core, zenity
 Description: Arco native desktop for coding conversations
 CONTROL
 dpkg-deb --root-owner-group --build "$tmp/deb" "$out/deb/Arco.deb"

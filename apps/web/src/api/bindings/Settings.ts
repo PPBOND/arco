@@ -38,4 +38,4 @@ externalEditor: string | null,
 /**
  * Show native desktop notifications when background threads need input or finish.
  */
-notificationsEnabled: boolean, notifications: NotificationSettings, voice: VoiceSettings, };
+notificationsEnabled: boolean, notifications: NotificationSettings, voice: VoiceSettings, computerUse: boolean, };

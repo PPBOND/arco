@@ -382,7 +382,12 @@ impl Core {
             Some(_) => None,
         };
         let warm = agent.warm_draft(dir.as_deref(), native_id, options);
-        ToolServer::offer(server, warm).await
+        let computer = if native_id.is_none() {
+            self.computer_draft(agent_id)?
+        } else {
+            None
+        };
+        ToolServer::with_computer(computer, ToolServer::offer(server, warm)).await
     }
 
     pub(crate) async fn agent_options(
@@ -396,7 +401,11 @@ impl Core {
         }
         let server = self.tools_for_draft(&params.agent_id, &chosen)?;
         let agent = params.agent_id.clone();
-        let mut result = ToolServer::offer(server, self.read_agent_options(params)).await?;
+        let mut result = ToolServer::with_computer(
+            self.computer_draft(&agent)?,
+            ToolServer::offer(server, self.read_agent_options(params)),
+        )
+        .await?;
         let mut begins = chosen.clone();
         fill_access(&agent, &result.options, &mut begins);
         for option in &mut result.options {

@@ -50,7 +50,7 @@ struct Prepared {
     cwd: PathBuf,
     options: BTreeMap<String, String>,
     /// Names the tool server that it was started with.
-    tools: Option<String>,
+    tools: arco_agent_api::children::PreparedTools,
     ready: oneshot::Receiver<Ready>,
 }
 
@@ -59,7 +59,7 @@ impl Prepared {
         self.created.elapsed() < DRAFT
             && self.cwd == cwd
             && &self.options == options
-            && ToolServer::fits(self.tools.as_deref())
+            && self.tools.fits()
     }
 
     async fn discard(slot: Option<Self>) {
@@ -192,7 +192,7 @@ impl PiAgent {
                 created: Instant::now(),
                 cwd: cwd.into(),
                 options: options.clone(),
-                tools: ToolServer::offered().map(|server| server.token),
+                tools: arco_agent_api::children::PreparedTools::current(),
                 ready,
             })
         };
@@ -357,7 +357,7 @@ impl Agent for PiAgent {
             None => {
                 let (sink, _events) = mpsc::unbounded_channel();
                 let launch = self.launch(Some(cwd), Launch::New, &selected, sink);
-                let session = ToolServer::offer(None, launch).await?;
+                let session = ToolServer::probe(launch).await?;
                 let options = session.agent_options();
                 session.detach().await;
                 options
@@ -421,13 +421,18 @@ impl Agent for PiAgent {
         let (_, options) = launch_options(&req.options)?;
         let held = self.prepared.lock().unwrap().take();
         let ready = match held {
-            Some(held) if held.fits(&req.cwd, &options) => held.ready.await.ok(),
+            Some(held) if held.fits(&req.cwd, &options) => held
+                .ready
+                .await
+                .ok()
+                .filter(|(session, _)| !session.closed())
+                .inspect(|_| held.tools.activate()),
             other => {
                 Prepared::discard(other).await;
                 None
             }
         };
-        let session = match ready.filter(|(session, _)| !session.closed()) {
+        let session = match ready {
             Some((session, events)) => {
                 session.activate(sink, events);
                 session

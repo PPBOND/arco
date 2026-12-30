@@ -1265,6 +1265,8 @@ export const ja: Record<MessageKey, string> = {
   "child.done": "この子セッションは動作していません",
   "child.doneHint": "作業は親セッションが割り当てます。続けるには親セッションで頼むか、独立したセッションとしてコピーしてください。",
   "child.copy": "コピーして続ける",
+  "settings.computerUse": "コンピューター操作",
+  "settings.computerUseHint": "同梱の DeskDive がこの端末での許可後に画面を読み取り、前面のアプリを操作します。表示内容がモデルに送られることがあります。",
   "settings.childSessions": "子セッション",
   "settings.childSessionsHint": "エージェントがほかのエージェントに作業を任せることを許可します。新しい会話はこの設定で始まり、会話ごとに変更できます。",
   "settings.childWorking": "同時に動く子セッション",

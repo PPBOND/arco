@@ -129,6 +129,27 @@ fn check_args(args: &[String]) {
         "--session-id" | "--resume"
     ));
     let extra = &args[PREFIX.len() + 2..];
+    if let Ok(token) = env::var(ToolServer::COMPUTER_TOKEN) {
+        assert!(!args.iter().any(|s| s.contains(&token)));
+        let config: Value =
+            serde_json::from_str(extra[0].strip_prefix("--mcp-config=").unwrap()).unwrap();
+        let server = &config["mcpServers"]["arco-computer"];
+        assert_eq!(
+            server["headers"]["Authorization"],
+            "Bearer ${ARCO_COMPUTER_TOKEN}"
+        );
+        assert_eq!(server["url"], "http://127.0.0.1:4777/api/computer-tools");
+        assert!(server.get("alwaysLoad").is_none());
+        assert!(
+            !args
+                .iter()
+                .any(|s| s.starts_with("--allowedTools=mcp__arco-computer"))
+        );
+        if extra.len() == 1 {
+            assert!(config["mcpServers"].get("arco").is_none());
+            return;
+        }
+    }
     if let [config, allowed] = extra
         && let Some(config) = config.strip_prefix("--mcp-config=")
     {

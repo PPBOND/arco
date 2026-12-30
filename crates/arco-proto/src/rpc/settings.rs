@@ -518,6 +518,7 @@ fn child_limits_are_within_reach_whatever_the_file_says() {
     };
     // A file from before there was this choice.
     let old: Settings = serde_json::from_value(serde_json::json!({"childSessions": true})).unwrap();
+    assert!(old.computer_use);
     assert_eq!(old.child_limits, ChildLimits::default());
     let limits = |limits: ChildLimits| (limits.working, limits.wakes, limits.open);
     assert_eq!(limits(old.child_limits), (8, 20, 0));
@@ -554,6 +555,7 @@ pub struct Settings {
     pub notifications_enabled: bool,
     pub notifications: NotificationSettings,
     pub voice: VoiceSettings,
+    pub computer_use: bool,
 }
 
 impl Default for Settings {
@@ -571,6 +573,7 @@ impl Default for Settings {
             notifications_enabled: true,
             notifications: NotificationSettings::default(),
             voice: VoiceSettings::default(),
+            computer_use: true,
         }
     }
 }

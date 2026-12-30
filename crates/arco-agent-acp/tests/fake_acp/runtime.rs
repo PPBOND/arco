@@ -220,7 +220,9 @@ impl Runtime<'_> {
         let mut servers = json!([]);
         if self.scenario == "child-tools" && self.session_count == 1 {
             let grant = format!("Bearer {TOKEN}");
-            servers = json!([{"type":"http","name":"arco","url":TOOLS,
+            servers = json!([{"type":"http","name":"arco-computer","url":"http://127.0.0.1:4777/api/computer-tools",
+                "headers":[{"name":"Authorization","value":"Bearer acp-fixture"}]},
+                {"type":"http","name":"arco","url":TOOLS,
                 "headers":[{"name":"Authorization","value":grant}]}]);
         }
         assert_eq!(params["mcpServers"], servers);
