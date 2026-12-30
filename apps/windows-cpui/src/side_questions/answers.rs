@@ -7,6 +7,12 @@ pub(super) struct Actions {
     pub(super) restart: bool,
     pub(super) mode: bool,
     pub(super) ask: bool,
+    pub(super) steer: bool,
+    pub(super) stop: bool,
+    pub(super) replace: bool,
+    pub(super) resume_queue: bool,
+    pub(super) cancel_queued: bool,
+    pub(super) edit_queued: bool,
     pub(super) retry: Option<(u64, String)>,
     pub(super) quote: Option<String>,
     pub(super) link: Option<String>,
@@ -34,11 +40,7 @@ impl Panel {
                     ui.text(label).text_sm().muted().w_fill();
                 });
             }
-            Row::Question(index) => {
-                ui.selection_block(group, [self.entries[index].id, 0, 0], |ui| {
-                    self.question_bubble(ui, index)
-                });
-            }
+            Row::Question(index) => self.question_bubble(ui, index),
             Row::Preparing(index) => {
                 // Prioritize the newest visible answer. Expanding it may move older rows offscreen.
                 actions.prepare = Some(index);
@@ -96,11 +98,25 @@ impl Panel {
                         .rounded(14)
                         .bg(fill)
                         .children(|ui| {
-                            ui.text(&entry.question)
-                                .text_size(14.)
-                                .line_height(22.)
-                                .w_fill()
-                                .selectable();
+                            for (i, text) in std::iter::once(&entry.question)
+                                .chain(&entry.guidance)
+                                .enumerate()
+                            {
+                                if i > 0 {
+                                    ui.text(assets::t("composer.steer")).text_sm().muted();
+                                }
+                                ui.selection_block(
+                                    self.selection_group(),
+                                    [entry.id, 0, i as u64],
+                                    |ui| {
+                                        ui.text(text)
+                                            .text_size(14.)
+                                            .line_height(22.)
+                                            .w_fill()
+                                            .selectable();
+                                    },
+                                );
+                            }
                         });
                 });
             });

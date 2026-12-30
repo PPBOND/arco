@@ -97,6 +97,32 @@ impl Conversation {
         agent_name: &str,
         slash_skills: &mut std::collections::HashSet<&str>,
     ) {
+        if trigger.start == 0
+            && self.selected.is_empty()
+            && self.product.new_thread_open
+            && self.product.new_parent().is_none()
+        {
+            let all = "workflow".starts_with(&trigger.query)
+                || assets::t("workflow.templates")
+                    .to_lowercase()
+                    .contains(&trigger.query);
+            for template in &self.product.workflows.templates {
+                if all || template.name.to_lowercase().contains(&trigger.query) {
+                    choices.push(Choice {
+                        label: format!("/{}", template.name),
+                        detail: template
+                            .steps
+                            .iter()
+                            .take(3)
+                            .map(|step| step.title.as_str())
+                            .collect::<Vec<_>>()
+                            .join(" · "),
+                        insert: String::new(),
+                        kind: Entry::Workflow(template.id.clone()),
+                    });
+                }
+            }
+        }
         let mut seen = std::collections::HashSet::new();
         for cmd in commands {
             let name = cmd.name.trim_start_matches('/');
@@ -143,7 +169,7 @@ fn order_choices(state: &mut State, trigger: &Trigger, accepted: Option<Choice>)
             Entry::Agent(_) => 0,
             Entry::Skill => 1,
             Entry::Command => 2,
-            Entry::File(_) => 3,
+            Entry::File(_) | Entry::Workflow(_) => 3,
         };
         (!exact, group)
     });

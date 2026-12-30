@@ -13,6 +13,7 @@ use crate::{Conversation, application::Pending, assets, document::Block};
 mod recent;
 use recent::SavedChat;
 
+const QUEUE_LIMIT: usize = 8;
 const ENTRIES_TO_KEEP: usize = 12;
 const QUESTION_BYTES: usize = 8 * 1024;
 const ANSWER_BYTES: usize = 32 * 1024;
@@ -42,6 +43,7 @@ impl Shown {
 struct Entry {
     id: u64,
     question: String,
+    guidance: Vec<String>,
     state: Answer,
     started: std::time::Instant,
     duration: Option<String>,
@@ -67,6 +69,26 @@ enum Row {
     Status(usize),
 }
 
+struct Queued {
+    text: String,
+    follow: bool,
+    inference: SideChatOptions,
+}
+
+#[derive(Clone, Copy)]
+enum SideAction {
+    Steer,
+    SteerQueued,
+    Stop,
+    StopAndSend,
+}
+
+enum Control {
+    Steer { text: String, queued: bool },
+    Stop,
+    Replace,
+}
+
 struct Panel {
     chat: u64,
     thread: String,
@@ -76,6 +98,9 @@ struct Panel {
     entries: Vec<Entry>,
     rows: Vec<Row>,
     draft: String,
+    queue: VecDeque<Queued>,
+    paused: bool,
+    control: Option<Control>,
     // Owned by this pane only. Clearing, restarting or closing restores inheritance.
     inference: SideChatOptions,
     following: bool,
@@ -96,6 +121,9 @@ impl Panel {
             entries,
             rows: Vec::new(),
             draft: String::new(),
+            queue: VecDeque::new(),
+            paused: false,
+            control: None,
             inference: SideChatOptions::default(),
             following: true,
             focus: true,
@@ -159,6 +187,8 @@ impl Panel {
             self.draft = question;
         }
         self.ended = true;
+        self.control = None;
+        self.paused = true;
         self.archive();
     }
 }
@@ -367,7 +397,7 @@ impl Conversation {
 
     fn forget_side_request(&mut self, chat: u64) {
         self.product.pending.retain(|_, pending| {
-            !matches!(pending, Pending::SideQuestion { chat: owner, .. } if *owner == chat)
+            !matches!(pending, Pending::SideQuestion { chat: owner, .. } | Pending::SideControl { chat: owner, .. } if *owner == chat)
         });
     }
 
@@ -389,9 +419,12 @@ impl Conversation {
     }
 
     pub(crate) fn side_link_lost(&mut self) {
-        self.product
-            .pending
-            .retain(|_, p| !matches!(p, Pending::SideQuestion { .. }));
+        self.product.pending.retain(|_, p| {
+            !matches!(
+                p,
+                Pending::SideQuestion { .. } | Pending::SideControl { .. }
+            )
+        });
         let side = &mut self.product.side_questions;
         for mut panel in std::mem::take(&mut side.background) {
             Self::end_disconnected_panel(&mut panel, words(&self.product.prefs).offline);
@@ -437,6 +470,8 @@ impl Conversation {
         let mut next = Panel::new(chat, previous.thread, previous.entries);
         next.following = previous.following;
         next.draft = previous.draft;
+        next.queue = previous.queue;
+        next.paused = !next.queue.is_empty();
         next.layout();
         self.product.side_questions.panel = Some(Box::new(next));
     }
@@ -520,8 +555,10 @@ impl Conversation {
             Some(labels.offline)
         } else if question.len() > QUESTION_BYTES {
             Some(labels.too_long)
-        } else if panel.busy() {
+        } else if panel.control.is_some() || (panel.busy() && retry.is_some()) {
             Some(labels.waiting)
+        } else if panel.busy() && panel.queue.len() >= QUEUE_LIMIT {
+            Some(labels.full)
         } else {
             None
         };
@@ -533,10 +570,139 @@ impl Conversation {
             return false;
         }
         let follow = panel.following || kind != Ok(AgentKind::Codex);
-        self.dispatch_side_question(retry, question, follow)
+        let queued = Queued {
+            text: question.into(),
+            follow,
+            inference: panel.inference.clone(),
+        };
+        if panel.busy() {
+            self.product
+                .side_questions
+                .panel
+                .as_mut()
+                .unwrap()
+                .queue
+                .push_back(queued);
+            return true;
+        }
+        if !self.prepare_side_handle() {
+            return false;
+        }
+        let chat = self.product.side_questions.panel.as_ref().unwrap().chat;
+        self.dispatch_side_question(chat, retry, queued);
+        true
     }
 
-    fn dispatch_side_question(&mut self, retry: Option<u64>, question: &str, follow: bool) -> bool {
+    fn resume_side_queue(&mut self) {
+        if !self.product.connected || self.side_switch_pending() || !self.side_supported() {
+            return;
+        }
+        let Some(panel) = &self.product.side_questions.panel else {
+            return;
+        };
+        if panel.thread != self.selected
+            || panel.busy()
+            || panel.ended
+            || panel.queue.is_empty()
+            || !self.prepare_side_handle()
+        {
+            return;
+        }
+        let panel = self.product.side_questions.panel.as_mut().unwrap();
+        let queued = panel.queue.pop_front().unwrap();
+        panel.paused = false;
+        let chat = panel.chat;
+        self.dispatch_side_question(chat, None, queued);
+    }
+
+    fn control_side(&mut self, action: SideAction) {
+        let steer = matches!(action, SideAction::Steer | SideAction::SteerQueued);
+        let queued = matches!(action, SideAction::SteerQueued | SideAction::StopAndSend);
+        let codex = self.side_agent_kind() == Ok(AgentKind::Codex);
+        let labels = words(&self.product.prefs);
+        let Some(panel) = &mut self.product.side_questions.panel else {
+            return;
+        };
+        if !panel.busy()
+            || panel.thread != self.selected
+            || panel.control.is_some()
+            || !self.product.connected
+        {
+            return;
+        }
+        let text = if queued {
+            let Some(head) = panel.queue.front() else {
+                return;
+            };
+            &head.text
+        } else {
+            &panel.draft
+        };
+        if steer && text.trim().is_empty() {
+            return;
+        }
+        if steer && text.len() > QUESTION_BYTES {
+            self.status = labels.too_long.into();
+            return;
+        }
+        let chat = panel.chat;
+        let last = panel.entries.last().unwrap();
+        let entry = last.id;
+        let mut params =
+            json!({"threadId":panel.thread,"chatId":chat,"questionId":entry,"action":"interrupt"});
+        panel.control = Some(if steer {
+            if !codex {
+                return;
+            }
+            params["action"] = json!("steer");
+            params["text"] = json!(text);
+            Control::Steer {
+                text: text.clone(),
+                queued,
+            }
+        } else if queued {
+            Control::Replace
+        } else {
+            Control::Stop
+        });
+        self.rpc(
+            "threads.controlSideChat",
+            params,
+            Pending::SideControl { chat, entry },
+        );
+    }
+
+    pub(crate) fn side_control_reply(&mut self, chat: u64, id: u64, error: Option<String>) {
+        let Some(panel) = self.side_panel(chat) else {
+            return;
+        };
+        let Some(entry) = panel.entries.last_mut().filter(|e| e.id == id) else {
+            return;
+        };
+        if let Some(error) = error {
+            panel.control = None;
+            self.status = error;
+        } else if matches!(panel.control, Some(Control::Steer { .. })) {
+            let Some(Control::Steer { text, queued }) = panel.control.take() else {
+                unreachable!()
+            };
+            if queued {
+                panel.queue.pop_front();
+                panel.paused &= !panel.queue.is_empty();
+            } else if panel.draft == text {
+                panel.draft.clear();
+            }
+            if entry.guidance.len() == ENTRIES_TO_KEEP {
+                entry.guidance.remove(0);
+            }
+            entry.guidance.push(text);
+            panel.layout();
+        }
+        // A stop receipt is not a confirmed cancellation. Keep the next draft
+        // pending until the original question settles.
+    }
+
+    fn prepare_side_handle(&mut self) -> bool {
         let background = &mut self.product.side_questions.background;
         if background.len() >= SIDE_CHAT_LIMIT {
             let Some(at) = background
@@ -558,12 +724,24 @@ impl Conversation {
         }
         let side = &mut self.product.side_questions;
         let panel = side.panel.as_mut().unwrap();
-        let require_existing = panel.requested;
         // A deferred first request can be retried after another thread opened a newer handle.
-        if !require_existing && panel.chat < side.next {
+        if !panel.requested && panel.chat < side.next {
             side.next += 1;
             panel.chat = side.next;
         }
+        true
+    }
+
+    fn dispatch_side_question(&mut self, chat: u64, retry: Option<u64>, queued: Queued) {
+        let Some(panel) = self.side_panel(chat) else {
+            return;
+        };
+        let Queued {
+            text: question,
+            follow,
+            inference,
+        } = queued;
+        let require_existing = panel.requested;
         panel.requested = true;
         // Selection order must keep increasing even when the chat moves to a lower-numbered pane.
         let entry = panel.entries.last().map_or(1, |last| last.id + 1);
@@ -576,7 +754,8 @@ impl Conversation {
         }
         panel.entries.push(Entry {
             id: entry,
-            question: question.into(),
+            question: question.clone(),
+            guidance: Vec::new(),
             state: Answer::Waiting,
             started: std::time::Instant::now(),
             duration: None,
@@ -585,18 +764,16 @@ impl Conversation {
             archived: false,
         });
         panel.layout();
-        let chat = panel.chat;
         let mut params = json!({"threadId": panel.thread, "chatId": chat, "question": question, "follow": follow,
-            "requireExisting": require_existing});
-        if !panel.inference.inherits() {
-            params["inference"] = json!(&panel.inference);
+            "questionId":entry, "requireExisting": require_existing});
+        if !inference.inherits() {
+            params["inference"] = json!(inference);
         }
         self.rpc(
             "threads.sideChat",
             params,
             Pending::SideQuestion { chat, entry },
         );
-        true
     }
 
     pub(crate) fn side_reply(
@@ -605,6 +782,7 @@ impl Conversation {
         id: u64,
         result: Result<Value, (String, String)>,
     ) {
+        let connected = self.product.connected;
         let Some(panel) = self.side_panel(chat) else {
             return;
         };
@@ -618,6 +796,7 @@ impl Conversation {
         let ended = result.as_ref().err().is_some_and(|(code, _)| {
             matches!(code.as_str(), "history_changed" | "delivery_unknown")
         });
+        let interrupted = matches!(&result, Err((code, message)) if code == "busy" && message == arco_proto::rpc::SIDE_INTERRUPTED);
         entry.state = match result.map_err(|(_, message)| message).and_then(|value| {
             serde_json::from_value::<ThreadSideQuestionResult>(value)
                 .map_err(|error| error.to_string())
@@ -634,15 +813,40 @@ impl Conversation {
                     .truncate(result.answer.floor_char_boundary(ANSWER_BYTES));
                 Answer::Text(result.answer)
             }
+            Err(_) if interrupted => Answer::Cancelled,
             Err(error) => {
                 Answer::Error(error[..error.floor_char_boundary(error.len().min(2048))].to_owned())
             }
+        };
+        let success = matches!(entry.state, Answer::Text(_));
+        let control = panel.control.take();
+        if !success || control.is_some() || !connected {
+            panel.paused = !panel.queue.is_empty();
+        }
+        let next = if let Some(Control::Replace) = control {
+            // Only the original question can confirm cancellation. Keep the
+            // queued message intact on failure or natural completion.
+            if interrupted && connected {
+                let head = panel.queue.pop_front();
+                panel.paused = !panel.queue.is_empty();
+                head
+            } else {
+                None
+            }
+        } else if success && connected && !panel.paused {
+            panel.queue.pop_front()
+        } else {
+            None
         };
         if ended {
             let question = entry.question.clone();
             panel.end(Some(question));
         }
         panel.layout();
+        if let Some(queued) = next {
+            self.dispatch_side_question(chat, None, queued);
+            return;
+        }
         // A background answer has just become idle, after the other idle chats.
         let side = &mut self.product.side_questions;
         if let Some(at) = side.background.iter().position(|p| p.chat == chat) {
@@ -683,7 +887,10 @@ labels! {
     mode_hint: ["Use the latest context when asking or keep a fixed snapshot","提问时读取最新上下文，或切换为固定快照","提問時讀取最新上下文，或切換為固定快照","質問時に更新、または固定する","질문 시 갱신 또는 고정","Actualizar al preguntar o fijar","Bei Nachfrage aktualisieren oder fixieren","Actualiser à la demande ou figer"],
     first: ["Ask a question…","问一句…","問一句…","質問する…","질문하기…","Pregunta…","Frage stellen…","Poser une question…"],
     next: ["Follow up…","追问…","追問…","追加で質問…","추가 질문…","Otra pregunta…","Nachfragen…","Continuer…"],
+    queue_keys: ["Enter to queue · Esc to return","Enter 排队 · Esc 回到主会话","Enter 排隊 · Esc 回到主對話","Enter で待機 · Esc で戻る","Enter 대기 · Esc 돌아가기","Enter encolar · Esc volver","Enter einreihen · Esc zurück","Entrée pour ajouter · Échap pour revenir"],
     keys: ["Enter to ask · Esc to return","Enter 提问 · Esc 回到主会话","Enter 提問 · Esc 回到主對話","Enter で質問 · Esc で戻る","Enter 질문 · Esc 돌아가기","Enter preguntar · Esc volver","Enter fragen · Esc zurück","Entrée pour demander · Échap pour revenir"],
+    full: ["Side chat queue full","侧聊队列已满","側聊佇列已滿","質問キューが満杯です","질문 대기열이 가득 찼습니다","Cola llena","Warteschlange voll","File pleine"],
+    paused: ["Paused","已暂停","已暫停","一時停止中","일시 중지","En pausa","Pausiert","En pause"],
     waiting: ["Waiting for an answer…","正在等待侧聊回答…","正在等待側聊回答…","回答を待っています…","답변 대기 중…","Esperando la respuesta…","Antwort wird erwartet…","En attente d’une réponse…"],
     capacity: ["All {n} side chats are busy. Retry when one finishes.","{n} 个侧聊都在回答中，请等其中一个完成后重试。","{n} 個側聊都在回答中，請等其中一個完成後重試。","{n} 件のサイドチャットが応答中です。いずれかが完了したら再試行してください。","사이드 채팅 {n}개가 모두 응답 중입니다. 하나가 완료되면 다시 시도하세요.","Los {n} chats laterales están ocupados. Inténtalo cuando termine uno.","Alle {n} Seitenchats sind beschäftigt. Versuche es erneut, wenn einer fertig ist.","Les {n} discussions sont en cours. Réessayez dès que l’une se termine."],
     cancelled: ["Side question cancelled","侧问已取消","側問已取消","質問をキャンセルしました","사이드 질문이 취소됨","Pregunta cancelada","Nebenfrage abgebrochen","Question annulée"],

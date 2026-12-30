@@ -1,6 +1,6 @@
 //! Workflows on the desktop: a sidebar section with runs grouped by what they need, a run page
 //! with the canvas, attention actions and a run bar, and the template editor in `editor`.
-//! Step sessions reuse the child timeline inside a resizable modal.
+//! A run switches between its graph and a single inline step timeline.
 
 mod canvas;
 mod editor;
@@ -45,6 +45,12 @@ enum Load {
 }
 
 #[derive(Default)]
+struct DecisionDraft {
+    note: String,
+    target: String,
+}
+
+#[derive(Default)]
 pub(crate) struct State {
     #[cfg(test)]
     pub(crate) hide_entry: bool,
@@ -54,7 +60,7 @@ pub(crate) struct State {
     expanded: Option<String>,
     before: Option<String>,
     revision: u64,
-    notes: BTreeMap<String, String>,
+    notes: BTreeMap<String, DecisionDraft>,
     pub(crate) templates: Vec<WorkflowTemplate>,
     templates_load: Load,
     runs_load: Load,
@@ -63,7 +69,8 @@ pub(crate) struct State {
     show_recent: bool,
     pub(crate) editor: Option<Editor>,
     quick: Option<(u64, Box<Editor>)>,
-    pub(crate) popup: Option<Box<session::Popup>>,
+    quick_drafts: std::collections::VecDeque<editor::LaunchDraft>,
+    pub(crate) step_view: Option<Box<session::StepView>>,
 }
 
 pub enum Request {
@@ -71,6 +78,7 @@ pub enum Request {
     Runs,
     Run,
     Limit(String, String),
+    Decision(String, String),
     Started(u64),
     StartedFromChat(u64),
     Interrupted {
@@ -115,7 +123,7 @@ impl Conversation {
             self.return_local();
             self.collapse_browser();
         }
-        self.product.workflows.popup = None;
+        self.product.workflows.step_view = None;
         if self.child.visible() {
             self.close_child();
         }
@@ -138,7 +146,22 @@ impl Conversation {
                 .and_then(|id| state.templates.iter().find(|t| &t.id == id).cloned());
             state.editor = Some(Editor::new(template));
         }
+        let first = if let Page::Run(id) = &page {
+            state
+                .runs
+                .get(id)
+                .and_then(|run| session::landing_step(run))
+                .map(str::to_owned)
+        } else {
+            None
+        };
         state.page = Some(page);
+        if let Some(id) = first {
+            self.open_step_session(id);
+            if let Some(view) = self.product.workflows.step_view.as_mut() {
+                view.follow = true;
+            }
+        }
         self.load_workflows();
     }
 
@@ -228,8 +251,42 @@ impl Conversation {
                         .any(|a| a.step_id == *id && a.remedy == WorkflowRemedy::Decide)
             });
         }
+        let next = if matches!(&self.product.workflows.page,Some(Page::Run(id)) if *id==run.id)
+            && self
+                .product
+                .workflows
+                .step_view
+                .as_ref()
+                .is_some_and(|v| v.follow)
+            && self
+                .product
+                .workflows
+                .selected
+                .as_deref()
+                .is_some_and(|id| {
+                    run.steps.iter().find(|s| s.step_id == id).is_some_and(|s| {
+                        matches!(
+                            s.status,
+                            WorkflowStepStatus::Done | WorkflowStepStatus::AwaitingFix
+                        ) && s.thread_id.as_deref().is_none_or(|t| {
+                            self.child.id == t
+                                && !self.product.pending_sends.contains(t)
+                                && !self.drafts.contains_key(t)
+                        })
+                    })
+                }) {
+            session::landing_step(&run).map(str::to_owned)
+        } else {
+            None
+        };
         runs.insert(run.id.clone(), Arc::new(run));
         self.product.workflows.sidebar = None;
+        if let Some(id) = next {
+            self.open_step_session(id);
+            if let Some(view) = self.product.workflows.step_view.as_mut() {
+                view.follow = true;
+            }
+        }
     }
 
     pub(crate) fn workflow_failed(&mut self, request: &Request) {
@@ -269,6 +326,7 @@ impl Conversation {
                     serde_json::from_value::<arco_proto::rpc::WorkflowTemplatesResult>(value)
                 {
                     state.templates = reply.templates;
+                    self.product.completions.workflow_choices_changed();
                     state.templates_load = Load::Ready;
                 } else {
                     state.templates_load = Load::Failed;
@@ -307,6 +365,7 @@ impl Conversation {
             Request::Run
             | Request::Started(_)
             | Request::StartedFromChat(_)
+            | Request::Decision(..)
             | Request::Limit(..) => {
                 if let Ok(reply) =
                     serde_json::from_value::<arco_proto::rpc::WorkflowRunResult>(value)
@@ -707,6 +766,10 @@ impl Conversation {
 
     fn run_page(&mut self, ui: &mut Ui<'_>, id: &str) {
         let state = &mut self.product.workflows;
+        if state.step_view.is_some() {
+            self.workflow_session_page(ui);
+            return;
+        }
         let Some(run) = state.runs.get(id) else {
             ui.column().p(32).children(|ui| {
                 ui.text(assets::t("workflow.missing")).muted();
@@ -739,7 +802,20 @@ impl Conversation {
         for act in acts {
             match act {
                 Act::Rpc(method, params) => {
-                    let request = if method == "workflows.deleteTemplate" {
+                    let request = if method == "workflows.decide" {
+                        let Some((run, step)) =
+                            params["runId"].as_str().zip(params["stepId"].as_str())
+                        else {
+                            continue;
+                        };
+                        if self.product.pending.values().any(|request| {
+                            matches!(request,
+                            Pending::Workflow(Request::Decision(r,s)) if r==run && s==step)
+                        }) {
+                            continue;
+                        }
+                        Request::Decision(run.into(), step.into())
+                    } else if method == "workflows.deleteTemplate" {
                         Request::Deleted(params["templateId"].as_str().unwrap_or_default().into())
                     } else {
                         Request::Run
@@ -991,7 +1067,7 @@ fn run_canvas(
     selected: Option<&str>,
     reveal: bool,
     acts: &mut Vec<Act>,
-    notes: &mut BTreeMap<String, String>,
+    notes: &mut BTreeMap<String, DecisionDraft>,
     connected: bool,
 ) {
     let mut hits = Vec::new();
@@ -1023,7 +1099,7 @@ fn step_actions(
     def: &WorkflowStep,
     state: &WorkflowStepState,
     acts: &mut Vec<Act>,
-    notes: &mut BTreeMap<String, String>,
+    notes: &mut BTreeMap<String, DecisionDraft>,
     connected: bool,
 ) {
     if matches!(
@@ -1048,7 +1124,7 @@ fn step_actions(
     let theme = ui.theme();
     ui.column()
         .w_fill()
-        .gap(4)
+        .gap(8)
         .bg(theme.surface)
         .children(|ui| {
             if let Some(attention) = attention {
@@ -1058,53 +1134,97 @@ fn step_actions(
                     .truncate()
                     .w_fill();
             }
-            let allow_return = !def.send_back.is_empty();
-            if deciding && allow_return {
-                let mut empty = String::new();
-                let label = assets::t("review.add");
-                ui.text_input(notes.get_mut(step).unwrap_or(&mut empty))
-                    .aria_label(label).placeholder(label).w_fill();
-                if !empty.is_empty() {
-                    notes.insert(step.to_owned(), empty);
-                }
+            if deciding {
+                decision_controls(ui, run, def, notes, connected, acts);
+                return;
             }
-            ui.row().w_fill().gap(6).disabled(!connected).children(|ui| {
-                let params = || json!({"runId": run.id, "stepId": step});
-                if deciding {
-                    if ui
-                        .button(assets::t("workflow.approve"))
-                        .primary()
-                        .small()
-                        .clicked()
-                    {
-                        acts.push(Act::Rpc(
-                            "workflows.decide",
-                            json!({"runId": run.id, "stepId": step, "decision": "approve"}),
-                        ));
+            ui.row()
+                .w_fill()
+                .gap(6)
+                .disabled(!connected)
+                .children(|ui| {
+                    let params = || json!({"runId": run.id, "stepId": step});
+                    if attention.is_some() {
+                        let label =
+                            if attention.is_some_and(|a| a.remedy == WorkflowRemedy::RaiseLimit) {
+                                assets::t("workflow.oneMore")
+                            } else {
+                                assets::t("workflow.continue")
+                            };
+                        let exhausted = attention
+                            .is_some_and(|a| a.remedy == WorkflowRemedy::RaiseLimit)
+                            && state.send_back_used >= arco_proto::rpc::MAX_SEND_BACK_LIMIT;
+                        if !exhausted && ui.button(label).primary().small().clicked() {
+                            acts.push(Act::Rpc("workflows.resume", params()));
+                        }
+                    } else if ui.button(assets::t("workflow.stopStep")).small().clicked() {
+                        acts.push(Act::Rpc("workflows.stopStep", params()));
                     }
-                    if allow_return && ui.button(assets::t("workflow.sendBack")).small().clicked() {
-                        acts.push(Act::Rpc(
-                            "workflows.decide",
-                            json!({"runId":run.id,"stepId":step,"decision":"send_back","note":notes.get(step)}),
-                        ));
-                    }
-                } else if attention.is_some() {
-                    let label = if attention.is_some_and(|a| a.remedy == WorkflowRemedy::RaiseLimit)
-                    {
-                        assets::t("workflow.oneMore")
-                    } else {
-                        assets::t("workflow.continue")
-                    };
-                    let exhausted = attention.is_some_and(|a| a.remedy == WorkflowRemedy::RaiseLimit)
-                        && state.send_back_used >= arco_proto::rpc::MAX_SEND_BACK_LIMIT;
-                    if !exhausted && ui.button(label).primary().small().clicked() {
-                        acts.push(Act::Rpc("workflows.resume", params()));
-                    }
-                } else if ui.button(assets::t("workflow.stopStep")).small().clicked() {
-                    acts.push(Act::Rpc("workflows.stopStep", params()));
-                }
-            });
+                });
         });
+}
+
+fn decision_controls(
+    ui: &mut Ui<'_>,
+    run: &WorkflowRun,
+    def: &WorkflowStep,
+    notes: &mut BTreeMap<String, DecisionDraft>,
+    connected: bool,
+    acts: &mut Vec<Act>,
+) {
+    let step = def.id.as_str();
+    let allow_return = !def.send_back.is_empty();
+    let mut empty = DecisionDraft::default();
+    let draft = notes.get_mut(step).unwrap_or(&mut empty);
+    if allow_return {
+        let mut quiet = ui.theme();
+        quiet.ring = quiet.accent.alpha(0.10);
+        quiet.radius = 9.;
+        ui.with_theme(quiet, |ui| {
+            if def.send_back.len() > 1 {
+                let mut choices = vec![("", assets::t("mcp.all"))];
+                for id in &def.send_back {
+                    if let Some(target) = run.template.steps.iter().find(|s| &s.id == id) {
+                        choices.push((id.as_str(), target.title.as_str()));
+                    }
+                }
+                let label = assets::t("workflow.sendBackTargets");
+                ui.row().w_fill().items_center().gap(8).children(|ui| {
+                    ui.text(label).text_size(12.).muted().truncate();
+                    let mut target = draft.target.as_str();
+                    if ui
+                        .select(&mut target, &choices)
+                        .small()
+                        .w_fill()
+                        .aria_label(label)
+                        .changed()
+                    {
+                        draft.target = target.to_owned();
+                    }
+                });
+            }
+            let label = assets::t("review.add");
+            ui.text_input(&mut draft.note)
+                .aria_label(label)
+                .placeholder(label)
+                .w_fill();
+        });
+    }
+    ui.row().w_fill().gap(7).justify_end().disabled(!connected).children(|ui|{
+        if allow_return && ui.button(assets::t("workflow.sendBack")).small().outline().clicked(){
+            let decision=if draft.target.is_empty(){arco_proto::rpc::WorkflowDecision::SendBack}
+                else{arco_proto::rpc::WorkflowDecision::SendBackTo{target:draft.target.clone()}};
+            acts.push(Act::Rpc("workflows.decide",json!({
+                "runId":run.id,"stepId":step,"decision":decision,"note":(!draft.note.is_empty()).then_some(&draft.note)
+            })));
+        }
+        if ui.button(assets::t("workflow.approve")).primary().small().clicked(){
+            acts.push(Act::Rpc("workflows.decide",json!({"runId":run.id,"stepId":step,"decision":"approve"})));
+        }
+    });
+    if !empty.note.is_empty() || !empty.target.is_empty() {
+        notes.insert(step.to_owned(), empty);
+    }
 }
 
 fn run_bar(ui: &mut Ui<'_>, run: &WorkflowRun, acts: &mut Vec<Act>, connected: bool) {

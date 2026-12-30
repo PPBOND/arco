@@ -19,6 +19,36 @@ fn selection_order_survives_a_move_to_a_lower_numbered_pane() {
 }
 
 #[test]
+fn a_queued_steer_is_consumed_once_and_can_be_copied() {
+    let (mut app, mut wire) = fixture("en", false);
+    app.0.open_side_chat();
+    app.0.ask_side("Question", None);
+    question(&mut wire);
+    app.0.ask_side("Added context", None);
+    app.0.control_side(SideAction::SteerQueued);
+    let calls = rpcs(&mut wire);
+    let [(id, "threads.controlSideChat", _)] = calls.as_slice() else {
+        panic!()
+    };
+    app.0.receive_reply(*id, json!({}));
+    assert!(
+        app.0
+            .product
+            .side_questions
+            .panel
+            .as_ref()
+            .unwrap()
+            .queue
+            .is_empty()
+    );
+    let mut d = Driver::with_size(app, 1440., 900.);
+    assert_eq!(
+        select_and_copy(&mut d, "Added context"),
+        "Question\nAdded context"
+    );
+}
+
+#[test]
 fn a_cancelled_side_question_copies_its_visible_status() {
     let (mut app, _wire) = fixture("zh", false);
     app.0.open_side_chat();

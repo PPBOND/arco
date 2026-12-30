@@ -410,7 +410,7 @@ impl Conversation {
             }
             Read::Respond { id } => {
                 self.child.responding.remove(&id);
-                if code == "not_found" && self.product.workflows.popup.is_some() {
+                if code == "not_found" && self.product.workflows.step_view.is_some() {
                     self.reload_child();
                     return;
                 }

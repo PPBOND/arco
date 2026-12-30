@@ -119,6 +119,7 @@ fn check_question_state(app: &mut Conversation, ingress: i32) {
             AnswerDraft {
                 error: None,
                 focus_free: false,
+                free_input: None,
                 radio: false,
                 expanded: false,
                 page: 0,

@@ -37,6 +37,10 @@ pub enum Pending {
     ReservationStatus(String, u64),
     RoutePreview(String, Value, PreviewStep),
     RecoveredBody(String),
+    SideControl {
+        chat: u64,
+        entry: u64,
+    },
     SideQuestion {
         chat: u64,
         entry: u64,
@@ -213,6 +217,7 @@ pub enum ToolLoad {
 pub struct AnswerDraft {
     pub error: Option<String>,
     pub focus_free: bool,
+    pub free_input: Option<(usize, cpui::Response)>,
     /// CPUI groups radio controls by the address of their shared value.
     pub radio: bool,
     pub expanded: bool,

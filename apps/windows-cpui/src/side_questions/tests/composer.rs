@@ -742,3 +742,226 @@ fn an_ended_chat_keeps_restart_in_view_in_a_short_panel() {
             .all(|(_, method, _)| *method != "threads.sideChat")
     );
 }
+
+#[test]
+fn queue_follows_its_own_background_chat_and_pauses_after_failure() {
+    let (Fixture(mut app), mut wire) = fixture("en", false);
+    let parent = app.selected.clone();
+    app.open_side_chat();
+    assert!(app.ask_side("one", None));
+    let (first, params) = question(&mut wire);
+    app.product.side_questions.panel.as_mut().unwrap().following = false;
+    assert!(app.ask_side("  exact two  ", None));
+    assert!(app.side_command("/btw three", false));
+    assert!(rpcs(&mut wire).is_empty());
+    app.park_side_chat();
+    app.receive_reply(first, json!({"answer":"ok"}));
+    let (second, next) = question(&mut wire);
+    assert_eq!(next["chatId"], params["chatId"]);
+    assert_eq!(next["threadId"], parent);
+    assert_eq!(next["question"], "  exact two  ");
+    assert_eq!(next["follow"], false);
+    assert_eq!(next["requireExisting"], true);
+    app.reject_reply(second, "busy".into(), "unavailable".into());
+    assert!(rpcs(&mut wire).is_empty());
+    app.open_side_chat();
+    app.close_side_chat();
+    app.open_side_chat();
+    let panel = app.product.side_questions.panel.as_ref().unwrap();
+    assert!(panel.paused);
+    assert_eq!(panel.queue.front().unwrap().text, "three");
+    app.resume_side_queue();
+    let (_, third) = question(&mut wire);
+    assert_eq!(third["question"], "three");
+    assert_ne!(third["chatId"], params["chatId"]);
+}
+
+#[test]
+fn enter_in_the_side_editor_sends_then_queues_while_the_main_chat_runs() {
+    let (mut app, mut wire) = fixture("en", false);
+    app.0.open_side_chat();
+    app.0.product.prefs["runningSendMode"] = json!("queue");
+    let mut d = Driver::with_size(app, 1280., 800.);
+    for _ in 0..4 {
+        d.frame();
+    }
+    d.click(Role::MultilineTextInput, assets::t("side.placeholder"));
+    d.type_text("first");
+    assert_eq!(
+        d.app.0.product.side_questions.panel.as_ref().unwrap().draft,
+        "first"
+    );
+    d.key(cpui::Key::Enter);
+    assert!(
+        d.app
+            .0
+            .product
+            .side_questions
+            .panel
+            .as_ref()
+            .unwrap()
+            .busy()
+    );
+    let (id, ask) = question(&mut wire);
+    assert_eq!(ask["question"], "first");
+    d.frame();
+    d.type_text("second");
+    assert_eq!(
+        d.app.0.product.side_questions.panel.as_ref().unwrap().draft,
+        "second"
+    );
+    d.key(cpui::Key::Enter);
+    assert_eq!(
+        d.app
+            .0
+            .product
+            .side_questions
+            .panel
+            .as_ref()
+            .unwrap()
+            .queue
+            .len(),
+        1
+    );
+    assert!(rpcs(&mut wire).is_empty());
+    d.app.0.receive_reply(id, json!({"answer":"ok"}));
+    let (_, ask) = question(&mut wire);
+    assert_eq!(ask["question"], "second");
+}
+
+#[test]
+fn busy_side_enter_uses_the_main_preference_and_modifier() {
+    for (mode, alternate, steer) in [
+        ("steer", false, true),
+        ("queue", true, true),
+        ("steer", true, false),
+    ] {
+        let (mut app, mut wire) = fixture("zh", false);
+        app.0.product.prefs["runningSendMode"] = json!(mode);
+        app.0.open_side_chat();
+        assert!(app.0.ask_side("first", None));
+        let (id, _) = question(&mut wire);
+        let mut d = Driver::with_size(app, 1280., 800.);
+        for _ in 0..4 {
+            d.frame();
+        }
+        d.click(Role::MultilineTextInput, assets::t("side.placeholder"));
+        d.type_text("next");
+        rpcs(&mut wire);
+        d.ctx.input.command = alternate;
+        d.key(cpui::Key::Enter);
+        if steer {
+            let calls = rpcs(&mut wire);
+            let [(_, "threads.controlSideChat", p)] = calls.as_slice() else {
+                panic!("{calls:?}")
+            };
+            assert_eq!(p["action"], "steer");
+            assert_eq!(p["text"], "next");
+        } else {
+            assert!(rpcs(&mut wire).is_empty());
+            d.app.0.receive_reply(id, json!({"answer":"ok"}));
+            assert_eq!(question(&mut wire).1["question"], "next");
+        }
+    }
+}
+
+#[test]
+fn steer_and_stop_are_bound_to_the_side_question() {
+    let (Fixture(mut app), mut wire) = fixture("zh", false);
+    app.open_side_chat();
+    assert!(app.ask_side("first", None));
+    let (id, ask) = question(&mut wire);
+    assert!(app.ask_side("later", None));
+    app.product.side_questions.panel.as_mut().unwrap().draft = "  focus  ".into();
+    app.control_side(SideAction::Steer);
+    let calls = rpcs(&mut wire);
+    let [(receipt, "threads.controlSideChat", steer)] = calls.as_slice() else {
+        panic!()
+    };
+    for key in ["chatId", "threadId", "questionId"] {
+        assert_eq!(steer[key], ask[key]);
+    }
+    assert_eq!(steer["action"], "steer");
+    assert_eq!(steer["text"], "  focus  ");
+    app.receive_reply(*receipt, json!({}));
+    let panel = app.product.side_questions.panel.as_ref().unwrap();
+    assert!(panel.draft.is_empty());
+    assert_eq!(panel.entries[0].guidance, ["  focus  "]);
+    app.control_side(SideAction::Stop);
+    let calls = rpcs(&mut wire);
+    let [(receipt, "threads.controlSideChat", stop)] = calls.as_slice() else {
+        panic!()
+    };
+    assert_eq!(stop["action"], "interrupt");
+    app.receive_reply(*receipt, json!({}));
+    app.reject_reply(id, "busy".into(), arco_proto::rpc::SIDE_INTERRUPTED.into());
+    let panel = app.product.side_questions.panel.as_ref().unwrap();
+    assert!(panel.paused && matches!(panel.entries[0].state, Answer::Cancelled));
+    assert!(rpcs(&mut wire).is_empty());
+    app.resume_side_queue();
+    let (_, next) = question(&mut wire);
+    assert_eq!(next["chatId"], ask["chatId"]);
+    assert_eq!(next["question"], "later");
+}
+
+#[test]
+fn magpie_stop_and_send_requires_cancellation_and_preserves_queued_text() {
+    for interrupted in [true, false] {
+        let (Fixture(mut app), mut wire) = fixture("en", false);
+        let agent = &mut app.product.agents[0];
+        agent.kind = AgentKind::Acp;
+        agent.id = "magpie".into();
+        agent.capabilities.side_question = true;
+        app.product.thread.as_mut().unwrap().agent_id = agent.id.clone();
+        app.open_side_chat();
+        assert!(app.ask_side("first", None));
+        let (id, ask) = question(&mut wire);
+        assert!(app.ask_side("replacement", None));
+        assert!(app.ask_side("later", None));
+        app.product.side_questions.panel.as_mut().unwrap().draft = "unsent".into();
+        app.control_side(SideAction::StopAndSend);
+        let calls = rpcs(&mut wire);
+        let [(receipt, "threads.controlSideChat", stop)] = calls.as_slice() else {
+            panic!()
+        };
+        assert_eq!(stop["action"], "interrupt");
+        if interrupted {
+            app.reject_reply(id, "busy".into(), arco_proto::rpc::SIDE_INTERRUPTED.into());
+            let (_, next) = question(&mut wire);
+            assert_eq!(next["chatId"], ask["chatId"]);
+            assert_eq!(next["question"], "replacement");
+        } else {
+            app.side_link_lost();
+            app.receive_reply(id, json!({"answer":"too late"}));
+            assert_eq!(
+                app.product.side_questions.panel.as_ref().unwrap().draft,
+                "unsent"
+            );
+        }
+        app.receive_reply(*receipt, json!({}));
+        assert!(rpcs(&mut wire).is_empty());
+        let panel = app.product.side_questions.panel.as_ref().unwrap();
+        assert!(panel.paused);
+        assert_eq!(panel.queue.len(), if interrupted { 1 } else { 2 });
+    }
+}
+
+#[test]
+fn busy_side_toolbar_fits_a_narrow_panel() {
+    let (mut app, mut wire) = fixture("zh", false);
+    app.0.open_side_chat();
+    assert!(app.0.ask_side("先分析主会话的最新变化", None));
+    question(&mut wire);
+    for _ in 0..QUEUE_LIMIT {
+        assert!(app.0.ask_side("再检查边界情况", None));
+    }
+    assert!(!app.0.ask_side("over capacity", None));
+    app.0.status.clear();
+    app.0.product.side_questions.panel.as_mut().unwrap().draft = "重点看写放大".into();
+    let mut d = Driver::with_size(app, 780., 800.);
+    for _ in 0..5 {
+        d.frame();
+    }
+    crate::render_tests::save(&d.r, "side-controls");
+    in_view(&visible_text(&d, "再检查边界情况"), 780., 800.);
+}

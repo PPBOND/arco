@@ -291,7 +291,7 @@ impl crate::Conversation {
         let open = self
             .open_sessions()
             .filter(move |(id, _)| reading && !workflow && self.on_screen(id));
-        let panel = reading && (!workflow || self.product.workflows.popup.is_some());
+        let panel = reading && (!workflow || self.product.workflows.step_view.is_some());
         let children = std::iter::once(&self.child)
             .chain(self.split.others().map(|pane| &pane.child))
             .filter(move |child| {
@@ -731,7 +731,7 @@ mod tests {
         app.open_workflows(crate::workflows::Page::Run("run".into()));
         app.notice_completion(thread("behind", "idle"));
         assert_eq!(app.product.pending.len(), 1);
-        app.product.workflows.popup = Some(Box::default());
+        app.product.workflows.step_view = Some(Box::default());
         app.child.id = "step".into();
         app.set_unread("step", true);
         app.see_open();

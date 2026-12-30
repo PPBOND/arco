@@ -109,6 +109,7 @@ enum Entry {
     /// An agent that gets a task of its own, by its id.
     Agent(String),
     Skill,
+    Workflow(String),
     Command,
     File(String),
 }
@@ -118,7 +119,7 @@ impl Entry {
             Self::Agent(_) => 1,
             Self::File(_) => 2,
             Self::Skill => 3,
-            Self::Command => 4,
+            Self::Workflow(_) | Self::Command => 4,
         }
     }
 }

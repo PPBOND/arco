@@ -1,19 +1,43 @@
-//! The workflow overlay owns presentation only. Both sizes share one child
-//! subscription, timeline and draft keyed by the actual step thread.
+//! Inline workflow session. Switching steps replaces one child subscription
+//! and keeps drafts and pending sends bound to the original thread.
 use super::{
     Conversation, Page, Pending, Request, Ui, WorkflowRun, WorkflowStepStatus as S, assets, canvas,
 };
 use arco_proto::rpc::{WorkflowStep, WorkflowStepKind, WorkflowStepState};
 use serde_json::json;
 
-const KEY: &str = "workflow-session";
-
 #[derive(Default)]
-pub(crate) struct Popup {
-    opened: bool,
+pub(crate) struct StepView {
     full: bool,
-    focused: bool,
+    overlay: bool,
+    pub(super) follow: bool,
+    input: Option<cpui::Response>,
     error: String,
+    thread: Option<String>,
+}
+
+pub(super) fn landing_step(run: &WorkflowRun) -> Option<&str> {
+    let step = run
+        .steps
+        .iter()
+        .find(|s| matches!(s.status, S::AwaitingInput | S::AwaitingDecision))
+        .or_else(|| {
+            run.steps
+                .iter()
+                .find(|s| matches!(s.status, S::Running | S::Queued))
+        })
+        .or_else(|| {
+            run.steps
+                .iter()
+                .find(|s| s.status == S::NeedsAttention && s.thread_id.is_some())
+        })
+        .or_else(|| {
+            run.attention
+                .is_empty()
+                .then(|| run.steps.iter().rev().find(|s| s.thread_id.is_some()))
+                .flatten()
+        });
+    step.map(|s| s.step_id.as_str())
 }
 
 impl Conversation {
@@ -22,38 +46,43 @@ impl Conversation {
         let Some(Page::Run(run)) = &state.page else {
             return;
         };
-        let Some(step) = state
-            .runs
-            .get(run)
-            .and_then(|r| r.template.steps.iter().find(|d| d.id == id))
-        else {
+        let Some(run) = state.runs.get(run) else {
             return;
         };
-        state.selected = Some(id);
-        state.reveal_step = step.kind == WorkflowStepKind::Human;
-        if step.kind == WorkflowStepKind::Agent {
-            state.popup = Some(Box::default());
+        if !run.template.steps.iter().any(|s| s.id == id) {
+            return;
         }
+        if state.selected.as_ref() == Some(&id) && state.step_view.is_some() {
+            return;
+        }
+        state.selected = Some(id);
+        state.reveal_step = true;
+        state.step_view = Some(Box::default());
+        if self.child.visible() {
+            self.close_child();
+        }
+        #[cfg(windows)]
+        self.cancel_voice();
     }
 
     pub(crate) fn workflow_message_error(&mut self, message: &str) {
-        if let Some(popup) = self.product.workflows.popup.as_mut() {
-            popup.error = message.to_owned();
+        if let Some(view) = self.product.workflows.step_view.as_mut() {
+            view.error = message.to_owned();
         }
     }
 
-    fn close_step_session(&mut self, ui: &mut Ui<'_>) {
-        ui.close_dialog(KEY);
-        self.product.workflows.popup = None;
-        self.close_child();
-        if self.behind {
+    pub(crate) fn close_step_session(&mut self) {
+        self.product.workflows.step_view = None;
+        if self.child.visible() {
+            self.close_child();
+        }
+        if self.behind && !self.workflows_open() {
             self.reopen();
         }
     }
 
     fn attach_step_thread(&mut self, thread: &str) {
         if thread == self.selected {
-            // The child owns incoming events. The main view is read again once it shows.
             self.child.id = thread.to_owned();
             self.reload_child();
         } else {
@@ -61,127 +90,235 @@ impl Conversation {
         }
     }
 
-    pub(crate) fn workflow_session_dialog(&mut self, ui: &mut Ui<'_>) {
+    pub(super) fn workflow_session_page(&mut self, ui: &mut Ui<'_>) {
         let state = &self.product.workflows;
-        let run = match &state.page {
-            Some(Page::Run(id)) if self.workflows_open() => state.runs.get(id).cloned(),
+        let Some(run) = (match &state.page {
+            Some(Page::Run(id)) => state.runs.get(id).cloned(),
             _ => None,
+        }) else {
+            return self.close_step_session();
         };
-        let Some(run) = run else {
-            return self.close_step_session(ui);
-        };
-        let selected = state.selected.as_deref();
-        let Some(def) = run
+        let Some((index, def)) = run
             .template
             .steps
             .iter()
-            .find(|s| Some(s.id.as_str()) == selected)
+            .enumerate()
+            .find(|(_, d)| Some(&d.id) == state.selected.as_ref())
         else {
-            return self.close_step_session(ui);
+            return self.close_step_session();
         };
-        let Some(step) = run.steps.iter().find(|s| s.step_id == def.id) else {
-            return self.close_step_session(ui);
+        let Some(step) = super::step_state(&run, index, def) else {
+            return self.close_step_session();
         };
-        let Some(mut popup) = self.product.workflows.popup.take() else {
+        let Some(mut view) = self.product.workflows.step_view.take() else {
             return;
         };
-        if !popup.opened {
-            #[cfg(windows)]
-            self.cancel_voice();
-            ui.open_dialog(KEY);
-            popup.opened = true;
+        if view.thread != step.thread_id {
+            if self.child.visible() {
+                self.close_child();
+            }
+            view.input = None;
+            view.thread = step.thread_id.clone();
         }
-        if let Some(thread) = &step.thread_id
+        if let Some(thread) = step.thread_id.as_deref()
             && !self.child.visible()
         {
             self.attach_step_thread(thread);
         }
-        let (width, height) = ui.window_size();
-        let full = popup.full;
         let mut close = false;
-        let mut body = |ui: &mut Ui<'_>, h: f32| {
-            let inset = if popup.full {
-                ((width - 830.) / 2.).max(0.)
-            } else {
-                0.
-            };
-            ui.column().w_fill().h(h).gap(0).px(inset).children(|ui| {
+        let mut acts = Vec::new();
+        let connected = self.product.connected;
+        let inset = if view.full {
+            0.
+        } else {
+            ((ui.available_width() - 840.) / 2.).max(0.)
+        };
+        let mut next = None;
+        ui.column().fill().gap(0).children(|ui| {
+            super::run_header(ui, &run, &mut acts, connected);
+            ui.column().fill().px(inset).gap(0).children(|ui| {
+                if !view.full {
+                    next = step_strip(ui, &run, index);
+                }
                 let nested = step
                     .thread_id
-                    .as_ref()
+                    .as_deref()
                     .filter(|id| self.child.visible() && **id != self.child.id);
                 if let Some(parent) = nested {
-                    let id = &self.child.id;
-                    let label = self
-                        .product
-                        .catalogue
-                        .ids
-                        .get(id)
-                        .and_then(|&at| self.catalog.get(at))
-                        .map_or(id.as_str(), |s| s.title.as_str());
-                    let mut back = false;
                     ui.row()
                         .w_fill()
-                        .p(12)
-                        .gap(8)
+                        .px(14)
+                        .py(6)
                         .items_center()
                         .children(|ui| {
-                            back = assets::button(ui, "arrow-left", &def.title);
-                            ui.text(label).font_semibold().truncate().w_fill();
-                            close = assets::button(ui, "x", assets::t("common.close"));
+                            if assets::button(ui, "arrow-left", &def.title) {
+                                self.close_child();
+                                self.attach_step_thread(parent);
+                            }
+                            ui.text(&def.title).w_fill().truncate();
                         });
-                    if back {
-                        self.close_child();
-                        self.attach_step_thread(parent);
-                    }
                 } else {
-                    close = popup.header(ui, &run, def, step);
+                    close = view.header(ui, def, step);
                 }
                 ui.separator();
-                if self.child.visible() {
-                    ui.column().fill().pt(4).children(|ui| self.child_ui(ui));
-                    if self.child.id == step.thread_id.as_deref().unwrap_or_default() {
-                        self.session_composer(ui, &mut popup, &run, step);
+                ui.key((&run.id, &def.id), |ui| {
+                    if self.child.visible() {
+                        ui.column().fill().pt(4).children(|ui| self.child_ui(ui));
+                        if Some(&self.child.id) == step.thread_id.as_ref() {
+                            if run.attention.iter().any(|a| {
+                                a.step_id == def.id && a.remedy == super::WorkflowRemedy::Decide
+                            }) {
+                                ui.column().w_fill().p(14).children(|ui| {
+                                    super::step_actions(
+                                        ui,
+                                        &run,
+                                        def,
+                                        step,
+                                        &mut acts,
+                                        &mut self.product.workflows.notes,
+                                        connected,
+                                    );
+                                });
+                            }
+                            self.session_composer(ui, &mut view, &run, step);
+                        }
+                    } else {
+                        ui.scroll().fill().children(|ui| {
+                            ui.column().w_fill().p(18).gap(14).children(|ui| {
+                                if let Some(task) = run.task.as_deref().filter(|t| !t.is_empty()) {
+                                    let fill = ui.theme().muted;
+                                    ui.row().w_fill().justify_end().children(|ui| {
+                                        ui.column()
+                                            .max_w(520)
+                                            .rounded(15)
+                                            .px(14)
+                                            .py(9)
+                                            .bg(fill)
+                                            .children(|ui| {
+                                                ui.text(task).w_fill().selectable();
+                                            });
+                                    });
+                                }
+                                if def.kind == WorkflowStepKind::Human {
+                                    for (n, source) in run
+                                        .template
+                                        .steps
+                                        .iter()
+                                        .enumerate()
+                                        .filter(|(_, s)| s.next.contains(&def.id))
+                                    {
+                                        if let Some(result) = super::step_state(&run, n, source)
+                                            .and_then(|s| s.result.as_deref())
+                                            .filter(|r| !r.is_empty())
+                                        {
+                                            ui.row().w_fill().gap(8).items_center().children(
+                                                |ui| {
+                                                    canvas::sized_mark(
+                                                        ui,
+                                                        source.agent_id.as_deref(),
+                                                        19.,
+                                                    );
+                                                    ui.text(&source.title)
+                                                        .font_semibold()
+                                                        .truncate()
+                                                        .w_fill();
+                                                    if assets::button(
+                                                        ui,
+                                                        "arrow-right",
+                                                        &source.title,
+                                                    ) {
+                                                        next = Some(n);
+                                                    }
+                                                },
+                                            );
+                                            ui.text(result).w_fill().selectable();
+                                        }
+                                    }
+                                }
+                                let theme = ui.theme();
+                                ui.column()
+                                    .w_fill()
+                                    .p(16)
+                                    .gap(10)
+                                    .border(1, theme.border)
+                                    .rounded(16)
+                                    .bg(theme.surface)
+                                    .children(|ui| {
+                                        ui.text(&def.prompt)
+                                            .font_medium()
+                                            .text_size(15.)
+                                            .w_fill()
+                                            .selectable();
+                                        if step.status == S::Pending {
+                                            ui.text(assets::t("workflow.notStarted")).muted();
+                                        }
+                                        if !view.error.is_empty() {
+                                            ui.text(&view.error).text_color(theme.danger).w_fill();
+                                        }
+                                        if def.kind == WorkflowStepKind::Human
+                                            && def.send_back.len() == 1
+                                        {
+                                            let targets = def
+                                                .send_back
+                                                .iter()
+                                                .filter_map(|id| {
+                                                    run.template
+                                                        .steps
+                                                        .iter()
+                                                        .find(|s| &s.id == id)
+                                                        .map(|s| s.title.as_str())
+                                                })
+                                                .collect::<Vec<_>>()
+                                                .join(" · ");
+                                            ui.text(format_args!(
+                                                "{}  {targets}",
+                                                assets::t("workflow.sendBackTargets")
+                                            ))
+                                            .text_sm()
+                                            .muted()
+                                            .w_fill();
+                                        }
+                                        super::step_actions(
+                                            ui,
+                                            &run,
+                                            def,
+                                            step,
+                                            &mut acts,
+                                            &mut self.product.workflows.notes,
+                                            connected,
+                                        );
+                                    });
+                            });
+                        });
                     }
-                } else {
-                    ui.column().fill().center().p(22).gap(12).children(|ui| {
-                        ui.text(&def.prompt).w_fill().line_clamp(5);
-                        ui.text(assets::t("workflow.notStarted")).muted().w_fill();
-                    });
-                }
+                });
             });
-        };
-        if full {
-            ui.sheet(KEY)
-                .title(&def.title)
-                .edge_to_edge()
-                .size(width)
-                .children(|ui| body(ui, height));
-        } else {
-            let mut theme = ui.theme();
-            theme.scrim =
-                cpui::Color::hex(0x11182d).alpha(if theme.is_dark() { 0.5 } else { 0.23 });
-            theme.shadow = cpui::Color::hex(0x0c1329).alpha(0.08);
-            theme.radius_lg = 22.;
-            ui.with_theme(theme, |ui| {
-                ui.dialog(KEY)
-                    .title(&def.title)
-                    .compact()
-                    .w(584)
-                    .children(|ui| body(ui, (height - 64.).clamp(160., 526.)))
-            });
+        });
+        if !view.overlay
+            && !ui.has_overlay()
+            && self.product.dialogs.confirm.is_none()
+            && ui.input().preedit.is_empty()
+            && ui.take_key(cpui::Key::Escape)
+        {
+            close = true;
         }
-        if close || !ui.is_dialog_open(KEY) {
-            self.close_step_session(ui);
-        } else {
-            self.product.workflows.popup = Some(popup);
+        view.overlay = ui.has_overlay();
+        self.product.workflows.step_view = Some(view);
+        if close {
+            self.close_step_session();
+        } else if let Some(i) = next {
+            self.open_step_session(run.template.steps[i].id.clone());
+            if let Some(view) = self.product.workflows.step_view.as_mut() {
+                view.follow = false;
+            }
         }
+        self.apply_workflow_acts(acts);
     }
 
     fn session_composer(
         &mut self,
         ui: &mut Ui<'_>,
-        popup: &mut Popup,
+        view: &mut StepView,
         run: &WorkflowRun,
         step: &WorkflowStepState,
     ) {
@@ -235,6 +372,7 @@ impl Conversation {
             && !pending
             && !self.product.recovery.contains_key(&thread)
             && !self.drafts_send_blocked(&thread);
+        let default = self.running_send_mode(steer, false);
         let mut send = None;
         let mut change = None;
         let mut load = false;
@@ -248,8 +386,8 @@ impl Conversation {
             .pb(16)
             .gap(9)
             .children(|ui| {
-                if !popup.error.is_empty() {
-                    ui.text(&popup.error)
+                if !view.error.is_empty() {
+                    ui.text(&view.error)
                         .text_size(12.)
                         .text_color(theme.danger)
                         .w_fill()
@@ -316,7 +454,9 @@ impl Conversation {
                 } else {
                     "composer.send"
                 });
-                let enter = popup.focused
+                let focused = view.input.as_ref().is_some_and(|f| ui.is_focused(f));
+                let enter = focused
+                    && !ui.has_overlay()
                     && ui.input().preedit.is_empty()
                     && !ui.input().shift
                     && ui.take_key(cpui::Key::Enter);
@@ -329,13 +469,10 @@ impl Conversation {
                     .rounded(17)
                     .bg(theme.surface)
                     .shadow(9, 3, theme.foreground.alpha(0.055))
-                    .ring(
-                        3,
-                        theme.accent.alpha(if popup.focused { 0.065 } else { 0. }),
-                    )
+                    .ring(3, theme.accent.alpha(if focused { 0.065 } else { 0. }))
                     .border(
                         1,
-                        if popup.focused {
+                        if focused {
                             theme.accent.alpha(0.48)
                         } else {
                             theme.border_strong
@@ -348,7 +485,7 @@ impl Conversation {
                         let field = ui
                             .textarea(draft)
                             .w_fill()
-                            .multiline(if popup.full { 3 } else { 2 })
+                            .multiline(if view.full { 3 } else { 2 })
                             .max_rows(6)
                             .aria_label(label)
                             .placeholder(label)
@@ -356,8 +493,8 @@ impl Conversation {
                             .unframed()
                             .autofocus()
                             .response();
-                        popup.focused = field.focused();
                         changed = field.changed();
+                        view.input = Some(field);
                         let options = &self.child.options;
                         let has_access = options.iter().any(super::access_option);
                         if has_access || dormant.is_some() {
@@ -390,96 +527,58 @@ impl Conversation {
                         }
                         let can_send =
                             ready && change.is_none() && !load && !draft.trim().is_empty();
-                        if can_send && enter && !(busy && alternate && self.child.queued > 0) {
-                            send = Some(busy && alternate);
-                        }
-                        ui.row()
-                            .w_fill()
-                            .items_center()
-                            .gap(5)
-                            .flex_wrap()
-                            .children(|ui| {
-                                if active {
-                                    let mut danger = theme;
-                                    danger.foreground = theme.danger;
-                                    let square = assets::icon_color_at(
-                                        ui,
-                                        "square",
-                                        false,
-                                        theme.danger,
-                                        12.,
-                                    );
-                                    stop = ui.with_theme(danger, |ui| {
-                                        ui.button(assets::t("workflow.stopStep"))
-                                            .icon(&square)
-                                            .icon_size(12.)
-                                            .ghost()
-                                            .small()
-                                            .disabled(!self.product.connected || pending)
-                                            .clicked()
-                                    });
-                                } else if !busy && self.product.connected {
-                                    ui.text(assets::t("workflow.sendHint"))
-                                        .text_size(11.)
-                                        .muted()
-                                        .truncate()
-                                        .w_fill();
-                                }
-                                if pending {
-                                    crate::activity::loading(ui, 14.);
-                                }
-                                if !self.product.connected {
-                                    ui.text(assets::t("native.reconnecting"))
-                                        .muted()
-                                        .text_size(11.);
-                                }
-                                ui.spacer();
-                                if busy
-                                    && ui
-                                        .button(assets::t("workflow.interruptSend"))
-                                        .small()
-                                        .disabled(!can_send || self.child.queued > 0)
-                                        .clicked()
-                                {
-                                    send = Some(true);
-                                }
-                                let button = if steer {
-                                    "composer.steer"
-                                } else if busy {
-                                    "composer.queue"
-                                } else {
-                                    "composer.send"
-                                };
-                                let arrow = assets::icon_color_at(
-                                    ui,
-                                    "arrow-up",
-                                    false,
-                                    theme.accent_foreground,
-                                    16.,
-                                );
-                                let mut primary = theme;
-                                primary.radius = 18.;
-                                primary.control_height_sm = 31.;
-                                if ui.with_theme(primary, |ui| {
-                                    let action = ui
-                                        .button(assets::t(button))
-                                        .primary()
-                                        .small()
-                                        .disabled(!can_send);
-                                    if busy {
-                                        action.icon_end(&arrow).icon_end_size(15.).clicked()
-                                    } else {
-                                        action
-                                            .icon(&arrow)
-                                            .icon_size(16.)
-                                            .icon_only()
-                                            .tooltip(assets::t(button))
-                                            .clicked()
-                                    }
-                                }) {
-                                    send = Some(false);
-                                }
+                        if can_send && enter {
+                            send = Some(if alternate && steer {
+                                if default == "queue" { "steer" } else { "queue" }
+                            } else {
+                                default
                             });
+                        }
+                        ui.row().w_fill().items_center().gap(5).children(|ui| {
+                            if !self.product.connected {
+                                ui.text(assets::t("native.reconnecting")).text_sm().muted();
+                            } else {
+                                ui.text(assets::t("workflow.sendHint"))
+                                    .text_size(11.)
+                                    .muted()
+                                    .w_fill()
+                                    .truncate();
+                            }
+                            if pending {
+                                crate::activity::loading(ui, 14.);
+                            }
+                            if active || busy {
+                                stop = crate::chat::send_button(
+                                    ui,
+                                    assets::t("workflow.stopStep"),
+                                    self.product.connected && !pending,
+                                    true,
+                                );
+                            }
+                            if !busy || !draft.trim().is_empty() {
+                                let label = assets::t(if !busy {
+                                    "composer.send"
+                                } else if default == "steer" {
+                                    "composer.steer"
+                                } else {
+                                    "composer.queue"
+                                });
+                                if crate::chat::send_button(ui, label, can_send, false) {
+                                    send = Some(default);
+                                }
+                                if busy
+                                    && let Some(mode) = Self::running_options(
+                                        ui,
+                                        default,
+                                        can_send,
+                                        steer,
+                                        Some(self.child.queued == 0),
+                                    )
+                                {
+                                    send = Some(mode);
+                                }
+                            }
+                        });
                     });
                 if changed {
                     if !empty.is_empty() {
@@ -489,20 +588,13 @@ impl Conversation {
                     }
                     self.mark_draft(&thread);
                 }
-                if busy || active {
-                    ui.text(assets::t(if steer {
-                        "workflow.steerHint"
-                    } else {
-                        "workflow.sendHint"
-                    }))
-                    .text_size(11.)
-                    .muted()
-                    .truncate()
-                    .w_fill();
-                }
             });
-        if stop || resume {
-            popup.error.clear();
+        if stop && !active {
+            // An independent follow-up belongs to the step thread only. Its
+            // workflow has already consumed the result of the original turn.
+            self.action("threads.interrupt", json!({"threadId":thread}));
+        } else if stop || resume {
+            view.error.clear();
             self.rpc(
                 if stop {
                     "workflows.stopStep"
@@ -528,7 +620,7 @@ impl Conversation {
                     )
                 }
             };
-            popup.error.clear();
+            view.error.clear();
             self.child.access_pending = true;
             self.rpc(
                 method,
@@ -541,11 +633,14 @@ impl Conversation {
                     },
                 },
             );
-        } else if let Some(interrupt) = send
+        } else if let Some(mode) = send
             && let Some(text) = self.drafts.get(&thread).cloned()
         {
-            popup.error.clear();
-            if interrupt {
+            view.error.clear();
+            if mode == "interrupt" {
+                if self.child.queued > 0 {
+                    return;
+                }
                 self.product.pending_sends.insert(thread.clone());
                 self.rpc(
                     "threads.interrupt",
@@ -553,129 +648,212 @@ impl Conversation {
                     Pending::Workflow(Request::Interrupted { thread, text }),
                 );
             } else {
-                self.send_workflow_text(thread, text, if steer { "steer" } else { "queue" });
+                self.send_workflow_text(thread, text, mode);
             }
         }
     }
 }
 
-impl Popup {
-    fn header(
-        &mut self,
-        ui: &mut Ui<'_>,
-        run: &WorkflowRun,
-        def: &WorkflowStep,
-        step: &WorkflowStepState,
-    ) -> bool {
-        let mut close = false;
-        let (model, effort) = canvas::option_labels(def);
-        let mut detail =
-            canvas::display_model(model.or(def.agent_id.as_deref()).unwrap_or_default());
-        if let Some(e) = effort {
-            detail.push_str(" · ");
-            detail.push_str(&canvas::first_upper(e));
-        }
-        if step.rounds > 0 {
-            detail.push_str(" · ");
-            detail.push_str(&assets::t("workflow.round").replace("{n}", &step.rounds.to_string()));
-        }
-        ui.column().w_fill().px(18).py(15).gap(12).children(|ui| {
-            if self.full {
-                ui.row().w_fill().items_center().gap(8).children(|ui| {
-                    let icon =
-                        assets::icon_color_at(ui, "arrow-left", false, ui.theme().accent, 14.);
-                    close = ui
-                        .button(assets::t("workflow.backToCanvas"))
-                        .small()
-                        .ghost()
-                        .icon(&icon)
-                        .clicked();
-                    ui.text(&run.template.name)
-                        .text_size(12.)
-                        .muted()
-                        .truncate()
-                        .w_fill();
-                });
-            }
-            ui.row().w_fill().gap(10).items_center().children(|ui| {
-                canvas::sized_mark(ui, def.agent_id.as_deref(), 36.);
-                let narrow = ui.window_size().0 < 520.;
-                ui.column().gap(3).w_fill().children(|ui| {
-                    ui.row().gap(8).w_fill().items_center().children(|ui| {
-                        let max_title = if narrow {
-                            108.
-                        } else if self.full {
-                            340.
-                        } else {
-                            195.
-                        };
-                        ui.row().max_w(max_title).children(|ui| {
-                            let title = ui
-                                .text(&def.title)
-                                .font_semibold()
-                                .text_size(if self.full { 17. } else { 15. })
-                                .truncate()
-                                .response();
-                            ui.tooltip(&title, &def.title);
-                        });
-                        let theme = ui.theme();
-                        let color = canvas::status_color(&theme, step.status);
-                        ui.row()
-                            .h(20)
-                            .rounded_full()
-                            .px(7)
-                            .gap(4)
-                            .bg(color.alpha(0.09))
-                            .items_center()
-                            .children(|ui| {
-                                ui.row().w(5).h(5).rounded_full().bg(color).children(|_| {});
-                                ui.text(assets::t(canvas::status_key(step.status)))
-                                    .text_size(11.)
-                                    .text_color(color.mix(theme.foreground, 0.22));
-                            });
+fn step_strip(ui: &mut Ui<'_>, run: &WorkflowRun, selected: usize) -> Option<usize> {
+    let theme = ui.theme();
+    let mut next = None;
+    let steps = &run.template.steps;
+    let compact = ui.available_width() < steps.len() as f32 * 126. * theme.text_scale + 36.;
+    ui.column().w_fill().px(16).pt(6).pb(4).children(|ui| {
+        ui.row()
+            .w_fill()
+            .p(4)
+            .rounded(13)
+            .bg(theme.surface)
+            .border(1, theme.border)
+            .gap(4)
+            .items_center()
+            .children(|ui| {
+                if compact {
+                    if assets::button(ui, "chevron-left", assets::t("git.back")) && selected > 0 {
+                        next = Some(selected - 1);
+                    }
+                    let trigger = ui.column().w_fill().children(|ui| {
+                        ui.action_row(&steps[selected].title, None, |ui, _| {
+                            ui.row()
+                                .w_fill()
+                                .items_center()
+                                .gap(7)
+                                .h(30)
+                                .children(|ui| {
+                                    ui.text(format_args!("{} / {}", selected + 1, steps.len()))
+                                        .text_size(12.)
+                                        .muted();
+                                    ui.text(&steps[selected].title)
+                                        .text_sm()
+                                        .w_fill()
+                                        .truncate();
+                                    ui.image(&assets::icon(ui, "chevron-down", false))
+                                        .size(13, 13);
+                                });
+                        })
                     });
-                    ui.text(&detail).text_size(12.).muted().w_fill().truncate();
+                    ui.dropdown_menu(&trigger).children(|ui| {
+                        for (i, def) in steps.iter().enumerate() {
+                            let status =
+                                super::step_state(run, i, def).map_or(S::Pending, |s| s.status);
+                            if ui.key(&def.id, |ui| {
+                                ui.menu_item(format!(
+                                    "{} · {}",
+                                    def.title,
+                                    assets::t(canvas::status_key(status))
+                                ))
+                                .checked(i == selected)
+                                .clicked()
+                            }) {
+                                next = Some(i);
+                            }
+                        }
+                    });
+                    if assets::button(ui, "chevron-right", assets::t("workflow.next"))
+                        && selected + 1 < steps.len()
+                    {
+                        next = Some(selected + 1);
+                    }
+                } else {
+                    for (i, def) in steps.iter().enumerate() {
+                        let status =
+                            super::step_state(run, i, def).map_or(S::Pending, |s| s.status);
+                        let ink = canvas::status_color(&theme, status);
+                        let glyph = match status {
+                            S::Done => "circle-check",
+                            S::AwaitingDecision | S::AwaitingInput | S::NeedsAttention => {
+                                "circle-alert"
+                            }
+                            S::Running | S::Queued => "history",
+                            _ => "circle-help",
+                        };
+                        ui.column().w_fill().children(|ui| {
+                            ui.key(&def.id, |ui| {
+                                let response = ui.action_row(&def.title, None, |ui, r| {
+                                    let fill = if selected == i {
+                                        theme.accent.alpha(0.10)
+                                    } else if r.hovered() || r.focused() {
+                                        theme.muted
+                                    } else {
+                                        theme.surface
+                                    };
+                                    ui.row()
+                                        .w_fill()
+                                        .px(10)
+                                        .h(32)
+                                        .gap(7)
+                                        .rounded(9)
+                                        .bg(fill)
+                                        .items_center()
+                                        .children(|ui| {
+                                            ui.image(&assets::icon_color_at(
+                                                ui, glyph, false, ink, 15.,
+                                            ))
+                                            .size(15, 15);
+                                            ui.text(&def.title)
+                                                .text_size(13.)
+                                                .text_color(if selected == i {
+                                                    theme.accent
+                                                } else {
+                                                    theme.foreground
+                                                })
+                                                .w_fill()
+                                                .truncate();
+                                        });
+                                });
+                                ui.tooltip(&response, assets::t(canvas::status_key(status)));
+                                if response.clicked() {
+                                    next = Some(i);
+                                }
+                            });
+                        });
+                    }
+                }
+            });
+    });
+    next
+}
+
+impl StepView {
+    fn header(&mut self, ui: &mut Ui<'_>, def: &WorkflowStep, step: &WorkflowStepState) -> bool {
+        let mut close = false;
+        let theme = ui.theme();
+        let narrow = ui.available_width() < 560.;
+        ui.row()
+            .w_fill()
+            .px(16)
+            .py(10)
+            .gap(8)
+            .items_center()
+            .children(|ui| {
+                canvas::sized_mark(ui, def.agent_id.as_deref(), 24.);
+                ui.column().w_fill().gap(1).children(|ui| {
+                    ui.text(&def.title)
+                        .font_semibold()
+                        .text_size(14.)
+                        .w_fill()
+                        .truncate();
+                    if def.kind == WorkflowStepKind::Human {
+                        ui.text(
+                            assets::t("workflow.round")
+                                .replace("{n}", &step.rounds.max(1).to_string()),
+                        )
+                        .text_size(11.5)
+                        .muted();
+                        return;
+                    }
+                    let (model, effort) = canvas::option_labels(def);
+                    let detail = canvas::display_model(
+                        model
+                            .or(def.agent_id.as_deref())
+                            .unwrap_or_else(|| assets::t("workflow.humanStep")),
+                    );
+                    ui.text(format_args!("{}  {}", detail, effort.unwrap_or_default()))
+                        .text_size(11.5)
+                        .muted()
+                        .w_fill()
+                        .truncate();
                 });
+                let color = canvas::status_color(&theme, step.status);
+                ui.row()
+                    .px(7)
+                    .py(3)
+                    .rounded(8)
+                    .bg(color.alpha(0.095))
+                    .children(|ui| {
+                        ui.text(assets::t(canvas::status_key(step.status)))
+                            .text_size(11.5)
+                            .text_color(color.mix(theme.foreground, 0.22));
+                    });
                 if step.thread_id.is_some() {
-                    let label = if self.full {
-                        "workflow.restorePopup"
+                    let label = assets::t(if self.full {
+                        "item.showLess"
                     } else {
                         "workflow.openFull"
-                    };
-                    let mut theme = ui.theme();
-                    theme.secondary_foreground = theme.accent;
-                    theme.secondary = theme.surface.mix(theme.accent, 0.08);
-                    theme.radius = 11.;
-                    let icon = assets::icon_color_at(
+                    });
+                    if assets::button(
                         ui,
                         if self.full {
-                            "arrow-left"
+                            "panel-right-open"
                         } else {
                             "external-link"
                         },
-                        false,
-                        theme.accent,
-                        14.,
-                    );
-                    if ui.with_theme(theme, |ui| {
-                        let action = ui
-                            .button(assets::t(label))
-                            .small()
-                            .icon(&icon)
-                            .icon_size(14.);
-                        if narrow {
-                            action.icon_only().tooltip(assets::t(label)).clicked()
-                        } else {
-                            action.clicked()
-                        }
-                    }) {
+                        label,
+                    ) {
                         self.full = !self.full;
-                        ui.request_repaint();
                     }
                 }
-                close |= assets::button(ui, "x", assets::t("common.close"));
+                let label = assets::t("workflow.backToCanvas");
+                let icon =
+                    assets::icon_color_at(ui, "git-fork", false, theme.muted_foreground, 15.);
+                let b = ui.button(label).small().ghost().icon(&icon).icon_size(15.);
+                close = if narrow {
+                    b.icon_only().tooltip(label).clicked()
+                } else {
+                    b.clicked()
+                };
             });
-        });
         close
     }
 }

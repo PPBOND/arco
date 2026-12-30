@@ -60,7 +60,7 @@ impl Panel {
                 value.len()
             };
             if let Some(last) = previous {
-                if last == (order[0], order[1]) {
+                if order[1] != 0 && last == (order[0], order[1]) {
                     out.push('\t');
                 } else if !join {
                     out.push('\n');
@@ -75,6 +75,9 @@ impl Panel {
                 continue;
             }
             push([id, 0, 0], &entry.question, false);
+            for (i, text) in entry.guidance.iter().enumerate() {
+                push([id, 0, i as u64 + 1], text, false);
+            }
             if let Answer::Text(text) = &entry.state {
                 // A drag can cross an offscreen answer before it has been laid out.
                 let parsed;

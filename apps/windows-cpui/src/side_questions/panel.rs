@@ -222,7 +222,17 @@ impl Conversation {
             panel.following = !panel.following;
         }
         let current = panel.thread == self.selected;
-        let question = actions.ask.then(|| panel.draft.trim().to_owned());
+        let question = actions.ask.then(|| panel.draft.clone());
+        if actions.cancel_queued || actions.edit_queued {
+            if let Some(item) = panel.queue.pop_front()
+                && actions.edit_queued
+            {
+                panel.draft = item.text;
+                panel.focus = true;
+            }
+            panel.paused &= !panel.queue.is_empty();
+        }
+        let queued_steer = actions.resume_queue && panel.busy();
         self.product.side_questions.panel = Some(panel);
         if actions.close {
             self.close_side_chat();
@@ -230,15 +240,25 @@ impl Conversation {
             self.clear_side_chat();
         } else if actions.restart {
             self.restart_side_chat();
+        } else if actions.stop || actions.steer || actions.replace || queued_steer {
+            use super::SideAction;
+            self.control_side(if actions.stop {
+                SideAction::Stop
+            } else if queued_steer {
+                SideAction::SteerQueued
+            } else if actions.replace {
+                SideAction::StopAndSend
+            } else {
+                SideAction::Steer
+            });
+        } else if actions.resume_queue {
+            self.resume_side_queue();
         } else if let Some(question) = question {
             if self.ask_side(&question, None) {
-                self.product
-                    .side_questions
-                    .panel
-                    .as_mut()
-                    .unwrap()
-                    .draft
-                    .clear();
+                let panel = self.product.side_questions.panel.as_mut().unwrap();
+                panel.draft.clear();
+                panel.focus = true;
+                ui.request_repaint();
             }
         } else if let Some((id, question)) = actions.retry {
             self.ask_side(&question, Some(id));

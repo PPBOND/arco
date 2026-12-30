@@ -99,12 +99,17 @@ bundled catalogue in seven categories. A server has a page of its own in both.
 The [catalogue](assets/mcp-catalog.json) names who makes each server, its website, how to reach it
 and which keys it reads. Packages have a fixed version. Opening a card starts and sends nothing.
 A search looks through the catalogue on this computer. The public MCP Registry is asked only after
-a click on its row, which sends the words of the search and the page number. Its entries are
-untrusted. Arco builds only versioned npx and uvx commands and HTTPS addresses from them, and
+an edit on the Marketplace tab with online search enabled. After a 260 ms pause, a query of at
+least three characters is sent. Enter searches immediately, including shorter terms. The switch
+beside the search field keeps searches local when off. Only search terms and pagination
+parameters go to the public registry. Its entries are untrusted.
+Arco builds only versioned npx and uvx commands and HTTPS addresses from them, and
 leaves out variables that decide which code runs.
 
-**Add** saves a server for the agents chosen on its page: Codex, Claude Code and added accounts of
-both. Each agent keeps its own list and switch. An agent whose own file already has a server of
+**Add** saves a server for the agents chosen on its page. Codex and Claude Code, including added
+accounts, support general MCP entries. Hindsight also works with Pi and ACP agents through the
+installed DevSessionArchive connector. A disabled agent can be configured without turning it on.
+Each agent keeps its own list and switch. An agent whose own file already has a server of
 that name is left out. A server of the user's own is a command as in a terminal, an HTTPS address
 (HTTP on loopback) or a pasted `mcpServers` configuration, which can hold several servers.
 
@@ -131,6 +136,14 @@ executable for JSON arguments. Batch launchers are rejected before the change is
 
 If DevSessionArchive is installed, **Hindsight · VM** reuses its local connector and SSH tunnel.
 The other Hindsight entry expects a local HTTP service. Neither installs a backend.
+
+## Harness updates on Windows
+
+In **Settings → Harness**, the Codex update button opens the verified version manager with the
+stable release already selected. Install and switch there to keep the existing system copy.
+For a manually selected Magpie executable, confirm the old path before switching. Arco checks
+the Windows asset size and SHA-256 against the GitHub release and removes the confirmed old
+executable only after a successful switch. It leaves the containing folder and session data alone.
 
 ## Sending messages
 
@@ -328,6 +341,15 @@ retry if all 12 are busy. Closing a panel releases its native chat. A reopened
 panel shows up to 12 previous exchanges for reference. Arco keeps the 12 most
 recent closed panels in memory and retains unsent drafts separately by
 conversation until exit. The next side chat starts with fresh native context.
+
+During an answer, Enter uses the running send preference. For Codex, use
+Ctrl+Enter (Cmd+Enter on macOS) or the send menu to choose the other action.
+Other providers queue follow-ups. The panel holds up to eight. Each keeps
+its context mode and inference options. Only a successful answer advances the
+queue. A stop, failure, panel close or disconnect pauses it until the user sends
+the head again. Codex can steer the current side turn. Magpie and Claude Code
+offer **Stop and send** instead. This submits the replacement as a new question
+after cancellation of the current side request, leaving the main task alone.
 
 The divider starts at approximately 60/40 on wide windows. On narrow windows,
 the side chat sits below the main chat. It shows only side questions and their

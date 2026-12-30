@@ -371,54 +371,6 @@ fn prompt_copy(kind: WorkflowStepKind) -> (&'static str, &'static str) {
     (assets::t(hint), assets::t(example))
 }
 
-pub(super) fn prompt_dialog(ui: &mut Ui<'_>, editor: &mut Editor) {
-    if !ui.is_dialog_open("workflow-prompt") {
-        editor.prompt_draft = None;
-        return;
-    }
-    let Some((id, draft)) = &mut editor.prompt_draft else {
-        return;
-    };
-    let Some(step) = editor.template.steps.iter_mut().find(|s| s.id == *id) else {
-        ui.close_dialog("workflow-prompt");
-        return;
-    };
-    let label = assets::t(if step.kind == WorkflowStepKind::Human {
-        "workflow.question"
-    } else {
-        "workflow.task"
-    });
-    let rows = ((ui.window_size().1 - 200.) / 24.).clamp(4., 15.) as u32;
-    ui.dialog("workflow-prompt")
-        .title(label)
-        .w(540)
-        .children(|ui| {
-            ui.text(&step.title).muted().truncate().w_fill();
-            let (hint, example) = prompt_copy(step.kind);
-            ui.text(hint).text_size(12.).muted().w_fill();
-            ui.textarea(draft)
-                .placeholder(example)
-                .w_fill()
-                .multiline(rows)
-                .autofocus()
-                .aria_label(label);
-            let (cancel, done) = crate::settings::dialog_footer(ui, |ui| {
-                (
-                    ui.button(assets::t("common.cancel")).ghost().clicked(),
-                    ui.button(assets::t("workflow.applyPrompt"))
-                        .primary()
-                        .clicked(),
-                )
-            });
-            if done {
-                step.prompt = std::mem::take(draft);
-            }
-            if done || cancel {
-                ui.close_dialog("workflow-prompt");
-            }
-        });
-}
-
 fn identity(ui: &mut Ui<'_>, step: &mut WorkflowStep, agents: &[(String, String)]) {
     ui.row().w_fill().gap(6).items_center().children(|ui| {
         let mut title = ui.theme();
@@ -520,45 +472,6 @@ fn model_fields(
     }
 }
 
-pub(super) fn quick_dialog(
-    ui: &mut Ui<'_>,
-    editor: &mut Editor,
-    agents: &[(String, String)],
-    policy_agent: bool,
-    acts: &mut Vec<Act>,
-) {
-    let key = "workflow-model";
-    if !ui.is_dialog_open(key) {
-        return;
-    }
-    let Some(step) = editor
-        .template
-        .steps
-        .iter_mut()
-        .find(|s| Some(&s.id) == editor.selected.as_ref())
-    else {
-        return;
-    };
-    ui.dialog(key)
-        .title(assets::t("workflow.properties"))
-        .w(380)
-        .children(|ui| {
-            identity(ui, step, agents);
-            model_fields(
-                ui,
-                step,
-                agents,
-                &editor.options,
-                &editor.options_pending,
-                policy_agent,
-                acts,
-            );
-            if ui.button(assets::t("common.close")).primary().clicked() {
-                ui.close_dialog(key);
-            }
-        });
-}
-
 pub(super) fn inspector(
     ui: &mut Ui<'_>,
     editor: &mut Editor,
@@ -598,39 +511,85 @@ pub(super) fn inspector(
             "workflow.task"
         };
         ui.row().w_fill().items_center().gap(6).children(|ui| {
-            caption(ui, task);
-            ui.spacer();
-            let mut theme = ui.theme();
-            theme.foreground = theme.accent;
-            let icon = assets::icon_color_at(ui, "external-link", false, theme.accent, 13.);
-            if ui.with_theme(theme, |ui| {
-                ui.button(assets::t("workflow.expandPrompt"))
-                    .ghost()
-                    .small()
-                    .icon(&icon)
-                    .clicked()
-            }) {
-                editor.prompt_draft = Some((step.id.clone(), step.prompt.clone()));
-                ui.open_dialog("workflow-prompt");
+            ui.text(assets::t(task))
+                .text_size(13.)
+                .font_medium()
+                .w_fill();
+            let mode = if editor.wide_prompt {
+                "item.showLess"
+            } else {
+                "workflow.expandPrompt"
+            };
+            let icon = assets::icon_color_at(
+                ui,
+                if editor.wide_prompt {
+                    "panel-right-close"
+                } else {
+                    "panel-right-open"
+                },
+                false,
+                ui.theme().muted_foreground,
+                14.,
+            );
+            if ui
+                .button(assets::t(mode))
+                .small()
+                .ghost()
+                .icon(&icon)
+                .icon_size(14.)
+                .clicked()
+            {
+                editor.wide_prompt = !editor.wide_prompt;
+                editor.focus_prompt = true;
             }
         });
         let (hint, example) = prompt_copy(step.kind);
-        ui.text(hint).text_size(12.).muted().w_fill();
-        group(ui, |ui| {
-            let mut theme = ui.theme();
-            theme.font_size = 13.5;
-            ui.column().w_fill().py(7).children(|ui| {
-                ui.with_theme(theme, |ui| {
-                    ui.textarea(&mut step.prompt)
-                        .placeholder(example)
-                        .multiline(3)
-                        .max_rows(9)
-                        .unframed()
-                        .aria_label(assets::t(task))
-                        .w_fill();
-                })
+        let theme = ui.theme();
+        let expanded = editor.wide_prompt;
+        let rows = if expanded { 5 } else { 3 };
+        let max_rows = if expanded {
+            ((ui.window_size().1 - 340.) / 25.).clamp(8., 16.) as u32
+        } else {
+            8
+        };
+        ui.column()
+            .w_fill()
+            .p(11)
+            .rounded(12)
+            .gap(8)
+            .border(1, theme.border_strong)
+            .bg(theme.background.mix(theme.surface, 0.45))
+            .children(|ui| {
+                let field = ui
+                    .textarea(&mut step.prompt)
+                    .placeholder(example)
+                    .multiline(rows)
+                    .max_rows(max_rows)
+                    .unframed()
+                    .aria_label(assets::t(task))
+                    .w_fill()
+                    .response();
+                if std::mem::take(&mut editor.focus_prompt) {
+                    ui.focus(&field);
+                }
+                ui.row().w_fill().gap(6).items_center().children(|ui| {
+                    if let Some(id) = step.agent_id.as_deref() {
+                        canvas::sized_mark(ui, Some(arco_proto::harness_of(id)), 16.);
+                        let name = agents
+                            .iter()
+                            .find(|(agent, _)| agent == id)
+                            .map_or(id, |(_, name)| name.as_str());
+                        ui.text(name)
+                            .text_size(11.5)
+                            .muted()
+                            .w_fill()
+                            .truncate()
+                            .tooltip(hint);
+                    } else {
+                        ui.text(hint).text_size(11.5).muted().w_fill();
+                    }
+                });
             });
-        });
         model_fields(
             ui,
             step,

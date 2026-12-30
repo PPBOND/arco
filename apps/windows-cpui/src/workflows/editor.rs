@@ -23,7 +23,9 @@ use crate::{Conversation, application::Pending, assets};
 const POLICY_AGENT: &str = "antigravity";
 
 mod inspector;
-use inspector::{branch, inspector, prompt_dialog};
+use inspector::{branch, inspector};
+mod launch;
+pub(super) use launch::LaunchDraft;
 
 fn new_id(prefix: &str) -> String {
     static NEXT: AtomicU32 = AtomicU32::new(0);
@@ -51,7 +53,13 @@ pub(crate) struct Editor {
     link_error: bool,
     template: WorkflowTemplate,
     selected: Option<String>,
-    prompt_draft: Option<(String, String)>,
+    wide_prompt: bool,
+    focus_prompt: bool,
+    run_field: Option<cpui::Response>,
+    focus_run: bool,
+    parallel: Option<Vec<String>>,
+    edit_template: bool,
+    switch_template: Option<String>,
     options: HashMap<String, StepOptions>,
     options_pending: HashSet<String>,
     start_open: bool,
@@ -81,7 +89,13 @@ impl Editor {
             panel: false,
             link_error: false,
             selected: template.steps.first().map(|s| s.id.clone()),
-            prompt_draft: None,
+            wide_prompt: false,
+            focus_prompt: false,
+            run_field: None,
+            focus_run: false,
+            parallel: None,
+            edit_template: false,
+            switch_template: None,
             template,
             options: HashMap::new(),
             options_pending: HashSet::new(),
@@ -93,7 +107,7 @@ impl Editor {
     }
 
     pub(super) fn unchanged(&self, draft: &WorkflowTemplate) -> bool {
-        self.template == *draft && self.prompt_draft.is_none() && !self.start_open
+        self.template == *draft && !self.start_open
     }
 
     pub(super) fn saved(&mut self, draft: &WorkflowTemplate, template: &WorkflowTemplate) -> bool {
@@ -319,7 +333,10 @@ impl Editor {
             self.gesture.pick = None;
         }
         match hit {
-            Hit::Card(id) => self.selected = Some(id),
+            Hit::Card(id) => {
+                self.selected = Some(id);
+                self.panel = true;
+            }
             Hit::Edit(Edit::Pick(id, back)) => {
                 self.gesture.pick = back.map(|back| (id.clone(), back));
                 self.selected = Some(id);
@@ -352,15 +369,13 @@ impl Editor {
             }
             Hit::Edit(Edit::Delete(id)) => self.remove(&id),
             Hit::Edit(Edit::Prompt(id)) => {
-                self.selected = Some(id.clone());
-                if let Some(step) = self.step_mut(&id) {
-                    self.prompt_draft = Some((id, step.prompt.clone()));
-                    ui.open_dialog("workflow-prompt");
-                }
+                self.selected = Some(id);
+                self.panel = true;
+                self.focus_prompt = true;
             }
             Hit::Edit(Edit::Model(id)) => {
                 self.selected = Some(id);
-                ui.open_dialog("workflow-model");
+                self.panel = true;
             }
         }
         ui.request_repaint();
@@ -543,6 +558,8 @@ fn first_step(ui: &mut Ui<'_>, editor: &mut Editor, agent: Option<&str>) {
                         theme.accent,
                     ) {
                         editor.add_after(WorkflowStepKind::Agent, agent.map(str::to_owned));
+                        editor.panel = true;
+                        editor.focus_prompt = true;
                     }
                     if choice(
                         ui,
@@ -552,6 +569,8 @@ fn first_step(ui: &mut Ui<'_>, editor: &mut Editor, agent: Option<&str>) {
                         theme.warning,
                     ) {
                         editor.add_after(WorkflowStepKind::Human, None);
+                        editor.panel = true;
+                        editor.focus_prompt = true;
                     }
                     ui.row().pt(10).children(|ui| {
                         ui.text(assets::t("workflow.starters"))
@@ -611,8 +630,10 @@ impl Conversation {
             .bg(canvas::board(&theme))
             .gap(0)
             .children(|ui| {
-                header(ui, &mut editor, &agents, can_save, &mut acts);
-                if !editor.template.steps.is_empty() {
+                if !editor.start_open {
+                    header(ui, &mut editor, &agents, can_save, &mut acts);
+                }
+                if !editor.start_open && !editor.template.steps.is_empty() {
                     let pick = editor.gesture.pick.as_ref().map(|(_, back)| *back);
                     let key = match pick {
                         Some(true) => "workflow.pickBack",
@@ -627,128 +648,170 @@ impl Conversation {
                         .justify_center()
                         .items_center()
                         .children(|ui| {
-                            ui.text(assets::t(key)).text_size(12.).text_color(
-                                if pick == Some(true) || editor.link_error {
+                            ui.text(assets::t(key))
+                                .text_size(12.)
+                                .truncate()
+                                .text_color(if pick == Some(true) || editor.link_error {
                                     theme.danger
                                 } else if pick.is_some() {
                                     theme.accent
                                 } else {
                                     theme.muted_foreground
-                                },
-                            );
+                                });
                             if pick.is_some() && assets::button(ui, "x", assets::t("common.cancel"))
                             {
                                 editor.gesture.pick = None;
                             }
                         });
                 }
-                ui.row().fill().gap(0).children(|ui| {
-                    let mut hits = Vec::new();
-                    ui.scroll().both_axes().fill().children(|ui| {
-                        if editor.template.steps.is_empty() {
-                            first_step(ui, &mut editor, agents.first().map(|a| a.0.as_str()));
-                            return;
-                        }
-                        let canvas = Canvas {
-                            steps: &editor.template.steps,
-                            run: None,
-                            reveal: false,
-                            selected: editor.selected.as_deref().filter(|_| {
-                                editor.gesture.actions
-                                    || editor.gesture.pick.is_some()
-                                    || editor.panel
-                            }),
-                            editing: true,
-                            connected: self.product.connected,
-                        };
-                        canvas.show(ui, &mut hits, Some(&mut editor.gesture), |_, _, _| {});
+                if editor.start_open {
+                    ui.column().fill().center().px(16).children(|ui| {
+                        ui.column().w_fill().max_w(720).children(|ui| {
+                            if self.launch_card(ui, &mut editor, can_save, true) {
+                                editor.start_open = false;
+                                acts.push(Act::Save { then_start: true });
+                            }
+                        });
                     });
-                    for hit in hits {
-                        editor.handle(ui, hit, agents.first().map(|a| a.0.as_str()));
+                    return;
+                }
+                let width = ui.available_width();
+                let compact = width < 760. * theme.text_scale.clamp(1., 1.25);
+                if editor.panel
+                    && !ui.has_overlay()
+                    && editor.gesture.pick.is_none()
+                    && (compact || !editor.gesture.actions)
+                    && ui.input().preedit.is_empty()
+                    && ui.take_key(cpui::Key::Escape)
+                {
+                    if editor.wide_prompt {
+                        editor.wide_prompt = false;
+                    } else {
+                        editor.panel = false;
+                    }
+                }
+                ui.row().fill().gap(0).children(|ui| {
+                    if !compact || !editor.panel || editor.selected.is_none() {
+                        let mut hits = Vec::new();
+                        ui.scroll().both_axes().fill().children(|ui| {
+                            if editor.template.steps.is_empty() {
+                                first_step(ui, &mut editor, agents.first().map(|a| a.0.as_str()));
+                                return;
+                            }
+                            let canvas = Canvas {
+                                steps: &editor.template.steps,
+                                run: None,
+                                reveal: false,
+                                selected: editor.selected.as_deref().filter(|_| {
+                                    editor.gesture.actions
+                                        || editor.gesture.pick.is_some()
+                                        || editor.panel
+                                }),
+                                editing: true,
+                                connected: self.product.connected,
+                            };
+                            canvas.show(ui, &mut hits, Some(&mut editor.gesture), |_, _, _| {});
+                        });
+                        for hit in hits {
+                            editor.handle(ui, hit, agents.first().map(|a| a.0.as_str()));
+                        }
                     }
                     if editor.panel
                         && let Some(selected) = editor.selected.clone()
                     {
-                        let panel_w = (ui.available_width() * 0.31).clamp(278., 350.);
-                        // Reserve the toolbar, window chrome and panel header. Let short
-                        // inspectors end at the last action instead of stretching to the floor.
-                        let panel_h = (self.conversation_height(ui) - 184.).max(120.);
+                        let panel_w = if compact {
+                            width
+                        } else if editor.wide_prompt {
+                            (width * 0.46).min(620.).max(350.)
+                        } else {
+                            (width * 0.34).clamp(336., 408.)
+                        };
+                        let panel_h = (self.conversation_height(ui) - 177.).max(120.);
                         ui.column()
                             .w(panel_w)
                             .h_fill()
-                            .pr(13)
-                            .pb(14)
-                            .pt(6)
+                            .bg(theme.surface)
+                            .border(1, theme.border)
+                            .gap(0)
                             .children(|ui| {
-                                ui.column()
+                                ui.row()
                                     .w_fill()
-                                    .bg(theme.surface)
-                                    .border(1, theme.foreground.alpha(0.1))
-                                    .rounded(20)
-                                    .shadow(14, 4, cpui::Color::hex(0).alpha(0.065))
-                                    .p(15)
-                                    .gap(8)
+                                    .px(14)
+                                    .h(48)
+                                    .gap(7)
+                                    .items_center()
                                     .children(|ui| {
-                                        ui.row().w_fill().items_center().gap(7).children(|ui| {
-                                            let icon = assets::icon_color_at(
-                                                ui,
-                                                "settings",
-                                                false,
-                                                theme.muted_foreground,
-                                                15.,
-                                            );
-                                            ui.image(&icon).size(15, 15);
+                                        let count = editor.template.steps.len();
+                                        if compact {
+                                            let choices: Vec<_> = editor
+                                                .template
+                                                .steps
+                                                .iter()
+                                                .map(|s| (s.id.as_str(), s.title.as_str()))
+                                                .collect();
+                                            let mut picked = selected.as_str();
+                                            if ui
+                                                .select(&mut picked, &choices)
+                                                .aria_label(assets::t("workflow.properties"))
+                                                .w_fill()
+                                                .changed()
+                                            {
+                                                editor.selected = Some(picked.to_owned());
+                                            }
+                                        } else {
                                             ui.text(assets::t("workflow.properties"))
-                                                .text_size(11.5)
-                                                .muted()
-                                                .font_medium()
+                                                .font_semibold()
+                                                .text_size(14.)
                                                 .w_fill();
+                                            if let Some(at) = editor
+                                                .template
+                                                .steps
+                                                .iter()
+                                                .position(|s| s.id == selected)
+                                            {
+                                                ui.text(format_args!("{} / {count}", at + 1))
+                                                    .tabular_nums(true)
+                                                    .text_size(12.)
+                                                    .muted();
+                                            }
                                             if let Some((i, n)) =
                                                 branch(&editor.template.steps, &selected)
                                             {
-                                                ui.text(format!(
-                                                    "{} {i} / {n}",
+                                                ui.text(format_args!(
+                                                    "{} {i}/{n}",
                                                     assets::t("workflow.branch")
                                                 ))
                                                 .muted()
                                                 .text_size(11.);
                                             }
-                                            if assets::button(ui, "x", assets::t("common.close")) {
-                                                editor.panel = false;
-                                            }
-                                        });
-                                        ui.key(&selected, |ui| {
-                                            ui.scroll().w_fill().max_h(panel_h).children(|ui| {
-                                                let mut controls = theme;
-                                                controls.font_size = 13.;
-                                                controls.control_height = 28.;
-                                                if controls.is_dark() {
-                                                    controls.accent =
-                                                        theme.accent.mix(theme.foreground, 0.33);
-                                                    controls.danger =
-                                                        theme.danger.mix(theme.foreground, 0.24);
-                                                }
-                                                ui.with_theme(controls, |ui| {
-                                                    inspector(
-                                                        ui,
-                                                        &mut editor,
-                                                        &agents,
-                                                        policy_agent,
-                                                        &mut acts,
-                                                    )
-                                                })
-                                            })
+                                        }
+                                        if assets::button(ui, "x", assets::t("common.close")) {
+                                            editor.panel = false;
+                                        }
+                                    });
+                                ui.separator();
+                                ui.key(&selected, |ui| {
+                                    ui.scroll().w_fill().max_h(panel_h).children(|ui| {
+                                        ui.column().w_fill().p(16).children(|ui| {
+                                            let mut controls = theme;
+                                            controls.font_size = 13.;
+                                            controls.control_height = 30.;
+                                            ui.with_theme(controls, |ui| {
+                                                inspector(
+                                                    ui,
+                                                    &mut editor,
+                                                    &agents,
+                                                    policy_agent,
+                                                    &mut acts,
+                                                )
+                                            });
                                         });
                                     });
+                                });
                             });
                     }
                 });
             });
-        if editor.start_open && self.run_dialog(ui, &mut editor, can_save) {
-            acts.push(Act::Save { then_start: true });
-        }
-        prompt_dialog(ui, &mut editor);
-        inspector::quick_dialog(ui, &mut editor, &agents, policy_agent, &mut acts);
         let mut back = false;
         for act in acts {
             match act {
@@ -810,25 +873,30 @@ fn header(
             return;
         }
         ui.row().w(1).h(18).bg(divider).children(|_| {});
+        let compact = ui.available_width() < 635. * ui.theme().text_scale;
         let plus = assets::icon_color_at(ui, "plus", false, ui.theme().foreground, 13.);
         let first_agent = agents.first().map(|a| a.0.clone());
-        if ui
-            .button(assets::t("workflow.addAgentStep"))
-            .ghost()
-            .icon(&plus)
-            .small()
-            .clicked()
-        {
+        let add = |ui: &mut Ui<'_>, label: &'static str, name: &str| {
+            let icon = assets::icon_color_at(ui, name, false, ui.theme().muted_foreground, 15.);
+            let b = ui.button(assets::t(label)).ghost().small();
+            if compact {
+                b.icon(&icon)
+                    .icon_only()
+                    .tooltip(assets::t(label))
+                    .clicked()
+            } else {
+                b.icon(&plus).clicked()
+            }
+        };
+        if add(ui, "workflow.addAgentStep", "bot") {
             editor.add_after(WorkflowStepKind::Agent, first_agent);
+            editor.panel = true;
+            editor.focus_prompt = true;
         }
-        if ui
-            .button(assets::t("workflow.addHumanStep"))
-            .ghost()
-            .icon(&plus)
-            .small()
-            .clicked()
-        {
+        if add(ui, "workflow.addHumanStep", "hand") {
             editor.add_after(WorkflowStepKind::Human, None);
+            editor.panel = true;
+            editor.focus_prompt = true;
         }
         if editor.selected.is_some() {
             if assets::button(ui, "settings", assets::t("workflow.properties")) {
@@ -836,12 +904,12 @@ fn header(
                 editor.panel = !editor.panel;
             }
         }
-        if ui
-            .button(assets::t("workflow.arrange"))
-            .small()
-            .ghost()
-            .clicked()
-        {
+        let arrange = assets::t("workflow.arrange");
+        if if compact {
+            assets::button(ui, "layers", arrange)
+        } else {
+            ui.button(arrange).small().ghost().clicked()
+        } {
             for step in &mut editor.template.steps {
                 step.x = 0.;
                 step.y = 0.;
@@ -865,7 +933,8 @@ fn header(
             .clicked()
         {
             editor.start_open = true;
-            ui.open_dialog("workflow-launch");
+            editor.focus_run = true;
+            editor.parallel = None;
         }
     });
 }
@@ -879,212 +948,6 @@ impl Editor {
             "task": self.task,
             "isolateParallel": isolates && self.isolate && !self.parallel_titles().is_empty()
         })
-    }
-}
-
-impl Conversation {
-    /// A saved workflow starts from its exact revision, without writing a
-    /// template or borrowing any text or attachments from the chat draft.
-    pub(crate) fn new_workflow_button(&mut self, ui: &mut Ui<'_>) {
-        let pending = self.product.pending.values().any(|p| {
-            matches!(p,
-            Pending::Workflow(Request::StartedFromChat(view)) if *view == self.view)
-        });
-        let mut selected = None;
-        let mut create = false;
-        ui.row().w_fill().justify_center().pb(4).children(|ui| {
-            let icon = assets::icon_color_at(ui, "git-fork", false, ui.theme().accent, 15.);
-            let button = ui
-                .button(assets::t("workflow.templates"))
-                .icon(&icon)
-                .icon_size(15.)
-                .small()
-                .outline()
-                .disabled(!self.product.connected || pending)
-                .response();
-            if button.clicked() {
-                self.load_workflows();
-            }
-            ui.dropdown_menu(&button).children(|ui| {
-                let state = &self.product.workflows;
-                if state.templates_load == super::Load::Loading {
-                    ui.menu_label(assets::t("common.loading"));
-                } else if state.templates_load == super::Load::Failed {
-                    if ui.menu_item(assets::t("common.retry")).clicked() {
-                        self.fetch_templates();
-                    }
-                } else {
-                    let flow = assets::icon(ui, "git-fork", false);
-                    for template in &state.templates {
-                        if ui.menu_item(&template.name).icon(&flow).clicked() {
-                            selected = Some(template.clone());
-                        }
-                    }
-                    if !state.templates.is_empty() {
-                        ui.menu_separator();
-                    }
-                }
-                let plus = assets::icon(ui, "plus", false);
-                create = ui
-                    .menu_item(assets::t("workflow.newTemplate"))
-                    .icon(&plus)
-                    .clicked();
-            });
-        });
-        if create {
-            self.open_workflows(Page::Template(None));
-            return;
-        }
-        if let Some(template) = selected {
-            let mut editor = Editor::new(Some(template));
-            editor.start_open = true;
-            self.product.workflows.quick = Some((self.view, Box::new(editor)));
-            ui.open_dialog("workflow-launch");
-        }
-        if self
-            .product
-            .workflows
-            .quick
-            .as_ref()
-            .is_some_and(|(view, _)| *view == self.view)
-            && let Some((view, mut editor)) = self.product.workflows.quick.take()
-        {
-            let ready = !pending && self.can_save_template(&editor.template.id);
-            if self.run_dialog(ui, &mut editor, ready) {
-                self.rpc(
-                    "workflows.start",
-                    editor.run_params(self.full_access()),
-                    Pending::Workflow(Request::StartedFromChat(view)),
-                );
-            } else if editor.start_open {
-                self.product.workflows.quick = Some((view, editor));
-            }
-        }
-    }
-
-    fn run_dialog(&self, ui: &mut Ui<'_>, editor: &mut Editor, ready: bool) -> bool {
-        let key = "workflow-launch";
-        if !ui.is_dialog_open(key) {
-            editor.start_open = false;
-            return false;
-        }
-        let projects: Vec<_> = self
-            .product
-            .catalogue
-            .projects
-            .iter()
-            .filter(|p| p.exists && !p.hidden)
-            .map(|p| (p.path.as_str(), p.name.as_str()))
-            .collect();
-        if editor.cwd.is_empty() && !projects.is_empty() {
-            let current = crate::sidebar::path_key(&self.product.cwd);
-            editor.cwd = projects
-                .iter()
-                .find(|(path, _)| crate::sidebar::path_key(path) == current)
-                .unwrap_or(&projects[0])
-                .0
-                .to_owned();
-        }
-        let parallel = if self.full_access() {
-            editor.parallel_titles()
-        } else {
-            Vec::new()
-        };
-        let reserve = if parallel.is_empty() { 320. } else { 390. };
-        let rows = ((ui.window_size().1 - reserve) / 24.).clamp(2., 4.) as u32;
-        let mut run = false;
-        ui.dialog(key)
-            .title(&editor.template.name)
-            .w(480)
-            .children(|ui| {
-                let theme = ui.theme();
-                ui.column().w_fill().gap(6).children(|ui| {
-                    let project = assets::t("workflow.project");
-                    ui.text(project).text_sm().font_medium();
-                    if projects.is_empty() {
-                        ui.text(assets::t("sidebar.noProjects"))
-                            .text_sm()
-                            .muted()
-                            .w_fill();
-                    } else {
-                        let mut cwd = editor.cwd.as_str();
-                        if ui
-                            .select(&mut cwd, &projects)
-                            .w_fill()
-                            .aria_label(project)
-                            .changed()
-                        {
-                            editor.cwd = cwd.to_owned();
-                        }
-                        ui.text(&editor.cwd)
-                            .text_size(11.5)
-                            .muted()
-                            .truncate()
-                            .w_fill();
-                    }
-                });
-                ui.column().w_fill().gap(6).children(|ui| {
-                    let task = assets::t("workflow.runTask");
-                    ui.text(task).text_sm().font_medium();
-                    let mut field = theme;
-                    field.ring = theme.accent.alpha(0.16);
-                    ui.with_theme(field, |ui| {
-                        ui.textarea(&mut editor.task)
-                            .aria_label(task)
-                            .multiline(rows)
-                            .max_rows(rows)
-                            .autofocus()
-                            .w_fill();
-                    });
-                    ui.text(assets::t("workflow.runHint"))
-                        .text_size(12.)
-                        .muted()
-                        .w_fill();
-                });
-                if !parallel.is_empty() {
-                    ui.column()
-                        .w_fill()
-                        .gap(4)
-                        .p(10)
-                        .rounded(10)
-                        .bg(theme.muted.alpha(0.4))
-                        .children(|ui| {
-                            ui.switch(&mut editor.isolate, assets::t("workflow.isolate"));
-                            ui.text(parallel.join(", "))
-                                .text_size(12.)
-                                .muted()
-                                .truncate()
-                                .w_fill();
-                        });
-                }
-                let valid = projects
-                    .iter()
-                    .any(|(path, _)| !path.is_empty() && *path == editor.cwd);
-                let (cancel, start) = crate::settings::dialog_footer(ui, |ui| {
-                    let arrow = assets::icon_color_at(
-                        ui,
-                        "arrow-right",
-                        false,
-                        theme.accent_foreground,
-                        14.,
-                    );
-                    (
-                        ui.button(assets::t("common.cancel")).ghost().clicked(),
-                        ui.button(assets::t("workflow.run"))
-                            .icon(&arrow)
-                            .icon_size(14.)
-                            .primary()
-                            .disabled(!ready || !valid)
-                            .clicked(),
-                    )
-                });
-                if cancel || start {
-                    ui.close_dialog(key);
-                    editor.start_open = false;
-                    run = start;
-                }
-            });
-        run
     }
 }
 

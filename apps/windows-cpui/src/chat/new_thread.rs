@@ -62,9 +62,15 @@ impl Conversation {
     }
     pub(crate) fn default_send_mode(&self) -> &'static str {
         // There is no later turn that a message for such a child could wait for.
-        if self.guided_child()
-            || self.can_steer() && self.product.prefs["runningSendMode"] != "queue"
-        {
+        if self.guided_child() {
+            "steer"
+        } else {
+            self.running_send_mode(self.can_steer(), false)
+        }
+    }
+
+    pub(crate) fn running_send_mode(&self, can_steer: bool, alternate: bool) -> &'static str {
+        if can_steer && ((self.product.prefs["runningSendMode"] != "queue") != alternate) {
             "steer"
         } else {
             "queue"
@@ -81,8 +87,8 @@ impl Conversation {
             .gap(12)
             .children(|ui| {
                 self.new_title(ui, inset);
-                if self.product.new_parent().is_none() && !self.creating_worktree() {
-                    self.new_workflow_button(ui);
+                if self.workflow_entry_available() && self.workflow_launch(ui, inset) {
+                    return;
                 }
                 self.no_agent_hint(ui, inset);
                 self.sign_in_hint(ui, inset);
@@ -92,6 +98,13 @@ impl Conversation {
                     ui.request_repaint();
                 }
             });
+    }
+
+    pub(crate) fn workflow_entry_available(&mut self) -> bool {
+        self.selected.is_empty()
+            && self.product.new_thread_open
+            && self.product.new_parent().is_none()
+            && !self.creating_worktree()
     }
 
     fn new_title(&self, ui: &mut Ui<'_>, inset: f32) {

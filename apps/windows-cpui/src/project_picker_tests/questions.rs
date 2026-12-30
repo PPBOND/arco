@@ -510,6 +510,27 @@ fn single_choice_and_custom_answer_are_exclusive_and_retryable() {
 }
 
 #[test]
+fn enter_in_the_focused_reply_advances_then_submits() {
+    let (mut d, mut rx) = form(
+        json!([
+            {"id":"one","text":"First","multiSelect":false,"allowFreeText":true,"choices":[]},
+            {"id":"two","text":"Second","multiSelect":false,"allowFreeText":true,"choices":[]}
+        ]),
+        false,
+    );
+    d.click(Role::MultilineTextInput, t("request.otherPlaceholder"));
+    d.key(cpui::Key::Enter);
+    assert!(d.node(Role::Button, "下一题").is_disabled());
+    d.type_text("中文");
+    d.key(cpui::Key::Enter);
+    settle(&mut d);
+    d.type_text("second");
+    d.key(cpui::Key::Enter);
+    let (_, value) = response(&mut rx);
+    assert_eq!(value["answers"], json!({"one":["中文"],"two":["second"]}));
+}
+
+#[test]
 fn multi_choice_supplement_and_text_only_keep_order_and_content() {
     let (mut d, mut rx) = form(
         json!([question("z",true,true),
@@ -628,7 +649,7 @@ fn optional_questions_can_be_skipped_before_or_after_a_required_choice() {
 }
 
 #[test]
-fn custom_answer_enter_keeps_the_main_draft_and_does_not_send_it() {
+fn custom_answer_shift_enter_wraps_and_enter_sends_only_the_reply() {
     let (mut d, mut rx) = form(json!([question("q", false, true)]), false);
     d.click(Role::RadioButton, "提交前检查");
     settle(&mut d);
@@ -636,7 +657,9 @@ fn custom_answer_enter_keeps_the_main_draft_and_does_not_send_it() {
     d.click(Role::RadioButton, "自己填写");
     settle(&mut d);
     d.type_text("先检查");
+    d.ctx.input.shift = true;
     d.key(Key::Enter);
+    d.ctx.input.shift = false;
     d.type_text("再提交");
     settle(&mut d);
     save(&mut d, "questions-custom");
@@ -645,11 +668,12 @@ fn custom_answer_enter_keeps_the_main_draft_and_does_not_send_it() {
         "threads.respond" | "threads.send" | "conversations.submit"
     )));
     assert_eq!(d.app.0.drafts[&d.app.0.selected], "  继续上一步  ");
-    d.click(Role::Button, t("request.submit"));
+    d.key(Key::Enter);
     assert_eq!(
         response(&mut rx).1["answers"]["q"],
         json!(["先检查\n再提交"])
     );
+    assert_eq!(d.app.0.drafts[&d.app.0.selected], "  继续上一步  ");
 }
 
 #[test]

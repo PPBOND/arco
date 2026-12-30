@@ -187,6 +187,7 @@ impl Suggestions<'_> {
         match &choice.kind {
             Entry::Agent(id) => (id.as_str(), true, assets::t("composer.agent")),
             Entry::Skill => ("sparkles", false, tr("技能", "Skill")),
+            Entry::Workflow(_) => ("git-fork", false, assets::t("workflow.templates")),
             Entry::Command => ("square-terminal", false, tr("命令", "Command")),
             Entry::File(_) => (
                 if choice.label.contains('.') {

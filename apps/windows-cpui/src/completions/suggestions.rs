@@ -23,7 +23,7 @@ struct Shown {
 }
 
 impl Conversation {
-    pub(crate) fn completion_ui(&mut self, ui: &mut Ui<'_>, input: &Response, text: &str) {
+    pub(crate) fn completion_ui(&mut self, ui: &mut Ui<'_>, input: &Response, text: &mut String) {
         let owner = self.completion_owner();
         let next = self.completion_trigger(ui, input, text);
         let state = &mut self.product.completions;
@@ -59,6 +59,9 @@ impl Conversation {
             self.product.completions = state;
             return;
         }
+        if trigger.command && trigger.start == 0 && self.workflow_entry_available() {
+            self.load_workflow_choices();
+        }
         let (can_target, use_native) = self.fetch_completions(ui, &mut state, &owner, &trigger);
         let zh = assets::language(&self.product.prefs).starts_with("zh");
         let agent_name = self
@@ -91,7 +94,23 @@ impl Conversation {
             state.dismissed = Some(trigger.clone());
         }
         if let Some(at) = shown.picked {
-            self.accept_completion(ui, &mut state, &owner, trigger, input, at);
+            if let Some(Choice {
+                kind: Entry::Workflow(id),
+                ..
+            }) = state.choices.get(at)
+            {
+                if self.choose_workflow(id) {
+                    // The composer disappears on the next frame, so a deferred
+                    // editor replacement would leave the slash in its draft.
+                    text.replace_range(trigger.start..trigger.end, "");
+                    self.mark_draft(&owner.thread);
+                    state.trigger = None;
+                    state.accept = false;
+                    ui.request_repaint();
+                }
+            } else {
+                self.accept_completion(ui, &mut state, &owner, trigger, input, at);
+            }
         }
 
         self.product.completions = state;
@@ -264,6 +283,12 @@ impl Conversation {
 }
 
 impl State {
+    pub(crate) fn workflow_choices_changed(&mut self) {
+        if self.trigger.as_ref().is_some_and(|t| t.command) {
+            self.dirty = true;
+        }
+    }
+
     fn begin(&mut self, owner: &std::rc::Rc<Owner>, next: Option<Trigger>, input: &Response) {
         if !self
             .owner

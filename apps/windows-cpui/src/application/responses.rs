@@ -88,6 +88,7 @@ impl Conversation {
             Pending::RoutePreview(thread, intent, super::PreviewStep::Preview) => {
                 self.switch_prepared(thread, intent, value)
             }
+            Pending::SideControl { chat, entry } => self.side_control_reply(chat, entry, None),
             Pending::SideQuestion { chat, entry } => self.side_reply(chat, entry, Ok(value)),
             Pending::History { epoch, dry_run } => self.history_receipt(epoch, dry_run, Ok(value)),
             Pending::UsageBoard(epoch) => self.product.usage_board.received(

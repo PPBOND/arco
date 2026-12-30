@@ -180,8 +180,14 @@ impl Conversation {
                 ui.dropdown_menu(&add)
                     .side(cpui::Side::Top)
                     .children(|ui| self.attachment_menu(ui, frame));
+                let mut space = available - 30.;
+                if !frame.switching && self.workflow_entry_available() {
+                    let compact = space < 315.;
+                    self.new_workflow_button(ui, compact);
+                    space -= if compact { 32. } else { 86. };
+                }
                 if !frame.switching || self.native_dario_selection(&frame.selected) {
-                    self.option_controls(ui, (available - 30.).max(28.));
+                    self.option_controls(ui, space.max(28.));
                 }
             });
     }
@@ -312,11 +318,33 @@ impl Conversation {
         {
             frame.send = true;
         }
-        if show_send && can_steer && !side_command && !self.guided_child() {
-            self.send_options(ui, frame, has_content);
+        if show_send
+            && can_steer
+            && !side_command
+            && !self.guided_child()
+            && let Some(mode) = Self::send_options(ui, mode, frame.can_send && has_content)
+        {
+            frame.send = true;
+            frame.send_mode = Some(mode.into());
         }
     }
-    fn send_options(&mut self, ui: &mut Ui<'_>, frame: &mut ComposerFrame, has_content: bool) {
+
+    pub(crate) fn send_options(
+        ui: &mut Ui<'_>,
+        default: &str,
+        enabled: bool,
+    ) -> Option<&'static str> {
+        Self::running_options(ui, default, enabled, true, None)
+    }
+
+    pub(crate) fn running_options(
+        ui: &mut Ui<'_>,
+        default: &str,
+        enabled: bool,
+        steer: bool,
+        interrupt: Option<bool>,
+    ) -> Option<&'static str> {
+        let mut selected = None;
         let icon = assets::icon(ui, "chevron-down", false);
         let trigger = ui
             .button(assets::t("composer.sendOptions"))
@@ -325,27 +353,40 @@ impl Conversation {
             .ghost()
             .small()
             .tooltip(assets::t("composer.sendOptions"))
-            .disabled(!frame.can_send || !has_content)
+            .disabled(!enabled)
             .response();
         ui.dropdown_menu(&trigger)
             .side(cpui::Side::Top)
             .align(cpui::Align::End)
             .children(|ui| {
                 for mode in ["queue", "steer"] {
+                    if mode == "steer" && !steer {
+                        continue;
+                    }
                     if ui
                         .menu_item(assets::t(if mode == "queue" {
                             "composer.queue"
                         } else {
                             "composer.steer"
                         }))
-                        .checked(mode == self.default_send_mode())
-                        .disabled(!frame.can_send || !has_content)
+                        .checked(mode == default)
+                        .disabled(!enabled)
                         .clicked()
                     {
-                        frame.send = true;
-                        frame.send_mode = Some(mode.into());
+                        selected = Some(mode);
+                    }
+                }
+                if let Some(allowed) = interrupt {
+                    ui.menu_separator();
+                    if ui
+                        .menu_item(assets::t("workflow.interruptSend"))
+                        .disabled(!enabled || !allowed)
+                        .clicked()
+                    {
+                        selected = Some("interrupt");
                     }
                 }
             });
+        selected
     }
 }

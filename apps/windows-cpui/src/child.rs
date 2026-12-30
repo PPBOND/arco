@@ -938,8 +938,16 @@ impl Conversation {
         );
     }
     pub(crate) fn child_sheet(&mut self, ui: &mut Ui<'_>) {
-        if self.product.workflows.popup.is_some() {
-            self.workflow_session_dialog(ui);
+        if self.product.workflows.step_view.is_some() {
+            if self.workflows_open()
+                && matches!(
+                    self.product.workflows.page,
+                    Some(crate::workflows::Page::Run(_))
+                )
+            {
+                return;
+            }
+            self.close_step_session();
             return;
         }
         // The original child drawer uses the window breakpoint, independent of the workspace.

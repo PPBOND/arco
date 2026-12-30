@@ -263,7 +263,7 @@ impl Command {
             }
             Self::Rpc(_, "threads.closeSideChat", close) => {
                 pending.retain(|_, (waiting, _)| match waiting {
-                    Self::Rpc(_, "threads.sideChat", ask) => {
+                    Self::Rpc(_, "threads.sideChat" | "threads.controlSideChat", ask) => {
                         ask["chatId"] != close["chatId"] || ask["threadId"] != close["threadId"]
                     }
                     _ => true,
@@ -600,7 +600,11 @@ impl Client<'_> {
         // Match the core's single extra slot for Stop and approval replies.
         let control = matches!(
             command,
-            Command::Rpc(_, "threads.interrupt" | "threads.respond", _)
+            Command::Rpc(
+                _,
+                "threads.interrupt" | "threads.respond" | "threads.controlSideChat",
+                _
+            )
         );
         if !closing_side && pending.len() + self.waiting_opens.len() >= 32 + usize::from(control) {
             if let Command::Rpc(id, "threads.sideChat", params) = &command

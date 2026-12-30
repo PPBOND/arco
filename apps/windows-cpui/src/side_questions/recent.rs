@@ -4,6 +4,7 @@ use super::{Entry, HashSet, Panel, SIDE_CHAT_LIMIT, State};
 pub(super) struct SavedChat {
     thread: String,
     pub(super) entries: Vec<Entry>,
+    queue: std::collections::VecDeque<super::Queued>,
 }
 
 impl State {
@@ -29,6 +30,7 @@ impl State {
         self.recent.push_back(SavedChat {
             thread: panel.thread,
             entries: panel.entries,
+            queue: panel.queue,
         });
         // Saved text owns no native handle, even when every background slot is busy.
         if self.recent.len() > SIDE_CHAT_LIMIT {
@@ -43,11 +45,12 @@ impl State {
             .iter()
             .position(|c| c.thread == thread)
             .and_then(|at| self.recent.remove(at));
-        let mut panel = Panel::new(
-            chat,
-            thread.to_owned(),
-            saved.map(|s| s.entries).unwrap_or_default(),
-        );
+        let mut panel = Panel::new(chat, thread.to_owned(), Vec::new());
+        if let Some(saved) = saved {
+            panel.entries = saved.entries;
+            panel.queue = saved.queue;
+            panel.paused = !panel.queue.is_empty();
+        }
         panel.draft = self.drafts.remove(thread).unwrap_or_default();
         panel.layout();
         panel

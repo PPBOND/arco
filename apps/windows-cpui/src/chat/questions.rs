@@ -19,6 +19,8 @@ pub(super) fn card(
         .request_id
         .starts_with(arco_agent_api::SUGGESTED_REPLY);
     let mut result = None;
+    let mut enter = false;
+    let previous_input = draft.free_input.take();
     ui.column()
         .w_fill()
         .px(14)
@@ -175,6 +177,16 @@ pub(super) fn card(
                     } else {
                         assets::t("request.otherPlaceholder")
                     };
+                    // Consume Enter before the multiline editor inserts a newline. A
+                    // choice, another card or the main composer keeps its own keys.
+                    enter = !disabled
+                        && !ui.has_overlay()
+                        && !ui.input().shift
+                        && ui.input().preedit.is_empty()
+                        && previous_input.as_ref().is_some_and(|(page, input)| {
+                            *page == draft.page && ui.is_focused(input)
+                        })
+                        && ui.take_key(cpui::Key::Enter);
                     let input = match draft.free.get_mut(&q.id) {
                         Some(input) => input,
                         None => draft.free.entry(q.id.clone()).or_default(),
@@ -193,6 +205,7 @@ pub(super) fn card(
                     if std::mem::take(&mut draft.focus_free) && !disabled {
                         ui.focus(&response);
                     }
+                    draft.free_input = Some((draft.page, response));
                 }
             });
             ui.row()
@@ -225,8 +238,11 @@ pub(super) fn card(
                     }
                     if draft.page + 1 < questions.len() {
                         let missing = !answered(&questions[draft.page], draft);
-                        if action_button(ui, tr("下一题", "Next"), !disabled && !missing) {
+                        if action_button(ui, tr("下一题", "Next"), !disabled && !missing)
+                            || (enter && !missing)
+                        {
                             draft.page += 1;
+                            draft.focus_free = enter;
                         }
                     } else {
                         let ready =
@@ -236,7 +252,7 @@ pub(super) fn card(
                         } else {
                             "request.submit"
                         });
-                        if action_button(ui, label, ready && !disabled)
+                        if (action_button(ui, label, ready && !disabled) || (enter && ready))
                             && let Some(answers) =
                                 question_answers(questions, &draft.selected, &draft.free, suggested)
                         {

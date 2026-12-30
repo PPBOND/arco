@@ -110,7 +110,7 @@ impl Conversation {
         if let Pending::Workflow(crate::workflows::Request::Interrupted { thread, .. }) = &pending {
             self.product.pending_sends.remove(thread);
         }
-        if self.product.workflows.popup.is_some() {
+        if self.product.workflows.step_view.is_some() {
             match &pending {
                 Pending::Sent { thread, .. }
                 | Pending::Workflow(crate::workflows::Request::Interrupted { thread, .. })
@@ -383,6 +383,9 @@ impl Conversation {
                 request,
                 files,
             }) => self.completion_reply(epoch, request, files, Err(message)),
+            Pending::SideControl { chat, entry } => {
+                self.side_control_reply(chat, entry, Some(message))
+            }
             Pending::SideQuestion { chat, entry } => {
                 self.side_reply(chat, entry, Err((code, message)))
             }

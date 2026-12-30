@@ -128,7 +128,7 @@ impl Conversation {
                 }
                 #[cfg(windows)]
                 self.voice_insert(ui, &response, &frame.draft);
-                self.completion_ui(ui, &response, &frame.draft);
+                self.completion_ui(ui, &response, &mut frame.draft);
                 if let Some(address) = address {
                     frame.draft.insert_str(0, &address);
                 }
@@ -136,15 +136,8 @@ impl Conversation {
                 let has_text = !text.is_empty();
                 let side_command = has_text && crate::side_questions::command_tail(text).is_some();
                 frame.send = enter && (frame.can_send || side_command);
-                if frame.send && alternate && self.can_steer() {
-                    frame.send_mode = Some(
-                        if self.default_send_mode() == "queue" {
-                            "steer"
-                        } else {
-                            "queue"
-                        }
-                        .to_owned(),
-                    );
+                if frame.send && alternate && self.can_steer() && !self.guided_child() {
+                    frame.send_mode = Some(self.running_send_mode(true, true).into());
                 }
                 if self.calls_in_vain(&frame.draft) {
                     self.calls_off(ui, &response);

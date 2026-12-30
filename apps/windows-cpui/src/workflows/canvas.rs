@@ -181,9 +181,15 @@ pub(super) fn layout<'a>(
                         })
                     }) =>
                 {
-                    222.
+                    if step.send_back.len() > 1 {
+                        262.
+                    } else {
+                        230.
+                    }
                 }
-                Some(WorkflowStepStatus::AwaitingDecision) if !step.send_back.is_empty() => 202.,
+                Some(WorkflowStepStatus::AwaitingDecision) if !step.send_back.is_empty() => {
+                    if step.send_back.len() > 1 { 246. } else { 210. }
+                }
                 Some(WorkflowStepStatus::NeedsAttention) => 178.,
                 Some(
                     WorkflowStepStatus::Running
