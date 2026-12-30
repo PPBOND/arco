@@ -103,7 +103,9 @@ export class MockWorkflows {
           else {
             const back = this.def(run, stepId).sendBack;
             if (!back.length) return this.attention(run, stepId, "Sent back, but this step has no step to send back to", "decide");
-            this.sendBack(run, stepId, note || "Not approved yet");
+            const target = typeof decision === "object" ? decision.send_back_to.target : undefined;
+            if (target !== undefined && !back.includes(target)) throw new RpcFailure("bad_request", "Invalid target");
+            this.sendBack(run, stepId, note || "Not approved yet", target);
           }
         }),
       "workflows.setLimit": ({ runId, stepId, limit }) =>
@@ -199,11 +201,13 @@ export class MockWorkflows {
     }
   }
 
-  private sendBack(run: WorkflowRun, from: string, note?: string) {
+  private sendBack(run: WorkflowRun, from: string, note?: string, selected?: string) {
     const reviewer = this.state(run, from);
     const def = this.def(run, from);
     const round = reviewer.sendBackUsed + 1;
-    for (const target of def.sendBack) {
+    const pending = def.sendBack.filter((id) => this.state(run, id).feedback.some((f) => f.fromStep === from && f.round === round));
+    const recipients = selected ? [selected] : pending.length ? pending : def.sendBack;
+    for (const target of recipients) {
       const state = this.state(run, target);
       if (!state.feedback.some((f) => f.fromStep === from && f.round === round)) {
         state.feedback.push({ fromStep: from, comments: [note ?? `Fix the edge cases in ${this.def(run, target).title}`], round });
@@ -214,7 +218,7 @@ export class MockWorkflows {
     }
     reviewer.sendBackUsed = round;
     reviewer.status = "awaiting_fix";
-    for (const target of def.sendBack) {
+    for (const target of recipients) {
       const state = this.state(run, target);
       state.sentBack += 1;
       state.status = "pending";

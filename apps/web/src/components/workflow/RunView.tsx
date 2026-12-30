@@ -24,6 +24,7 @@ export function RunView({ run }: { run: WorkflowRun }) {
     actions.navigate({ view: "workflow", runId: run.id, templateId: null, stepId }, true);
   };
   const [notes, setNotes] = useState<Record<string, string>>({});
+  const [targets, setTargets] = useState<Record<string, string>>({});
   const canvasRef = useRef<HTMLDivElement>(null);
   const steps = run.template.steps;
   const step = steps.find((s) => s.id === selected);
@@ -41,11 +42,21 @@ export function RunView({ run }: { run: WorkflowRun }) {
     const state = run.steps.find((s) => s.stepId === stepId);
     const deciding = state?.status === "awaiting_decision" || attention?.remedy === "decide";
     if (!live || (!attention && !deciding)) return null;
-    const allowReturn = !!steps.find((s) => s.id === stepId)?.sendBack.length;
+    const back = steps.find((s) => s.id === stepId)?.sendBack ?? [];
+    const allowReturn = back.length > 0;
+    const key = JSON.stringify([run.id,stepId,state?.rounds]);
+    const target = targets[key];
     const exhausted = attention?.remedy === "raise_limit" && (state?.sendBackUsed ?? 0) >= MAX_SEND_BACK_LIMIT;
     return (
       <div className="flex flex-col gap-1.5" onClick={(event) => event.stopPropagation()}>
         {attention ? <div className="max-h-14 overflow-auto rounded-lg bg-destructive/8 px-2 py-1 text-[11px] break-words text-destructive-foreground">{attention.reason}</div> : null}
+        {deciding && back.length > 1 ? (
+          <select className="h-7 w-full rounded border bg-background px-2 text-xs" aria-label={t("workflow.sendBackTargets")}
+            value={target ?? ""} onChange={(e) => setTargets({ ...targets, [key]: e.target.value })}>
+            <option value="">{t("workflow.sendBackTargets")} · {t("mcp.all")}</option>
+            {back.map((id) => <option key={id} value={id}>{steps.find((s) => s.id === id)?.title ?? id}</option>)}
+          </select>
+        ) : null}
         {deciding && allowReturn ? (
           <input className="h-7 w-full rounded border bg-background px-2 text-xs" aria-label={t("review.add")} placeholder={t("review.add")}
             value={notes[stepId] ?? ""} onChange={(e) => setNotes({ ...notes, [stepId]: e.target.value })} />
@@ -54,7 +65,7 @@ export function RunView({ run }: { run: WorkflowRun }) {
           {deciding ? (
             <>
               <Button size="xs" onClick={() => void workflowActions.decide(run.id, stepId, "approve")}>{t("workflow.approve")}</Button>
-              {allowReturn ? <Button size="xs" variant="outline" onClick={() => void workflowActions.decide(run.id, stepId, "send_back", notes[stepId]).then((r) => {
+              {allowReturn ? <Button size="xs" variant="outline" onClick={() => void workflowActions.decide(run.id, stepId, target ? { send_back_to: { target } } : "send_back", notes[stepId]).then((r) => {
                 if (r) setNotes((prev) => ({ ...prev, [stepId]: "" }));
               })}>{t("workflow.sendBack")}</Button> : null}
             </>

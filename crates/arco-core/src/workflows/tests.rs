@@ -861,6 +861,32 @@ async fn exhausted_limit_pauses_and_raising_it_resumes() {
 }
 
 #[test]
+fn a_manual_return_only_reschedules_the_selected_branch_even_after_raising_the_limit() {
+    let mut run = new_run(parallel_review(0), "/repo".into(), None).unwrap();
+    let mut m = Machine::new(&mut run, Lang::En);
+    m.begin();
+    for id in ["design", "code", "proto"] {
+        m.started(id, format!("script:{id}"));
+        m.completed(id, "ok");
+    }
+    m.started("review", "script:review".into());
+    m.effects.clear();
+    m.completed("review", "missing verdict");
+    let decide = |id: &str| WorkflowDecision::SendBackTo { target: id.into() };
+    let unchanged = m.run.clone();
+    assert!(m.decide("review", decide("design"), None).is_err());
+    assert_eq!(*m.run, unchanged);
+    m.decide("review", decide("proto"), Some("check types"))
+        .unwrap();
+    assert_eq!(m.run.attention[0].remedy, WorkflowRemedy::RaiseLimit);
+    m.set_limit("review", 1).unwrap();
+    assert_eq!(m.effects.len(), 1);
+    assert_eq!(m.run.send_backs["review>proto"], 1);
+    assert!(!m.run.send_backs.contains_key("review>code"));
+    assert_eq!(state(m.run, "code").status, WorkflowStepStatus::Done);
+}
+
+#[test]
 fn running_review_uses_the_limit_at_verdict_time() {
     let mut run = new_run(parallel_review(3), "/repo".into(), None).unwrap();
     let mut m = Machine::new(&mut run, Lang::En);

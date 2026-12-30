@@ -160,12 +160,20 @@ impl<'a> Machine<'a> {
         if !deciding {
             return Err(bad_request("This step is not waiting for a decision"));
         }
-        let targets = self.step(step).send_back.clone();
-        if decision == WorkflowDecision::Approve {
-            self.clear_attention(step);
-            self.finish(step);
-            return Ok(());
-        }
+        let targets = match decision {
+            WorkflowDecision::Approve => {
+                self.clear_attention(step);
+                self.finish(step);
+                return Ok(());
+            }
+            WorkflowDecision::SendBack => self.step(step).send_back.clone(),
+            WorkflowDecision::SendBackTo { target } => {
+                if !self.step(step).send_back.contains(&target) {
+                    return Err(bad_request("Choose a configured send-back target"));
+                }
+                vec![target]
+            }
+        };
         if targets.is_empty() {
             let reason = texts::no_send_back_target(self.lang);
             self.attention(step, WorkflowRemedy::Decide, reason);

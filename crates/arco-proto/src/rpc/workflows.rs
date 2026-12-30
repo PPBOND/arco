@@ -268,12 +268,16 @@ pub struct WorkflowStepParams {
     pub step_id: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 #[ts(export)]
 pub enum WorkflowDecision {
     Approve,
     SendBack,
+    /// A distinct decision prevents older hosts from silently sending to every target.
+    SendBackTo {
+        target: String,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
