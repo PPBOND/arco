@@ -1,6 +1,104 @@
 use super::*;
 
 #[test]
+fn right_click_copies_user_and_assistant_messages_together() {
+    let mut page = fixture("Temporary", 15., false);
+    let mut user = agent(1, "");
+    user.kind = ItemKind::user(vec![arco_proto::ContentBlock::Text {
+        text: "Check this".into(),
+    }]);
+    page.conversation.timeline.set(user);
+    page.conversation.timeline.set(agent(2, "**Reply** here"));
+    let mut d = render(page, 680., 1., 1.);
+    let a = bounds(&d, "Check this");
+    let b = bounds(&d, "Reply here");
+    let start = (a.x0 as f32 + 0.1, ((a.y0 + a.y1) * 0.5) as f32);
+    let end = (b.x1 as f32 - 1., ((b.y0 + b.y1) * 0.5) as f32);
+    let copied = d.drag_copy_menu(start, end, (start.0 + 5., start.1), "Copy");
+    assert_eq!(copied.as_deref(), Some("Check this\nReply here"));
+}
+
+#[test]
+fn right_click_copies_an_entire_paragraph_and_selected_link_text() {
+    let mut d = render(
+        fixture(
+            "首段\n\n查看 [example](https://example.org) 文档\n\n末段",
+            16.,
+            false,
+        ),
+        680.,
+        1.25,
+        1.,
+    );
+    let link = crate::test_driver::center(&d.node(Role::Link, "example"));
+    let r = bounds(&d, "查看 example 文档");
+    let y = ((r.y0 + r.y1) * 0.5) as f32;
+    assert_eq!(
+        d.drag_copy_menu((r.x0 as f32 + 0.1, y), (r.x1 as f32 - 1., y), link, "Copy")
+            .as_deref(),
+        Some("查看 example 文档")
+    );
+}
+
+#[test]
+fn right_click_copies_between_two_messages_in_reverse() {
+    let mut page = fixture("First message", 15., false);
+    page.conversation
+        .timeline
+        .set(agent(2, "**Second** message"));
+    let mut d = render(page, 680., 1., 1.);
+    let a = bounds(&d, "First message");
+    let b = bounds(&d, "Second message");
+    let start = (b.x1 as f32 - 1., ((b.y0 + b.y1) * 0.5) as f32);
+    let end = (a.x0 as f32 + 0.1, ((a.y0 + a.y1) * 0.5) as f32);
+    assert_eq!(
+        d.drag_copy_menu(start, end, (end.0 + 4., end.1), "Copy")
+            .as_deref(),
+        Some("First message\nSecond message")
+    );
+}
+
+#[test]
+fn right_click_copies_one_chinese_character_in_rich_chat() {
+    let mut d = render(fixture("支付**测试**完成", 16., false), 680., 1., 1.);
+    let r = bounds(&d, "支付测试完成");
+    let x = r.x0 as f32;
+    let y = ((r.y0 + r.y1) * 0.5) as f32;
+    assert_eq!(
+        d.drag_copy_menu((x + 0.1, y), (x + 16., y), (x + 6., y), "Copy")
+            .as_deref(),
+        Some("支")
+    );
+}
+
+#[test]
+fn right_click_copies_across_prose_and_highlighted_code() {
+    let mut d = render(
+        fixture(
+            "**Before** changes\n\n```rust\nlet x = 1;\nlet y = 2;\n```",
+            15.,
+            false,
+        ),
+        680.,
+        1.,
+        1.,
+    );
+    let r = bounds(&d, "Before changes");
+    let last = bounds(&d, "let y = 2;");
+    let y = ((last.y0 + last.y1) * 0.5) as f32;
+    let actual = d.drag_copy_menu(
+        (r.x0 as f32 + 0.1, ((r.y0 + r.y1) * 0.5) as f32),
+        (last.x1 as f32 - 1., y),
+        (last.x0 as f32 + 9., y),
+        "Copy",
+    );
+    assert_eq!(
+        actual.as_deref(),
+        Some("Before changes\nlet x = 1;\nlet y = 2;")
+    );
+}
+
+#[test]
 fn numbered_document_rows_stay_readable_in_light_dark_and_narrow_views() {
     let source = "073 h1 4 快照与空间回收\n074 h2 4.1 快照构建与增量合并\n075 p 第一版设计依赖后台分片合并，第二版在 Vault 中引入 `SnapshotBuilder`，通过重读只读快照与切点前增量生成新快照，不阻塞在线写入。\n076 img 图 B08　按时间轴从右向左看，后台快照构建与前台写入并行。\n077.00 table 改动点 | 第一版设计 | 第二版设计\n077.01 table 整理触发方式 | 环形缓冲区 | 增量达到配置上限后开始合并\n077.02 table 一致性数据源 | 读取旧快照 | 重读快照并合并切点前的增量\n077.03 table 发布时机 | 直接替换 | 校验通过后再更新 `offset`\n078 h3 切点选择与原子发布\n079 p 复制完成后发布新快照。若提交失败，保留旧索引并记录原因。\n\n- 先校验文件和元数据\n- 再回收已标记为 `retired` 的文件";
     for (width, dark) in [(800., false), (780., true), (420., false)] {

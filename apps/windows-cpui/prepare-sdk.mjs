@@ -7,8 +7,9 @@ const root=fileURLToPath(new URL("../../",import.meta.url));
 const sdk=join(root,".orchestra","cpui-sdk");
 // CPUI v0.3.0 plus the two reviewed changes from dev. Never follow a moving ref.
 const revision = "6987c46fff839ce23111bcb3754d167e0b4d6978";
-const tree = "2000cdaff44e8d45d573ca39acb244c7d20c5380";
+const tree = "cf7cff26f0fbbd07370be14a94cde70abf3468c6";
 const patches = ["upstream-0.3.patch", "arco-0.3.patch", "caret-0.3.patch", "sticky-list-0.3.patch", "link-menu-0.3.patch", "reference-0.3.patch", "image-paste-0.3.patch", "format-0.3.patch", "overlay-bounds-0.3.patch", "selection-menu-0.3.patch", "scroll-damage-0.3.patch", "rich-layout-0.3.patch", "layout-damage-0.3.patch", "covered-scroll-0.3.patch", "scroll-extent-0.3.patch", "width-0.3.patch", "scroll-text-0.3.patch"];
+patches.push("document-copy-0.3.patch");
 const previous = "4da1047e52188abc401ef2c61330541dffafb34a";
 const knownTrees = new Set([
   "7326dee44f1d3847ba4a90df4b500bdea54d2dd5",
@@ -33,6 +34,9 @@ function verify(dir) {
 function isPrevious(dir) {
   const head = git(dir, "rev-parse", "HEAD");
   const hash = git(dir, "write-tree");
+  if (head === revision && hash === "2000cdaff44e8d45d573ca39acb244c7d20c5380") {
+    return !git(dir, "diff", "--name-only");
+  }
   return ((head === previous && knownTrees.has(hash)) ||
     (head === revision && ["b0009b27def3757a3304607d9830b26659d0f564", "2ae886be2e58de85cad312dc16d39bf2aa8d71ca", "f56803a0d1944517d689fca58d9e8431f717e2eb", "86a56d4fb8ba1a73c10703685e56d61974dd2977", "ebb9150f9e024407f017a3857f6f5375028dd5c1", "90e263341bab6a3a8f8facd27f0629e5f5e93e2c", "63e68aae041c3245a625b69f06d4e963cafaa0d8", "ffe37c7358506e206806ed2e1b88143f9feb940b", "c4553d616bd8330bcefd899ddf03a72be4f7dae1", "083af3e674b733be20205b0789fff13712e643aa", "5920c0750e56522bd65f54d34a8ee3adac9cc5ae", "cbca2d4ae72a00766698af2567e5a27d0766859a", "c84e78cf76da14165127dca92c028b40de12d5f8", "b1d4bfaaf900eb1bc5d26359a9b15b369468f8d2", "2fdcbc268424aa38ea1dfb5a20d1bef651f1b35b", "c3ac8eab575ee30231566aa2ee30ef794bddabe0", "02975b9351ae8c51cfa612232082e07edaccb879", "99968a873ed7d3025a8e60ec154d0db24335985e", "1ba405a96c76d162f146c5ef5a7df6db7c18234d"].includes(hash))) && !git(dir, "diff", "--name-only");
 }

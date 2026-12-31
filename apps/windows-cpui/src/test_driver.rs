@@ -38,6 +38,37 @@ impl<A: App> Driver<A> {
         self.ctx.frame(&mut self.r, &mut self.app)
     }
 
+    pub fn drag_copy_menu(
+        &mut self,
+        start: (f32, f32),
+        end: (f32, f32),
+        at: (f32, f32),
+        label: &str,
+    ) -> Option<String> {
+        self.ctx.input.pointer = Some(start);
+        (self.ctx.input.pressed, self.ctx.input.down) = (true, true);
+        self.frame();
+        self.ctx.input.pointer = Some(end);
+        self.frame();
+        (self.ctx.input.released, self.ctx.input.down) = (true, false);
+        self.frame();
+        self.frame();
+        self.ctx.input.pointer = Some(at);
+        self.ctx.input.secondary = true;
+        self.frame();
+        self.ctx.input.secondary = false;
+        self.frame();
+        let item = self.node(Role::MenuItem, label);
+        assert!(
+            !item.is_disabled(),
+            "disabled copy for {start:?} -> {end:?}"
+        );
+        self.click_at(center(&item))
+            .clipboard
+            .or_else(|| self.frame().clipboard)
+            .or_else(|| self.frame().clipboard)
+    }
+
     pub fn nodes(&self) -> Vec<(NodeId, Node)> {
         self.ctx.accessibility().nodes
     }

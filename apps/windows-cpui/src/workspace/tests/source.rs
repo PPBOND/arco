@@ -1,5 +1,101 @@
 use super::*;
 
+#[cfg(windows)]
+#[test]
+fn right_click_copies_across_markdown_and_diff_rows_without_line_numbers() {
+    struct Page(Conversation, bool);
+    impl cpui::App for Page {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            if self.1 {
+                self.0.diff_ui(ui)
+            } else {
+                self.0.source_ui(ui)
+            }
+        }
+    }
+    for diff in [false, true] {
+        let mut app = trace_fixture();
+        if diff {
+            app.trace_source_line(2);
+            app.receive_reply(app.product.next, trace_result());
+            app.receive_reply(app.product.next,json!({"path":"old/name.rs","oldPath":null,"binary":false,"truncated":false,"notes":[],"snapshot":"commit",
+                "rows":[{"kind":"removed","oldLine":7,"newLine":null,"text":"first row"},
+                {"kind":"added","oldLine":null,"newLine":7,"text":"second row"}]}));
+            app.workspace.note_jump = None;
+        } else {
+            app.read_file("doc.md".into());
+            let mut doc = file(
+                "doc.md",
+                FilePreviewContent::Text {
+                    text: "**first** row\n\nsecond row".into(),
+                    language: Some("markdown".into()),
+                    truncated: false,
+                },
+            );
+            doc["review"] = json!({"snapshot":"file","lastLine":3,"notes":[]});
+            app.receive_reply(app.product.next, doc);
+        }
+        let mut d = crate::test_driver::Driver::with_size(Page(app, diff), 720., 530.);
+        d.frame();
+        let row = |text: &str| {
+            d.nodes()
+                .into_iter()
+                .find(|(_, n)| n.value() == Some(text))
+                .unwrap()
+                .1
+                .bounds()
+                .unwrap()
+        };
+        let a = row("first row");
+        let b = row("second row");
+        let y = ((b.y0 + b.y1) * 0.5) as f32;
+        let actual = d.drag_copy_menu(
+            (a.x0 as f32 + 0.1, ((a.y0 + a.y1) * 0.5) as f32),
+            (b.x1 as f32 - 1., y),
+            (b.x0 as f32 + 5., y),
+            assets::t("common.copy"),
+        );
+        assert_eq!(
+            actual.as_deref(),
+            Some("first row\nsecond row"),
+            "diff={diff}"
+        );
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn right_click_copies_a_source_selection_after_pressing_the_menu_item() {
+    struct Page(Conversation);
+    impl cpui::App for Page {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            self.0.source_ui(ui);
+        }
+    }
+    let mut d = crate::test_driver::Driver::with_size(Page(trace_fixture()), 700., 500.);
+    d.frame();
+    let r = d
+        .nodes()
+        .into_iter()
+        .find(|(_, n)| n.value() == Some("second row"))
+        .unwrap()
+        .1
+        .bounds()
+        .unwrap();
+    let x = r.x0 as f32;
+    let y = ((r.y0 + r.y1) * 0.5) as f32;
+    assert_eq!(
+        d.drag_copy_menu(
+            (x + 0.1, y),
+            (x + 7., y),
+            (x + 3., y),
+            assets::t("common.copy")
+        )
+        .as_deref(),
+        Some("s")
+    );
+}
+
 #[test]
 fn a_file_the_user_stays_on_is_blamed_ahead_once_and_blame_or_another_file_cancels_it() {
     let mut app = trace_fixture();

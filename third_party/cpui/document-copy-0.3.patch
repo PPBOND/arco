@@ -1,0 +1,111 @@
+diff --git a/crates/cpui/src/context/text.rs b/crates/cpui/src/context/text.rs
+index ebf3326..f813fa3 100644
+--- a/crates/cpui/src/context/text.rs
++++ b/crates/cpui/src/context/text.rs
+@@ -529,7 +529,26 @@ impl Context {
+                     )
+             })
+         });
+-        let on_menu = self.text_menu.is_some_and(|m| self.menus.contains_key(&m.target));
++        // A custom source/diff menu replaces the built-in text menu. The
++        // press on a menu item must not clear the range before its release.
++        let on_menu = !self.menus.is_empty();
++        if let Some((id, EditCommand::SelectAll)) = self.edit_command
++            && let Some(&(_, node, group, order)) =
++                self.group_selectables.iter().find(|&&(item, ..)| item == id)
++        {
++            let end = self.text_of_node(node).len();
++            self.document_selection = Some(DocumentSelection {
++                group,
++                anchor: SelectionPoint { order, byte: 0 },
++                caret: SelectionPoint { order, byte: end },
++                dragging: false,
++                waiting_for_drag: false,
++                copy: false,
++            });
++            self.text_selection = None;
++            self.edit_command = None;
++            self.repaint = true;
++        }
+         if self.input.pressed && !on_menu {
+             if let Some((_, node, group, order)) = hit {
+                 let pos = self.text_offset(renderer, node, point.unwrap());
+diff --git a/crates/cpui/src/ui/rich_text.rs b/crates/cpui/src/ui/rich_text.rs
+index e41d6d3..3bb66b8 100644
+--- a/crates/cpui/src/ui/rich_text.rs
++++ b/crates/cpui/src/ui/rich_text.rs
+@@ -192,7 +192,27 @@ impl<'a> Ui<'a> {
+         build(&mut t);
+         let (clicked, any_clicked, hovered) = (t.clicked, t.any_clicked, t.hovered);
+         let (middle_clicked, any_middle_clicked) = (t.middle_clicked, t.any_middle_clicked);
+-        let secondary = t.secondary;
++        let mut secondary = t.secondary;
++        // A selected link belongs to the text selection. Outside the selected
++        // range its own link menu still wins.
++        if secondary.is_some()
++            && let Some((group, order)) = self.ctx.selection_group
++            && let Some(doc) = self.ctx.document_selection.filter(|doc| doc.group == group)
++            && let Some((_, index)) = self.ctx.links[links..]
++                .iter()
++                .find(|(link, _)| self.ctx.secondary == Some(*link))
++        {
++            let (a, b) = self.ctx.runs[*index as usize].text;
++            let point = |offset: u32| crate::selection::SelectionPoint {
++                order,
++                byte: (offset - text) as usize,
++            };
++            let range = doc.range();
++            if range.start < range.end && range.start < point(b) && point(a) < range.end {
++                self.ctx.secondary = Some(id);
++                secondary = None;
++            }
++        }
+         let rich = RichText {
+             id,
+             text: text..self.ctx.strings.len() as u32,
+@@ -1047,6 +1067,9 @@ impl<K> Widget for RichText<K> {
+                     order[2] = order[2].saturating_add(1);
+                 }
+             }
++            if ctx.secondary == Some(self.id) {
++                ctx.text_menu = Some(super::TextMenu::label(self.id, ctx.theme));
++            }
+             if ctx.hot == Some(self.id) || ctx.active == Some(self.id) {
+                 ctx.cursor = CursorIcon::Text;
+             }
+diff --git a/crates/cpui/tests/integration/popups.rs b/crates/cpui/tests/integration/popups.rs
+index 850a9da..5980d0a 100644
+--- a/crates/cpui/tests/integration/popups.rs
++++ b/crates/cpui/tests/integration/popups.rs
+@@ -702,3 +702,31 @@ fn a_right_click_on_text_opens_its_edit_menu_unless_the_app_gives_one() {
+         Some("From a label")
+     );
+ }
++
++#[test]
++fn right_click_rich_document_select_all_and_copy() {
++    struct Note;
++    impl App for Note {
++        fn ui(&mut self, ui: &mut Ui<'_>) {
++            ui.selection_block("document", [1, 0, 0], |ui| {
++                ui.rich_text::<()>(|text| {
++                    text.bold("abc");
++                    text.code("123");
++                })
++                .selectable();
++            });
++            if let Some(range) = ui.take_selection_copy("document") {
++                ui.copy_text(&"abc123"[range.start.byte..range.end.byte]);
++            }
++        }
++    }
++    let mut harness = crate::common::window(Note);
++    let label = harness.get(Role::Label, "abc123");
++    harness.secondary_click_at(label.center());
++    harness.click(Role::MenuItem, "Select All");
++    harness.secondary_click_at(label.center());
++    assert_eq!(
++        harness.click(Role::MenuItem, "Copy").clipboard.as_deref(),
++        Some("abc123")
++    );
++}
