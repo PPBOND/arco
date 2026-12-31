@@ -136,7 +136,6 @@ fn team_model_effort_and_permissions_do_not_overlap_and_save_the_selected_level(
     use crate::{
         backend::{Backend, Command},
         test_driver::Driver,
-        workflows::Request,
     };
     let mut app = with_team("light");
     let (backend, mut commands) = Backend::recording();
@@ -156,7 +155,7 @@ fn team_model_effort_and_permissions_do_not_overlap_and_save_the_selected_level(
         .as_mut()
         .unwrap()
         .open_role_for_test("coordinator");
-    app.0.workflow_reply(Request::Options("codex".into()),json!({"options":[
+    app.0.product.workflows.editor.as_mut().unwrap().options_loaded("codex".into(),&json!({"options":[
         {"id":"model","name":"Model","category":"model","currentValue":"astra","choices":[{"name":"GPT-6.3-Astra","value":"astra"}]},
         {"id":"effort","name":"Effort","category":"thought_level","currentValue":"medium","choices":[{"name":"Medium","value":"medium"},{"name":"Xhigh","value":"xhigh"}]},
         {"id":"permissions","name":"Sandbox","category":"mode","currentValue":":read-only","choices":[{"name":"Read only","value":":read-only"}]},
@@ -216,6 +215,453 @@ fn team_model_effort_and_permissions_do_not_overlap_and_save_the_selected_level(
         "xhigh"
     );
     assert!(saved["template"]["team"]["specialists"][0]["options"]["effort"].is_null());
+}
+
+fn with_magpie_team() -> Fixture {
+    let mut app = with_team("light");
+    app.0.product.agents.push(serde_json::from_value(json!({
+        "id":"magpie","name":"Magpie","kind":"acp","installed":true,"auth":{"state":"ok","methods":[]},
+        "capabilities":{"imageInput":true,"midTurnInput":true,"resume":true,"listSessions":true}
+    })).unwrap());
+    app
+}
+
+#[test]
+fn team_access_picker_saves_and_reopens_only_advertised_choices() {
+    use crate::{
+        backend::{Backend, Command},
+        test_driver::Driver,
+    };
+    assets::set_current(&json!({"language":"zh"}), false);
+    for (agent, field, value, name, label) in [
+        (
+            "magpie",
+            "mode",
+            "full-access",
+            "Workspace Access",
+            assets::t("team.workspaceAccess"),
+        ),
+        (
+            "magpie",
+            "mode",
+            "full-access",
+            "Full Access",
+            assets::t("team.fullAccess"),
+        ),
+        (
+            "codex",
+            "permissions",
+            ":danger-full-access",
+            "Full access",
+            "Full access",
+        ),
+        (
+            "codex",
+            "sandbox",
+            "danger-full-access",
+            "Full access",
+            "Full access",
+        ),
+    ] {
+        let mut app = with_magpie_team();
+        let (backend, mut commands) = Backend::recording();
+        app.0.backend = Some(backend);
+        let lead = &mut app.0.product.workflows.templates[0]
+            .team
+            .as_mut()
+            .unwrap()
+            .coordinator;
+        lead.agent_id = Some(agent.into());
+        lead.options.clear();
+        let magpie = agent == "magpie";
+        let title = assets::t(if magpie {
+            "access.title"
+        } else {
+            "composer.sandbox"
+        });
+        let mut choices = vec![
+            json!({"id":field,"name":"Permissions","category":"mode","currentValue":value,
+            "choices":[{"value":value,"name":name,"danger":true,
+            "description":if name == "Workspace Access" { Some("Edit project files. Ask before each PowerShell, desktop or MCP action.") } else { None }}]}),
+        ];
+        if !magpie {
+            choices.push(json!({"id":"approvalPolicy","name":"Approval","category":"mode","currentValue":"on-request",
+                "choices":[{"value":"never","name":"Never ask","danger":true},{"value":"on-request","name":"On request"}]}));
+        }
+        let open = |app: &mut Fixture| {
+            app.0.open_workflows(Page::Template(Some("wf-team".into())));
+            app.0
+                .product
+                .workflows
+                .editor
+                .as_mut()
+                .unwrap()
+                .open_role_for_test("coordinator");
+            app.0
+                .product
+                .workflows
+                .editor
+                .as_mut()
+                .unwrap()
+                .options_loaded(agent.into(), &json!({"options":choices}));
+        };
+        open(&mut app);
+        let mut d = Driver::with_size(app, 1440., 940.);
+        let settle = |d: &mut Driver<Fixture>| {
+            for _ in 0..6 {
+                d.frame();
+            }
+        };
+        settle(&mut d);
+        assert_eq!(
+            d.node(Role::ComboBox, title).value(),
+            Some(assets::t("team.readDefault"))
+        );
+        d.click(Role::ComboBox, title);
+        settle(&mut d);
+        if name == "Workspace Access" {
+            assert!(
+                !labels(&d.ctx, Role::ListBoxOption)
+                    .contains(&assets::t("team.fullAccess").to_owned())
+            );
+        }
+        d.click(Role::ListBoxOption, label);
+        settle(&mut d);
+        if !magpie {
+            d.click(Role::ComboBox, assets::t("composer.approval"));
+            settle(&mut d);
+            d.click(Role::ListBoxOption, "Never ask");
+            settle(&mut d);
+        }
+        d.click(Role::Button, assets::t("common.save"));
+        let (id, mut reply) = std::iter::from_fn(|| commands.try_recv().ok())
+            .find_map(|cmd| match cmd {
+                Command::Rpc(id, "workflows.saveTemplate", params) => Some((id, params)),
+                _ => None,
+            })
+            .unwrap();
+        let options = &reply["template"]["team"]["coordinator"]["options"];
+        assert_eq!(options[field], value);
+        if !magpie {
+            assert_eq!(options["approvalPolicy"], "never");
+        }
+        reply["template"]["updatedAt"] = json!(8);
+        d.app.0.receive_reply(id, reply);
+        d.app.0.open_workflows(Page::Teams);
+        open(&mut d.app);
+        settle(&mut d);
+        assert_eq!(d.node(Role::ComboBox, title).value(), Some(label));
+        if !magpie {
+            assert_eq!(
+                d.node(Role::ComboBox, assets::t("composer.approval"))
+                    .value(),
+                Some("Never ask")
+            );
+        }
+        if name == "Workspace Access" {
+            assert!(!labelled(&d.ctx, assets::t("team.workspaceAccessHint")).is_empty());
+            save(&d.r, "team-magpie-workspace-access");
+        } else {
+            save(&d.r, &format!("team-{agent}-{field}-full-access"));
+        }
+    }
+}
+
+#[test]
+fn team_magpie_switch_prepares_only_the_selected_model_and_retries_with_its_scope() {
+    use crate::{
+        backend::{Backend, Command},
+        test_driver::Driver,
+    };
+    let mut app = with_magpie_team();
+    let (backend, mut commands) = Backend::recording();
+    app.0.backend = Some(backend);
+    let lead = &mut app.0.product.workflows.templates[0]
+        .team
+        .as_mut()
+        .unwrap()
+        .coordinator;
+    lead.agent_id = Some("magpie".into());
+    lead.title = "技术负责人".into();
+    lead.options = std::collections::BTreeMap::from([
+        ("model".into(), "initial".into()),
+        ("mode".into(), "auto".into()),
+        ("effort".into(), "low".into()),
+    ]);
+    app.0.open_workflows(Page::Template(Some("wf-team".into())));
+    app.0
+        .product
+        .workflows
+        .editor
+        .as_mut()
+        .unwrap()
+        .open_role_for_test("coordinator");
+    let mut d = Driver::with_size(app, 1440., 940.);
+    let mut next = || {
+        std::iter::from_fn(|| commands.try_recv().ok())
+            .find_map(|cmd| match cmd {
+                Command::Rpc(id, "agents.options", params) if params["agentId"] == "magpie" => {
+                    Some((id, params))
+                }
+                _ => None,
+            })
+            .unwrap()
+    };
+    let (id, params) = next();
+    assert_eq!(params["prepare"], false);
+    let model = |current: &str| {
+        json!({"id":"model","name":"Model","category":"model","currentValue":current,
+        "choices":[{"name":"Initial","value":"initial"},{"name":"claude/fable 5.2","value":"fable"},{"name":"Basic","value":"basic"}]})
+    };
+    d.app.0.receive_reply(id, json!({"options":[model("initial"),
+        {"id":"effort","name":"Effort","category":"thought_level","currentValue":"low","choices":[{"value":"low","name":"Low"}]},
+        {"id":"mode","name":"Permissions","category":"mode","currentValue":"auto",
+         "choices":[{"value":"auto","name":"Ask every time"},{"value":"read-only","name":"Read only"}]}
+    ]}));
+    let settle = |d: &mut Driver<Fixture>| {
+        for _ in 0..4 {
+            d.frame();
+        }
+    };
+    settle(&mut d);
+    assert_eq!(
+        d.node(Role::ComboBox, assets::t("access.title")).value(),
+        Some(assets::t("access.ask"))
+    );
+    let select = |d: &mut Driver<Fixture>, key, value| {
+        d.click(Role::ComboBox, assets::t(key));
+        settle(d);
+        d.click(Role::ListBoxOption, value);
+        settle(d);
+    };
+    select(&mut d, "workflow.model", "claude/fable 5.2");
+    let (id, request) = next();
+    assert_eq!(request["selected"], json!({"model":"fable"}));
+    assert_eq!(request["prepare"], true);
+    assert!(!labels(&d.ctx, Role::ComboBox).contains(&assets::t("workflow.effort").to_owned()));
+    d.app
+        .0
+        .receive_reply(id, json!({"needsSession":true,"options":[]}));
+    settle(&mut d);
+    assert!(!labels(&d.ctx, Role::Button).contains(&assets::t("common.retry").to_owned()));
+    d.click(Role::Button, assets::t("composer.callLoad"));
+    let (id, retry) = next();
+    assert_eq!(retry, request);
+    d.app.0.receive_reply(id, json!(null));
+    settle(&mut d);
+    save(&d.r, "team-magpie-failed");
+    d.click(Role::Button, assets::t("common.retry"));
+    let (id, retry) = next();
+    assert_eq!(retry, request);
+    d.app.0.receive_reply(id, json!({"options":[model("fable"),
+        {"id":"thinking_level","name":"Effort","category":"thought_level","currentValue":"high","choices":[{"value":"high","name":"High"}]}
+    ]}));
+    settle(&mut d);
+    select(&mut d, "workflow.effort", "High");
+    // Keep the driver's clock monotonic through the next popup.
+    for _ in 0..12 {
+        d.frame();
+    }
+    save(&d.r, "team-magpie-effort");
+    select(&mut d, "workflow.model", "Basic");
+    let (id, request) = next();
+    assert_eq!(request["selected"], json!({"model":"basic"}));
+    d.app
+        .0
+        .receive_reply(id, json!({"options":[model("basic")]}));
+    settle(&mut d);
+    save(&d.r, "team-magpie-no-effort");
+    assert!(!labelled(&d.ctx, assets::t("team.noEffort")).is_empty());
+    d.click(Role::Button, assets::t("common.save"));
+    let options = std::iter::from_fn(|| commands.try_recv().ok())
+        .find_map(|cmd| match cmd {
+            Command::Rpc(_, "workflows.saveTemplate", params) => {
+                Some(params["template"]["team"]["coordinator"]["options"].clone())
+            }
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(options, json!({"model":"basic","mode":"auto"}));
+}
+
+#[test]
+fn launch_prepares_the_pending_model_on_demand_and_rechecks_before_start() {
+    use crate::{
+        backend::{Backend, Command},
+        test_driver::Driver,
+    };
+    for saved in [false, true] {
+        let mut app = with_magpie_team();
+        let (backend, mut commands) = Backend::recording();
+        app.0.backend = Some(backend);
+        let lead = &mut app.0.product.workflows.templates[0]
+            .team
+            .as_mut()
+            .unwrap()
+            .coordinator;
+        lead.agent_id = Some("magpie".into());
+        lead.options.insert("model".into(), "fable".into());
+        if saved {
+            lead.options.insert("thinking_level".into(), "high".into());
+        }
+        let options = lead.options.clone();
+        app.0.open_workflows(Page::Template(Some("wf-team".into())));
+        let editor = app.0.product.workflows.editor.as_mut().unwrap();
+        editor.team_for_test(false, true, "Check the change");
+        editor.note_for_test("coordinator", "");
+        let mut d = Driver::with_size(app, 1320., 1050.);
+        let mut next = |method| {
+            std::iter::from_fn(|| commands.try_recv().ok())
+                .find_map(|cmd| match cmd {
+                    Command::Rpc(id, m, params)
+                        if m == method && (m != "agents.options" || params["prepare"] == true) =>
+                    {
+                        Some((id, params))
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing {method}"))
+        };
+        let settle = |d: &mut Driver<Fixture>| {
+            for _ in 0..4 {
+                d.frame();
+            }
+        };
+        let (id, request) = next("workflows.previewTeam");
+        let mut preview = json!({
+            "templateId":"wf-team", "templateUpdatedAt":7, "cwd":request["cwd"],
+            "mode":"analysis", "models":{}, "effortPending":["coordinator"],
+            "members":[{"roleId":"coordinator","role":"coordinator","title":"Lead",
+                "agentId":"magpie","options":options,"access":"read","planNote":false,
+                "needsConfirmation":false,"conditional":false}],
+            "sendBackLimit":3,"acceptanceLimit":2,"token":"before"
+        });
+        d.app.0.receive_reply(id, preview.clone());
+        settle(&mut d);
+        assert_eq!(
+            d.node(Role::Button, assets::t("workflow.run"))
+                .is_disabled(),
+            saved
+        );
+        assert!(labelled(&d.ctx, assets::t("team.noEffort")).is_empty());
+        d.click(Role::Button, assets::t("composer.callLoad"));
+        let (id, prepare) = next("agents.options");
+        assert_eq!(prepare["agentId"], "magpie");
+        assert_eq!(prepare["selected"], json!({"model":"fable"}));
+        assert_eq!(prepare["cwd"], request["cwd"]);
+        d.app.0.receive_reply(id, json!(null));
+        settle(&mut d);
+        d.click(Role::Button, assets::t("common.retry"));
+        let (id, retry) = next("agents.options");
+        assert_eq!(retry, prepare);
+        let effort = json!({"id":"thinking_level","name":"Effort","category":"thought_level",
+            "currentValue":"high","choices":[{"value":"high","name":"High"}]});
+        d.app.0.receive_reply(id,json!({"options":[
+            {"id":"model","name":"Model","category":"model","currentValue":"fable","choices":[]},
+            effort
+        ]}));
+        settle(&mut d);
+        let (id, recheck) = next("workflows.previewTeam");
+        assert_eq!(recheck, request);
+        assert!(
+            d.node(Role::Button, assets::t("workflow.run"))
+                .is_disabled()
+        );
+        preview["effortPending"] = json!(null);
+        preview["effortOptions"] = json!({"coordinator":effort});
+        preview["token"] = json!("after");
+        d.app.0.receive_reply(id, preview);
+        settle(&mut d);
+        d.node(Role::ComboBox, assets::t("workflow.effort"));
+        d.click(Role::Button, assets::t("workflow.run"));
+        let (_, start) = next("workflows.start");
+        assert_eq!(start["task"]["team"]["preview"], "after");
+        assert!(start["task"]["team"]["policy"]["efforts"].is_null());
+    }
+}
+
+#[test]
+fn custom_team_adds_steps_and_launches_the_saved_graph_from_the_same_team() {
+    use crate::{
+        backend::{Backend, Command},
+        test_driver::Driver,
+    };
+    let mut app = with_magpie_team();
+    let (backend, mut commands) = Backend::recording();
+    app.0.backend = Some(backend);
+    app.0.open_workflows(Page::Template(Some("wf-team".into())));
+    app.0
+        .product
+        .workflows
+        .editor
+        .as_mut()
+        .unwrap()
+        .team_for_test(false, false, "Check the change");
+    let mut d = Driver::with_size(app, 1440., 940.);
+    let settle = |d: &mut Driver<Fixture>| {
+        for _ in 0..4 {
+            d.frame();
+        }
+    };
+    settle(&mut d);
+    d.click(Role::RadioButton, assets::t("team.custom"));
+    settle(&mut d);
+    assert!(
+        d.node(Role::Button, assets::t("workflow.run"))
+            .is_disabled()
+    );
+    d.click(Role::Button, assets::t("workflow.addAgentStep"));
+    settle(&mut d);
+    d.click(Role::Button, assets::t("workflow.addHumanStep"));
+    settle(&mut d);
+    save(&d.r, "team-custom-graph");
+    d.click(Role::RadioButton, assets::t("team.analysis"));
+    settle(&mut d);
+    d.node(Role::Button, "协调者");
+    d.click(Role::RadioButton, assets::t("team.custom"));
+    settle(&mut d);
+    d.click(Role::Button, assets::t("workflow.run"));
+    let mut next = |method| {
+        std::iter::from_fn(|| commands.try_recv().ok())
+            .find_map(|cmd| match cmd {
+                Command::Rpc(id, m, params) if m == method => Some((id, params)),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing {method}"))
+    };
+    let (id, mut saved) = next("workflows.saveTemplate");
+    let template = &mut saved["template"];
+    assert_eq!(template["id"], "wf-team");
+    assert_eq!(template["team"]["custom"], true);
+    assert_eq!(template["team"]["coordinator"]["title"], "协调者");
+    let steps = template["steps"].as_array().unwrap();
+    assert_eq!(steps.len(), 2);
+    assert_eq!(steps[0]["kind"], "agent");
+    assert_eq!(steps[0]["agentId"], "magpie");
+    assert_eq!(steps[0]["next"][0], steps[1]["id"]);
+    assert_eq!(steps[1]["kind"], "human");
+    let members: Vec<_> = steps.iter().map(|s| json!({
+        "roleId":s["id"],"role":"custom","title":s["title"],"agentId":s["agentId"],"options":{},
+        "access":"read","planNote":false,"needsConfirmation":false,"conditional":false
+    })).collect();
+    template["updatedAt"] = json!(8);
+    d.app.0.receive_reply(id, saved);
+    settle(&mut d);
+    let (id, params) = next("workflows.previewTeam");
+    assert_eq!(params["mode"], "custom");
+    assert_eq!(params["templateUpdatedAt"], 8);
+    d.app.0.receive_reply(
+        id,
+        json!({"templateId":"wf-team","templateUpdatedAt":8,
+        "cwd":params["cwd"],"mode":"custom","models":{},"members":members,
+        "sendBackLimit":0,"acceptanceLimit":0,"token":"custom-token"}),
+    );
+    settle(&mut d);
+    save(&d.r, "team-custom-launch");
+    d.click(Role::Button, assets::t("workflow.run"));
+    let (_, start) = next("workflows.start");
+    assert_eq!(start["task"]["team"]["mode"], "custom");
+    assert_eq!(start["task"]["team"]["preview"], "custom-token");
 }
 
 #[test]

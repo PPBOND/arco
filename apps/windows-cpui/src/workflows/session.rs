@@ -26,7 +26,7 @@ pub(super) fn landing_step(run: &WorkflowRun) -> Option<&str> {
     {
         return Some(result);
     }
-    if run.team.is_some() {
+    if super::uses_team_route(run) {
         // A team opens on its progress, where the current stage and the reasons of send-backs
         // are. Only an acceptance that waits opens with its reports.
         return run
@@ -708,7 +708,7 @@ impl Conversation {
                         if let Some(label) = match a.remedy {
                             _ if ended || unknown => None,
                             R::RaiseLimit
-                                if (if run.team.is_some() {
+                                if (if super::uses_team_route(&run) {
                                     super::team_run::review_used(&run)
                                 } else {
                                     step.send_back_used
@@ -958,7 +958,12 @@ impl Conversation {
                 });
             let mut params = json!({"runId":run.id,"stepId":step.step_id,"runVersion":run.team.as_ref().map(|_|run.updated_at)});
             if raise {
-                params["limit"] = json!(super::team_run::review_used(&run) + 1);
+                let used = if super::uses_team_route(&run) {
+                    super::team_run::review_used(&run)
+                } else {
+                    step.send_back_used
+                };
+                params["limit"] = json!(used + 1);
             }
             self.rpc(
                 if stop {

@@ -458,14 +458,14 @@ fn model_fields(
     step: &mut WorkflowStep,
     agents: &[(String, String)],
     options: &std::collections::HashMap<String, super::StepOptions>,
-    pending: &std::collections::HashSet<String>,
+    pending: &std::collections::HashMap<String, super::PendingMenu>,
     policy_agent: bool,
     acts: &mut Vec<Act>,
 ) {
     if step.kind == WorkflowStepKind::Agent {
         let options = step.agent_id.as_ref().and_then(|a| options.get(a));
         if let Some(agent) = &step.agent_id
-            && !pending.contains(agent)
+            && !pending.contains_key(agent)
             && (options.is_none()
                 || options
                     .and_then(|o| o.load)
@@ -609,15 +609,28 @@ pub(super) fn inspector(
                     }
                 });
             });
-        model_fields(
-            ui,
-            step,
-            agents,
-            &editor.options,
-            &editor.options_pending,
-            policy_agent,
-            acts,
-        );
+        if editor.template.team.is_some() && step.kind == WorkflowStepKind::Agent {
+            if let Some(key) = super::team::agent_fields(
+                ui,
+                step,
+                agents,
+                &editor.options,
+                &editor.options_pending,
+                false,
+            ) {
+                acts.push(Act::PrepareMenu(key));
+            }
+        } else {
+            model_fields(
+                ui,
+                step,
+                agents,
+                &editor.options,
+                &editor.options_pending,
+                policy_agent,
+                acts,
+            );
+        }
         caption(ui, "workflow.routing");
         group(ui, |ui| {
             links(ui, false, &later, &step.next, &mut link);

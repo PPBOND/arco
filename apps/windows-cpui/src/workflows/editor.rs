@@ -2,12 +2,12 @@
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
-    sync::atomic::{AtomicU32, Ordering},
+    sync::atomic::{AtomicU32, AtomicU64, Ordering},
 };
 
 use arco_proto::{
     ConfigCategory, ConfigOption,
-    rpc::{WorkflowStep, WorkflowStepKind, WorkflowTemplate},
+    rpc::{WorkflowStep, WorkflowStepKind, WorkflowTeamMode, WorkflowTemplate},
 };
 use cpui::Ui;
 use serde::Deserialize;
@@ -61,14 +61,12 @@ struct Removed {
 /// Free space kept below a launch card, so its Run button never touches the window's bar.
 const LAUNCH_MARGIN: f32 = 18.;
 
-/// Separates an agent from the project and account its options were read for, in a request's key.
+/// Model menus are scoped to the editor's current project and account.
 const OPTIONS_CWD: char = '\u{1f}';
 
-fn options_key(agent: &str, cwd: &str, account: Option<&str>) -> String {
-    format!(
-        "{agent}{OPTIONS_CWD}{cwd}{OPTIONS_CWD}{}",
-        account.unwrap_or_default()
-    )
+struct PendingMenu {
+    generation: u64,
+    preview: Option<u64>,
 }
 
 #[derive(Default)]
@@ -92,7 +90,8 @@ pub(crate) struct Editor {
     edit_template: bool,
     switch_template: Option<String>,
     options: HashMap<String, StepOptions>,
-    options_pending: HashSet<String>,
+    options_pending: HashMap<String, PendingMenu>,
+    prepare_effort: Option<(String, String)>,
     start_open: bool,
     cwd: String,
     task: String,
@@ -136,6 +135,7 @@ pub(crate) struct Editor {
 }
 
 enum Act {
+    PrepareMenu(String),
     Save {
         then_start: bool,
     },
@@ -181,7 +181,8 @@ impl Editor {
             switch_template: None,
             template,
             options: HashMap::new(),
-            options_pending: HashSet::new(),
+            options_pending: HashMap::new(),
+            prepare_effort: None,
             start_open: false,
             cwd: String::new(),
             task: String::new(),
@@ -259,7 +260,7 @@ impl Editor {
             self.options
                 .retain(|k, _| k != agent && !k.starts_with(&prefix));
             self.options_pending
-                .retain(|k| k != agent && !k.starts_with(&prefix));
+                .retain(|k, _| k != agent && !k.starts_with(&prefix));
         }
     }
 
@@ -276,17 +277,9 @@ impl Editor {
         self.template == *draft && !self.start_open
     }
 
-    /// Whether a run started from this editor is still the user's launch. A team run's graph
-    /// holds the coordinator its roster expanded into, never the saved empty graph, so a team is
-    /// matched by identity and revision; the request generation is checked by the caller.
-    pub(super) fn launched(&self, run: &WorkflowTemplate) -> bool {
-        if run.team.is_some() {
-            return !self.start_open
-                && self.template.team.is_some()
-                && self.template.id == run.id
-                && self.template.updated_at == run.updated_at;
-        }
-        self.unchanged(run)
+    /// Compare against the submitted draft. The executable graph can differ from the template.
+    pub(super) fn launched(&self, run: &WorkflowTemplate, draft: &WorkflowTemplate) -> bool {
+        self.unchanged(draft) && draft.id == run.id && draft.updated_at == run.updated_at
     }
 
     pub(super) fn saved(&mut self, draft: &WorkflowTemplate, template: &WorkflowTemplate) -> bool {
@@ -299,31 +292,79 @@ impl Editor {
     }
 
     pub(super) fn reset_options(&mut self) {
+        self.prepare_effort = None;
         self.options_pending.clear();
         self.options.clear();
     }
 
-    pub(super) fn options_loaded(&mut self, key: String, value: &Value) {
-        // A reply read for another project or account than the current one fills no menu. The
-        // request for the current ones is still pending; it is left so.
-        let mut parts = key.split(OPTIONS_CWD);
-        let agent = parts.next().unwrap_or_default().to_owned();
-        if let (Some(cwd), Some(account)) = (parts.next(), parts.next()) {
-            let current = self.options_accounts.get(&agent).cloned().flatten();
-            if cwd != self.options_cwd || account != current.as_deref().unwrap_or_default() {
-                return;
-            }
+    /// Only the editor that issued a read can consume it. Returning to a previous
+    /// project or account creates a fresh generation even when the menu key repeats.
+    fn begin_options(&mut self, menu: String, preview: Option<u64>) -> Option<u64> {
+        Self::begin_menu(&mut self.options_pending, menu, preview)
+    }
+
+    fn begin_menu(
+        pending: &mut HashMap<String, PendingMenu>,
+        menu: String,
+        preview: Option<u64>,
+    ) -> Option<u64> {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let std::collections::hash_map::Entry::Vacant(entry) = pending.entry(menu) else {
+            return None;
+        };
+        let generation = NEXT.fetch_add(1, Ordering::Relaxed);
+        entry.insert(PendingMenu {
+            generation,
+            preview,
+        });
+        Some(generation)
+    }
+
+    pub(super) fn options_reply(&mut self, generation: u64, value: &Value) {
+        let Some(menu) = self
+            .options_pending
+            .iter()
+            .find_map(|(k, p)| (p.generation == generation).then(|| k.clone()))
+        else {
+            return;
+        };
+        let pending = self.options_pending.remove(&menu).unwrap();
+        self.options_loaded(menu.clone(), value);
+        if pending.preview == Some(self.team_generation)
+            && self.start_open
+            && self.options.get(&menu).is_some_and(|m| m.load.is_none())
+        {
+            self.launch_refused();
+            self.strategy.confirmed = None;
         }
-        let menu = parts.next().map_or_else(
-            || agent.clone(),
-            |model| format!("{agent}{OPTIONS_CWD}{model}"),
-        );
-        self.options_pending.remove(&menu);
-        let entry = self.options.entry(menu).or_default();
+    }
+
+    pub(crate) fn options_loaded(&mut self, menu: String, value: &Value) {
+        let (agent, selected) = menu
+            .split_once(OPTIONS_CWD)
+            .map_or((menu.as_str(), None), |(agent, model)| (agent, Some(model)));
+        let entry = self.options.entry(menu.clone()).or_default();
         let Ok(mut options) = Vec::<ConfigOption>::deserialize(&value["options"]) else {
             entry.load = Some("common.retry");
             return;
         };
+        if let Some(model) = selected {
+            // A session-less catalogue can describe the default model instead of the requested one.
+            if value["needsSession"] == true
+                || (!options.is_empty()
+                    && !options
+                        .iter()
+                        .any(|o| o.category == ConfigCategory::Model && o.current_value == model))
+            {
+                entry.choices.clear();
+                entry.load = Some(if value["needsSession"] == true {
+                    "composer.loadOptions"
+                } else {
+                    "common.retry"
+                });
+                return;
+            }
+        }
         options.retain(|o| {
             matches!(
                 o.category,
@@ -331,6 +372,35 @@ impl Editor {
             ) || super::access_option(o)
         });
         crate::options::localize(&mut options);
+        if arco_proto::harness_of(agent) == "magpie" {
+            for mode in options.iter_mut().filter(|o| o.id == "mode") {
+                mode.name = assets::t("access.title").into();
+                for choice in &mut mode.choices {
+                    let key = match choice.value.as_str() {
+                        "read-only" => "team.access.read",
+                        "auto" | "ask" => "access.ask",
+                        "accept-edits" => "access.edits",
+                        // Some Magpie builds use the same wire ID for workspace-only access.
+                        "full-access" if choice.name.eq_ignore_ascii_case("Workspace Access") => {
+                            if choice.description.as_deref()
+                                == Some(
+                                    "Edit project files. Ask before each PowerShell, desktop or MCP action.",
+                                )
+                            {
+                                choice.description =
+                                    Some(assets::t("team.workspaceAccessHint").into());
+                            }
+                            "team.workspaceAccess"
+                        }
+                        "full-access" if choice.name.eq_ignore_ascii_case("Full Access") => {
+                            "team.fullAccess"
+                        }
+                        _ => continue,
+                    };
+                    choice.name = assets::t(key).into();
+                }
+            }
+        }
         entry.choices = options;
         entry.load = (value["needsSession"] == true).then_some("composer.loadOptions");
     }
@@ -472,7 +542,13 @@ impl Editor {
             ),
         );
         step.next = anchor.next.clone();
-        step.options = anchor.options.clone();
+        // Ordinary branches keep their configured scope. A new team member gets its
+        // own permission choices and must appear in the next launch preview.
+        if !self.is_team() {
+            step.options.clone_from(&anchor.options);
+        } else if let Some(model) = anchor.options.get("model") {
+            step.options.insert("model".into(), model.clone());
+        }
         let new = step.id.clone();
         for other in &mut self.template.steps {
             if other.next.iter().any(|n| n == id) {
@@ -841,7 +917,8 @@ fn first_step(ui: &mut Ui<'_>, editor: &mut Editor, agent: Option<&str>) {
                             .text_size(14.);
                     });
                     // A saved flow stays a flow: a team is a new template, made from the list.
-                    if editor.template.updated_at == 0
+                    if !editor.is_team()
+                        && editor.template.updated_at == 0
                         && choice(
                             ui,
                             "team.starter",
@@ -878,7 +955,7 @@ impl Conversation {
     fn can_save_template(&self, id: &str) -> bool {
         self.product.connected && !self.product.pending.values().any(|p| {
             Request::writing_template(p) == Some(id)
-                || matches!(p, Pending::Workflow(Request::Started(rev)) if *rev == self.product.workflows.revision)
+                || matches!(p, Pending::Workflow(Request::Started(rev, _)) if *rev == self.product.workflows.revision)
         })
     }
 
@@ -901,6 +978,7 @@ impl Conversation {
         let saved = self.product.workflows.templates.contains(&editor.template);
         let isolates = self.full_access();
         let mut acts = Vec::new();
+        let mut prepare_menu = None;
         let theme = ui.theme();
         ui.column()
             .fill()
@@ -941,11 +1019,33 @@ impl Conversation {
                         editor.launch_bottom = page.y + page.h;
                         return;
                     }
-                    team_header(ui, &mut editor, can_save, saved, &mut acts);
-                    team::page(ui, &mut editor, &agents, &mut acts);
-                    return;
+                    let empty = editor.team_mode == WorkflowTeamMode::Custom
+                        && editor.template.steps.is_empty();
+                    team_header(ui, &mut editor, can_save && !empty, saved, &mut acts);
+                    ui.row()
+                        .w_fill()
+                        .px(16)
+                        .pb(8)
+                        .items_center()
+                        .gap(8)
+                        .children(|ui| {
+                            if team::mode_switch(ui, &mut editor.team_mode) {
+                                editor.team_models.clear();
+                                editor.strategy = Default::default();
+                                editor.team_check = TeamCheck::Idle;
+                                editor.team_ack = None;
+                                editor.gesture = Default::default();
+                            }
+                            if editor.team_mode == WorkflowTeamMode::Custom {
+                                graph_tools(ui, &mut editor, &agents);
+                            }
+                        });
+                    if editor.team_mode != WorkflowTeamMode::Custom {
+                        prepare_menu = team::page(ui, &mut editor, &agents);
+                        return;
+                    }
                 }
-                if !editor.start_open {
+                if !editor.is_team() && !editor.start_open {
                     header(ui, &mut editor, &agents, can_save, &mut acts);
                 }
                 if !editor.start_open && !editor.template.steps.is_empty() {
@@ -1127,9 +1227,17 @@ impl Conversation {
                     }
                 });
             });
+        if let Some(team) = &mut editor.template.team {
+            if !editor.template.steps.is_empty() {
+                team.custom = Some(true);
+            } else if team.custom == Some(true) {
+                team.custom = Some(false);
+            }
+        }
         let mut back = false;
         for act in acts {
             match act {
+                Act::PrepareMenu(key) => prepare_menu = Some(key),
                 Act::Save { then_start } => {
                     self.product.workflows.revision += 1;
                     let revision = self.product.workflows.revision;
@@ -1146,22 +1254,15 @@ impl Conversation {
                     );
                 }
                 Act::Options { agent, prepare } => {
-                    if self.product.connected && editor.options_pending.insert(agent.clone()) {
+                    if self.product.connected
+                        && let Some(id) = editor.begin_options(agent.clone(), None)
+                    {
                         let cwd = &editor.options_cwd;
                         self.rpc(
                             "agents.options",
                             json!({"agentId": agent, "prepare": prepare,
                                 "cwd": (!cwd.is_empty()).then_some(cwd)}),
-                            Pending::Workflow(Request::Options(options_key(
-                                &agent,
-                                cwd,
-                                editor
-                                    .options_accounts
-                                    .get(&agent)
-                                    .cloned()
-                                    .flatten()
-                                    .as_deref(),
-                            ))),
+                            Pending::Workflow(Request::Options(id)),
                         );
                     }
                 }
@@ -1170,12 +1271,15 @@ impl Conversation {
                     self.rpc(
                         "workflows.start",
                         params,
-                        Pending::Workflow(Request::Started(self.product.workflows.revision)),
+                        Pending::Workflow(Request::Started(
+                            self.product.workflows.revision,
+                            Box::new(editor.template.clone()),
+                        )),
                     );
                 }
             }
         }
-        self.send_team_requests(&mut editor);
+        self.send_team_requests(&mut editor, prepare_menu.as_deref());
         let team = editor.is_team();
         self.product.workflows.editor = Some(editor);
         if back {
@@ -1201,55 +1305,9 @@ fn header(
             .unframed()
             .w_fill()
             .aria_label(assets::t("workflow.name"));
-        if editor.removed.is_some() && assets::button(ui, "undo-2", assets::t("common.undo")) {
-            editor.undo_remove();
-        }
+        graph_tools(ui, editor, agents);
         if editor.template.steps.is_empty() {
             return;
-        }
-        ui.row().w(1).h(18).bg(divider).children(|_| {});
-        let compact = ui.available_width() < 635. * ui.theme().text_scale;
-        let plus = assets::icon_color_at(ui, "plus", false, ui.theme().foreground, 13.);
-        let first_agent = agents.first().map(|a| a.0.clone());
-        let add = |ui: &mut Ui<'_>, label: &'static str, name: &str| {
-            let icon = assets::icon_color_at(ui, name, false, ui.theme().muted_foreground, 15.);
-            let b = ui.button(assets::t(label)).ghost().small();
-            if compact {
-                b.icon(&icon)
-                    .icon_only()
-                    .tooltip(assets::t(label))
-                    .clicked()
-            } else {
-                b.icon(&plus).clicked()
-            }
-        };
-        if add(ui, "workflow.addAgentStep", "bot") {
-            editor.add_after(WorkflowStepKind::Agent, first_agent);
-            editor.panel = true;
-            editor.focus_prompt = true;
-        }
-        if add(ui, "workflow.addHumanStep", "hand") {
-            editor.add_after(WorkflowStepKind::Human, None);
-            editor.panel = true;
-            editor.focus_prompt = true;
-        }
-        if editor.selected.is_some() {
-            if assets::button(ui, "settings", assets::t("workflow.properties")) {
-                editor.gesture.actions = false;
-                editor.panel = !editor.panel;
-            }
-        }
-        let arrange = assets::t("workflow.arrange");
-        if if compact {
-            assets::button(ui, "layers", arrange)
-        } else {
-            ui.button(arrange).small().ghost().clicked()
-        } {
-            for step in &mut editor.template.steps {
-                step.x = 0.;
-                step.y = 0.;
-            }
-            editor.gesture = Default::default();
         }
         ui.row().w(1).h(18).bg(divider).children(|_| {});
         if ui
@@ -1272,6 +1330,60 @@ fn header(
             editor.parallel = None;
         }
     });
+}
+
+fn graph_tools(ui: &mut Ui<'_>, editor: &mut Editor, agents: &[(String, String)]) {
+    let divider = ui.theme().border;
+    if editor.removed.is_some() && assets::button(ui, "undo-2", assets::t("common.undo")) {
+        editor.undo_remove();
+    }
+    if editor.template.steps.is_empty() {
+        return;
+    }
+    ui.row().w(1).h(18).bg(divider).children(|_| {});
+    let compact = ui.available_width() < 635. * ui.theme().text_scale;
+    let plus = assets::icon_color_at(ui, "plus", false, ui.theme().foreground, 13.);
+    let first_agent = agents.first().map(|a| a.0.clone());
+    let add = |ui: &mut Ui<'_>, label: &'static str, name: &str| {
+        let icon = assets::icon_color_at(ui, name, false, ui.theme().muted_foreground, 15.);
+        let b = ui.button(assets::t(label)).ghost().small();
+        if compact {
+            b.icon(&icon)
+                .icon_only()
+                .tooltip(assets::t(label))
+                .clicked()
+        } else {
+            b.icon(&plus).clicked()
+        }
+    };
+    if add(ui, "workflow.addAgentStep", "bot") {
+        editor.add_after(WorkflowStepKind::Agent, first_agent);
+        editor.panel = true;
+        editor.focus_prompt = true;
+    }
+    if add(ui, "workflow.addHumanStep", "hand") {
+        editor.add_after(WorkflowStepKind::Human, None);
+        editor.panel = true;
+        editor.focus_prompt = true;
+    }
+    if editor.selected.is_some() {
+        if assets::button(ui, "settings", assets::t("workflow.properties")) {
+            editor.gesture.actions = false;
+            editor.panel = !editor.panel;
+        }
+    }
+    let arrange = assets::t("workflow.arrange");
+    if if compact {
+        assets::button(ui, "layers", arrange)
+    } else {
+        ui.button(arrange).small().ghost().clicked()
+    } {
+        for step in &mut editor.template.steps {
+            step.x = 0.;
+            step.y = 0.;
+        }
+        editor.gesture = Default::default();
+    }
 }
 
 /// The toolbar of a team: its name, Save and Run. Run saves unsaved edits first.
@@ -1340,7 +1452,7 @@ fn team_header(
 
 impl Conversation {
     /// Previews and option reads that a team card asked for while it was drawn.
-    pub(super) fn send_team_requests(&mut self, editor: &mut Editor) {
+    pub(super) fn send_team_requests(&mut self, editor: &mut Editor, prepare_menu: Option<&str>) {
         if !self.product.connected {
             return;
         }
@@ -1377,11 +1489,21 @@ impl Conversation {
         let Some(team) = &editor.template.team else {
             return;
         };
-        let mut agents: Vec<String> = std::iter::once(&team.coordinator)
-            .chain(&team.specialists)
-            .chain([&team.author, &team.verifier, &team.reviewer])
-            .filter_map(|s| s.agent_id.clone())
-            .collect();
+        let custom = editor.team_mode == WorkflowTeamMode::Custom;
+        let mut agents: Vec<String> = if custom {
+            editor
+                .template
+                .steps
+                .iter()
+                .filter_map(|s| s.agent_id.clone())
+                .collect()
+        } else {
+            std::iter::once(&team.coordinator)
+                .chain(&team.specialists)
+                .chain([&team.author, &team.verifier, &team.reviewer])
+                .filter_map(|s| s.agent_id.clone())
+                .collect()
+        };
         agents.sort();
         agents.dedup();
         for agent in agents {
@@ -1391,18 +1513,34 @@ impl Conversation {
                 .iter()
                 .find(|a| a.id == agent)
                 .and_then(|a| a.auth.account.clone());
-            editor.scope_account(&agent, account.clone());
-            if !editor.options.contains_key(&agent) && editor.options_pending.insert(agent.clone())
+            editor.scope_account(&agent, account);
+            let prepare = prepare_menu == Some(&agent);
+            if (prepare || !editor.options.contains_key(&agent))
+                && let Some(id) = editor.begin_options(agent.clone(), None)
             {
                 let cwd = (!editor.cwd.is_empty()).then_some(editor.cwd.as_str());
                 self.rpc(
                     "agents.options",
-                    json!({"agentId": agent, "cwd": cwd}),
-                    Pending::Workflow(Request::Options(options_key(
-                        &agent,
-                        &editor.cwd,
-                        account.as_deref(),
-                    ))),
+                    json!({"agentId": agent, "cwd": cwd, "prepare": prepare}),
+                    Pending::Workflow(Request::Options(id)),
+                );
+            }
+        }
+        if let Some((agent, model)) = editor.prepare_effort.take()
+            && editor.start_open
+            && let TeamCheck::Ready(preview) = &editor.team_check
+            && preview.mode == editor.team_mode
+            && crate::sidebar::path_key(&preview.cwd) == crate::sidebar::path_key(&editor.cwd)
+            && preview.models == editor.team_models
+        {
+            let key = format!("{agent}{OPTIONS_CWD}{model}");
+            if let Some(id) = editor.begin_options(key.clone(), Some(editor.team_generation)) {
+                editor.options.remove(&key);
+                self.rpc(
+                    "agents.options",
+                    json!({"agentId":agent,"cwd":editor.cwd,
+                    "selected":{"model":model},"prepare":true}),
+                    Pending::Workflow(Request::Options(id)),
                 );
             }
         }
@@ -1413,8 +1551,14 @@ impl Conversation {
         for step in std::iter::once(&team.coordinator)
             .chain(&team.specialists)
             .chain([&team.author, &team.verifier, &team.reviewer])
+            .chain(&editor.template.steps)
         {
-            if !editor.team_open.contains(&step.id) {
+            let open = if custom {
+                editor.panel && editor.selected.as_ref() == Some(&step.id)
+            } else {
+                editor.team_open.contains(&step.id)
+            };
+            if !open || editor.start_open {
                 continue;
             }
             let Some(agent) = &step.agent_id else {
@@ -1430,19 +1574,22 @@ impl Conversation {
             let Some(key) = team::selected_model_key(step, model) else {
                 continue;
             };
-            if editor.options.contains_key(&key) || !editor.options_pending.insert(key) {
+            let prepare = prepare_menu == Some(&key);
+            if !prepare && editor.options.contains_key(&key) {
                 continue;
             }
             let selected = &step.options[&model.id];
-            let scope = options_key(
-                agent,
-                &editor.cwd,
-                editor
-                    .options_accounts
-                    .get(agent)
-                    .and_then(|a| a.as_deref()),
+            let Some(id) = Editor::begin_menu(&mut editor.options_pending, key.clone(), None)
+            else {
+                continue;
+            };
+            self.rpc(
+                "agents.options",
+                json!({"agentId": agent, "cwd": (!editor.cwd.is_empty()).then_some(&editor.cwd),
+                    "selected": {(model.id.clone()): selected}, "prepare": prepare}),
+                Pending::Workflow(Request::Options(id)),
             );
-            self.rpc("agents.options",json!({"agentId":agent,"cwd":(!editor.cwd.is_empty()).then_some(&editor.cwd),"selected":{(model.id.clone()):selected}}),Pending::Workflow(Request::Options(format!("{scope}{OPTIONS_CWD}{selected}"))));
+            editor.options.remove(&key);
         }
     }
 }
@@ -1540,7 +1687,7 @@ mod starter_tests {
         editor.template.name = "Keep this edit".into();
         let step = &saved.steps[0].id;
         app.workflow_reply(
-            Request::Started(revision),
+            Request::Started(revision, Box::new(saved.clone())),
             json!({"run":{
                 "id":"r", "template":saved, "cwd":"repo", "status":"needs_attention",
                 "steps":[{"stepId":step, "status":"awaiting_decision", "rounds":1,
@@ -1557,6 +1704,73 @@ mod starter_tests {
     }
 
     #[test]
+    fn ordinary_parallel_branches_keep_their_explicit_read_scope() {
+        let mut editor = Editor::new(None);
+        editor.add_after(WorkflowStepKind::Agent, Some("codex".into()));
+        let anchor = &mut editor.template.steps[0];
+        anchor.options = BTreeMap::from([
+            ("permissions".into(), ":read-only".into()),
+            ("approvalPolicy".into(), "never".into()),
+        ]);
+        let id = anchor.id.clone();
+        editor.add_beside(&id, false, None);
+        assert_eq!(
+            editor.template.steps[0].options,
+            editor.template.steps[1].options
+        );
+    }
+
+    #[test]
+    fn custom_team_start_protects_edits_and_siblings_start_without_permissions() {
+        let mut e = Editor::new(None);
+        e.apply_team(Some("codex"));
+        e.team_mode = WorkflowTeamMode::Custom;
+        e.add_after(WorkflowStepKind::Agent, Some("codex".into()));
+        e.template.team.as_mut().unwrap().custom = Some(true);
+        e.template.updated_at = 42;
+        let anchor = &mut e.template.steps[0];
+        anchor.options = BTreeMap::from([
+            ("model".into(), "astra".into()),
+            ("approvalPolicy".into(), "never".into()),
+            ("permissions".into(), ":danger-full-access".into()),
+            ("other_access".into(), "unrestricted".into()),
+        ]);
+        let id = anchor.id.clone();
+        let submitted = e.template.clone();
+        let mut run = submitted.clone();
+        run.steps[0].options.insert("effort".into(), "high".into());
+        assert!(e.launched(&run, &submitted));
+        e.add_beside(&id, false, None);
+        assert!(!e.launched(&run, &submitted));
+        assert_eq!(
+            e.template.steps[1].options,
+            BTreeMap::from([("model".into(), "astra".into())])
+        );
+        assert_eq!(e.template.steps[0].options, submitted.steps[0].options);
+    }
+
+    #[test]
+    fn custom_steps_survive_reopen_and_switching_back_to_builtin_modes() {
+        let mut editor = Editor::new(None);
+        editor.apply_team(Some("magpie"));
+        editor.team_mode = WorkflowTeamMode::Custom;
+        editor.apply_starter(Starter::Review, Some("magpie"));
+        editor.template.team.as_mut().unwrap().custom = Some(true);
+        editor.template.updated_at = 7;
+        let saved: WorkflowTemplate = serde_json::from_value(json!(&editor.template)).unwrap();
+        let mut reopened = Editor::new(Some(saved));
+        assert_eq!(reopened.team_mode, WorkflowTeamMode::Analysis);
+        reopened.team_mode = WorkflowTeamMode::Implementation;
+        assert!(reopened.template.team.is_some());
+        reopened.team_mode = WorkflowTeamMode::Custom;
+        assert_eq!(reopened.template, editor.template);
+        let last = reopened.template.steps.last().unwrap().id.clone();
+        reopened.remove(&last);
+        reopened.undo_remove();
+        assert_eq!(reopened.template, editor.template);
+    }
+
+    #[test]
     fn parallel_branches_respect_human_dependencies_and_joins() {
         let mut e = Editor::new(None);
         e.apply_starter(Starter::Review, Some("codex"));
@@ -1569,8 +1783,8 @@ mod starter_tests {
     #[test]
     fn option_failures_are_retryable_and_distinct_from_empty_choices() {
         let mut e = Editor::new(None);
-        e.options_pending.insert("codex".into());
-        e.options_loaded("codex".into(), &Value::Null);
+        let id = e.begin_options("codex".into(), None).unwrap();
+        e.options_reply(id, &Value::Null);
         assert!(e.options_pending.is_empty());
         assert_eq!(e.options["codex"].load, Some("common.retry"));
         e.options_loaded("codex".into(), &json!({"options":[]}));
@@ -1578,35 +1792,42 @@ mod starter_tests {
     }
 
     #[test]
+    fn team_effort_must_belong_to_the_requested_model() {
+        let mut e = Editor::new(None);
+        let key = format!("magpie{OPTIONS_CWD}fable");
+        let menu = format!("magpie{OPTIONS_CWD}fable");
+        e.options_loaded(key.clone(), &json!({"options":[
+            {"id":"model","name":"Model","category":"model","currentValue":"other","choices":[]},
+            {"id":"effort","name":"Effort","category":"thought_level","currentValue":"low",
+             "choices":[{"value":"low","name":"Low"}]}
+        ]}));
+        assert!(e.options[&menu].choices.is_empty());
+        assert_eq!(e.options[&menu].load, Some("common.retry"));
+        e.options_loaded(key, &json!({"options":[],"needsSession":false}));
+        assert!(e.options[&menu].load.is_none());
+    }
+
+    #[test]
     fn menus_belong_to_the_project_and_account_they_were_read_for() {
         let mut e = Editor::new(None);
         let reply = json!({"options":[]});
-        e.scope_account("codex", Some("a@example.com".into()));
-        e.options_loaded(
-            super::options_key("codex", "", Some("a@example.com")),
-            &reply,
-        );
-        assert!(e.options.contains_key("codex"));
-        // Signed in to another account: the earlier menus go, and a late reply read for the
-        // previous account fills none.
-        e.scope_account("codex", Some("b@example.com".into()));
-        assert!(!e.options.contains_key("codex"));
-        e.options_loaded(
-            super::options_key("codex", "", Some("a@example.com")),
-            &reply,
-        );
-        assert!(!e.options.contains_key("codex"));
-        // Neither does one read for another project than the launch's.
-        e.options_loaded(
-            super::options_key("codex", "C:/other", Some("b@example.com")),
-            &reply,
-        );
-        assert!(!e.options.contains_key("codex"));
-        e.options_loaded(
-            super::options_key("codex", "", Some("b@example.com")),
-            &reply,
-        );
-        assert!(e.options.contains_key("codex"));
+        e.scope_account("codex", Some("a".into()));
+        let old = e.begin_options("codex".into(), None).unwrap();
+        e.scope_account("codex", Some("b".into()));
+        e.scope_account("codex", Some("a".into()));
+        let second = e.begin_options("codex".into(), None).unwrap();
+        e.options_reply(old, &Value::Null);
+        assert!(e.options.is_empty());
+        assert_eq!(e.options_pending["codex"].generation, second);
+        e.reset_options();
+        let last = e.begin_options("codex".into(), None).unwrap();
+        e.options_reply(last, &reply);
+        e.options_reply(second, &Value::Null);
+        assert!(e.options["codex"].load.is_none());
+        let mut other = Editor::new(None);
+        let own = other.begin_options("codex".into(), None).unwrap();
+        other.options_reply(last, &reply);
+        assert_eq!(other.options_pending["codex"].generation, own);
     }
 
     #[test]

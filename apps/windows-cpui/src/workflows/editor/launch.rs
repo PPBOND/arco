@@ -217,7 +217,7 @@ impl Conversation {
                 Pending::Workflow(Request::StartedFromChat(view)),
             );
         }
-        self.send_team_requests(&mut editor);
+        self.send_team_requests(&mut editor, None);
         if editor.start_open || pending {
             self.product.workflows.quick = Some((view, editor));
         } else {
@@ -680,11 +680,23 @@ impl Conversation {
                                 "team.resultImplementation",
                                 "circle-check",
                             ),
+                            (
+                                WorkflowTeamMode::Custom,
+                                "team.custom",
+                                "team.resultCustom",
+                                "git-branch",
+                            ),
                         ] {
+                            if mode == WorkflowTeamMode::Custom && editor.template.steps.is_empty()
+                            {
+                                continue;
+                            }
                             let on = editor.team_mode == mode;
                             let ink = match (on, mode) {
                                 (false, _) => theme.muted_foreground,
-                                (true, WorkflowTeamMode::Analysis) => theme.accent,
+                                (true, WorkflowTeamMode::Analysis | WorkflowTeamMode::Custom) => {
+                                    theme.accent
+                                }
                                 (true, WorkflowTeamMode::Implementation) => theme.warning,
                             };
                             let clicked = ui.column().w_fill().children(|ui| {
@@ -811,9 +823,12 @@ impl Conversation {
                         .reviewer
                         .send_back_limit;
                     let old_route = editor.strategy.route;
-                    editor
-                        .strategy
-                        .controls(ui, implementation, limit, previous, pending);
+                    let custom = editor.team_mode == WorkflowTeamMode::Custom;
+                    if !custom {
+                        editor
+                            .strategy
+                            .controls(ui, implementation, limit, previous, pending);
+                    }
                     if editor.strategy.route != old_route {
                         editor.team_models.clear();
                         editor.strategy.efforts.clear();
@@ -944,7 +959,15 @@ impl Conversation {
                                 WorkflowTeamRole::Specialist,
                                 true,
                             ),
-                            (assets::t("team.delivery"), WorkflowTeamRole::Author, false),
+                            (
+                                assets::t(if custom {
+                                    "team.custom"
+                                } else {
+                                    "team.delivery"
+                                }),
+                                WorkflowTeamRole::Author,
+                                false,
+                            ),
                         ];
                         // The roster scrolls inside what the page leaves beside the rest of the
                         // card, measured on the last frame, so the confirmation and Run are in
@@ -991,6 +1014,12 @@ impl Conversation {
                                                             .effort_options
                                                             .as_ref()
                                                             .and_then(|m| m.get(&member.role_id)),
+                                                        preview
+                                                            .effort_pending
+                                                            .as_ref()
+                                                            .is_some_and(|roles| {
+                                                                roles.contains(&member.role_id)
+                                                            }),
                                                         pending,
                                                     )
                                                 });
@@ -1002,7 +1031,12 @@ impl Conversation {
                             .1
                             .rect()
                             .h;
-                        let mut rules = assets::t(editor.strategy.hint(implementation)).to_owned();
+                        let mut rules = assets::t(if custom {
+                            "team.resultCustom"
+                        } else {
+                            editor.strategy.hint(implementation)
+                        })
+                        .to_owned();
                         if implementation
                             && policy
                                 .as_ref()
@@ -1083,7 +1117,19 @@ impl Conversation {
                             })
                             && ready
                             && saved
-                            && preview.is_some()
+                            && editor.prepare_effort.is_none()
+                            && !editor
+                                .options_pending
+                                .values()
+                                .any(|m| m.preview == Some(editor.team_generation))
+                            && preview.as_ref().is_some_and(|p| {
+                                !p.members.iter().any(|member| {
+                                    saved_effort(member)
+                                        && p.effort_pending
+                                            .as_ref()
+                                            .is_some_and(|ids| ids.contains(&member.role_id))
+                                })
+                            })
                             && confirmed
                             && (!execute || editor.strategy.confirmed.is_some())
                             && !editor.task.trim().is_empty()
@@ -1118,6 +1164,10 @@ impl Conversation {
         editor.launch_rest = card_h.1.rect().h - roster_h;
         if cancel {
             editor.start_open = false;
+            editor.prepare_effort = None;
+            editor.team_models.clear();
+            editor.strategy.efforts.clear();
+            editor.launch_refused();
             return false;
         }
         submit
@@ -1144,7 +1194,7 @@ fn override_choice(
     );
     let current = choices.get(role).map_or("", String::as_str);
     if let Some(selected) = ui.key(&option.id, |ui| {
-        team::field(ui, label, current, &values, pending)
+        team::field(ui, label, current, &values, pending, None)
     }) {
         if selected.is_empty() {
             choices.remove(role);
@@ -1157,11 +1207,27 @@ fn override_choice(
     }
 }
 
+fn magpie_access_label(confirmed: Option<bool>) -> &'static str {
+    match confirmed {
+        Some(true) => "team.fullAccess",
+        Some(false) => "team.workspaceAccess",
+        None => "team.unverifiedAccess",
+    }
+}
+
+fn saved_effort(member: &arco_proto::rpc::WorkflowTeamMember) -> bool {
+    member
+        .options
+        .keys()
+        .any(|id| arco_proto::rpc::workflow_effort_id(id))
+}
+
 fn member_row(
     ui: &mut Ui<'_>,
     editor: &mut Editor,
     member: &arco_proto::rpc::WorkflowTeamMember,
     effort: Option<&ConfigOption>,
+    effort_pending: bool,
     pending: bool,
 ) {
     use arco_proto::rpc::{WorkflowAccess, WorkflowTeamRole};
@@ -1189,11 +1255,21 @@ fn member_row(
         .iter()
         .filter(|(id, _)| {
             !id.contains("model")
-                && !id.contains("effort")
-                && !id.contains("thought")
+                && !arco_proto::rpc::workflow_effort_id(id)
                 && effort.is_none_or(|o| o.id != **id)
         })
-        .map(|(_, v)| v.trim_start_matches(':'))
+        .map(|(id, v)| {
+            if id == "mode"
+                && v == "full-access"
+                && member
+                    .agent_id
+                    .as_deref()
+                    .is_some_and(|agent| arco_proto::harness_of(agent) == "magpie")
+            {
+                return assets::t(magpie_access_label(member.magpie_full_access));
+            }
+            v.trim_start_matches(':')
+        })
         .collect();
     ui.row()
         .w_fill()
@@ -1321,6 +1397,36 @@ fn member_row(
                 }
             }
         });
+    if effort_pending
+        && !human
+        && !pending
+        && (open || saved_effort(member))
+        && let (Some(agent), Some(model)) = (&member.agent_id, member.options.get("model"))
+    {
+        let key = format!("{agent}{OPTIONS_CWD}{model}");
+        // Only one foreground preparation per preview. Its completion replaces this roster.
+        let state = if editor.options_pending.contains_key(&key)
+            || editor
+                .options_pending
+                .values()
+                .any(|m| m.preview == Some(editor.team_generation))
+        {
+            "common.loading"
+        } else if let Some(menu) = editor.options.get(&key) {
+            menu.load.unwrap_or("common.retry")
+        } else {
+            "composer.loadOptions"
+        };
+        if saved_effort(member) {
+            ui.text(assets::t("team.verifyEffort"))
+                .text_size(11.5)
+                .muted()
+                .w_fill();
+        }
+        if team::load_row(ui, "workflow.effort", state) {
+            editor.prepare_effort = Some((agent.clone(), model.clone()));
+        }
+    }
     if human || !open {
         return;
     }
@@ -1351,22 +1457,27 @@ fn member_row(
                 }
             }
             if let Some(option) = effort {
-                let base = editor
-                    .template
-                    .team
-                    .as_ref()
-                    .and_then(|t| {
-                        std::iter::once(&t.coordinator)
-                            .chain(&t.specialists)
-                            .chain([&t.author, &t.verifier, &t.reviewer])
-                            .find(|s| {
-                                s.id == member.role_id
-                                    || (member.role == WorkflowTeamRole::Synthesis
-                                        && s.id == t.coordinator.id)
-                            })
-                            .and_then(|s| s.options.get(&option.id))
-                    })
-                    .map_or(assets::t("team.agentDefault"), String::as_str);
+                let base = if editor.team_models.contains_key(&member.role_id) {
+                    assets::t("team.agentDefault")
+                } else {
+                    editor
+                        .template
+                        .team
+                        .as_ref()
+                        .and_then(|t| {
+                            std::iter::once(&t.coordinator)
+                                .chain(&t.specialists)
+                                .chain([&t.author, &t.verifier, &t.reviewer])
+                                .chain(&editor.template.steps)
+                                .find(|s| {
+                                    s.id == member.role_id
+                                        || (member.role == WorkflowTeamRole::Synthesis
+                                            && s.id == t.coordinator.id)
+                                })
+                                .and_then(|s| s.options.get(&option.id))
+                        })
+                        .map_or(assets::t("team.agentDefault"), String::as_str)
+                };
                 override_choice(
                     ui,
                     assets::t("workflow.effort"),
@@ -1376,7 +1487,7 @@ fn member_row(
                     &mut editor.strategy.efforts,
                     pending,
                 );
-            } else {
+            } else if !effort_pending {
                 ui.text(assets::t("team.noEffort"))
                     .text_size(11.5)
                     .muted()
@@ -1665,4 +1776,11 @@ impl Editor {
         self.run_field = Some(field);
         enter
     }
+}
+
+#[test]
+fn only_a_host_confirmed_magpie_grant_is_called_full_access() {
+    assert_eq!(magpie_access_label(Some(true)), "team.fullAccess");
+    assert_eq!(magpie_access_label(Some(false)), "team.workspaceAccess");
+    assert_eq!(magpie_access_label(None), "team.unverifiedAccess");
 }

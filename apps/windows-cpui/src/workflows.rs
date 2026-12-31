@@ -22,6 +22,12 @@ pub(crate) use canvas::display_model;
 use canvas::{Canvas, Hit};
 pub(crate) use editor::Editor;
 
+fn uses_team_route(run: &WorkflowRun) -> bool {
+    run.team
+        .as_ref()
+        .is_some_and(|t| t.mode != arco_proto::rpc::WorkflowTeamMode::Custom)
+}
+
 pub(crate) fn access_option(option: &arco_proto::ConfigOption) -> bool {
     !option.choices.is_empty()
         && option.id != arco_proto::CHILD_SESSIONS_OPTION
@@ -102,7 +108,7 @@ pub enum Request {
     Run,
     Limit(String, String),
     Decision(String, String),
-    Started(u64),
+    Started(u64, Box<WorkflowTemplate>),
     StartedFromChat(u64),
     Interrupted {
         thread: String,
@@ -114,7 +120,7 @@ pub enum Request {
         draft: Box<WorkflowTemplate>,
         start: Option<Value>,
     },
-    Options(String),
+    Options(u64),
     /// A team preview, by its request generation.
     TeamPreview(u64),
 }
@@ -237,11 +243,17 @@ impl Conversation {
 
     /// A new transport drops replies to earlier reads, so the sidebar reads runs again.
     pub(crate) fn workflows_connected(&mut self) {
-        if let Some(editor) = self.product.workflows.editor.as_mut() {
-            self.product
-                .pending
-                .retain(|_, p| !matches!(p, Pending::Workflow(Request::Options(_))));
+        self.product
+            .pending
+            .retain(|_, p| !matches!(p, Pending::Workflow(Request::Options(_))));
+        let state = &mut self.product.workflows;
+        for editor in state
+            .editor
+            .iter_mut()
+            .chain(state.quick.iter_mut().map(|(_, e)| &mut **e))
+        {
             editor.reset_options();
+            editor.launch_refused();
         }
         self.reload_workflows();
     }
@@ -376,23 +388,27 @@ impl Conversation {
             Request::Templates => state.templates_load = Load::Failed,
             // The host refused a team launch, as when an agent's access changed since the
             // preview: check again, and the user confirms what holds now.
-            Request::Started(_) | Request::StartedFromChat(_) => {
+            Request::Started(revision, _) if *revision == state.revision => {
                 if let Some(editor) = state.editor.as_mut() {
                     editor.launch_refused();
                 }
-                if let Some((_, editor)) = state.quick.as_mut() {
+            }
+            Request::StartedFromChat(view) => {
+                if let Some((owner, editor)) = state.quick.as_mut()
+                    && *owner == *view
+                {
                     editor.launch_refused();
                 }
-                if matches!(request, Request::StartedFromChat(_)) && self.product.connected {
+                if self.product.connected {
                     self.fetch_templates();
                 }
             }
-            Request::Options(agent) => {
+            Request::Options(generation) => {
                 if let Some(editor) = state.editor.as_mut() {
-                    editor.options_loaded(agent.clone(), &Value::Null);
+                    editor.options_reply(*generation, &Value::Null);
                 }
                 if let Some((_, editor)) = state.quick.as_mut() {
-                    editor.options_loaded(agent.clone(), &Value::Null);
+                    editor.options_reply(*generation, &Value::Null);
                 }
             }
             _ => {}
@@ -456,7 +472,7 @@ impl Conversation {
                 }
             }
             Request::Run
-            | Request::Started(_)
+            | Request::Started(..)
             | Request::StartedFromChat(_)
             | Request::Decision(..)
             | Request::Limit(..) => {
@@ -466,13 +482,13 @@ impl Conversation {
                     let id = reply.run.id.clone();
                     let open = self.product.settings_page.is_none()
                         && match request {
-                            Request::Started(revision) => {
+                            Request::Started(revision, draft) => {
                                 revision == state.revision
                                     && matches!(state.page, Some(Page::Template(_)))
                                     && state
                                         .editor
                                         .as_ref()
-                                        .is_some_and(|e| e.launched(&reply.run.template))
+                                        .is_some_and(|e| e.launched(&reply.run.template, &draft))
                             }
                             Request::StartedFromChat(view) => {
                                 view == self.view
@@ -524,19 +540,20 @@ impl Conversation {
                     && let Some(mut params) = start
                 {
                     params["templateUpdatedAt"] = json!(updated_at);
+                    let submitted = Box::new(state.templates[0].clone());
                     self.rpc(
                         "workflows.start",
                         params,
-                        Pending::Workflow(Request::Started(revision)),
+                        Pending::Workflow(Request::Started(revision, submitted)),
                     );
                 }
             }
-            Request::Options(agent) => {
+            Request::Options(generation) => {
                 if let Some(editor) = state.editor.as_mut() {
-                    editor.options_loaded(agent.clone(), &value);
+                    editor.options_reply(generation, &value);
                 }
                 if let Some((_, editor)) = state.quick.as_mut() {
-                    editor.options_loaded(agent, &value);
+                    editor.options_reply(generation, &value);
                 }
             }
             Request::TeamPreview(generation) => {
@@ -994,7 +1011,7 @@ impl Conversation {
         let board = canvas::board(&ui.theme());
         ui.column().fill().bg(board).gap(0).children(|ui| {
             run_header(ui, run, &mut acts, connected);
-            if run.team.is_some() {
+            if uses_team_route(run) {
                 ui.column().w_fill().h_fill().children(|ui| {
                     team_run::page(
                         ui,
@@ -1766,7 +1783,7 @@ fn step_actions(
                             } else {
                                 assets::t("workflow.continue")
                             };
-                        let used = if run.team.is_some() && def.kind == WorkflowStepKind::Agent {
+                        let used = if uses_team_route(run) && def.kind == WorkflowStepKind::Agent {
                             team_run::review_used(run)
                         } else {
                             state.send_back_used
@@ -1810,7 +1827,7 @@ fn decision_controls(
 ) {
     let step = def.id.as_str();
     let team = run.team.is_some();
-    let used = if team && def.kind == WorkflowStepKind::Agent {
+    let used = if uses_team_route(run) && def.kind == WorkflowStepKind::Agent {
         team_run::review_used(run)
     } else {
         run.steps

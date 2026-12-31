@@ -1,5 +1,8 @@
 {
   "zh": {
+    "team.workspaceAccess": "工作区访问（full-access）",
+    "team.fullAccess": "完全访问（Full Access）",
+    "team.workspaceAccessHint": "可编辑项目文件。执行 PowerShell、操作桌面或调用 MCP 前仍会逐次询问。",
     "team.rerunPending": "等待重跑",
     "team.specialistsHint": "自动选人时，协调者按任务和职责选择零位、一位或多位专员。选中多位时并行执行。",
     "team.hub": "团队协作",
@@ -15,9 +18,15 @@
     "update.details": "查看",
     "update.reminders": "新版本提醒",
     "update.remindersHint": "自动检查更新，在侧栏提示新版本。关闭后仍可手动检查。",
-    "update.dismissVersion": "忽略此版本"
+    "update.dismissVersion": "忽略此版本",
+    "team.savedAccess": "已保存权限，待核实",
+    "team.unverifiedAccess": "访问范围未核实",
+    "team.verifyEffort": "先加载此模型的选项，核对已保存的推理强度。"
   },
   "zh-Hant": {
+    "team.workspaceAccess": "工作區存取（full-access）",
+    "team.fullAccess": "完整存取（Full Access）",
+    "team.workspaceAccessHint": "可編輯專案檔案。執行 PowerShell、操作桌面或呼叫 MCP 前仍會逐次詢問。",
     "team.rerunPending": "等待重跑",
     "team.specialistsHint": "自動選人時，協調者按任務和職責選擇零位、一位或多位專員。選中多位時平行執行。",
     "team.hub": "團隊協作",
@@ -33,9 +42,15 @@
     "update.details": "檢視",
     "update.reminders": "新版本提醒",
     "update.remindersHint": "自動檢查更新，在側欄提示新版本。關閉後仍可手動檢查。",
-    "update.dismissVersion": "忽略此版本"
+    "update.dismissVersion": "忽略此版本",
+    "team.savedAccess": "已儲存權限，待確認",
+    "team.unverifiedAccess": "存取範圍尚未確認",
+    "team.verifyEffort": "請先載入此模型的選項，確認已儲存的推理強度。"
   },
   "en": {
+    "team.workspaceAccess": "Workspace Access (full-access)",
+    "team.fullAccess": "Full Access",
+    "team.workspaceAccessHint": "Can edit project files. Each PowerShell, desktop or MCP action still requires approval.",
     "team.rerunPending": "Awaiting rerun",
     "team.specialistsHint": "The coordinator can choose none, one or several specialists for the task. Selected specialists work in parallel.",
     "team.hub": "Teams",
@@ -51,9 +66,15 @@
     "update.details": "View",
     "update.reminders": "New version reminders",
     "update.remindersHint": "Check automatically and show new versions in the sidebar. You can always check manually.",
-    "update.dismissVersion": "Dismiss this version"
+    "update.dismissVersion": "Dismiss this version",
+    "team.savedAccess": "Saved access pending verification",
+    "team.unverifiedAccess": "Access scope unverified",
+    "team.verifyEffort": "Load options for this model to verify the saved reasoning effort."
   },
   "ko": {
+    "team.workspaceAccess": "작업 공간 접근 (full-access)",
+    "team.fullAccess": "전체 접근 (Full Access)",
+    "team.workspaceAccessHint": "프로젝트 파일을 편집할 수 있습니다. PowerShell, 데스크톱 및 MCP 작업은 매번 승인이 필요합니다.",
     "team.rerunPending": "재실행 대기",
     "team.specialistsHint": "조정자가 작업과 역할에 맞춰 전문가를 한 명 이상 선택하거나 생략합니다. 여러 명은 동시에 작업합니다.",
     "team.hub": "팀 협업",
@@ -69,9 +90,15 @@
     "update.details": "보기",
     "update.reminders": "새 버전 알림",
     "update.remindersHint": "자동으로 업데이트를 확인하고 사이드바에 표시합니다. 꺼도 수동 확인은 가능합니다.",
-    "update.dismissVersion": "이 버전 알림 닫기"
+    "update.dismissVersion": "이 버전 알림 닫기",
+    "team.savedAccess": "저장된 권한 확인 필요",
+    "team.unverifiedAccess": "접근 범위 미확인",
+    "team.verifyEffort": "이 모델의 옵션을 불러와 저장된 추론 강도를 확인하세요."
   },
   "ja": {
+    "team.workspaceAccess": "ワークスペースへのアクセス（full-access）",
+    "team.fullAccess": "フルアクセス（Full Access）",
+    "team.workspaceAccessHint": "プロジェクトファイルを編集できます。PowerShell、デスクトップ操作、MCP の実行には毎回承認が必要です。",
     "team.rerunPending": "再実行待ち",
     "team.specialistsHint": "タスクと役割に応じて担当者を選びます。担当者なしでも進められ、複数なら並列で作業します。",
     "team.hub": "チーム連携",
@@ -87,9 +114,15 @@
     "update.details": "詳細",
     "update.reminders": "新バージョンの通知",
     "update.remindersHint": "自動で更新を確認し、サイドバーに表示します。オフでも手動で確認できます。",
-    "update.dismissVersion": "このバージョンの通知を閉じる"
+    "update.dismissVersion": "このバージョンの通知を閉じる",
+    "team.savedAccess": "保存済みの権限（未確認）",
+    "team.unverifiedAccess": "アクセス範囲は未確認です",
+    "team.verifyEffort": "このモデルの設定を読み込み、保存済みの推論強度を確認してください。"
   },
   "es": {
+    "team.workspaceAccess": "Acceso al espacio de trabajo (full-access)",
+    "team.fullAccess": "Acceso completo (Full Access)",
+    "team.workspaceAccessHint": "Puede editar archivos del proyecto. Cada acción de PowerShell, escritorio o MCP requiere aprobación.",
     "team.rerunPending": "Pendiente de repetir",
     "team.specialistsHint": "Se eligen cero, uno o varios especialistas según la tarea y sus funciones. Los elegidos trabajan en paralelo.",
     "team.hub": "Equipos",
@@ -105,9 +138,15 @@
     "update.details": "Ver",
     "update.reminders": "Avisos de nuevas versiones",
     "update.remindersHint": "Busca actualizaciones y avisa en la barra lateral. Siempre puedes comprobarlas manualmente.",
-    "update.dismissVersion": "Omitir esta versión"
+    "update.dismissVersion": "Omitir esta versión",
+    "team.savedAccess": "Permisos guardados pendientes de verificar",
+    "team.unverifiedAccess": "Alcance del acceso sin verificar",
+    "team.verifyEffort": "Carga las opciones del modelo para verificar el nivel de razonamiento guardado."
   },
   "fr": {
+    "team.workspaceAccess": "Accès au projet (full-access)",
+    "team.fullAccess": "Accès complet (Full Access)",
+    "team.workspaceAccessHint": "Peut modifier les fichiers du projet. Chaque action PowerShell, sur le bureau ou via MCP exige une autorisation.",
     "team.rerunPending": "En attente de relance",
     "team.specialistsHint": "Selon la tâche et les rôles, le coordinateur choisit zéro, un ou plusieurs spécialistes. Ils travaillent en parallèle.",
     "team.hub": "Équipes",
@@ -123,9 +162,15 @@
     "update.details": "Voir",
     "update.reminders": "Alertes de nouvelle version",
     "update.remindersHint": "Rechercher automatiquement les mises à jour et les afficher dans la barre latérale. La recherche manuelle reste disponible.",
-    "update.dismissVersion": "Ignorer cette version"
+    "update.dismissVersion": "Ignorer cette version",
+    "team.savedAccess": "Accès enregistré à vérifier",
+    "team.unverifiedAccess": "Portée de l’accès non vérifiée",
+    "team.verifyEffort": "Chargez les options du modèle pour vérifier le niveau de raisonnement enregistré."
   },
   "de": {
+    "team.workspaceAccess": "Arbeitsbereichszugriff (full-access)",
+    "team.fullAccess": "Vollzugriff (Full Access)",
+    "team.workspaceAccessHint": "Projektdateien können bearbeitet werden. Jede PowerShell-, Desktop- oder MCP-Aktion erfordert eine Bestätigung.",
     "team.rerunPending": "Wartet auf neuen Lauf",
     "team.specialistsHint": "Je nach Aufgabe werden keine, eine oder mehrere Fachkräfte ausgewählt. Mehrere arbeiten parallel.",
     "team.hub": "Teams",
@@ -141,6 +186,9 @@
     "update.details": "Ansehen",
     "update.reminders": "Hinweise auf neue Versionen",
     "update.remindersHint": "Automatisch nach Updates suchen und sie in der Seitenleiste anzeigen. Die manuelle Suche bleibt verfügbar.",
-    "update.dismissVersion": "Diese Version ausblenden"
+    "update.dismissVersion": "Diese Version ausblenden",
+    "team.savedAccess": "Gespeicherter Zugriff noch ungeprüft",
+    "team.unverifiedAccess": "Zugriffsumfang ungeprüft",
+    "team.verifyEffort": "Lade die Modelloptionen, um die gespeicherte Denkstufe zu prüfen."
   }
 }

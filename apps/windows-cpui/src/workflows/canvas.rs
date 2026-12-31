@@ -489,11 +489,21 @@ impl Canvas<'_> {
         let x = 0.125 * sx + 0.75 * control + 0.125 * tx;
         let y = (sy + ty) / 2.;
         let target = back.target;
-        let used = self
+        // A custom team's return budget belongs to the source step across all its targets.
+        let step_used = self
             .run
-            .and_then(|run| run.send_backs.get(&format!("{}>{target}", back.from.id)))
-            .copied()
-            .unwrap_or(0);
+            .and_then(|run| super::step_state(run, back.from_box.index, back.from))
+            .map_or(0, |s| s.send_back_used);
+        let used = self.run.map_or(0, |run| {
+            if run.team.is_some() && !super::uses_team_route(run) {
+                step_used
+            } else {
+                run.send_backs
+                    .get(&format!("{}>{target}", back.from.id))
+                    .copied()
+                    .unwrap_or(0)
+            }
+        });
         let limit = back.from.send_back_limit;
         let draft = ui.local_mut("limit-draft", || None::<(String, bool)>, Option::take);
         let width = if draft.is_some() || limit == 100 {
@@ -536,10 +546,7 @@ impl Canvas<'_> {
         if let Some((mut text, first)) = draft
             && !ended
         {
-            let min = self
-                .run
-                .and_then(|run| super::step_state(run, back.from_box.index, back.from))
-                .map_or(0, |s| s.send_back_used);
+            let min = step_used;
             let enabled = self.editing || self.connected;
             let mut done = ui.take_key(cpui::Key::Escape);
             let (_, row) = ui

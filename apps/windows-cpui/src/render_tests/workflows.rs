@@ -804,10 +804,13 @@ fn parallel_editor_keeps_model_settings_and_branches_visible() {
         .as_array_mut()
         .unwrap()
         .append(step_access().as_array_mut().unwrap());
-    app.0.workflow_reply(
-        crate::workflows::Request::Options("codex".into()),
-        json!({"options":options}),
-    );
+    app.0
+        .product
+        .workflows
+        .editor
+        .as_mut()
+        .unwrap()
+        .options_loaded("codex".into(), &json!({"options":options}));
     for (width, height, dark, name) in [
         (1536., 1130., false, "workflow-parallel"),
         (1280., 860., true, "workflow-dark"),

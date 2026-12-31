@@ -1,5 +1,5 @@
 //! The team editor: the route on one side, the roles grouped as coordination, optional
-//! specialists and delivery on the other. A team has no graph of its own to draw or connect.
+//! specialists and delivery on the other. Custom mode uses the workflow canvas.
 
 use arco_proto::rpc::{
     MAX_SEND_BACK_LIMIT, MAX_TEAM_SPECIALISTS, TEAM_ACCEPTANCE, TEAM_AUTHOR, TEAM_COORDINATOR,
@@ -53,6 +53,7 @@ fn role(id: &str, title: &'static str, prompt: &'static str, agent: Option<&str>
 /// The team starter: a coordinator, two specialists and the fixed delivery roles.
 pub(crate) fn starter(agent: Option<&str>) -> WorkflowTeam {
     WorkflowTeam {
+        custom: None,
         coordinator: role(
             TEAM_COORDINATOR,
             "team.role.coordinator",
@@ -94,7 +95,7 @@ pub(crate) fn starter(agent: Option<&str>) -> WorkflowTeam {
 impl Editor {
     /// Turns a new, empty template into a team before it is first saved.
     pub(crate) fn apply_team(&mut self, agent: Option<&str>) {
-        if !self.template.steps.is_empty() || self.template.updated_at != 0 {
+        if self.is_team() || !self.template.steps.is_empty() || self.template.updated_at != 0 {
             return;
         }
         if self.template.name.trim().is_empty()
@@ -113,34 +114,11 @@ pub(super) fn page(
     ui: &mut Ui<'_>,
     editor: &mut Editor,
     agents: &[(String, String)],
-    acts: &mut Vec<Act>,
-) {
+) -> Option<String> {
     let theme = ui.theme();
     let width = ui.available_width();
     let wide = width >= 920. * theme.text_scale.clamp(1., 1.25);
-    // Every agent in the team reads its options once, for the model and access menus.
-    let mut used: Vec<String> = Vec::new();
-    if let Some(team) = &editor.template.team {
-        for step in std::iter::once(&team.coordinator)
-            .chain(&team.specialists)
-            .chain([&team.author, &team.verifier, &team.reviewer])
-        {
-            if let Some(agent) = &step.agent_id
-                && !used.contains(agent)
-            {
-                used.push(agent.clone());
-            }
-        }
-    }
-    for agent in used {
-        if !editor.options.contains_key(&agent) && !editor.options_pending.contains(&agent) {
-            acts.push(Act::Options {
-                agent,
-                prepare: false,
-            });
-        }
-    }
-    let load = if wide {
+    if wide {
         // Bound the workspace on ultra-wide monitors so the route preview and role cards stay
         // compact, balanced, and aligned without dead whitespace.
         let inner = width.min(1280.);
@@ -176,9 +154,6 @@ pub(super) fn page(
                 roles(ui, editor, agents)
             })
         })
-    };
-    if let Some((agent, prepare)) = load {
-        acts.push(Act::Options { agent, prepare });
     }
 }
 
@@ -218,7 +193,6 @@ fn route_panel(ui: &mut Ui<'_>, editor: &mut Editor, fill: bool) {
                     .muted()
                     .w_fill();
                 });
-                mode_switch(ui, &mut editor.team_mode, false);
             });
         ui.separator();
         let mut clicked = None;
@@ -247,26 +221,18 @@ fn route_panel(ui: &mut Ui<'_>, editor: &mut Editor, fill: bool) {
     });
 }
 
-/// Analysis or implementation, the same control in the editor and the launch card.
-pub(super) fn mode_switch(ui: &mut Ui<'_>, mode: &mut WorkflowTeamMode, fill: bool) -> bool {
-    let mut index = usize::from(*mode == WorkflowTeamMode::Implementation);
+pub(super) fn mode_switch(ui: &mut Ui<'_>, mode: &mut WorkflowTeamMode) -> bool {
     let theme = crate::settings::segmented_theme(ui);
-    let changed = ui.with_theme(theme, |ui| {
-        let group = ui.segmented(&mut index).small();
-        let group = if fill { group.w_fill() } else { group };
-        group.children(|group| {
-            group.item(0, assets::t("team.analysis"));
-            group.item(1, assets::t("team.implementation"));
+    ui.with_theme(theme, |ui| {
+        ui.segmented(mode).small().children(|group| {
+            group.item(WorkflowTeamMode::Analysis, assets::t("team.analysis"));
+            group.item(
+                WorkflowTeamMode::Implementation,
+                assets::t("team.implementation"),
+            );
+            group.item(WorkflowTeamMode::Custom, assets::t("team.custom"));
         })
-    });
-    if changed {
-        *mode = if index == 1 {
-            WorkflowTeamMode::Implementation
-        } else {
-            WorkflowTeamMode::Analysis
-        };
-    }
-    changed
+    })
 }
 
 fn heading(ui: &mut Ui<'_>, title: &str, count: Option<String>, hint: Option<&str>) {
@@ -458,11 +424,7 @@ fn share_controls(ui: &mut Ui<'_>, editor: &mut Editor, agent: Option<&str>) {
 }
 
 /// The role cards. Returns an agent whose options the user asked to read again.
-fn roles(
-    ui: &mut Ui<'_>,
-    editor: &mut Editor,
-    agents: &[(String, String)],
-) -> Option<(String, bool)> {
+fn roles(ui: &mut Ui<'_>, editor: &mut Editor, agents: &[(String, String)]) -> Option<String> {
     ui.column().w_fill().gap(5).children(|ui| {
         share_controls(ui, editor, agents.first().map(|a| a.0.as_str()));
         ui.text(assets::t("team.rolesHint"))
@@ -498,15 +460,21 @@ fn roles(
         let reveal = chosen && editor.team_reveal;
         match ui.key(id, |ui| {
             role_card(
-                ui, step, slot, agents, options, chosen, removable, open, reveal,
+                ui,
+                step,
+                slot,
+                agents,
+                options,
+                &editor.options_pending,
+                chosen,
+                removable,
+                open,
+                reveal,
             )
         }) {
             Some(CardAct::Remove) => remove = Some(id.to_owned()),
             Some(CardAct::Toggle) => toggled = Some(id.to_owned()),
-            Some(CardAct::Load(agent, prepare)) => load = Some((agent, prepare)),
-            Some(CardAct::RetryModel(key)) => {
-                editor.options.remove(&key);
-            }
+            Some(CardAct::Load(key)) => load = Some(key),
             None => {}
         }
     };
@@ -583,10 +551,6 @@ fn roles(
     {
         editor.team_open.insert(id);
     }
-    if let Some((agent, _)) = &load {
-        // Shows the menus as loading until the new read answers.
-        editor.options.remove(agent);
-    }
     if let Some(id) = remove
         && let Some(team) = editor.template.team.as_mut()
     {
@@ -613,11 +577,10 @@ fn roles(
 }
 
 enum CardAct {
-    RetryModel(String),
     Remove,
     Toggle,
-    /// Read the agent's options again, preparing a session when the agent needs one.
-    Load(String, bool),
+    /// Only an explicit user action may prepare a session.
+    Load(String),
 }
 
 /// One role: its name, one line about who runs it and its responsibility. The settings unfold.
@@ -628,6 +591,7 @@ fn role_card(
     slot: Slot,
     agents: &[(String, String)],
     options: &HashMap<String, StepOptions>,
+    pending: &HashMap<String, PendingMenu>,
     chosen: bool,
     removable: bool,
     open: bool,
@@ -731,31 +695,7 @@ fn role_card(
                             },
                         )
                     });
-                // The access the role was given, or what it starts with when none was chosen.
-                let chosen: Vec<String> = offered
-                    .into_iter()
-                    .flat_map(|o| &o.choices)
-                    .filter(|o| super::super::access_option(o))
-                    .filter_map(|o| {
-                        let value = step.options.get(&o.id)?;
-                        Some(
-                            o.choices
-                                .iter()
-                                .find(|c| c.value == *value)
-                                .map_or(value.clone(), |c| c.name.clone()),
-                        )
-                    })
-                    .collect();
-                let access = if chosen.is_empty() {
-                    assets::t(if slot.reads() {
-                        "team.readDefault"
-                    } else {
-                        "team.agentDefault"
-                    })
-                    .to_owned()
-                } else {
-                    chosen.join(" · ")
-                };
+                let access = access_summary(step, offered, slot.reads()).0;
                 let effort = canvas::option_labels(step).1.map(str::to_owned);
                 let mut parts: Vec<String> = [agent, model, effort, Some(access)]
                     .into_iter()
@@ -778,90 +718,8 @@ fn role_card(
             }
             if settings && open {
                 ui.separator();
-                agent_chip(ui, step, agents);
-                if let Some(agent) = step.agent_id.clone() {
-                    let offered = options.get(&agent);
-                    if let Some(label) = offered.and_then(|o| o.load)
-                        && ui.button(assets::t(label)).small().outline().clicked()
-                    {
-                        act = Some(CardAct::Load(
-                            agent.clone(),
-                            label == "composer.loadOptions",
-                        ));
-                    }
-                    if let Some(offered) = offered {
-                        let model = offered
-                            .choices
-                            .iter()
-                            .find(|o| o.category == ConfigCategory::Model);
-                        if let Some(model) = model {
-                            chip(
-                                ui,
-                                step,
-                                model,
-                                assets::t("workflow.model"),
-                                assets::t("team.agentDefault"),
-                            );
-                        }
-                        let scope = model.and_then(|m| selected_model_key(step, m));
-                        let menu = match &scope {
-                            Some(key) => options.get(key),
-                            None => Some(offered),
-                        };
-                        if let Some(effort) = menu.and_then(|o| {
-                            o.choices.iter().find(|o| {
-                                o.category == ConfigCategory::ThoughtLevel && !o.choices.is_empty()
-                            })
-                        }) {
-                            chip(
-                                ui,
-                                step,
-                                effort,
-                                assets::t("workflow.effort"),
-                                assets::t("team.agentDefault"),
-                            );
-                        } else if scope.is_some() && menu.is_none() {
-                            ui.text(assets::t("common.loading")).muted().text_size(12.);
-                        } else if let Some(key) = scope
-                            .as_ref()
-                            .filter(|_| menu.is_some_and(|o| o.load.is_some()))
-                        {
-                            if ui
-                                .button(assets::t("common.retry"))
-                                .small()
-                                .outline()
-                                .clicked()
-                            {
-                                act = Some(CardAct::RetryModel(key.clone()));
-                            }
-                        } else if offered.load.is_none() {
-                            ui.text(assets::t("team.noEffort"))
-                                .muted()
-                                .text_size(11.5)
-                                .w_fill();
-                        }
-                        for access in offered
-                            .choices
-                            .iter()
-                            .filter(|o| super::super::access_option(o))
-                        {
-                            let (label, fallback) = match access.id.as_str() {
-                                "approvalPolicy" => {
-                                    (assets::t("composer.approval"), "settings.fontScale.default")
-                                }
-                                "permissions" | "sandbox" => (
-                                    assets::t("composer.sandbox"),
-                                    if slot.reads() {
-                                        "team.readDefault"
-                                    } else {
-                                        "team.agentDefault"
-                                    },
-                                ),
-                                _ => (access.name.as_str(), "team.agentDefault"),
-                            };
-                            chip(ui, step, access, label, assets::t(fallback));
-                        }
-                    }
+                if let Some(key) = agent_fields(ui, step, agents, options, pending, slot.reads()) {
+                    act = Some(CardAct::Load(key));
                 }
                 if slot == Slot::Reviewer {
                     limit_chip(ui, step);
@@ -886,6 +744,184 @@ fn role_card(
     act
 }
 
+fn access_summary(
+    step: &WorkflowStep,
+    offered: Option<&StepOptions>,
+    reads: bool,
+) -> (String, bool) {
+    let mut values = Vec::new();
+    let choices = offered.map_or(&[][..], |m| m.choices.as_slice());
+    for option in choices.iter().filter(|o| super::super::access_option(o)) {
+        if let Some(value) = selected_value(step, option)
+            && let Some(choice) = option.choices.iter().find(|c| c.value == value)
+        {
+            values.push(choice.name.clone());
+        }
+    }
+    let mut unverified = false;
+    // A failed or partial read cannot turn an explicit choice into a default.
+    for (id, value) in &step.options {
+        if !matches!(
+            id.as_str(),
+            "mode" | "permissions" | "sandbox" | "approvalPolicy" | "access" | "permissionMode"
+        ) || choices.iter().any(|o| {
+            (o.id == *id || codex_alias(step, o) == Some(id.as_str()))
+                && super::super::access_option(o)
+                && selected_value(step, o).is_some_and(|v| o.choices.iter().any(|c| c.value == v))
+        }) {
+            continue;
+        }
+        unverified = true;
+        values.push(format!("{} · {id}={value}", assets::t("team.savedAccess")));
+    }
+    if values.is_empty() {
+        (
+            assets::t(if reads {
+                "team.readDefault"
+            } else {
+                "team.agentDefault"
+            })
+            .into(),
+            false,
+        )
+    } else {
+        (values.join(" · "), unverified)
+    }
+}
+
+fn clear_effort(step: &mut WorkflowStep, base: &StepOptions, previous: Option<&StepOptions>) {
+    // A reopened template can switch models before the old model's catalogue arrives.
+    step.options.retain(|id, _| {
+        let mut matches = base
+            .choices
+            .iter()
+            .chain(previous.into_iter().flat_map(|m| &m.choices))
+            .filter(|o| o.id == *id);
+        if matches.clone().any(arco_agent_api::is_access_option) {
+            return true;
+        }
+        !arco_proto::rpc::workflow_effort_id(id)
+            && !matches.any(|o| o.category == ConfigCategory::ThoughtLevel)
+    });
+}
+
+pub(super) fn agent_fields(
+    ui: &mut Ui<'_>,
+    step: &mut WorkflowStep,
+    agents: &[(String, String)],
+    options: &HashMap<String, StepOptions>,
+    pending: &HashMap<String, PendingMenu>,
+    reads: bool,
+) -> Option<String> {
+    let mut act = None;
+    agent_chip(ui, step, agents);
+    if let Some(agent) = step.agent_id.clone() {
+        let offered = options.get(&agent);
+        if offered.is_none() || pending.contains_key(&agent) {
+            ui.text(assets::t("common.loading")).muted().text_size(12.);
+        } else if let Some(label) = offered.and_then(|o| o.load)
+            && load_row(ui, "workflow.model", label)
+        {
+            act = Some(agent.clone());
+        }
+        if let (summary, true) = access_summary(step, offered, reads) {
+            ui.text(summary).text_size(11.5).muted().w_fill();
+        }
+        if let Some(offered) = offered {
+            let model = offered
+                .choices
+                .iter()
+                .find(|o| o.category == ConfigCategory::Model);
+            if let Some(model) = model {
+                let previous = selected_model_key(step, model);
+                if chip(
+                    ui,
+                    step,
+                    model,
+                    assets::t("workflow.model"),
+                    assets::t("team.agentDefault"),
+                ) {
+                    let previous_menu = previous.as_ref().and_then(|k| options.get(k));
+                    clear_effort(step, offered, previous_menu);
+                    if let Some(key) = selected_model_key(step, model)
+                        && options.get(&key).is_none_or(|o| o.load.is_some())
+                    {
+                        act = Some(key);
+                    }
+                }
+            }
+            let scope = model.and_then(|m| selected_model_key(step, m));
+            let menu = match &scope {
+                Some(key) => options.get(key),
+                None => Some(offered),
+            };
+            if let Some(effort) = menu.and_then(|o| {
+                o.choices.iter().find(|o| {
+                    o.category == ConfigCategory::ThoughtLevel
+                        && !arco_agent_api::is_access_option(o)
+                        && !o.choices.is_empty()
+                })
+            }) {
+                chip(
+                    ui,
+                    step,
+                    effort,
+                    assets::t("workflow.effort"),
+                    assets::t("team.agentDefault"),
+                );
+            } else if scope.is_some() && menu.is_none() {
+                load_row(ui, "workflow.effort", "common.loading");
+            } else if let (Some(key), Some(label)) = (scope, menu.and_then(|o| o.load)) {
+                if load_row(ui, "workflow.effort", label) {
+                    act = Some(key);
+                }
+            } else if offered.load.is_none() {
+                ui.text(assets::t("team.noEffort"))
+                    .muted()
+                    .text_size(11.5)
+                    .w_fill();
+            }
+            for access in offered
+                .choices
+                .iter()
+                .filter(|o| super::super::access_option(o))
+            {
+                let (label, fallback) = match access.id.as_str() {
+                    "mode" if reads && arco_proto::harness_of(&agent) == "magpie" => {
+                        (access.name.as_str(), "team.readDefault")
+                    }
+                    "approvalPolicy" => {
+                        (assets::t("composer.approval"), "settings.fontScale.default")
+                    }
+                    "permissions" | "sandbox" => (
+                        assets::t("composer.sandbox"),
+                        if reads {
+                            "team.readDefault"
+                        } else {
+                            "team.agentDefault"
+                        },
+                    ),
+                    _ => (access.name.as_str(), "team.agentDefault"),
+                };
+                chip(ui, step, access, label, assets::t(fallback));
+                if arco_proto::harness_of(&agent) == "magpie"
+                    && access.id == "mode"
+                    && step.options.get("mode").is_some_and(|v| v == "full-access")
+                    && let Some(hint) = access
+                        .choices
+                        .iter()
+                        .find(|c| c.value == "full-access")
+                        .and_then(|c| c.description.as_deref())
+                        .filter(|text| !text.is_empty())
+                {
+                    ui.text(hint).text_size(11.5).muted().w_fill();
+                }
+            }
+        }
+    }
+    act
+}
+
 pub(super) fn selected_model_key(step: &WorkflowStep, model: &ConfigOption) -> Option<String> {
     let choice = step
         .options
@@ -903,6 +939,7 @@ pub(super) fn field(
     current: &str,
     choices: &[(&str, &str)],
     disabled: bool,
+    unavailable: Option<&str>,
 ) -> Option<String> {
     let mut selected = current;
     let mut theme = ui.theme();
@@ -923,6 +960,7 @@ pub(super) fn field(
             ui.with_theme(theme, |ui| {
                 ui.select(&mut selected, choices)
                     .aria_label(label)
+                    .disabled_options(unavailable.as_slice())
                     .disabled(disabled)
                     .small()
                     .w_fill()
@@ -941,7 +979,7 @@ fn agent_chip(ui: &mut Ui<'_>, step: &mut WorkflowStep, agents: &[(String, Strin
     if !values.iter().any(|(id, _)| *id == current) {
         values.insert(0, (current, current))
     }
-    if let Some(id) = field(ui, assets::t("team.agent"), current, &values, false)
+    if let Some(id) = field(ui, assets::t("team.agent"), current, &values, false, None)
         && id != current
     {
         step.agent_id = Some(id);
@@ -949,20 +987,70 @@ fn agent_chip(ui: &mut Ui<'_>, step: &mut WorkflowStep, agents: &[(String, Strin
     }
 }
 
-fn chip(ui: &mut Ui<'_>, step: &mut WorkflowStep, option: &ConfigOption, label: &str, unset: &str) {
-    let alias = match (
+pub(super) fn load_row(ui: &mut Ui<'_>, field: &'static str, state: &'static str) -> bool {
+    ui.row().w_fill().items_center().gap(8).children(|ui| {
+        ui.text(assets::t(field))
+            .w(82.)
+            .text_size(12.)
+            .muted()
+            .truncate();
+        match state {
+            "common.loading" => {
+                ui.text(assets::t(state)).muted().text_size(12.);
+                false
+            }
+            "composer.loadOptions" => ui
+                .button(assets::t("composer.callLoad"))
+                .small()
+                .outline()
+                .clicked(),
+            _ => {
+                ui.text(assets::t("status.error")).text_size(12.).muted();
+                ui.button(assets::t("common.retry"))
+                    .small()
+                    .outline()
+                    .clicked()
+            }
+        }
+    })
+}
+
+fn codex_alias(step: &WorkflowStep, option: &ConfigOption) -> Option<&'static str> {
+    match (
         step.agent_id.as_deref().map(arco_proto::harness_of),
         option.id.as_str(),
     ) {
         (Some("codex"), "sandbox") => Some("permissions"),
         (Some("codex"), "permissions") => Some("sandbox"),
         _ => None,
-    };
-    let current = step
-        .options
-        .get(&option.id)
-        .or_else(|| alias.and_then(|key| step.options.get(key)))
-        .map_or("", String::as_str);
+    }
+}
+
+fn selected_value<'a>(step: &'a WorkflowStep, option: &ConfigOption) -> Option<&'a str> {
+    if let Some(value) = step.options.get(&option.id) {
+        return Some(value);
+    }
+    let saved = step.options.get(codex_alias(step, option)?)?;
+    // Display the current catalogue's spelling without rewriting a saved template.
+    Some(match (option.id.as_str(), saved.as_str()) {
+        ("permissions", "read-only") => ":read-only",
+        ("permissions", "workspace-write") => ":workspace",
+        ("permissions", "danger-full-access") => ":danger-full-access",
+        ("sandbox", ":read-only") => "read-only",
+        ("sandbox", ":workspace") => "workspace-write",
+        ("sandbox", ":danger-full-access") => "danger-full-access",
+        _ => saved,
+    })
+}
+
+fn chip(
+    ui: &mut Ui<'_>,
+    step: &mut WorkflowStep,
+    option: &ConfigOption,
+    label: &str,
+    unset: &str,
+) -> bool {
+    let current = selected_value(step, option).unwrap_or_default();
     let mut choices = vec![("", unset)];
     choices.extend(
         option
@@ -971,11 +1059,17 @@ fn chip(ui: &mut Ui<'_>, step: &mut WorkflowStep, option: &ConfigOption, label: 
             .filter(|c| option.category != ConfigCategory::ThoughtLevel || !c.danger)
             .map(|c| (c.value.as_str(), c.name.as_str())),
     );
-    if !choices.iter().any(|(id, _)| *id == current) {
-        choices.push((current, current));
+    let unavailable = (!choices.iter().any(|(id, _)| *id == current)).then_some(current);
+    let missing;
+    if unavailable.is_some() {
+        missing = format!("{current} · {}", assets::t("composer.unavailable"));
+        choices.push((current, &missing));
     }
-    if let Some(next) = ui.key(&option.id, |ui| field(ui, label, current, &choices, false)) {
-        if let Some(alias) = alias {
+    if let Some(next) = ui.key(&option.id, |ui| {
+        field(ui, label, current, &choices, false, unavailable)
+    }) && next != current
+    {
+        if let Some(alias) = codex_alias(step, option) {
             step.options.remove(alias);
         }
         if next.is_empty() {
@@ -983,7 +1077,9 @@ fn chip(ui: &mut Ui<'_>, step: &mut WorkflowStep, option: &ConfigOption, label: 
         } else {
             step.options.insert(option.id.clone(), next);
         }
+        return true;
     }
+    false
 }
 
 fn limit_chip(ui: &mut Ui<'_>, step: &mut WorkflowStep) {
@@ -1017,4 +1113,22 @@ fn limit_chip(ui: &mut Ui<'_>, step: &mut WorkflowStep) {
                 step.send_back_limit += 1;
             }
         });
+}
+
+#[test]
+fn switching_before_the_saved_model_menu_arrives_keeps_permissions_and_unknown_settings() {
+    let mut step = starter(Some("magpie")).coordinator;
+    step.options = BTreeMap::from([
+        ("model".into(), "basic".into()),
+        ("thinking_level".into(), "high".into()),
+        ("mode".into(), "full-access".into()),
+        ("custom_setting".into(), "original".into()),
+    ]);
+    clear_effort(&mut step, &StepOptions::default(), None);
+    assert!(!step.options.contains_key("thinking_level"));
+    assert_eq!(step.options["custom_setting"], "original");
+    assert_eq!(step.options["mode"], "full-access");
+    let (summary, unverified) = access_summary(&step, None, true);
+    assert!(unverified && summary.contains("mode=full-access"));
+    assert!(!summary.contains(assets::t("team.fullAccess")));
 }
