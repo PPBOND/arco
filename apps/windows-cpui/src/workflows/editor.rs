@@ -23,9 +23,27 @@ use crate::{Conversation, application::Pending, assets};
 const POLICY_AGENT: &str = "antigravity";
 
 mod inspector;
+mod policy;
 use inspector::{branch, inspector};
 mod launch;
 pub(super) use launch::LaunchDraft;
+mod team;
+
+/// What the host said about a team launch, for one project, mode and set of models.
+#[derive(Default)]
+pub(crate) enum TeamCheck {
+    #[default]
+    Idle,
+    Checking,
+    Ready(std::sync::Arc<arco_proto::rpc::WorkflowTeamPreview>),
+    /// The reason, and whether the host is too old for teams.
+    Failed(String, bool),
+}
+
+struct PreviewInputs {
+    params: arco_proto::rpc::WorkflowTeamPreviewParams,
+    accounts: Vec<(String, Option<String>)>,
+}
 
 fn new_id(prefix: &str) -> String {
     static NEXT: AtomicU32 = AtomicU32::new(0);
@@ -38,6 +56,19 @@ struct Removed {
     index: usize,
     start: Vec<String>,
     edges: Vec<(Vec<String>, Vec<String>)>,
+}
+
+/// Free space kept below a launch card, so its Run button never touches the window's bar.
+const LAUNCH_MARGIN: f32 = 18.;
+
+/// Separates an agent from the project and account its options were read for, in a request's key.
+const OPTIONS_CWD: char = '\u{1f}';
+
+fn options_key(agent: &str, cwd: &str, account: Option<&str>) -> String {
+    format!(
+        "{agent}{OPTIONS_CWD}{cwd}{OPTIONS_CWD}{}",
+        account.unwrap_or_default()
+    )
 }
 
 #[derive(Default)]
@@ -68,15 +99,64 @@ pub(crate) struct Editor {
     scope: Option<String>,
     supplements: BTreeMap<String, String>,
     isolate: bool,
+    /// Analysis by default; the user chooses implementation for each run.
+    team_mode: arco_proto::rpc::WorkflowTeamMode,
+    strategy: policy::Strategy,
+    shared_team: Option<String>,
+    share_error: bool,
+    team_role: Option<String>,
+    /// The chosen role's card is scrolled to and focused once, as after a click on the route.
+    team_reveal: bool,
+    /// The height a launch card may take on its page, measured; zero where it is not on one.
+    launch_space: f32,
+    /// The launch card's height without its roster, as last drawn.
+    launch_rest: f32,
+    /// Where the launch page ends, above the window's own bar.
+    launch_bottom: f32,
+    /// Each role's model before a choice for this launch.
+    team_base: BTreeMap<String, String>,
+    /// The agent each team note was written for; a note goes to that agent only.
+    supplement_agents: BTreeMap<String, String>,
+    /// The folder the role menus were read for. Models and access can differ per project.
+    options_cwd: String,
+    /// The signed-in account each agent's menus were read for. Another account reads them again.
+    options_accounts: HashMap<String, Option<String>>,
+    team_check: TeamCheck,
+    /// The request generation of the preview being read.
+    pub(super) team_generation: u64,
+    team_models: BTreeMap<String, String>,
+    /// The token of the preview the user confirmed. Any change of the preview clears it.
+    team_ack: Option<String>,
+    preview_inputs: Option<PreviewInputs>,
+    preview_due: Option<std::time::Instant>,
+    /// Roles whose note for this run is unfolded. The notes live in `supplements`.
+    team_notes: std::collections::BTreeSet<String>,
+    /// Roles whose settings are unfolded in the team editor.
+    team_open: std::collections::BTreeSet<String>,
 }
 
 enum Act {
-    Save { then_start: bool },
-    Options { agent: String, prepare: bool },
+    Save {
+        then_start: bool,
+    },
+    Options {
+        agent: String,
+        prepare: bool,
+    },
     Back,
+    /// A team starts from its confirmed preview, never by saving again.
+    Start(Value),
 }
 
 impl Editor {
+    pub(super) fn is_team(&self) -> bool {
+        self.template.team.is_some()
+    }
+
+    pub(super) fn start_team_preview(&mut self) {
+        self.start_open = self.is_team();
+        self.focus_run = self.start_open;
+    }
     pub(crate) fn new(template: Option<WorkflowTemplate>) -> Self {
         let template = template.unwrap_or_else(|| WorkflowTemplate {
             id: new_id("wf"),
@@ -84,6 +164,7 @@ impl Editor {
             start: Vec::new(),
             steps: Vec::new(),
             updated_at: 0,
+            team: None,
         });
         Self {
             removed: None,
@@ -107,11 +188,105 @@ impl Editor {
             scope: None,
             supplements: BTreeMap::new(),
             isolate: false,
+            team_mode: arco_proto::rpc::WorkflowTeamMode::Analysis,
+            strategy: Default::default(),
+            shared_team: None,
+            share_error: false,
+            team_role: None,
+            team_reveal: false,
+            launch_space: 0.,
+            launch_rest: 0.,
+            launch_bottom: 0.,
+            team_base: BTreeMap::new(),
+            supplement_agents: BTreeMap::new(),
+            options_cwd: String::new(),
+            options_accounts: HashMap::new(),
+            team_check: TeamCheck::Idle,
+            team_generation: 0,
+            team_models: BTreeMap::new(),
+            team_ack: None,
+            preview_inputs: None,
+            preview_due: None,
+            team_notes: Default::default(),
+            team_open: Default::default(),
+        }
+    }
+
+    /// A preview answer for the request it was asked with. A late one changes nothing.
+    pub(super) fn team_preview(
+        &mut self,
+        generation: u64,
+        reply: Result<arco_proto::rpc::WorkflowTeamPreview, (String, bool)>,
+    ) {
+        let TeamCheck::Checking = &self.team_check else {
+            return;
+        };
+        if generation == 0 || generation != self.team_generation {
+            return;
+        }
+        if let Ok(preview) = &reply {
+            // The model each role has without a choice for this launch, to go back to.
+            for member in &preview.members {
+                if self.team_models.contains_key(&member.role_id) {
+                    continue;
+                }
+                if let Some((_, model)) = member.options.iter().find(|(id, _)| id.contains("model"))
+                {
+                    self.team_base
+                        .insert(member.role_id.clone(), canvas::display_model(model));
+                }
+            }
+        }
+        self.team_check = match reply {
+            Ok(preview) => TeamCheck::Ready(std::sync::Arc::new(preview)),
+            Err((message, upgrade)) => TeamCheck::Failed(message, upgrade),
+        };
+    }
+
+    /// The menus of `agent` belong to the account they were read with. Signed in to another one,
+    /// the agent may offer other models: they are read again and nothing of the earlier read is
+    /// offered meanwhile.
+    pub(super) fn scope_account(&mut self, agent: &str, account: Option<String>) {
+        if self.options_accounts.get(agent) == Some(&account) {
+            return;
+        }
+        if self
+            .options_accounts
+            .insert(agent.to_owned(), account)
+            .is_some()
+        {
+            let prefix = format!("{agent}{OPTIONS_CWD}");
+            self.options
+                .retain(|k, _| k != agent && !k.starts_with(&prefix));
+            self.options_pending
+                .retain(|k| k != agent && !k.starts_with(&prefix));
+        }
+    }
+
+    /// The host refused a team launch, as when an agent's access changed since the preview: the
+    /// preview is checked again and the user confirms what holds now.
+    pub(super) fn launch_refused(&mut self) {
+        if self.template.team.is_some() {
+            self.team_check = TeamCheck::Idle;
+            self.team_ack = None;
         }
     }
 
     pub(super) fn unchanged(&self, draft: &WorkflowTemplate) -> bool {
         self.template == *draft && !self.start_open
+    }
+
+    /// Whether a run started from this editor is still the user's launch. A team run's graph
+    /// holds the coordinator its roster expanded into, never the saved empty graph, so a team is
+    /// matched by identity and revision; the request generation is checked by the caller.
+    pub(super) fn launched(&self, run: &WorkflowTemplate) -> bool {
+        if run.team.is_some() {
+            return !self.start_open
+                && self.template.team.is_some()
+                && self.template.id == run.id
+                && self.template.updated_at == run.updated_at;
+        }
+        self.unchanged(run)
     }
 
     pub(super) fn saved(&mut self, draft: &WorkflowTemplate, template: &WorkflowTemplate) -> bool {
@@ -128,9 +303,23 @@ impl Editor {
         self.options.clear();
     }
 
-    pub(super) fn options_loaded(&mut self, agent: String, value: &Value) {
-        self.options_pending.remove(&agent);
-        let entry = self.options.entry(agent).or_default();
+    pub(super) fn options_loaded(&mut self, key: String, value: &Value) {
+        // A reply read for another project or account than the current one fills no menu. The
+        // request for the current ones is still pending; it is left so.
+        let mut parts = key.split(OPTIONS_CWD);
+        let agent = parts.next().unwrap_or_default().to_owned();
+        if let (Some(cwd), Some(account)) = (parts.next(), parts.next()) {
+            let current = self.options_accounts.get(&agent).cloned().flatten();
+            if cwd != self.options_cwd || account != current.as_deref().unwrap_or_default() {
+                return;
+            }
+        }
+        let menu = parts.next().map_or_else(
+            || agent.clone(),
+            |model| format!("{agent}{OPTIONS_CWD}{model}"),
+        );
+        self.options_pending.remove(&menu);
+        let entry = self.options.entry(menu).or_default();
         let Ok(mut options) = Vec::<ConfigOption>::deserialize(&value["options"]) else {
             entry.load = Some("common.retry");
             return;
@@ -144,6 +333,68 @@ impl Editor {
         crate::options::localize(&mut options);
         entry.choices = options;
         entry.load = (value["needsSession"] == true).then_some("composer.loadOptions");
+    }
+
+    #[cfg(test)]
+    pub(crate) fn team_for_test(&mut self, implementation: bool, start: bool, task: &str) {
+        self.team_mode = if implementation {
+            arco_proto::rpc::WorkflowTeamMode::Implementation
+        } else {
+            arco_proto::rpc::WorkflowTeamMode::Analysis
+        };
+        self.start_open = start;
+        self.task = task.into();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn open_role_for_test(&mut self, id: &str) {
+        self.team_open.insert(id.to_owned());
+        self.team_role = Some(id.to_owned());
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixed_reviews_for_test(&mut self, count: u32) {
+        self.strategy.review = arco_proto::rpc::TeamReview::Fixed(count);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn note_for_test(&mut self, role: &str, text: &str) {
+        self.supplements.insert(role.into(), text.into());
+        self.team_notes.insert(role.into());
+        // As typing does: the note is for the role's agent of the moment.
+        let agent = self.template.team.as_ref().and_then(|t| {
+            std::iter::once(&t.coordinator)
+                .chain(&t.specialists)
+                .chain([&t.author, &t.verifier, &t.reviewer])
+                .find(|s| s.id == role)
+                .and_then(|s| s.agent_id.clone())
+        });
+        if let Some(agent) = agent {
+            self.supplement_agents.insert(role.into(), agent);
+        }
+    }
+
+    /// Where the launch page ends, above the window's own bar.
+    #[cfg(test)]
+    pub(crate) fn launch_bottom_for_test(&self) -> f32 {
+        self.launch_bottom
+    }
+
+    /// The role's agent changed after its note was written, as by editing the team.
+    #[cfg(test)]
+    pub(crate) fn note_agent_for_test(&mut self, role: &str, agent: &str) {
+        self.supplement_agents.insert(role.into(), agent.into());
+    }
+
+    #[cfg(test)]
+    pub(crate) fn acknowledge_for_test(&mut self) -> bool {
+        match &self.team_check {
+            TeamCheck::Ready(preview) => {
+                self.team_ack = Some(preview.token.clone());
+                true
+            }
+            _ => false,
+        }
     }
 
     #[cfg(test)]
@@ -589,6 +840,18 @@ fn first_step(ui: &mut Ui<'_>, editor: &mut Editor, agent: Option<&str>) {
                             .font_semibold()
                             .text_size(14.);
                     });
+                    // A saved flow stays a flow: a team is a new template, made from the list.
+                    if editor.template.updated_at == 0
+                        && choice(
+                            ui,
+                            "team.starter",
+                            "team.starterHint",
+                            "layers",
+                            theme.accent,
+                        )
+                    {
+                        editor.apply_team(agent);
+                    }
                     if choice(
                         ui,
                         "workflow.fixFlow",
@@ -634,6 +897,8 @@ impl Conversation {
         let policy_agent =
             (self.product.usable_agents()).any(|a| arco_proto::harness_of(&a.id) == POLICY_AGENT);
         let can_save = self.can_save_template(&editor.template.id);
+        // A team runs only as saved: its preview is bound to that revision.
+        let saved = self.product.workflows.templates.contains(&editor.template);
         let isolates = self.full_access();
         let mut acts = Vec::new();
         let theme = ui.theme();
@@ -642,6 +907,44 @@ impl Conversation {
             .bg(canvas::board(&theme))
             .gap(0)
             .children(|ui| {
+                if editor.template.team.is_some() {
+                    if editor.start_open {
+                        // The window's caption buttons keep their strip. The card scrolls below
+                        // it, so neither its Cancel nor its Run is ever under them or cut off.
+                        ui.row().w_fill().h(40).drag_window().children(|_| {});
+                        // What the page has below the caption strip and above the window's own
+                        // bar, measured: the card's roster takes what is left of it.
+                        let page = ui
+                            .column()
+                            .fill()
+                            .children_with_response(|ui| {
+                                ui.scroll().fill().children(|ui| {
+                                    ui.column()
+                                        .w_fill()
+                                        .px(16)
+                                        .pb(LAUNCH_MARGIN)
+                                        .items_center()
+                                        .children(|ui| {
+                                            ui.column().w_fill().max_w(720).children(|ui| {
+                                                if self.launch_card(ui, &mut editor, can_save, true)
+                                                {
+                                                    editor.start_open = false;
+                                                    acts.push(Act::Start(editor.run_params(false)));
+                                                }
+                                            });
+                                        });
+                                });
+                            })
+                            .1
+                            .rect();
+                        editor.launch_space = page.h - LAUNCH_MARGIN;
+                        editor.launch_bottom = page.y + page.h;
+                        return;
+                    }
+                    team_header(ui, &mut editor, can_save, saved, &mut acts);
+                    team::page(ui, &mut editor, &agents, &mut acts);
+                    return;
+                }
                 if !editor.start_open {
                     header(ui, &mut editor, &agents, can_save, &mut acts);
                 }
@@ -844,19 +1147,39 @@ impl Conversation {
                 }
                 Act::Options { agent, prepare } => {
                     if self.product.connected && editor.options_pending.insert(agent.clone()) {
+                        let cwd = &editor.options_cwd;
                         self.rpc(
                             "agents.options",
-                            json!({"agentId": agent, "prepare": prepare}),
-                            Pending::Workflow(Request::Options(agent)),
+                            json!({"agentId": agent, "prepare": prepare,
+                                "cwd": (!cwd.is_empty()).then_some(cwd)}),
+                            Pending::Workflow(Request::Options(options_key(
+                                &agent,
+                                cwd,
+                                editor
+                                    .options_accounts
+                                    .get(&agent)
+                                    .cloned()
+                                    .flatten()
+                                    .as_deref(),
+                            ))),
                         );
                     }
                 }
                 Act::Back => back = true,
+                Act::Start(params) => {
+                    self.rpc(
+                        "workflows.start",
+                        params,
+                        Pending::Workflow(Request::Started(self.product.workflows.revision)),
+                    );
+                }
             }
         }
+        self.send_team_requests(&mut editor);
+        let team = editor.is_team();
         self.product.workflows.editor = Some(editor);
         if back {
-            self.open_workflows(Page::List);
+            self.open_workflows(if team { Page::Teams } else { Page::List });
         }
     }
 }
@@ -951,8 +1274,184 @@ fn header(
     });
 }
 
+/// The toolbar of a team: its name, Save and Run. Run saves unsaved edits first.
+fn team_header(
+    ui: &mut Ui<'_>,
+    editor: &mut Editor,
+    can_save: bool,
+    saved: bool,
+    acts: &mut Vec<Act>,
+) {
+    super::toolbar(ui, |ui| {
+        let theme = ui.theme();
+        if assets::button(ui, "arrow-left", assets::t("workflow.templates")) {
+            acts.push(Act::Back);
+        }
+        assets::arco_mark(ui, 22.);
+        ui.text_input(&mut editor.template.name)
+            .unframed()
+            .w_fill()
+            .aria_label(assets::t("workflow.name"));
+        ui.row()
+            .h(22)
+            .px(8)
+            .gap(4)
+            .rounded_full()
+            .bg(theme.accent.alpha(0.1))
+            .items_center()
+            .children(|ui| {
+                ui.image(&assets::icon_color_at(
+                    ui,
+                    "layers",
+                    false,
+                    theme.accent,
+                    13.,
+                ))
+                .size(13, 13);
+                ui.text(assets::t("team.starter"))
+                    .text_size(11.5)
+                    .font_semibold()
+                    .text_color(theme.accent);
+            });
+        ui.row().w(1).h(18).bg(theme.border).children(|_| {});
+        if ui
+            .button(assets::t("common.save"))
+            .small()
+            .disabled(!can_save || saved)
+            .clicked()
+        {
+            acts.push(Act::Save { then_start: false });
+        }
+        if ui
+            .button(assets::t("workflow.run"))
+            .primary()
+            .small()
+            .disabled(!can_save)
+            .clicked()
+        {
+            if !saved {
+                acts.push(Act::Save { then_start: false });
+            }
+            editor.start_open = true;
+            editor.focus_run = true;
+        }
+    });
+}
+
+impl Conversation {
+    /// Previews and option reads that a team card asked for while it was drawn.
+    pub(super) fn send_team_requests(&mut self, editor: &mut Editor) {
+        if !self.product.connected {
+            return;
+        }
+        if editor
+            .preview_due
+            .is_some_and(|due| std::time::Instant::now() >= due)
+            && matches!(editor.team_check, TeamCheck::Checking)
+            && !self
+                .product
+                .pending
+                .values()
+                .any(|p| matches!(p, Pending::Workflow(Request::TeamPreview(_))))
+            && let Some(input) = &editor.preview_inputs
+            && input.params.mode == editor.team_mode
+            && input.params.cwd == editor.cwd
+            && input.params.models == editor.team_models
+            && input.params.policy == editor.strategy.current(editor.team_mode)
+        {
+            editor.preview_due = None;
+            self.product.workflows.team_generation += 1;
+            let generation = self.product.workflows.team_generation;
+            editor.team_generation = generation;
+            self.rpc(
+                "workflows.previewTeam",
+                json!(input.params),
+                Pending::Workflow(Request::TeamPreview(generation)),
+            );
+        }
+        if editor.template.team.is_some() && editor.options_cwd != editor.cwd {
+            // Models and access are read for the project of this launch.
+            editor.reset_options();
+            editor.options_cwd.clone_from(&editor.cwd);
+        }
+        let Some(team) = &editor.template.team else {
+            return;
+        };
+        let mut agents: Vec<String> = std::iter::once(&team.coordinator)
+            .chain(&team.specialists)
+            .chain([&team.author, &team.verifier, &team.reviewer])
+            .filter_map(|s| s.agent_id.clone())
+            .collect();
+        agents.sort();
+        agents.dedup();
+        for agent in agents {
+            let account = self
+                .product
+                .agents
+                .iter()
+                .find(|a| a.id == agent)
+                .and_then(|a| a.auth.account.clone());
+            editor.scope_account(&agent, account.clone());
+            if !editor.options.contains_key(&agent) && editor.options_pending.insert(agent.clone())
+            {
+                let cwd = (!editor.cwd.is_empty()).then_some(editor.cwd.as_str());
+                self.rpc(
+                    "agents.options",
+                    json!({"agentId": agent, "cwd": cwd}),
+                    Pending::Workflow(Request::Options(options_key(
+                        &agent,
+                        &editor.cwd,
+                        account.as_deref(),
+                    ))),
+                );
+            }
+        }
+        // A provider can offer different reasoning levels for each model on the same account.
+        let Some(team) = &editor.template.team else {
+            return;
+        };
+        for step in std::iter::once(&team.coordinator)
+            .chain(&team.specialists)
+            .chain([&team.author, &team.verifier, &team.reviewer])
+        {
+            if !editor.team_open.contains(&step.id) {
+                continue;
+            }
+            let Some(agent) = &step.agent_id else {
+                continue;
+            };
+            let Some(model) = editor.options.get(agent).and_then(|o| {
+                o.choices
+                    .iter()
+                    .find(|o| o.category == ConfigCategory::Model)
+            }) else {
+                continue;
+            };
+            let Some(key) = team::selected_model_key(step, model) else {
+                continue;
+            };
+            if editor.options.contains_key(&key) || !editor.options_pending.insert(key) {
+                continue;
+            }
+            let selected = &step.options[&model.id];
+            let scope = options_key(
+                agent,
+                &editor.cwd,
+                editor
+                    .options_accounts
+                    .get(agent)
+                    .and_then(|a| a.as_deref()),
+            );
+            self.rpc("agents.options",json!({"agentId":agent,"cwd":(!editor.cwd.is_empty()).then_some(&editor.cwd),"selected":{(model.id.clone()):selected}}),Pending::Workflow(Request::Options(format!("{scope}{OPTIONS_CWD}{selected}"))));
+        }
+    }
+}
+
 impl Editor {
     fn run_params(&self, isolates: bool) -> Value {
+        if self.template.team.is_some() {
+            return self.team_params();
+        }
         let steps: BTreeMap<_, _> = self
             .supplements
             .iter()
@@ -1076,6 +1575,38 @@ mod starter_tests {
         assert_eq!(e.options["codex"].load, Some("common.retry"));
         e.options_loaded("codex".into(), &json!({"options":[]}));
         assert!(e.options["codex"].choices.is_empty() && e.options["codex"].load.is_none());
+    }
+
+    #[test]
+    fn menus_belong_to_the_project_and_account_they_were_read_for() {
+        let mut e = Editor::new(None);
+        let reply = json!({"options":[]});
+        e.scope_account("codex", Some("a@example.com".into()));
+        e.options_loaded(
+            super::options_key("codex", "", Some("a@example.com")),
+            &reply,
+        );
+        assert!(e.options.contains_key("codex"));
+        // Signed in to another account: the earlier menus go, and a late reply read for the
+        // previous account fills none.
+        e.scope_account("codex", Some("b@example.com".into()));
+        assert!(!e.options.contains_key("codex"));
+        e.options_loaded(
+            super::options_key("codex", "", Some("a@example.com")),
+            &reply,
+        );
+        assert!(!e.options.contains_key("codex"));
+        // Neither does one read for another project than the launch's.
+        e.options_loaded(
+            super::options_key("codex", "C:/other", Some("b@example.com")),
+            &reply,
+        );
+        assert!(!e.options.contains_key("codex"));
+        e.options_loaded(
+            super::options_key("codex", "", Some("b@example.com")),
+            &reply,
+        );
+        assert!(e.options.contains_key("codex"));
     }
 
     #[test]

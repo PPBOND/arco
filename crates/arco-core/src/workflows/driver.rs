@@ -1,14 +1,35 @@
 //! One waiter per dispatched workflow turn. No global session event subscriber.
 use super::*;
 use crate::sessions::Thread;
+use arco_agent_api::SubmissionReply;
 use arco_proto::{ThreadStatus, rpc::WorkflowRemedy};
-use std::sync::atomic::{AtomicBool, Ordering};
-use tokio::sync::Notify;
+use engine::Guard;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use tokio::sync::{Notify, mpsc::UnboundedReceiver};
 
-#[derive(Default)]
 pub(super) struct Job {
     cancelled: Arc<AtomicBool>,
     wake: Arc<Notify>,
+    /// The write reservation of a team message: 3 while it may go out, 4 once the adapter wrote
+    /// it, 5 when a stop came first. Adapters claim it right before they write.
+    reservation: Arc<AtomicU8>,
+    /// Which delivery this is, unique in the process. See `Book::deliveries`.
+    delivery: u64,
+    /// A receipt of this delivery is still to come; it removes the number when it settles.
+    awaits: AtomicBool,
+}
+
+impl Default for Job {
+    fn default() -> Self {
+        static DELIVERIES: AtomicU64 = AtomicU64::new(1);
+        Self {
+            cancelled: Default::default(),
+            wake: Default::default(),
+            reservation: Arc::new(AtomicU8::new(3)),
+            delivery: DELIVERIES.fetch_add(1, Ordering::Relaxed),
+            awaits: AtomicBool::new(false),
+        }
+    }
 }
 
 impl Job {
@@ -18,32 +39,221 @@ impl Job {
 
     pub(super) fn cancel(&self) {
         self.cancelled.store(true, Ordering::Release);
+        // A message not yet written stays unwritten.
+        let _ = self
+            .reservation
+            .compare_exchange(3, 5, Ordering::AcqRel, Ordering::Acquire);
         self.wake.notify_one();
     }
 }
 
+tokio::task_local! {
+    /// Set while a team step's message goes out. Such a message is written now, through the
+    /// checked single submission, or not at all: it never waits in the session's queue, where it
+    /// would lose its checks and could be completed by an earlier turn.
+    pub(crate) static TEAM_WRITE: ();
+}
+
+/// Whether the current write belongs to a team step.
+pub(crate) fn team_write() -> bool {
+    TEAM_WRITE.try_with(|_| ()).is_ok()
+}
+
 type Key = (String, String);
 
+/// A receipt the agent will give later for a team message.
+type Receipt = Option<UnboundedReceiver<SubmissionReply>>;
+
 enum Update {
-    Started(String),
-    Sent,
+    /// The session exists. `true` while the agent has not yet confirmed taking the task.
+    Started(String, bool),
+    /// The session took the message. `true` while the agent has not yet confirmed it.
+    Sent(bool),
     Status(ThreadStatus),
     Idle,
-    Completed(String),
+    /// The last answer of the turn, and all of its final answers for a coordinator's plan.
+    Completed(
+        String,
+        Option<String>,
+        Option<arco_proto::rpc::TeamEvidence>,
+        arco_proto::rpc::WorkflowMetrics,
+    ),
     Failed(AgentError),
+    /// A team step's settings changed before the write. Nothing was sent.
+    Drift(Vec<arco_proto::rpc::WorkflowSettingDrift>),
+}
+
+/// A team write refused before anything reached the agent.
+enum Refusal {
+    Error(AgentError),
+    Drift(Vec<arco_proto::rpc::WorkflowSettingDrift>),
+}
+
+impl From<AgentError> for Refusal {
+    fn from(error: AgentError) -> Self {
+        Self::Error(error)
+    }
+}
+
+/// The live value of `id`, with Codex's two names for its sandbox treated as one.
+fn live_value<'o>(
+    agent: &str,
+    live: &'o [arco_proto::ConfigOption],
+    id: &str,
+) -> Option<(&'o str, String)> {
+    if let Some(option) = live.iter().find(|o| o.id == id) {
+        return Some((option.name.as_str(), option.current_value.clone()));
+    }
+    if arco_proto::harness_of(agent) != "codex" {
+        return None;
+    }
+    let other = match id {
+        "sandbox" => "permissions",
+        "permissions" => "sandbox",
+        _ => return None,
+    };
+    let option = live.iter().find(|o| o.id == other)?;
+    Some((option.name.as_str(), option.current_value.clone()))
+}
+
+fn same_value(agent: &str, id: &str, agreed: &str, current: &str) -> bool {
+    let profile = |v: &str| crate::access::codex_profile(v).unwrap_or(v).to_owned();
+    agreed == current
+        || (arco_proto::harness_of(agent) == "codex"
+            && matches!(id, "sandbox" | "permissions")
+            && profile(agreed) == profile(current))
+}
+
+/// The agreed settings that `live` does not hold, and Arco's child tools if they are on. With
+/// `strict`, a setting the session does not report counts too: a live session reports what it
+/// runs with. Before reattaching, the remembered options may be incomplete, so only values that
+/// differ count; the adapter checks the live session again right before it writes.
+pub(super) fn drift(
+    step: &str,
+    guard: &Guard,
+    live: &[arco_proto::ConfigOption],
+    strict: bool,
+) -> Vec<arco_proto::rpc::WorkflowSettingDrift> {
+    let mut found = Vec::new();
+    for (id, agreed) in &guard.settings {
+        if id == arco_proto::CHILD_SESSIONS_OPTION {
+            continue;
+        }
+        match live_value(&guard.agent, live, id) {
+            Some((_, current)) if same_value(&guard.agent, id, agreed, &current) => {}
+            Some((name, current)) => found.push(arco_proto::rpc::WorkflowSettingDrift {
+                step_id: step.into(),
+                setting: name.to_owned(),
+                agreed: Some(agreed.clone()),
+                current: Some(current),
+            }),
+            None if strict => found.push(arco_proto::rpc::WorkflowSettingDrift {
+                step_id: step.into(),
+                setting: id.clone(),
+                agreed: Some(agreed.clone()),
+                current: None,
+            }),
+            None => {}
+        }
+    }
+    // Arco's child tools stay off in a team, whatever the session says.
+    if let Some(option) = live
+        .iter()
+        .find(|o| o.id == arco_proto::CHILD_SESSIONS_OPTION)
+        && option.current_value != "disabled"
+    {
+        found.push(arco_proto::rpc::WorkflowSettingDrift {
+            step_id: step.into(),
+            setting: option.name.clone(),
+            agreed: Some("disabled".into()),
+            current: Some(option.current_value.clone()),
+        });
+    }
+    found
+}
+
+/// What the session must still be before a team message is written to it. Adapters run this
+/// right before they write, after any reattachment, and tell a starting session the agreed
+/// values once more.
+fn team_rule(step: &str, guard: &Guard) -> arco_agent_api::AccessRule {
+    let (step, guard) = (step.to_owned(), guard.clone());
+    Arc::new(move |live: &[arco_proto::ConfigOption]| {
+        let found = drift(&step, &guard, live, true);
+        let what: Vec<String> = found
+            .iter()
+            .map(|d| {
+                format!(
+                    "{}: {} → {}",
+                    d.setting,
+                    d.agreed.as_deref().unwrap_or("-"),
+                    d.current.as_deref().unwrap_or("?")
+                )
+            })
+            .collect();
+        let change = guard
+            .settings
+            .iter()
+            .filter(|(id, value)| {
+                live_value(&guard.agent, live, id)
+                    .is_none_or(|(_, current)| !same_value(&guard.agent, id, value, &current))
+            })
+            .map(|(id, value)| (id.clone(), value.clone()))
+            .collect();
+        (!what.is_empty()).then(|| arco_agent_api::Excess {
+            what: what.join(", "),
+            change,
+        })
+    })
+}
+
+/// The checks a team message carries to the adapter: the agreed settings, the stop of its job
+/// and, where one was agreed, the model.
+fn team_trace(step: &str, guard: &Guard, job: &Job) -> Arc<arco_agent_api::SubmissionTrace> {
+    let trace = Arc::new(arco_agent_api::SubmissionTrace::default());
+    let _ = trace.access.set(team_rule(step, guard));
+    let _ = trace.reservation.set(job.reservation.clone());
+    if let Some(model) = guard.settings.get("model") {
+        let _ = trace.target.set(arco_agent_api::WriteTarget {
+            agent: guard.agent.clone(),
+            account: guard.account.clone(),
+            model: model.clone(),
+        });
+    }
+    trace
+}
+
+/// What an agent that confirms submissions later said right away. `None` means the receipt is
+/// still to come; `Some(())` that the message was taken.
+fn early_receipt(rx: &mut UnboundedReceiver<SubmissionReply>) -> Result<Option<()>> {
+    match rx.try_recv() {
+        Ok(SubmissionReply::Received) => Ok(Some(())),
+        Ok(SubmissionReply::Rejected) => Err(AgentError::new(
+            ErrorCode::BadRequest,
+            "The agent refused the message",
+        )),
+        Ok(SubmissionReply::Unknown) => Err(AgentError::new(
+            ErrorCode::DeliveryUnknown,
+            "The agent did not confirm the message. Check its history.",
+        )),
+        // No receipt mechanism, or one that ended without a word: taken.
+        Err(_) if rx.is_closed() => Ok(Some(())),
+        Err(_) => Ok(None),
+    }
 }
 
 impl Core {
-    pub(super) fn launch(self: &Arc<Self>, book: &mut Book, run: &str, effect: Effect) {
+    pub(super) fn launch(self: &Arc<Self>, book: &mut Book, run: &WorkflowRun, effect: Effect) {
         let step = match &effect {
             Effect::Start { step, .. } | Effect::Send { step, .. } => step,
         };
-        let key = (run.to_owned(), step.clone());
+        let key = (run.id.clone(), step.clone());
         let job = Arc::new(Job::default());
+        let check = evidence::Check::for_step(run, step, book, job.cancelled.clone());
+        book.deliveries.insert(key.clone(), job.delivery);
         book.jobs.insert(key.clone(), job.clone());
         let core = self.clone();
         tokio::spawn(async move {
-            core.drive_step(&key, &job, effect).await;
+            core.drive_step(&key, &job, effect, check).await;
             let mut book = core.workflows.book.lock().unwrap();
             if book
                 .jobs
@@ -53,25 +263,58 @@ impl Core {
                 book.jobs.remove(&key);
                 core.workflows.stopped.notify_all();
             }
+            // No receipt will come for this delivery: its number goes. One that is watched stays
+            // until its receipt, which may come after a stop.
+            if !job.awaits.load(Ordering::Acquire)
+                && book.deliveries.get(&key) == Some(&job.delivery)
+            {
+                book.deliveries.remove(&key);
+            }
         });
+    }
+
+    /// Identity and account of a team step, checked before every task-bearing write.
+    fn check_identity(&self, guard: &Guard, agent: &str) -> Result<()> {
+        if agent != guard.agent {
+            return Err(bad_request(
+                "The step's session belongs to another agent. Review the team again.",
+            ));
+        }
+        match self.target_account(agent) {
+            Some(account) if account == guard.account => Ok(()),
+            Some(_) => Err(bad_request(
+                "The agent is signed in to another account than the one confirmed for this run.",
+            )),
+            None => Err(bad_request(
+                "The agent is not available or needs to sign in again.",
+            )),
+        }
     }
 
     async fn deliver(
         self: &Arc<Self>,
+        key: &Key,
         job: &Job,
         effect: Effect,
-    ) -> Result<(Arc<Thread>, usize, Update)> {
+    ) -> std::result::Result<(Arc<Thread>, usize, Update, Receipt), Refusal> {
+        let step = key.1.as_str();
         match effect {
             Effect::Start {
                 agent,
                 cwd,
                 mut options,
                 text,
+                guard,
                 ..
             } => {
-                self.workflow_access(&agent, &cwd, &mut options).await?;
+                if let Some(guard) = &guard {
+                    // The settings were resolved when the user confirmed them. Only check them.
+                    self.check_identity(guard, &agent)?;
+                } else {
+                    self.workflow_access(&agent, &cwd, &mut options).await?;
+                }
                 if job.cancelled() {
-                    return Err(bad_request("Step stopped"));
+                    return Err(bad_request("Step stopped").into());
                 }
                 // A step is over with its turn. A child that it did not wait for would start another.
                 options
@@ -86,41 +329,199 @@ impl Core {
                     client_message_id: None,
                     recover_only: None,
                 };
-                let (summary, actor) = self
-                    .start_session_for(params, false, Some(&job.wake))
-                    .await?;
-                Ok((actor, 0, Update::Started(summary.id)))
+                let start = self.start_session_for(params, false, Some(&job.wake), guard.is_some());
+                let Some(guard) = guard else {
+                    let (summary, actor) = start.await?;
+                    return Ok((actor, 0, Update::Started(summary.id, false), None));
+                };
+                // A team start goes out once and is never replayed after an auth refresh. The
+                // adapter checks the started session against the agreed settings before the task
+                // is written, and a stop that comes first keeps the task unwritten.
+                let trace = team_trace(step, &guard, job);
+                let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+                let start = arco_agent_api::SUBMISSION_REPLY.scope(tx, start);
+                let start = arco_agent_api::SUBMISSION_TRACE.scope(trace, start);
+                let (summary, actor) = TEAM_WRITE.scope((), start).await?;
+                match rx.try_recv() {
+                    Ok(SubmissionReply::Received) => {
+                        Ok((actor, 0, Update::Started(summary.id, false), None))
+                    }
+                    Err(_) if rx.is_closed() => {
+                        Ok((actor, 0, Update::Started(summary.id, false), None))
+                    }
+                    // Watched once the step records that it waits for it.
+                    Err(_) => Ok((actor, 0, Update::Started(summary.id, true), Some(rx))),
+                    // The session exists. What the agent said about the task decides the step.
+                    Ok(reply) => {
+                        self.record(key, Update::Started(summary.id, true)).await;
+                        let (core, key, delivery) = (self.clone(), key.clone(), job.delivery);
+                        let _ = tokio::task::spawn_blocking(move || {
+                            core.take_receipt(&key, delivery, Some(reply))
+                        })
+                        .await;
+                        Err(
+                            AgentError::new(ErrorCode::Busy, "The agent did not take the task")
+                                .into(),
+                        )
+                    }
+                }
             }
-            Effect::Send { thread, text, .. } => {
+            Effect::Send {
+                thread,
+                text,
+                guard,
+                ..
+            } => {
                 let actor = self.thread(&thread).await?;
                 if job.cancelled.load(Ordering::Acquire) {
-                    return Err(bad_request("Step stopped"));
+                    return Err(bad_request("Step stopped").into());
                 }
-                let first = actor.send_workflow(text, &job.cancelled, &job.wake).await?;
-                Ok((actor, first, Update::Sent))
+                let Some(guard) = guard else {
+                    let first = actor.send_workflow(text, &job.cancelled, &job.wake).await?;
+                    return Ok((actor, first, Update::Sent(false), None));
+                };
+                let agent = actor.workflow_agent();
+                self.check_identity(&guard, &agent)?;
+                let live = actor.confirmed_options();
+                let found = drift(step, &guard, &live, false);
+                if !found.is_empty() {
+                    return Err(Refusal::Drift(found));
+                }
+                // The adapter checks the agreed settings and model again after any reattachment,
+                // right before it writes. The message goes out once, with no retry after an auth
+                // refresh, and never into the session's queue.
+                let trace = team_trace(step, &guard, job);
+                let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+                let written = Arc::new(Notify::new());
+                let send = actor.send_workflow(text, &job.cancelled, &job.wake);
+                let send = arco_agent_api::ARCO_MESSAGE.scope(written, send);
+                let send = arco_agent_api::SUBMISSION_REPLY.scope(tx, send);
+                let send = arco_agent_api::SUBMISSION_TRACE.scope(trace, send);
+                let first = TEAM_WRITE.scope((), send).await?;
+                let awaiting = early_receipt(&mut rx)?.is_none();
+                Ok((actor, first, Update::Sent(awaiting), awaiting.then_some(rx)))
             }
         }
     }
 
-    async fn drive_step(self: &Arc<Self>, key: &Key, job: &Arc<Job>, effect: Effect) {
+    /// An agent that confirms a message after writing it, as ACP agents do with the reply to a
+    /// prompt. A rejection keeps the text for an ordinary retry; an unknown outcome needs the
+    /// user to check the agent's history. Either applies only while the step still waits for
+    /// that message. Start it after the step recorded that it waits: a reply that comes first
+    /// stays in the channel.
+    fn watch_receipt(
+        self: &Arc<Self>,
+        key: &Key,
+        delivery: u64,
+        mut rx: UnboundedReceiver<SubmissionReply>,
+    ) {
+        let (core, key) = (self.clone(), key.clone());
+        tokio::spawn(async move {
+            let reply = rx.recv().await;
+            let _ =
+                tokio::task::spawn_blocking(move || core.take_receipt(&key, delivery, reply)).await;
+        });
+    }
+
+    /// Applies the receipt of `delivery`, unless the step has had another message since.
+    pub(super) fn take_receipt(
+        self: &Arc<Self>,
+        key: &Key,
+        delivery: u64,
+        reply: Option<SubmissionReply>,
+    ) {
+        let mut book = self.workflows.book.lock().unwrap();
+        if book.deliveries.get(key) != Some(&delivery) {
+            return;
+        }
+        // A delivery has one receipt: settled now, whatever it changes.
+        book.deliveries.remove(key);
+        let Ok(mut run) = self.read_run(&book, &key.0) else {
+            return;
+        };
+        let mut m = Machine::new(&mut run, self.interface_language());
+        if !m.receipt(&key.1, reply) {
+            return;
+        }
+        m.refresh();
+        let effects = m.effects;
+        if let Err(e) = self.commit_run(&mut book, run, effects) {
+            self.home
+                .log(&format!("Workflow could not save a receipt: {}", e.message));
+        }
+    }
+
+    async fn drive_step(
+        self: &Arc<Self>,
+        key: &Key,
+        job: &Arc<Job>,
+        effect: Effect,
+        check: Option<evidence::Check>,
+    ) {
         if job.cancelled.load(Ordering::Acquire) {
             return;
         }
-        let (actor, first, initial) = match self.deliver(job, effect).await {
+        // Only a team's coordinator reads its plan from the whole turn; others take the last answer.
+        let whole_turn = key.1 == arco_proto::rpc::TEAM_COORDINATOR
+            && matches!(
+                &effect,
+                Effect::Start { guard: Some(_), .. } | Effect::Send { guard: Some(_), .. }
+            );
+        let started = std::time::Instant::now();
+        let before = if let Some(gate) = &check {
+            match gate.before().await {
+                Ok(stamp) => stamp,
+                Err(error) => {
+                    self.record(key, Update::Failed(bad_request(error.message)))
+                        .await;
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        let (actor, first, initial, receipt) = match self.deliver(key, job, effect).await {
             Ok(v) => v,
-            Err(e) => {
+            Err(Refusal::Error(e)) => {
                 self.record(key, Update::Failed(e)).await;
+                return;
+            }
+            Err(Refusal::Drift(found)) => {
+                self.record(key, Update::Drift(found)).await;
                 return;
             }
         };
         actor.watch_workflow_stop(first, &job.cancelled);
-        if self.record(key, initial).await {
+        let recorded = self.record(key, initial).await;
+        if let Some(rx) = receipt {
+            job.awaits.store(true, Ordering::Release);
+            self.watch_receipt(key, job.delivery, rx);
+        }
+        if recorded {
             let mut last = ThreadStatus::Running;
             let mut idle_since = None;
             while !job.cancelled.load(Ordering::Acquire) {
-                let (status, answer) = actor.workflow_progress(first, &job.wake);
+                let (status, answer, usage) = actor.workflow_progress(first, &job.wake);
                 if let Some(answer) = answer {
-                    if self.record(key, Update::Completed(answer)).await {
+                    let whole = whole_turn.then(|| actor.workflow_turn(first));
+                    let proof = if let Some(gate) = &check {
+                        tokio::select! {
+                            biased;
+                            _ = async {while !job.cancelled(){ job.wake.notified().await; }} => return,
+                            proof = gate.finish(before) => Some(proof),
+                        }
+                    } else {
+                        None
+                    };
+                    let metrics = arco_proto::rpc::WorkflowMetrics {
+                        elapsed_ms: started.elapsed().as_millis() as u64,
+                        input: usage.as_ref().and_then(|v| v.input),
+                        output: usage.as_ref().and_then(|v| v.output),
+                    };
+                    if self
+                        .record(key, Update::Completed(answer, whole, proof, metrics))
+                        .await
+                    {
                         return;
                     }
                     break;
@@ -151,26 +552,12 @@ impl Core {
             }
         }
         // A stop may win while the provider is starting and no thread ID exists yet.
-        if let Err(error) = actor.interrupt_workflow(first).await {
-            self.home.log(&format!(
-                "Could not stop a workflow step: {}",
-                error.message
-            ));
-            let core = self.clone();
-            let (run, step) = key.clone();
-            let _ = tokio::task::spawn_blocking(move || {
-                core.apply(&run, |m| {
-                    m.attention(
-                        &step,
-                        WorkflowRemedy::Continue,
-                        format!("Interrupt failed: {}", error.message),
-                    );
-                    Ok(())
-                })
-            })
-            .await;
-        } else {
-            let _ = tokio::time::timeout(IDLE_CHECK, async {
+        let failed = match actor.interrupt_workflow(first).await {
+            Err(error) => Some(error.message),
+            Ok(()) => None,
+        };
+        let busy = failed.is_none()
+            && tokio::time::timeout(IDLE_CHECK, async {
                 while actor.workflow_cursor().is_err() {
                     actor.workflow_progress(first, &job.wake);
                     if actor.workflow_cursor().is_ok() {
@@ -179,8 +566,29 @@ impl Core {
                     job.wake.notified().await;
                 }
             })
-            .await;
+            .await
+            .is_err();
+        if failed.is_some() || busy {
+            self.still_running(key, failed).await;
         }
+    }
+
+    /// The step's session did not stop. Shown on the step, also when the whole run was stopped:
+    /// the session's own stop then ends what goes on.
+    async fn still_running(self: &Arc<Self>, key: &Key, error: Option<String>) {
+        self.home.log(&format!(
+            "Could not stop a workflow step: {}",
+            error.as_deref().unwrap_or("still running")
+        ));
+        let core = self.clone();
+        let (run, step) = key.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            core.apply(&run, |m| {
+                m.still_running(&step, error.as_deref());
+                Ok(())
+            })
+        })
+        .await;
     }
 
     async fn record(self: &Arc<Self>, key: &Key, update: Update) -> bool {
@@ -188,7 +596,7 @@ impl Core {
         let key = key.clone();
         tokio::task::spawn_blocking(move || {
             let linked = match &update {
-                Update::Started(id) => core.link_step(&key.0, &key.1, id),
+                Update::Started(id, _) => core.link_step(&key.0, &key.1, id),
                 _ => Ok(()),
             };
             let mut book = core.workflows.book.lock().unwrap();
@@ -197,50 +605,66 @@ impl Core {
                 .get(&key)
                 .is_none_or(|job| job.cancelled.load(Ordering::Acquire))
             {
+                let late_send = matches!(update, Update::Sent(false));
                 // A slow start can return after stopStep. Keep the ID for resume and archive,
                 // but never turn the stopped step back into a running one.
-                if let Update::Started(id) = update
+                if let Update::Started(id, awaiting) = update
                     && let Ok(mut run) = core.read_run(&book, &key.0)
-                    && let Some(step) = run.steps.iter_mut().find(|s| s.step_id == key.1)
-                    && step.thread_id.is_none()
+                    && run
+                        .steps
+                        .iter()
+                        .any(|s| s.step_id == key.1 && s.thread_id.is_none())
                 {
-                    step.thread_id = Some(id);
+                    Machine::new(&mut run, core.interface_language())
+                        .started_late(&key.1, id, awaiting);
                     if let Err(e) = core.commit_run(&mut book, run.clone(), Vec::new()) {
                         // Without a file that names the session, only memory keeps Continue from
                         // starting a second one.
-                        book.runs.insert(run.id.clone(), run);
+                        book.runs.insert(run.id.clone(), PublishedRun::new(run));
                         core.home.log(&format!(
                             "Could not record a stopped session: {}",
                             e.message
                         ));
                     }
+                } else if late_send && let Ok(mut run) = core.read_run(&book, &key.0) {
+                    // A message the agent confirmed after the step was stopped arrived: Continue
+                    // goes on without it and without a confirmation of non-delivery.
+                    let mut m = Machine::new(&mut run, core.interface_language());
+                    if m.sent_late(&key.1) {
+                        let _ = core.commit_run(&mut book, run, Vec::new());
+                    }
                 }
                 return false;
             }
-            let Some(mut run) = book.runs.get(&key.0).cloned() else {
+            let Some(mut run) = book.runs.get(&key.0).map(|r| r.run().clone()) else {
                 return false;
             };
             let step = &key.1;
             let started = match &update {
-                Update::Started(id) => Some(id.clone()),
+                Update::Started(id, _) => Some(id.clone()),
                 _ => None,
             };
             // The session has the message, or may have it. It never goes out again by itself.
             let spent = match &update {
-                Update::Started(_) | Update::Sent => true,
+                Update::Started(..) | Update::Sent(_) => true,
                 Update::Failed(e) => !crate::conversation::proven_rejection(e.code),
                 _ => false,
             };
+            // A completed turn consumed its message, whether or not the completion is saved.
+            let consumed = matches!(update, Update::Completed(..));
+            // The session exists or took the message, but the agent has yet to confirm it.
+            let awaiting = matches!(update, Update::Started(_, true) | Update::Sent(true));
             let mut m = Machine::new(&mut run, core.interface_language());
             let terminal = !matches!(
                 update,
-                Update::Started(_)
-                    | Update::Sent
+                Update::Started(..)
+                    | Update::Sent(_)
                     | Update::Status(ThreadStatus::Running | ThreadStatus::AwaitingInput)
             );
             match update {
-                Update::Started(id) => m.started(step, id),
-                Update::Sent => m.sent(step),
+                Update::Started(id, awaiting) => m.started(step, id, awaiting),
+                Update::Sent(awaiting) => m.sent(step, awaiting),
+                Update::Drift(found) => m.drifted(step, found),
                 Update::Status(status) => {
                     m.status(step, status);
                 }
@@ -253,13 +677,16 @@ impl Core {
                         .map_or(0, |s| s.rounds);
                     m.idle_timeout(step, rounds);
                 }
-                Update::Completed(answer) => m.completed(step, &answer),
-                Update::Failed(e) => {
-                    if spent && let Some(s) = m.run.steps.iter_mut().find(|s| s.step_id == *step) {
-                        s.pending_message = None;
-                    }
-                    m.delivery_failed(step, &e.message);
+                Update::Completed(answer, whole, proof, metrics) => {
+                    m.checked_turn(
+                        step,
+                        &answer,
+                        whole.as_deref().unwrap_or(&answer),
+                        proof,
+                        metrics,
+                    );
                 }
+                Update::Failed(e) => m.delivery_failed(step, &e.message, spent),
             }
             if terminal {
                 book.jobs.remove(&key);
@@ -269,7 +696,9 @@ impl Core {
             if let Err(e) = linked.and_then(|_| core.commit_run(&mut book, run, effects)) {
                 core.home
                     .log(&format!("Workflow could not save progress: {}", e.message));
-                core.pause_unsaved(&mut book, &key, started, spent, &e.message);
+                core.pause_unsaved(
+                    &mut book, &key, started, spent, consumed, awaiting, &e.message,
+                );
                 return false;
             }
             true
@@ -287,20 +716,38 @@ impl Core {
         key: &Key,
         started: Option<String>,
         spent: bool,
+        consumed: bool,
+        awaiting: bool,
         error: &str,
     ) {
-        let Some(mut run) = book.runs.get(&key.0).cloned() else {
+        let Some(mut run) = book.runs.get(&key.0).map(|r| r.run().clone()) else {
             return;
         };
+        let team = run.team.is_some();
         if let Some(step) = run.steps.iter_mut().find(|s| s.step_id == key.1) {
-            if started.is_some() {
+            let started_now = started.is_some();
+            if started_now {
                 step.thread_id = started;
             }
-            if spent {
+            // A team keeps an unconfirmed write's text for a retry the user confirms, also when
+            // the session exists but the agent has not confirmed the task. A turn that completed
+            // had its message, so nothing of it goes out again.
+            if consumed || (spent && (!team || (started_now && !awaiting))) {
                 step.pending_message = None;
             }
         }
         let mut m = Machine::new(&mut run, self.interface_language());
+        if consumed {
+            m.delivered(&key.1);
+        } else if team
+            && spent
+            && m.run
+                .steps
+                .iter()
+                .any(|s| s.step_id == key.1 && s.pending_message.is_some())
+        {
+            m.unknown_delivery(&key.1);
+        }
         m.attention(
             &key.1,
             WorkflowRemedy::Continue,
@@ -315,8 +762,10 @@ impl Core {
         // session was not saved. Otherwise the run stays in memory, also without an active step.
         if self.commit_run(book, run.clone(), Vec::new()).is_err() {
             run.updated_at = now().max(run.updated_at.saturating_add(1));
-            book.runs.insert(run.id.clone(), run.clone());
-            self.publish(ServerEvent::WorkflowUpdated { run });
+            let id = run.id.clone();
+            let published = PublishedRun::new(run);
+            self.broadcast(published.0.clone());
+            book.runs.insert(id, published);
         }
     }
 }

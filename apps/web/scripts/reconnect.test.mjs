@@ -28,6 +28,30 @@ const vite = await createServer({
 });
 after(() => vite.close());
 
+test("workflow actions bind team operations to the displayed run without changing ordinary requests", async () => {
+  const { runner, host } = await connect();
+  const { workflowActions, upsertRun } = await runner.import("/src/state/workflows.ts");
+  const requests = [];
+  for (const method of ["resume", "decide", "setLimit", "stopStep"]) host.answer["workflows." + method] = args => {
+    requests.push([method, args]);
+    return { run: { id: "R", updatedAt: 55, team: {} } };
+  };
+  const run = { id: "R", updatedAt: 33, team: {} };
+  upsertRun(run);
+  await workflowActions.resume(run, "review");
+  await workflowActions.setLimit({ ...run, updatedAt: 55 }, "review", 3);
+  await workflowActions.stopStep(run, "review");
+  await workflowActions.resumeNotDelivered(run, "review");
+  await workflowActions.decide(run, "accept", "accept_report");
+  await workflowActions.resume({ ...run, team: null }, "review");
+  const step = { runId: "R", stepId: "review", runVersion: 33 };
+  assert.deepEqual(requests, [
+    ["resume", step], ["setLimit", { ...step, limit: 3, runVersion: 55 }], ["stopStep", step],
+    ["resume", { ...step, notDelivered: true }], ["decide", { ...step, stepId: "accept", decision: "accept_report" }],
+    ["resume", { runId: "R", stepId: "review" }],
+  ]);
+});
+
 const PARENT = "claude:parent";
 const thread = (id, status, more = {}) => ({
   id, agentId: id.split(":")[0], nativeId: id, title: id, preview: null, cwd: "/work", createdAt: 1, updatedAt: 1, source: "arco", origin: null, status,

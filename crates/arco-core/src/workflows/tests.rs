@@ -37,6 +37,7 @@ struct Script {
     computers: Vec<String>,
     restricted: bool,
     options_unavailable: bool,
+    model_menus: bool,
     interrupts: usize,
     slow_stop: bool,
     child_results: Vec<Result<String>>,
@@ -54,6 +55,19 @@ struct Script {
     /// Holds back the answer to the next message in a session that has already taken it.
     send_gate: Option<Arc<tokio::sync::Notify>>,
     refuse_next: Option<Arc<tokio::sync::Notify>>,
+    /// The next message reaches the agent, then the login expires before it confirms.
+    expire_next: bool,
+    /// Messages written to sessions, counted before any confirmation.
+    writes: usize,
+    /// Options that every session reports, as a live agent would.
+    reports: Option<Vec<ConfigOption>>,
+    /// The next start prepares its prompt, then the login expires before anything is written.
+    expire_before_write: bool,
+    /// The next message is confirmed later with this receipt, as ACP agents do.
+    late_receipt: Option<arco_agent_api::SubmissionReply>,
+    receipts: Vec<tokio::sync::mpsc::UnboundedSender<arco_agent_api::SubmissionReply>>,
+    /// Sessions reopened after Arco let go of them.
+    attaches: usize,
 }
 
 impl Script {
@@ -116,12 +130,22 @@ impl Agent for ScriptAgent {
     async fn options(
         &self,
         cwd: Option<&Path>,
-        _: &BTreeMap<String, String>,
+        selected: &BTreeMap<String, String>,
     ) -> Result<AgentOptions> {
         if self.id() == "codex" {
             let script = self.0.lock().unwrap();
             if script.options_unavailable {
                 return Err(crate::bad_request("No options available"));
+            }
+            if script.model_menus {
+                let model = selected.get("model").map_or("fast", String::as_str);
+                let effort = if model == "thorough" { "high" } else { "low" };
+                return Ok(AgentOptions{options:serde_json::from_value(serde_json::json!([
+                  {"id":"model","name":"Model","category":"model","currentValue":model,
+                   "choices":[{"value":"fast","name":"Fast"},{"value":"thorough","name":"Thorough"}]},
+                  {"id":"thinking_budget","name":"Reasoning","category":"thought_level","currentValue":effort,
+                   "choices":[{"value":effort,"name":effort},{"value":"medium","name":"Medium"}]}
+                ])).unwrap(),commands:vec![]});
             }
             let mut scopes = vec![serde_json::json!({"value":":read-only","name":"Read only"})];
             if !script.restricted && !cwd.is_some_and(|path| path.ends_with("restricted")) {
@@ -181,6 +205,21 @@ impl Agent for ScriptAgent {
             .unwrap()
             .sinks
             .insert(session.native.clone(), session.sink.clone());
+        // As the adapters do: the agreed access once more, then the last check before the write.
+        if std::mem::take(&mut self.0.lock().unwrap().expire_before_write) {
+            arco_agent_api::preparing_prompt();
+            return Err(arco_agent_api::AgentError::new(
+                ErrorCode::AuthRequired,
+                "Sign in again",
+            ));
+        }
+        // Only team writes carry these checks here; other tests keep the fake as it was.
+        if crate::workflows::team_write() {
+            arco_agent_api::settle_access(session.as_ref()).await?;
+            arco_agent_api::claim_prompt(session.as_ref())?;
+            arco_agent_api::writing_prompt(None);
+        }
+        session.receipt();
         session.turn(&request.content);
         if matches!(request.content.as_slice(), [ContentBlock::Text{text}] if text == "Create a hosted worker")
         {
@@ -198,8 +237,25 @@ impl Agent for ScriptAgent {
         }
         Ok(session)
     }
-    async fn attach(&self, _: &str, _: Option<&Path>, _: EventSink) -> Result<Arc<dyn Session>> {
-        unreachable!()
+    /// Reopens a session that Arco let go of. It reports `reports` like any live one.
+    async fn attach(
+        &self,
+        native: &str,
+        _: Option<&Path>,
+        sink: EventSink,
+    ) -> Result<Arc<dyn Session>> {
+        let session = Arc::new(ScriptSession {
+            native: native.into(),
+            agent: self.1,
+            script: self.0.clone(),
+            sink,
+            // Turn IDs continue after those of the earlier attachment.
+            turns: Mutex::new(100),
+        });
+        let mut script = self.0.lock().unwrap();
+        script.attaches += 1;
+        script.sinks.insert(native.into(), session.sink.clone());
+        Ok(session)
     }
     async fn fork(
         &self,
@@ -250,6 +306,16 @@ fn end_turn(sink: &EventSink, turn: &str, reply: &str) {
 }
 
 impl ScriptSession {
+    /// Keeps the receipt of a message that is confirmed later.
+    fn receipt(&self) {
+        let mut script = self.script.lock().unwrap();
+        if script.late_receipt.is_some()
+            && let Ok(sink) = arco_agent_api::SUBMISSION_REPLY.try_with(Clone::clone)
+        {
+            script.receipts.push(sink);
+        }
+    }
+
     /// Emits a whole turn, or leaves it running without a reply.
     fn turn(&self, content: &[ContentBlock]) {
         let text: String = content
@@ -298,6 +364,9 @@ impl Session for ScriptSession {
         &self.native
     }
     fn current_options(&self) -> Option<Vec<ConfigOption>> {
+        if let Some(reports) = self.script.lock().unwrap().reports.clone() {
+            return Some(reports);
+        }
         let mode = self.script.lock().unwrap().agy_mode?;
         (self.agent == "antigravity").then(|| {
             vec![
@@ -329,11 +398,27 @@ impl Session for ScriptSession {
         self.script.lock().unwrap().child_results.push(result);
     }
     async fn send(&self, content: Vec<ContentBlock>) -> Result<()> {
+        // The adapter's last check comes before anything is written.
+        if crate::workflows::team_write() {
+            arco_agent_api::claim_prompt(self)?;
+        }
+        {
+            let mut script = self.script.lock().unwrap();
+            script.writes += 1;
+            if std::mem::take(&mut script.expire_next) {
+                return Err(arco_agent_api::AgentError::new(
+                    ErrorCode::AuthRequired,
+                    "Sign in again",
+                ));
+            }
+        }
         let refuse = self.script.lock().unwrap().refuse_next.take();
         if let Some(gate) = refuse {
             gate.notified().await;
             return Err(crate::bad_request("Input refused"));
         }
+        arco_agent_api::writing_prompt(None);
+        self.receipt();
         self.turn(&content);
         let gate = self.script.lock().unwrap().send_gate.take();
         if let Some(gate) = gate {
@@ -370,6 +455,8 @@ struct Fixture {
 
 #[path = "tests/children.rs"]
 mod children;
+#[path = "tests/team.rs"]
+mod team;
 
 fn fixture(replies: &[(&str, &[Option<&str>])]) -> Fixture {
     fixture_for(AGENT, replies)
@@ -521,6 +608,7 @@ fn parallel_review(limit: u32) -> WorkflowTemplate {
             review("review", "Review", &["code", "proto"], limit),
         ],
         updated_at: 0,
+        team: None,
     }
 }
 
@@ -861,6 +949,7 @@ async fn exhausted_limit_pauses_and_raising_it_resumes() {
     let changed = f
         .core
         .set_workflow_limit(WorkflowSetLimitParams {
+            run_version: None,
             run_id: run.id.clone(),
             step_id: "review".into(),
             limit: 1,
@@ -876,6 +965,7 @@ async fn exhausted_limit_pauses_and_raising_it_resumes() {
     assert_eq!(f.received("Code").len(), 2);
 
     let lowered = f.core.set_workflow_limit(WorkflowSetLimitParams {
+        run_version: None,
         run_id: run.id.clone(),
         step_id: "review".into(),
         limit: 0,
@@ -883,6 +973,7 @@ async fn exhausted_limit_pauses_and_raising_it_resumes() {
     assert!(lowered.is_err(), "a limit below the used count is refused");
     f.core
         .set_workflow_limit(WorkflowSetLimitParams {
+            run_version: None,
             run_id: run.id.clone(),
             step_id: "review".into(),
             limit: 2,
@@ -896,6 +987,7 @@ async fn exhausted_limit_pauses_and_raising_it_resumes() {
     assert!(
         f.core
             .set_workflow_limit(WorkflowSetLimitParams {
+                run_version: None,
                 run_id: run.id,
                 step_id: "review".into(),
                 limit: 4,
@@ -910,17 +1002,17 @@ fn a_manual_return_only_reschedules_the_selected_branch_even_after_raising_the_l
     let mut m = Machine::new(&mut run, Lang::En);
     m.begin();
     for id in ["design", "code", "proto"] {
-        m.started(id, format!("script:{id}"));
+        m.started(id, format!("script:{id}"), false);
         m.completed(id, "ok");
     }
-    m.started("review", "script:review".into());
+    m.started("review", "script:review".into(), false);
     m.effects.clear();
     m.completed("review", "missing verdict");
     let decide = |id: &str| WorkflowDecision::SendBackTo { target: id.into() };
     let unchanged = m.run.clone();
-    assert!(m.decide("review", decide("design"), None).is_err());
+    assert!(m.decide("review", decide("design"), None, None).is_err());
     assert_eq!(*m.run, unchanged);
-    m.decide("review", decide("proto"), Some("check types"))
+    m.decide("review", decide("proto"), Some("check types"), None)
         .unwrap();
     assert_eq!(m.run.attention[0].remedy, WorkflowRemedy::RaiseLimit);
     m.set_limit("review", 1).unwrap();
@@ -987,10 +1079,10 @@ fn running_review_uses_the_limit_at_verdict_time() {
     let mut m = Machine::new(&mut run, Lang::En);
     m.begin();
     for id in ["design", "code", "proto"] {
-        m.started(id, format!("script:{id}"));
+        m.started(id, format!("script:{id}"), false);
         m.completed(id, "ok");
     }
-    m.started("review", "script:review".into());
+    m.started("review", "script:review".into(), false);
     m.effects.clear();
     m.set_limit("review", 0).unwrap();
     assert_eq!(state(m.run, "review").status, WorkflowStepStatus::Running);
@@ -1032,6 +1124,7 @@ async fn unreadable_verdict_waits_for_a_decision() {
             step_id: "review".into(),
             decision: WorkflowDecision::Approve,
             note: None,
+            run_version: None,
         })
         .unwrap();
     f.wait(&run.id, is(WorkflowRunStatus::Done)).await;
@@ -1051,6 +1144,7 @@ async fn human_send_back_without_a_target_is_not_an_approval() {
         start: Vec::new(),
         steps: vec![agent("build", "Build", &["confirm"]), human],
         updated_at: 0,
+        team: None,
     };
     let run = f.start(template).await;
     f.wait(&run.id, |r| {
@@ -1062,6 +1156,7 @@ async fn human_send_back_without_a_target_is_not_an_approval() {
         step_id: "confirm".into(),
         decision,
         note: Some("not yet".into()),
+        run_version: None,
     };
     let paused = f
         .core
@@ -1085,6 +1180,7 @@ async fn stopping_a_step_pauses_the_run_and_continue_resumes_it() {
         start: Vec::new(),
         steps: vec![agent("build", "Build", &[])],
         updated_at: 0,
+        team: None,
     };
     let run = f.start(template).await;
     f.wait(&run.id, |r| {
@@ -1094,6 +1190,8 @@ async fn stopping_a_step_pauses_the_run_and_continue_resumes_it() {
     let params = WorkflowStepParams {
         run_id: run.id.clone(),
         step_id: "build".into(),
+        not_delivered: None,
+        run_version: None,
     };
     let stopped = f.core.stop_workflow_step(params.clone()).unwrap();
     assert_eq!(stopped.attention[0].remedy, WorkflowRemedy::Continue);
@@ -1116,6 +1214,7 @@ async fn a_stopped_session_goes_on_with_its_step_past_what_the_user_queued() {
         start: Vec::new(),
         steps: vec![agent("build", "Build", &[])],
         updated_at: 0,
+        team: None,
     };
     let run = f.start(template).await;
     let run = f
@@ -1136,6 +1235,8 @@ async fn a_stopped_session_goes_on_with_its_step_past_what_the_user_queued() {
     let params = WorkflowStepParams {
         run_id: run.id.clone(),
         step_id: "build".into(),
+        not_delivered: None,
+        run_version: None,
     };
     f.core.resume_workflow_step(params).unwrap();
     let done = f.wait(&run.id, is(WorkflowRunStatus::Done)).await;
@@ -1235,6 +1336,25 @@ async fn workflow_stop_and_turn_end_preserve_the_winning_queue_decision() {
         assert!(thread.snapshot(None).queue.is_empty());
         assert_eq!(f.script.lock().unwrap().interrupts, 0);
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_session_that_keeps_running_after_a_stop_is_shown_on_its_step() {
+    let f = fixture(&[("Design", &[None])]);
+    f.script.lock().unwrap().slow_stop = true;
+    let run = f.start(parallel_review(3)).await;
+    f.wait(&run.id, |r| state(r, "design").thread_id.is_some())
+        .await;
+    assert_eq!(
+        f.core.stop_workflow(&run.id).unwrap().status,
+        WorkflowRunStatus::Stopped
+    );
+    // The interrupt went out, and the session is still busy after the wait.
+    let shown = f.wait(&run.id, |r| !r.attention.is_empty()).await;
+    assert_eq!(shown.status, WorkflowRunStatus::Stopped);
+    assert_eq!(state(&shown, "design").status, WorkflowStepStatus::Stopped);
+    assert_eq!(shown.attention[0].step_id, "design");
+    assert!(shown.attention[0].reason.contains("still be running"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1559,7 +1679,7 @@ fn a_restart_pauses_running_steps_without_resending() {
     machine.begin();
     let effects = std::mem::take(&mut machine.effects);
     assert!(matches!(&effects[..], [Effect::Start { step, .. }] if step == "design"));
-    machine.started("design", "script:session-1".into());
+    machine.started("design", "script:session-1".into(), false);
     machine.restore();
     machine.refresh();
     assert!(machine.effects.is_empty(), "a restart never resends");
@@ -1577,12 +1697,12 @@ fn a_merge_starts_once_and_waits_for_steps_reset_by_a_send_back() {
     let mut machine = Machine::new(&mut run, Lang::En);
     machine.begin();
     for (step, thread) in [("design", "t1"), ("code", "t2")] {
-        machine.started(step, thread.into());
+        machine.started(step, thread.into(), false);
         machine.completed(step, "ok");
     }
-    machine.started("proto", "t3".into());
+    machine.started("proto", "t3".into(), false);
     machine.completed("proto", "ok");
-    machine.started("review", "t4".into());
+    machine.started("review", "t4".into(), false);
     machine.effects.clear();
     machine.completed("review", &verdict(false, &[("code", "fix")]));
     assert!(matches!(&machine.effects[..], [Effect::Send { step, .. }] if step == "code"));
@@ -1630,14 +1750,17 @@ fn stopped_decisions_and_invalid_steps_never_dispatch() {
     let mut m = Machine::new(&mut run, Lang::En);
     m.begin();
     assert!(
-        m.decide("missing", WorkflowDecision::Approve, None)
+        m.decide("missing", WorkflowDecision::Approve, None, None)
             .is_err()
     );
     assert!(m.stop_step("missing").is_err());
-    assert!(m.resume("missing").is_err());
+    assert!(m.resume("missing", false, None).is_err());
     assert!(m.set_limit("missing", 1).is_err());
     m.stop();
-    assert!(m.decide("design", WorkflowDecision::Approve, None).is_err());
+    assert!(
+        m.decide("design", WorkflowDecision::Approve, None, None)
+            .is_err()
+    );
     assert!(m.effects.is_empty());
     assert_eq!(state(&run, "design").status, WorkflowStepStatus::Stopped);
 }
@@ -1756,10 +1879,10 @@ fn serial_targets_wait_and_unrelated_steps_stay_done() {
     let mut m = Machine::new(&mut run, Lang::En);
     m.begin();
     for id in ["design", "code", "other", "proto"] {
-        m.started(id, id.into());
+        m.started(id, id.into(), false);
         m.completed(id, "v1");
     }
-    m.started("review", "review".into());
+    m.started("review", "review".into(), false);
     m.effects.clear();
     m.completed(
         "review",
@@ -1767,8 +1890,8 @@ fn serial_targets_wait_and_unrelated_steps_stay_done() {
     );
     assert!(matches!(&m.effects[..],[Effect::Send{step,..}] if step=="code"));
     m.effects.clear();
-    m.delivery_failed("code", "rejected");
-    m.resume("code").unwrap();
+    m.delivery_failed("code", "rejected", false);
+    m.resume("code", false, None).unwrap();
     assert!(matches!(&m.effects[..],[Effect::Send{text,..}] if text.contains("fix")));
     m.effects.clear();
     m.completed("code", "v2");
@@ -1788,13 +1911,13 @@ fn concurrent_reviews_wait_for_the_second_revision() {
     let mut run = new_run(t, ".".into(), None).unwrap();
     let mut m = Machine::new(&mut run, Lang::En);
     m.begin();
-    m.started("a", "a".into());
+    m.started("a", "a".into(), false);
     m.completed("a", "v1");
-    m.started("r1", "r1".into());
-    m.started("r2", "r2".into());
+    m.started("r1", "r1".into(), false);
+    m.started("r2", "r2".into(), false);
     m.effects.clear();
     m.completed("r1", &verdict(false, &[("a", "fix1")]));
-    m.sent("a");
+    m.sent("a", false);
     m.completed("r2", &verdict(false, &[("a", "fix2")]));
     assert_eq!(m.effects.len(), 1);
     m.effects.clear();
@@ -1813,7 +1936,7 @@ fn resume_cannot_exceed_the_hard_limit() {
     run.steps[3].send_back_used = MAX_LIMIT;
     let mut m = Machine::new(&mut run, Lang::En);
     m.attention("review", WorkflowRemedy::RaiseLimit, "limit".into());
-    assert!(m.resume("review").is_err());
+    assert!(m.resume("review", false, None).is_err());
     assert!(m.effects.is_empty());
 }
 
@@ -1833,7 +1956,8 @@ async fn failed_write_never_dispatches_a_turn() {
     let mut book = f.core.workflows.book.lock().unwrap();
     let mut copy = run.clone();
     let mut m = Machine::new(&mut copy, Lang::En);
-    m.decide("design", WorkflowDecision::Approve, None).unwrap();
+    m.decide("design", WorkflowDecision::Approve, None, None)
+        .unwrap();
     let effects = m.effects;
     std::fs::remove_file(&file).unwrap();
     std::fs::create_dir(&file).unwrap();
@@ -1882,6 +2006,7 @@ fn build_and_ship() -> WorkflowTemplate {
             agent("ship", "Ship", &[]),
         ],
         updated_at: 0,
+        team: None,
     }
 }
 
@@ -1913,6 +2038,8 @@ async fn a_started_session_that_was_not_saved_is_continued_and_not_started_again
         let params = WorkflowStepParams {
             run_id: run.id.clone(),
             step_id: "build".into(),
+            not_delivered: None,
+            run_version: None,
         };
         if only_link {
             let saved: WorkflowRun = store::load(&f.core.home, store::RUNS, &run.id)
@@ -1968,6 +2095,8 @@ async fn feedback_that_was_sent_but_not_saved_is_not_sent_again() {
         .resume_workflow_step(WorkflowStepParams {
             run_id: run.id.clone(),
             step_id: "build".into(),
+            not_delivered: None,
+            run_version: None,
         })
         .unwrap();
     f.wait(&run.id, is(WorkflowRunStatus::Done)).await;
@@ -1992,6 +2121,8 @@ async fn a_late_start_that_was_not_saved_after_a_stop_is_not_repeated() {
     let params = WorkflowStepParams {
         run_id: run.id.clone(),
         step_id: "build".into(),
+        not_delivered: None,
+        run_version: None,
     };
     f.core.stop_workflow_step(params.clone()).unwrap();
     let file = f.run_file(&run.id);
@@ -2027,6 +2158,8 @@ async fn a_restart_finds_the_session_that_only_its_link_names() {
         .resume_workflow_step(WorkflowStepParams {
             run_id: saved.id,
             step_id: "code".into(),
+            not_delivered: None,
+            run_version: None,
         })
         .unwrap();
     assert_eq!(

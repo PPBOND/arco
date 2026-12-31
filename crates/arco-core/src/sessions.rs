@@ -192,6 +192,10 @@ struct Timeline {
     changed_options: Vec<String>,
     /// The access that held before the session began to plan.
     before_plan: Option<String>,
+    /// The user answered a request of the session since its options last changed.
+    user_resolved: bool,
+    /// The option that left a plan with the session's last change of options.
+    left_plan: Option<String>,
     history_reload_needed: bool,
     side_questions: usize,
     /// A live session added items since the timeline was last built from stored history.

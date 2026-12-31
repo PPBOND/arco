@@ -9,18 +9,62 @@ use crate::{bad_request, home::Home, internal};
 
 pub(super) const TEMPLATES: &str = "templates";
 pub(super) const RUNS: &str = "runs";
+/// Team runs live apart from `runs`. An older core neither lists nor restores them, so it cannot
+/// rewrite one without its `team` data or drop the text of an unconfirmed message.
+pub(super) const TEAM_RUNS: &str = "team-runs";
+// An older core would otherwise discard review counts and pending assignment approvals.
+const POLICY_RUNS: &str = "team-policy-runs";
+
+/// Where a run is kept.
+pub(super) fn run_kind(team: bool, id: &str) -> &'static str {
+    if !team {
+        RUNS
+    } else if id.contains("-policy-") {
+        POLICY_RUNS
+    } else {
+        TEAM_RUNS
+    }
+}
 
 /// Generated run IDs begin with their creation time. Don't deserialize old pages.
+/// A damaged team folder is reported on its own and never hides ordinary runs.
 pub(super) fn run_ids(home: &Home) -> Result<Vec<String>> {
+    let mut ids = ids_of(home, RUNS)?;
+    for kind in [TEAM_RUNS, POLICY_RUNS] {
+        match ids_of(home, kind) {
+            Ok(team) => ids.extend(team),
+            Err(error) => home.log(&format!("Could not list team runs: {}", error.message)),
+        }
+    }
+    ids.sort_unstable_by(|a, b| b.cmp(a));
+    ids.dedup();
+    Ok(ids)
+}
+
+fn ids_of(home: &Home, kind: &str) -> Result<Vec<String>> {
     let mut ids = Vec::new();
-    for entry in fs::read_dir(home.workflows_dir(RUNS)?).map_err(internal)? {
+    for entry in fs::read_dir(home.workflows_dir(kind)?).map_err(internal)? {
         let file = entry.map_err(internal)?.file_name();
         if let Some(id) = file.to_str().and_then(|f| f.strip_suffix(".json")) {
             ids.push(id.to_owned());
         }
     }
-    ids.sort_unstable_by(|a, b| b.cmp(a));
     Ok(ids)
+}
+
+/// A run of either kind. A team run found among ordinary runs is refused: only a core that
+/// knows teams writes them, and it never writes one there.
+/// The team folder's error counts only for a run that is not an ordinary one.
+pub(super) fn load_run<T: DeserializeOwned>(home: &Home, id: &str) -> Result<Option<(T, bool)>> {
+    let team = match load::<T>(home, run_kind(true, id), id) {
+        Ok(Some(run)) => return Ok(Some((run, true))),
+        Ok(None) => Ok(None),
+        Err(error) => Err(error),
+    };
+    match load::<T>(home, RUNS, id)? {
+        Some(run) => Ok(Some((run, false))),
+        None => team,
+    }
 }
 
 /// Ids become file names, so they are limited to `[A-Za-z0-9_-]{1,64}`.

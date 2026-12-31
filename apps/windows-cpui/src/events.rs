@@ -310,6 +310,8 @@ impl Conversation {
                     && !self.pane_takes_thread(thread_id)
                 {
                     self.recent.item_changed(thread_id, *seq);
+                } else if matches!(&*event, ServerEvent::WorkflowUpdated { .. }) {
+                    self.workflow_event(event);
                 } else {
                     self.server_event(std::sync::Arc::unwrap_or_clone(event));
                 }

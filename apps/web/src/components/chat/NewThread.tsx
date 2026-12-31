@@ -1,7 +1,5 @@
-import { ChevronDownIcon, PlusIcon, TreeStructureIcon, FolderGit2Icon, FolderIcon, FolderXIcon, GitBranchPlusIcon, LogInIcon, RefreshCwIcon, SettingsIcon, SlidersHorizontalIcon } from "~/components/icons";
-import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
-import type { WorkflowTemplate } from "~/api/bindings/WorkflowTemplate";
-import { useWorkflows, workflowActions } from "~/state/workflows";
+import { ChevronDownIcon, FolderGit2Icon, FolderIcon, FolderXIcon, GitBranchPlusIcon, LogInIcon, RefreshCwIcon, SettingsIcon, SlidersHorizontalIcon } from "~/components/icons";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { client } from "~/api/client";
 import type { AgentInfo, ConfigOption, GitBranchesResult, SlashCommand, WorktreeInfo, WorktreesResult } from "~/api/types";
 import { useT } from "~/i18n";
@@ -24,38 +22,6 @@ import { ProjectPicker, projectActivityAt } from "./ProjectPicker";
 import { composerControlClass } from "./OptionPicker";
 import { isDangerChoice } from "./composerOptions";
 
-const StartPanel = lazy(() => import("../workflow/TemplateEditor").then((m) => ({ default: m.StartPanel })));
-
-function WorkflowPicker({ cwd }: { cwd: string | null }) {
-  const t = useT();
-  const templates = useWorkflows((s) => s.templates);
-  const loading = useWorkflows((s) => s.loading);
-  const [selected, select] = useState<WorkflowTemplate | null>(null);
-  return (
-    <div className="mt-3 flex justify-center max-sm:justify-start">
-      <Menu onOpenChange={(open) => { if (open) void workflowActions.load(); }}>
-        <MenuTrigger className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-full border bg-background px-3 text-sm hover:bg-muted">
-          <TreeStructureIcon className="size-4 text-primary" />{t("workflow.templates")}<ChevronDownIcon className="size-3 opacity-70" />
-        </MenuTrigger>
-        <MenuPopup className="max-h-[45dvh] w-64 max-w-[90vw] overflow-y-auto" align="center">
-          {loading && !templates.length ? <MenuGroupLabel>{t("common.loading")}</MenuGroupLabel> : null}
-          {templates.map((template) => (
-            <MenuItem key={template.id} onClick={() => select(template)}>
-              <TreeStructureIcon className="size-4" /><span className="truncate">{template.name}</span>
-            </MenuItem>
-          ))}
-          {templates.length > 0 && <MenuSeparator />}
-          <MenuItem onClick={() => actions.navigate({ view: "workflow", runId: null, templateId: "new" })}>
-            <PlusIcon className="size-4" />{t("workflow.newTemplate")}
-          </MenuItem>
-        </MenuPopup>
-      </Menu>
-      {selected && <Suspense fallback={<Spinner className="size-4" />}>
-        <StartPanel template={selected} initialCwd={cwd} onClose={() => select(null)} />
-      </Suspense>}
-    </div>
-  );
-}
 
 
 function usable(agent: AgentInfo) {
@@ -446,7 +412,6 @@ export function NewThread({ projectPath, agentId: routeAgent, parentId }: { proj
           ) : (
             <h1 className="text-2xl font-semibold tracking-tight text-foreground max-sm:text-xl">{t("new.ask")}</h1>
           )}
-          {!parentId && <WorkflowPicker key={effectiveCwd} cwd={effectiveCwd} />}
         </div>
         {needsSignIn && agent ? <SignInCard key={agent.id} agent={agent} /> : null}
         <Composer

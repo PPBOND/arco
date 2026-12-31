@@ -21,6 +21,8 @@ import { cn } from "~/lib/utils";
 import { actions, useFullAccess, useStore } from "~/state/store";
 import { errorMessage, toast } from "~/state/toast";
 import { useWorkflows, workflowActions } from "~/state/workflows";
+import { effectiveStep, reviewUsed } from "./team";
+import { UnknownDelivery } from "./TeamRun";
 import { optionLabels, WorkflowMark } from "./WorkflowCanvas";
 
 interface Props {
@@ -34,7 +36,8 @@ export function StepSession({ run, step, state, onClose }: Props) {
   const t = useT();
   const [full, setFull] = useState(false);
   const popup = useRef<HTMLDivElement>(null);
-  const { model, effort } = optionLabels(step);
+  // A model chosen in the session during the run is the one shown.
+  const { model, effort } = optionLabels(effectiveStep(run, step));
   const details = [model || step.agentId, effort, state.rounds ? t("workflow.round", { n: state.rounds }) : null];
   const tone = state.status === "done" ? "bg-success/12 text-success-foreground"
     : state.status === "needs_attention" ? "bg-destructive/10 text-destructive-foreground" : "bg-primary/10 text-primary";
@@ -65,6 +68,9 @@ export function StepSession({ run, step, state, onClose }: Props) {
                 <div className="min-w-0 flex-1">
                   <div className="flex items-center gap-2">
                     <Dialog.Title className={cn("truncate text-[15px] font-semibold", full && "sm:text-[17px]")} title={step.title}>{step.title}</Dialog.Title>
+                    {run.team?.resultStep === step.id && state.status === "done" ? (
+                      <span className="shrink-0 rounded-full bg-primary/10 px-2 py-0.5 text-[11px] font-semibold text-primary">{t("team.result")}</span>
+                    ) : null}
                     <span className={cn("flex shrink-0 items-center gap-1.5 rounded-full px-2 py-0.5 text-[11px] font-medium", tone)}>
                       <span className="size-1.5 rounded-full bg-current" />
                       {t(`workflow.status.${state.status}` as MessageKey)}
@@ -90,8 +96,18 @@ export function StepSession({ run, step, state, onClose }: Props) {
               <SessionBody key={state.threadId} run={run} state={state} threadId={state.threadId} />
             ) : (
               <div className="m-auto max-h-full overflow-y-auto p-6 text-sm">
-                <p className="whitespace-pre-wrap">{step.prompt}</p>
-                <p className="mt-3 text-muted-foreground">{t("workflow.notStarted")}</p>
+                {state.result ? (
+                  // A result saved without a linked session, as after a restart: show what it said.
+                  <>
+                    <p className="mb-2 text-xs font-medium text-muted-foreground">{t("team.result")}</p>
+                    <p className="whitespace-pre-wrap">{state.result}</p>
+                  </>
+                ) : (
+                  <>
+                    <p className="whitespace-pre-wrap">{step.prompt}</p>
+                    <p className="mt-3 text-muted-foreground">{t("workflow.notStarted")}</p>
+                  </>
+                )}
               </div>
             )}
           </div>
@@ -132,7 +148,13 @@ function SessionBody({ run, state, threadId }: Pick<Props, "run" | "state"> & { 
   const readOnly = !!summary && !summary.resumable && !summary.live && !guidedChild(summary);
   const ready = connected && !!thread && !readOnly && !sending && !changing && !!draft.trim();
   const attention = run.attention.find((a) => a.stepId === state.stepId);
-  const canResume = attention?.remedy === "continue" || (attention?.remedy === "raise_limit" && state.sendBackUsed < MAX_SEND_BACK_LIMIT);
+  const ended = run.status === "done" || run.status === "stopped";
+  // Unknown delivery needs the check of the agent's history first, never a plain Continue.
+  const unknown = !ended && !!run.team?.unknownDelivery.includes(state.stepId);
+  const used = run.team ? reviewUsed(run) : state.sendBackUsed;
+  const canResume = !ended && !unknown && (attention?.remedy === "continue" || (attention?.remedy === "raise_limit" && used < MAX_SEND_BACK_LIMIT));
+  // A stopped run whose step session goes on: that session's own stop ends it.
+  const stopSession = ended && !!attention && busy;
 
   useEffect(() => {
     let live = true;
@@ -177,13 +199,20 @@ function SessionBody({ run, state, threadId }: Pick<Props, "run" | "state"> & { 
       </div>
       <div className="max-h-[48dvh] shrink-0 space-y-2 overflow-y-auto px-3.5 pb-4 sm:px-5">
         {attention && (
-          <div className="flex items-center justify-between gap-2 text-xs text-destructive-foreground">
-            <span>{attention.reason}</span>
-            {canResume && <Button size="xs" disabled={sending || changing || !connected} onClick={() => void workflowActions.resume(run.id, state.stepId)}>
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-destructive-foreground">
+            <span className="min-w-0 flex-1">{attention.reason}</span>
+            {canResume && <Button size="xs" disabled={sending || changing || !connected} onClick={() => run.team && attention.remedy === "raise_limit" ? void workflowActions.setLimit(run, state.stepId, used + 1) : void workflowActions.resume(run, state.stepId)}>
               {t(attention.remedy === "raise_limit" ? "workflow.oneMore" : "workflow.continue")}
+            </Button>}
+            {stopSession && <Button size="xs" variant="destructive-outline" disabled={!connected}
+              onClick={() => void client().request("threads.interrupt", { threadId }).catch((error) => toast.error(errorMessage(error)))}>
+              <SquareFillIcon className="size-3 text-current" />{t("team.stopSession")}
             </Button>}
           </div>
         )}
+        {unknown && <div className="rounded-lg bg-destructive/6 p-2">
+          <UnknownDelivery run={run} stepId={state.stepId} onOpen={() => undefined} checking />
+        </div>}
         {!active && <p className="flex items-center gap-1.5 px-1 text-xs text-muted-foreground">
           <InfoIcon className="size-3.5 shrink-0" />
           {t(state.status === "done" ? "workflow.followUp" : "workflow.sessionOnly")}
@@ -213,7 +242,7 @@ function SessionBody({ run, state, threadId }: Pick<Props, "run" | "state"> & { 
               </div>
               <div className="flex grow items-center gap-1.5">
                 {active && <Button size="sm" variant="ghost" className="gap-1 rounded-full px-1.5 text-destructive-foreground @max-[18.5rem]:size-8 @max-[18.5rem]:bg-destructive/8"
-                  aria-label={t("workflow.stopStep")} disabled={sending || !connected} onClick={() => void workflowActions.stopStep(run.id, state.stepId)}>
+                  aria-label={t("workflow.stopStep")} disabled={sending || !connected} onClick={() => void workflowActions.stopStep(run, state.stepId)}>
                   <SquareFillIcon className="size-3.5 text-current" />
                   <span className="@max-[18.5rem]:hidden">{t("workflow.stopStep")}</span>
                 </Button>}

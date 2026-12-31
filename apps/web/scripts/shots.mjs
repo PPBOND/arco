@@ -33,7 +33,40 @@ const send = (text, waitMs) => [
   { type: "wait", ms: waitMs },
 ];
 
+const policyRun = (route, review = null) => [
+  { type: "click", selector: ".wf-play" }, { type: "wait", ms: 450 },
+  { type: "focus", selector: ".team-start textarea" }, { type: "text", text: "修复网关超时后的重复扣款，补充回归测试。" },
+  ...(review ? [{type:"click",selector:".team-start [role=radio]:last-child"}, { type: "wait", ms: 200 }] : []),
+  { type: "select", selector: ".team-policy select", value: route },
+  ...(review ? [{type:"select",selector:".team-policy label:nth-child(2) select", value:review}] : []),
+  { type: "wait", ms: 850 }, {type:"click",selector:".team-confirm input"}, {type:"wait",ms:150},
+];
+
 const shots = [
+  ["team-choice-chat", `/t/${MAIN}?lang=zh&theme=light`, desktop, [{type:"click",selector:'[aria-label="协作方式"]'}, {type:"wait",ms:300}, {type:"expect",text:"自动分工"}]],
+  ["team-choice-review", "/w/template/wf-team?theme=light&lang=zh", desktop, policyRun("direct","fixed")],
+  ["team-choice-host", "/w/template/wf-team?theme=light&lang=zh", desktop, [...policyRun("direct","by_diff"),
+    {type:"click",selector:".team-policy details summary"}, {type:"focus",selector:".team-policy details input"},
+    {type:"text",text:"cargo test --locked"}, {type:"wait",ms:800}, {type:"expect",text:"允许每次验证时在宿主运行此命令"}]],
+  ["team-choice-share", "/w/template/wf-team?theme=light&lang=zh", desktop,
+    [{type:"click",text:"共享团队 JSON"}, {type:"expect",text:"模型、权限和命令不共享"}]],
+  ["team-choice-dispatch", "/w/template/wf-team?theme=dark&lang=zh", desktop, [...policyRun("delegate"),
+    {type:"click",selector:".team-start-footer button:last-child"}, {type:"wait",ms:2200}, {type:"expect",text:"确认并派发"}]],
+  ["team-choice-assigned", "/w/template/wf-team?theme=light&lang=zh", desktop, [...policyRun("delegate"),
+    {type:"click",selector:".team-start-footer button:last-child"}, {type:"wait",ms:2150},
+    {type:"click",text:"确认并派发"}, {type:"wait",ms:950}, {type:"expect",text:"Test specialist · 2"},
+    {type:"focus",selector:".team-status form input"}, {type:"text",text:"复核超时重试的幂等性"},
+    {type:"click",selector:".team-status form button"}, {type:"wait",ms:260}, {type:"expect",text:"Transaction specialist · 3"}]],
+  ["team-choice-rounds", "/w/template/wf-team?theme=light&lang=zh", desktop, [...policyRun("direct","fixed"),
+    {type:"click",selector:".team-start-footer button:last-child"}, {type:"wait",ms:8400},
+    {type:"click",selector:".team-checks summary"},{type:"expect",text:"通过轮数 3/3"}]],
+  ["team-choice-topics", "/w/template/wf-team?theme=light&lang=zh", desktop, [...policyRun("direct","dimensions"),
+    {type:"focus",selector:".team-policy textarea"}, {type:"text",text:"幂等性\n回归测试"}, {type:"wait",ms:850},
+    {type:"click",selector:".team-confirm input"}, {type:"wait",ms:100},
+    {type:"click",selector:".team-start-footer button:last-child"}, {type:"wait",ms:7200},
+    {type:"click",selector:".team-checks summary"}, {type:"expect",text:"通过轮数 2/2"},
+    {type:"expect",text:"Independent review · 1"}]],
+  ["team-choice-phone", "/w/template/wf-team?theme=light&lang=zh", phone, policyRun("parallel_review")],
   ["thread-dark", `/t/${MAIN}?theme=dark`, desktop],
   ["thread-light", `/t/${MAIN}?theme=light`, desktop],
   ["streaming", `/t/${MAIN}?theme=dark`, desktop, send("Check the working tree, then build the web app.", 1100)],
@@ -98,6 +131,26 @@ const shots = [
   ["theme-editor", `/settings/appearance?theme=light&palette=paper&chrome=windows`, desktop, [{ type: "click", text: "New theme" }, { type: "wait", ms: 500 }]],
   ["theme-import", `/settings/appearance?theme=dark&chrome=windows`, desktop, [{ type: "click", text: "Import JSON" }, { type: "wait", ms: 400 }]],
   ["theme-palette-search", `/t/${MAIN}?theme=light&palette=1`, desktop, [{ type: "text", text: "paper" }, { type: "wait", ms: 600 }]],
+  // Teams: `pnpm shots team` captures only these. The mock seeds the runs with fixed IDs.
+  ["team-list", `/w?theme=light`, desktop],
+  ["team-editor-light", `/w/template/wf-team?theme=light`, desktop],
+  ["team-editor-implementation-dark", `/w/template/wf-team?theme=dark`, desktop, [{ type: "click", selector: '.team-route [role=radio]:last-child' }, { type: "wait", ms: 400 }]],
+  ["team-editor-narrow-zh", `/w/template/wf-team?theme=light&lang=zh`, { width: 390, height: 844, scale: 2, mobile: true }],
+  ["team-launch-analysis", `/w/template/wf-team?theme=light`, desktop, [{ type: "click", text: "Run" }, { type: "wait", ms: 900 }]],
+  ["team-launch-implementation-dark-zh", `/w/template/wf-team?theme=dark&lang=zh`, desktop, [{ type: "click", text: "运行" }, { type: "wait", ms: 700 }, { type: "click", selector: '.team-start [role=radio]:last-child' }, { type: "wait", ms: 900 }]],
+  ["team-run-planning", `/w/run/1767225600000-team-plan?theme=light`, desktop],
+  ["team-run-analysis-result", `/w/run/1767225600000-team-analysis?theme=light`, desktop, [{ type: "wait", ms: 600 }]],
+  ["team-run-acceptance", `/w/run/1767225600000-team-accept?theme=light&lang=zh`, desktop, [{ type: "wait", ms: 600 }]],
+  ["team-run-acceptance-dark-narrow", `/w/run/1767225600000-team-accept?theme=dark&lang=zh`, { width: 720, height: 900, scale: 1.25, mobile: false }, [{ type: "wait", ms: 600 }]],
+  ["team-run-revision", `/w/run/1767225600000-team-revision?theme=light&lang=zh`, desktop],
+  ["team-run-revision-dark-narrow", `/w/run/1767225600000-team-revision?theme=dark&lang=zh`, { width: 720, height: 900, scale: 1.25, mobile: false }],
+  ["team-run-unknown-delivery", `/w/run/1767225600000-team-unknown?theme=light`, desktop],
+  ["team-run-parallel-input", `/w/run/1767225600000-team-parallel?theme=light&lang=zh`, desktop],
+  ["team-run-stopped-still-running", `/w/run/1767225600000-team-stopped?theme=light&lang=zh`, desktop],
+  ["team-run-acceptance-phone", `/w/run/1767225600000-team-accept?theme=light&lang=zh`, phone, [{ type: "wait", ms: 600 }]],
+  // A new team run at once: the first save must not close the launch it began.
+  ["team-new-direct-run", `/w/template/%3Anew-team?theme=light`, desktop, [{ type: "click", text: "Run" }, { type: "wait", ms: 1400 }]],
+  ["team-launch-phone", `/w/template/wf-team?theme=light&lang=zh`, phone, [{ type: "click", text: "运行" }, { type: "wait", ms: 900 }]],
 ].filter(([name]) => !filter || name.includes(filter));
 
 if (!existsSync(edge)) {
@@ -209,6 +262,19 @@ async function capture(name, path, view, actions = []) {
     await loaded;
     await sleep(1200);
     for (const action of actions) {
+      if (action.type === "expect") {
+        const result = await cdp("Runtime.evaluate", {expression: `document.body.innerText.includes(${JSON.stringify(action.text)})`}, sessionId);
+        if (!result.result.value) throw new Error("Missing " + action.text);
+      }
+      if (action.type === "select") {
+        const result = await cdp("Runtime.evaluate", {expression: `(() => {
+          const el = document.querySelector(${JSON.stringify(action.selector)});
+          el.value = ${JSON.stringify(action.value)};
+          el.dispatchEvent(new Event("change", {bubbles:true}));
+          return el.value;
+        })()`}, sessionId);
+        if (result.result.value !== action.value) throw new Error("Could not select " + action.value);
+      }
       if (action.type === "wait") await sleep(action.ms);
       if (action.type === "focus")
         await cdp("Runtime.evaluate", { expression: `document.querySelector(${JSON.stringify(action.selector)})?.focus()` }, sessionId);

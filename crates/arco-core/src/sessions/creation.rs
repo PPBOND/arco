@@ -20,16 +20,23 @@ impl Core {
         params: ThreadStartParams,
         managed: bool,
     ) -> Result<(ThreadSummary, Arc<Thread>)> {
-        self.start_session_for(params, managed, Default::default())
+        self.start_session_for(params, managed, Default::default(), false)
             .await
     }
 
+    /// `single` submits the first message once, never again after an auth refresh, without
+    /// marking the session managed.
     pub(crate) async fn start_session_for(
         self: &Arc<Self>,
         params: ThreadStartParams,
         managed: bool,
         waiter: Option<&Arc<tokio::sync::Notify>>,
+        single: bool,
     ) -> Result<(ThreadSummary, Arc<Thread>)> {
+        if single {
+            let start = self.start_in_project(params, managed, waiter, None, None);
+            return arco_agent_api::SINGLE_SUBMISSION.scope((), start).await;
+        }
         self.start_in_project(params, managed, waiter, None, None)
             .await
     }
@@ -116,6 +123,16 @@ impl Core {
         };
         // Keep the registry lease until the session is visible to the busy check.
         let _lease = registry.enter(&params.agent_id, true).await?;
+        // A team step stopped while its start waited for the folder or the agent never starts.
+        let stopped = arco_agent_api::SUBMISSION_TRACE.try_with(|trace| {
+            trace
+                .reservation
+                .get()
+                .is_some_and(|r| r.load(std::sync::atomic::Ordering::Acquire) == 5)
+        });
+        if crate::workflows::team_write() && stopped.unwrap_or(false) {
+            return Err(AgentError::new(ErrorCode::Busy, "Step stopped"));
+        }
         let (session, computer) = if let Some((owner, turn)) = owner {
             let req = StartRequest {
                 cwd: cwd.clone(),
@@ -126,7 +143,10 @@ impl Core {
                 self.launch_with_tools(&tools, owner.start_child(turn, req, sink.clone()))
             })
             .await?
-        } else if managed || arco_agent_api::HOSTED_PARENT.try_with(|_| ()).is_ok() {
+        } else if managed
+            || arco_agent_api::HOSTED_PARENT.try_with(|_| ()).is_ok()
+            || arco_agent_api::SINGLE_SUBMISSION.try_with(|_| ()).is_ok()
+        {
             self.submit_guarded(&params.agent_id, start).await?
         } else {
             self.call_guarded(&registry, &params.agent_id, start)

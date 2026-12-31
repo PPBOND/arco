@@ -151,6 +151,13 @@ impl Thread {
             .try_read()
             .map_err(|_| crate::conversation::busy())?;
         let core = self.core();
+        // A team step runs without Arco's child sessions, whatever is asked later.
+        if params.option_id == arco_proto::CHILD_SESSIONS_OPTION
+            && params.value != "disabled"
+            && core.team_step(&params.thread_id)
+        {
+            return Err(bad_request("A team step runs without child sessions"));
+        }
         let member = core.membership_ready(&params.thread_id).await;
         let _operation = self.operations.lock().await;
         let is_model =
@@ -260,6 +267,19 @@ impl Thread {
         }
         if matches!(&result,Err(error) if error.message==MODEL_RESTORE_FAILED) {
             self.state.lock().unwrap().dismiss_choices(&core);
+        }
+        // An explicit change in a team step's session becomes that step's agreed setting: this one
+        // option, as the agent confirmed it, and nothing else the session reports.
+        if let Ok(updated) = &result
+            && let Some(option) = updated.options.iter().find(|o| o.id == params.option_id)
+        {
+            let thread = params.thread_id.clone();
+            let changes = vec![(option.id.clone(), option.current_value.clone())];
+            let core = core.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                core.workflow_settings_confirmed(&thread, &changes)
+            })
+            .await;
         }
         result
     }
@@ -477,6 +497,7 @@ impl Thread {
         };
         core.check_thread_visible(&params.thread_id)?;
         let mut answer = None;
+        let approves;
         let (session, generation) = {
             let mut state = self.state.lock().unwrap();
             let index = *state
@@ -486,6 +507,30 @@ impl Thread {
             let arco_proto::ItemKind::Request(request) = &state.items[index].kind else {
                 return Err(not_found("Request is no longer pending"));
             };
+            // Only an allowing answer to the agent's own request to leave its plan approves a
+            // plan that ends after it. Allowing an ordinary tool while planning approves nothing.
+            let leaves_plan = request.call_id.as_deref().is_some_and(|call| {
+                state.items.iter().rev().any(|item| {
+                    matches!(&item.kind, arco_proto::ItemKind::ToolCall(tool)
+                        if tool.call_id == call
+                            && tool.name.as_deref().is_some_and(super::events::leaves_plan))
+                })
+            });
+            approves = leaves_plan
+                && match (&request.body, &params.resolution) {
+                    (
+                        arco_proto::RequestBody::Permission { options },
+                        arco_proto::RequestResolution::Selected { option_id },
+                    ) => options.iter().any(|o| {
+                        o.id == *option_id
+                            && matches!(
+                                o.kind,
+                                arco_proto::PermissionOptionKind::AllowOnce
+                                    | arco_proto::PermissionOptionKind::AllowAlways
+                            )
+                    }),
+                    _ => false,
+                };
             if state.summary.id != params.thread_id
                 || request.request_id != params.request_id
                 || request.resolution.is_some()
@@ -532,6 +577,14 @@ impl Thread {
             if let Some((incarnation, action)) = &guard {
                 state.relay.claim(incarnation, &params.request_id, action)?;
             }
+            // Set before the answer goes out: the agent may leave its plan before this returns.
+            // Only an allowing answer given while the session plans can end that plan; any other
+            // answer, including a refusal, approves nothing.
+            state.user_resolved = approves
+                && state
+                    .options
+                    .iter()
+                    .any(|o| o.current_value == super::events::PLAN);
             (session, state.generation)
         };
         let submitting_choice = suggested && answer.is_some();
@@ -577,6 +630,12 @@ impl Thread {
         }
         .await;
         if let Err(error) = result {
+            {
+                let mut state = self.state.lock().unwrap();
+                if state.generation == generation {
+                    state.user_resolved = false;
+                }
+            }
             if suggested {
                 let mut state = self.state.lock().unwrap();
                 if state.suggested_reply.as_ref() == Some(&params.request_id) {
@@ -619,6 +678,10 @@ impl Thread {
         }
         {
             let mut state = self.state.lock().unwrap();
+            // A replaced session keeps nothing of an answer to the one before.
+            if state.generation != generation {
+                state.user_resolved = false;
+            }
             if state.generation == generation
                 && guard
                     .as_ref()

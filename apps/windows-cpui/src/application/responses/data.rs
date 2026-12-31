@@ -1,4 +1,6 @@
-use super::{Conversation, FindResults, Value, assets, json};
+#[cfg(not(windows))]
+use super::assets;
+use super::{Conversation, FindResults, Value, json};
 impl Conversation {
     pub(super) fn reply_data(
         &mut self,
@@ -215,6 +217,8 @@ impl Conversation {
         if progress.is_object() && progress["done"] != true {
             self.product.updates.status["progress"] = progress;
         }
+        // Windows keeps a version-specific reminder in the sidebar.
+        #[cfg(not(windows))]
         if changed && self.product.updates.status["available"] == true && self.status.is_empty() {
             self.status = assets::t("update.availableToast").replace(
                 "{version}",

@@ -1140,6 +1140,10 @@ export function startSync() {
     lastBadgeCount = null;
     syncBadge();
     void syncLists().catch((error) => toast.error(errorMessage(error)));
+    // The run on screen is read again first, whatever its place in the list and whatever it was
+    // when the connection dropped: it may have moved on meanwhile.
+    const route = get().route;
+    if (route.view === "workflow" && route.runId) void workflowActions.get(route.runId);
     if (useWorkflows.getState().loaded) void workflowActions.load();
     if (info && hasFullAccess(info) && !updateCheckDone && !updateCheckTimer) {
       updateCheckTimer = setTimeout(() => {

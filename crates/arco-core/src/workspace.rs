@@ -19,7 +19,7 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 use crate::{bad_request, files, internal, not_found};
 
 pub(crate) mod branch_card;
-mod native;
+pub(crate) mod native;
 pub(crate) mod review;
 mod turn_changes;
 pub(crate) use turn_changes::{apply_turn_changes, repository as repository_state};

@@ -225,6 +225,10 @@ impl Thread {
             self.release(false, Some(Duration::ZERO)).await?;
         }
         let mut saved = Self::resume_options(&core, &summary, change);
+        if core.team_step(&summary.id) {
+            // Whatever was saved for it, a team step resumes without Arco's child tools.
+            saved.insert(arco_proto::CHILD_SESSIONS_OPTION.into(), "disabled".into());
+        }
         let tools = core.tools_for_resume(&summary, &saved).await?;
         saved.remove(arco_proto::CHILD_SESSIONS_OPTION);
         let (launch, choices): (BTreeMap<_, _>, BTreeMap<_, _>) = saved

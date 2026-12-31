@@ -20,6 +20,23 @@ pub(crate) struct StepView {
 }
 
 pub(super) fn landing_step(run: &WorkflowRun) -> Option<&str> {
+    // A finished team analysis opens on its result, also when it is opened again later.
+    if run.status == arco_proto::rpc::WorkflowRunStatus::Done
+        && let Some(result) = run.team.as_ref().and_then(|t| t.result_step.as_deref())
+    {
+        return Some(result);
+    }
+    if run.team.is_some() {
+        // A team opens on its progress, where the current stage and the reasons of send-backs
+        // are. Only an acceptance that waits opens with its reports.
+        return run
+            .steps
+            .iter()
+            .find(|s| {
+                s.step_id == arco_proto::rpc::TEAM_ACCEPTANCE && s.status == S::AwaitingDecision
+            })
+            .map(|s| s.step_id.as_str());
+    }
     if run.status == arco_proto::rpc::WorkflowRunStatus::Done
         && let Some(accept) = run
             .template
@@ -153,7 +170,9 @@ impl Conversation {
             }
             ui.column().fill().px(inset).gap(0).children(|ui| {
                 if !view.full && !view.peek {
-                    if view.stages.is_empty() {
+                    // A coordinator's plan adds steps while the view is open, also while the
+                    // user has a draft here: the strip follows the graph, the draft stays.
+                    if view.stages.iter().map(Vec::len).sum::<usize>() != run.template.steps.len() {
                         view.stages = canvas::stages(&run.template.steps);
                     }
                     next = step_strip(ui, &run, index, &view.stages);
@@ -179,7 +198,13 @@ impl Conversation {
                             }
                         });
                 } else {
-                    close = view.header(ui, def, step);
+                    // A model chosen in the session during the run is the one shown.
+                    let shown = WorkflowStep {
+                        options: super::team_run::effective_options(&run, &def.id)
+                            .unwrap_or_else(|| def.options.clone()),
+                        ..def.clone()
+                    };
+                    close = view.header(ui, &shown, step);
                 }
                 ui.separator();
                 ui.key((&run.id, &def.id), |ui| {
@@ -204,118 +229,305 @@ impl Conversation {
                             self.session_composer(ui, &mut view, &run, step, def, &mut next);
                         }
                     } else {
-                        ui.scroll().fill().children(|ui| {
-                            ui.column().w_fill().p(18).gap(14).children(|ui| {
-                                if let Some(task) = run.task.as_deref().filter(|t| !t.is_empty()) {
-                                    let fill = ui.theme().muted;
-                                    ui.row().w_fill().justify_end().children(|ui| {
-                                        ui.column()
-                                            .max_w(520)
-                                            .rounded(15)
-                                            .px(14)
-                                            .py(9)
-                                            .bg(fill)
-                                            .children(|ui| {
-                                                ui.text(task).w_fill().selectable();
-                                            });
-                                    });
-                                }
-                                if def.kind == WorkflowStepKind::Human {
-                                    for (n, source) in run
-                                        .template
-                                        .steps
-                                        .iter()
-                                        .enumerate()
-                                        .filter(|(_, s)| s.next.contains(&def.id))
+                        // A team's acceptance keeps Approve and Send back in view below its reports.
+                        let team_decision = run.team.is_some()
+                            && def.id == arco_proto::rpc::TEAM_ACCEPTANCE
+                            && step.status == S::AwaitingDecision
+                            && !matches!(
+                                run.status,
+                                super::WorkflowRunStatus::Done | super::WorkflowRunStatus::Stopped
+                            );
+                        ui.column().fill().gap(0).children(|ui| {
+                            ui.scroll().fill().children(|ui| {
+                                ui.column().w_fill().p(18).gap(14).children(|ui| {
+                                    if let Some(task) =
+                                        run.task.as_deref().filter(|t| !t.is_empty())
                                     {
-                                        if let Some(result) = super::step_state(&run, n, source)
-                                            .and_then(|s| s.result.as_deref())
-                                            .filter(|r| !r.is_empty())
+                                        let fill = ui.theme().muted;
+                                        ui.row().w_fill().justify_end().children(|ui| {
+                                            ui.column()
+                                                .max_w(520)
+                                                .rounded(15)
+                                                .px(14)
+                                                .py(9)
+                                                .bg(fill)
+                                                .children(|ui| {
+                                                    ui.text(task).w_fill().selectable();
+                                                });
+                                        });
+                                    }
+                                    if def.kind == WorkflowStepKind::Human {
+                                        // A team's acceptance reads the author's, the verification's
+                                        // and the review's reports, not only the step before it.
+                                        let team_reports = run.team.is_some()
+                                            && def.id == arco_proto::rpc::TEAM_ACCEPTANCE;
+                                        let reports = [
+                                            arco_proto::rpc::TEAM_AUTHOR,
+                                            arco_proto::rpc::TEAM_VERIFIER,
+                                            arco_proto::rpc::TEAM_REVIEWER,
+                                        ];
+                                        if team_reports && !def.prompt.trim().is_empty() {
+                                            // What to check comes before what to check it against.
+                                            let theme = ui.theme();
+                                            ui.column()
+                                                .w_fill()
+                                                .p(12)
+                                                .gap(4)
+                                                .rounded(14)
+                                                .bg(theme.surface.mix(theme.warning, 0.06))
+                                                .border(1, theme.border)
+                                                .children(|ui| {
+                                                    ui.text(assets::t("team.criteria"))
+                                                        .text_size(12.)
+                                                        .font_semibold()
+                                                        .muted();
+                                                    ui.text(&def.prompt)
+                                                        .text_size(13.)
+                                                        .line_height(19.)
+                                                        .w_fill()
+                                                        .selectable();
+                                                    ui.row().w_fill().gap(6).pt(2).children(|ui| {
+                                                        ui.image(&assets::icon_color_at(
+                                                            ui,
+                                                            "triangle-alert",
+                                                            false,
+                                                            theme.warning,
+                                                            13.,
+                                                        ))
+                                                        .size(13, 13);
+                                                        ui.text(super::team_run::evidence_label(
+                                                            &run,
+                                                        ))
+                                                        .text_size(12.)
+                                                        .muted()
+                                                        .w_fill();
+                                                    });
+                                                });
+                                        }
+                                        for (n, source) in
+                                            run.template.steps.iter().enumerate().filter(
+                                                |(_, s)| {
+                                                    if team_reports {
+                                                        reports.contains(&s.id.as_str())
+                                                    } else {
+                                                        s.next.contains(&def.id)
+                                                    }
+                                                },
+                                            )
                                         {
-                                            let preview = view.previews.entry(n).or_default();
-                                            if self
-                                                .review_preview(ui, &run, source, result, preview)
+                                            let source_state = super::step_state(&run, n, source);
+                                            if let Some(result) = source_state
+                                                .and_then(|s| s.result.as_deref())
+                                                .filter(|r| !r.is_empty())
                                             {
-                                                next = Some(n);
+                                                // A report of an earlier round stays until its step
+                                                // reports again; a cut one says so.
+                                                let stale = team_reports
+                                                    && source_state
+                                                        .is_some_and(|s| s.status != S::Done);
+                                                let cut = run.team.as_ref().is_some_and(|t| {
+                                                    t.truncated.contains(&source.id)
+                                                });
+                                                let tag = if stale {
+                                                    Some(assets::t("team.staleReport"))
+                                                } else if cut {
+                                                    Some(assets::t("team.truncated"))
+                                                } else {
+                                                    None
+                                                };
+                                                let preview = view.previews.entry(n).or_default();
+                                                if self.review_preview(
+                                                    ui, &run, source, result, tag, preview,
+                                                ) {
+                                                    next = Some(n);
+                                                }
                                             }
                                         }
+                                        if team_reports
+                                            && !team_decision
+                                            && !matches!(step.status, S::Done | S::Stopped)
+                                        {
+                                            // What each decision does, right above the decision it explains.
+                                            let theme = ui.theme();
+                                            let left = def
+                                                .send_back_limit
+                                                .saturating_sub(step.send_back_used);
+                                            ui.column()
+                                                .w_fill()
+                                                .p(12)
+                                                .gap(6)
+                                                .rounded(14)
+                                                .bg(theme.foreground.alpha(0.03))
+                                                .border(1, theme.border)
+                                                .children(|ui| {
+                                                    for (glyph, ink, text) in [
+                                                        (
+                                                            "circle-check",
+                                                            theme.success,
+                                                            assets::t("team.approveMeans")
+                                                                .to_owned(),
+                                                        ),
+                                                        (
+                                                            "undo-2",
+                                                            theme.danger,
+                                                            assets::t("team.sendBackMeans")
+                                                                .replace(
+                                                                    "{left}",
+                                                                    &left.to_string(),
+                                                                ),
+                                                        ),
+                                                        (
+                                                            "triangle-alert",
+                                                            theme.warning,
+                                                            super::team_run::evidence_label(&run),
+                                                        ),
+                                                    ] {
+                                                        ui.row().w_fill().gap(7).children(|ui| {
+                                                            ui.image(&assets::icon_color_at(
+                                                                ui, glyph, false, ink, 14.,
+                                                            ))
+                                                            .size(14, 14);
+                                                            ui.text(&text)
+                                                                .text_size(12.5)
+                                                                .line_height(18.)
+                                                                .w_fill();
+                                                        });
+                                                    }
+                                                });
+                                        }
                                     }
-                                }
-                                let finished = matches!(step.status, S::Done | S::Stopped);
-                                if finished && def.kind == WorkflowStepKind::Human {
+                                    let finished = matches!(step.status, S::Done | S::Stopped);
+                                    if finished && def.kind == WorkflowStepKind::Human {
+                                        let theme = ui.theme();
+                                        ui.row().w_fill().items_center().gap(7).py(6).children(
+                                            |ui| {
+                                                let done = step.status == S::Done;
+                                                let glyph =
+                                                    if done { "circle-check" } else { "ban" };
+                                                let ink = if done {
+                                                    theme.success
+                                                } else {
+                                                    theme.muted_foreground
+                                                };
+                                                ui.image(&assets::icon_color_at(
+                                                    ui, glyph, false, ink, 16.,
+                                                ))
+                                                .size(16, 16);
+                                                ui.text(assets::t(canvas::status_key(step.status)))
+                                                    .text_color(ink)
+                                                    .text_size(13.);
+                                                if !def.prompt.trim().is_empty() {
+                                                    ui.text(&def.prompt)
+                                                        .text_sm()
+                                                        .muted()
+                                                        .w_fill()
+                                                        .truncate();
+                                                }
+                                            },
+                                        );
+                                        return;
+                                    }
+                                    if team_decision {
+                                        return;
+                                    }
                                     let theme = ui.theme();
-                                    ui.row()
+                                    ui.column()
                                         .w_fill()
-                                        .items_center()
-                                        .gap(7)
-                                        .py(6)
+                                        .p(16)
+                                        .gap(10)
+                                        .border(1, theme.border)
+                                        .rounded(16)
+                                        .bg(theme.surface)
                                         .children(|ui| {
-                                            let done = step.status == S::Done;
-                                            let glyph = if done { "circle-check" } else { "ban" };
-                                            let ink = if done {
-                                                theme.success
-                                            } else {
-                                                theme.muted_foreground
-                                            };
-                                            ui.image(&assets::icon_color_at(
-                                                ui, glyph, false, ink, 16.,
-                                            ))
-                                            .size(16, 16);
-                                            ui.text(assets::t(canvas::status_key(step.status)))
-                                                .text_color(ink)
-                                                .text_size(13.);
-                                            if !def.prompt.trim().is_empty() {
-                                                ui.text(&def.prompt)
-                                                    .text_sm()
-                                                    .muted()
-                                                    .w_fill()
-                                                    .truncate();
+                                            ui.text(&def.prompt)
+                                                .font_medium()
+                                                .text_size(15.)
+                                                .w_fill()
+                                                .selectable();
+                                            if step.status == S::Pending {
+                                                ui.text(assets::t("workflow.notStarted")).muted();
                                             }
+                                            if !view.error.is_empty() {
+                                                ui.text(&view.error)
+                                                    .text_color(theme.danger)
+                                                    .w_fill();
+                                            }
+                                            if def.kind == WorkflowStepKind::Human
+                                                && def.send_back.len() == 1
+                                            {
+                                                let targets = def
+                                                    .send_back
+                                                    .iter()
+                                                    .filter_map(|id| {
+                                                        run.template
+                                                            .steps
+                                                            .iter()
+                                                            .find(|s| &s.id == id)
+                                                            .map(|s| s.title.as_str())
+                                                    })
+                                                    .collect::<Vec<_>>()
+                                                    .join(" · ");
+                                                ui.text(format_args!(
+                                                    "{}  {targets}",
+                                                    assets::t("workflow.sendBackTargets")
+                                                ))
+                                                .text_sm()
+                                                .muted()
+                                                .w_fill();
+                                            }
+                                            super::step_actions(
+                                                ui,
+                                                &run,
+                                                def,
+                                                step,
+                                                &mut acts,
+                                                &mut self.product.workflows.notes,
+                                                connected,
+                                            );
                                         });
-                                    return;
-                                }
+                                });
+                            });
+                            if team_decision {
                                 let theme = ui.theme();
+                                let left = def.send_back_limit.saturating_sub(step.send_back_used);
+                                ui.separator();
                                 ui.column()
                                     .w_fill()
-                                    .p(16)
-                                    .gap(10)
-                                    .border(1, theme.border)
-                                    .rounded(16)
+                                    .px(18)
+                                    .pt(10)
+                                    .pb(14)
+                                    .gap(8)
                                     .bg(theme.surface)
                                     .children(|ui| {
-                                        ui.text(&def.prompt)
-                                            .font_medium()
-                                            .text_size(15.)
-                                            .w_fill()
-                                            .selectable();
-                                        if step.status == S::Pending {
-                                            ui.text(assets::t("workflow.notStarted")).muted();
+                                        for (glyph, ink, text) in [
+                                            (
+                                                "circle-check",
+                                                theme.success,
+                                                assets::t("team.approveMeans").to_owned(),
+                                            ),
+                                            (
+                                                "undo-2",
+                                                theme.danger,
+                                                assets::t("team.sendBackMeans")
+                                                    .replace("{left}", &left.to_string()),
+                                            ),
+                                        ] {
+                                            if glyph == "undo-2" && left == 0 {
+                                                continue;
+                                            }
+                                            ui.row().w_fill().gap(7).children(|ui| {
+                                                ui.image(&assets::icon_color_at(
+                                                    ui, glyph, false, ink, 14.,
+                                                ))
+                                                .size(14, 14);
+                                                ui.text(&text)
+                                                    .text_size(12.)
+                                                    .line_height(17.)
+                                                    .w_fill();
+                                            });
                                         }
                                         if !view.error.is_empty() {
                                             ui.text(&view.error).text_color(theme.danger).w_fill();
-                                        }
-                                        if def.kind == WorkflowStepKind::Human
-                                            && def.send_back.len() == 1
-                                        {
-                                            let targets = def
-                                                .send_back
-                                                .iter()
-                                                .filter_map(|id| {
-                                                    run.template
-                                                        .steps
-                                                        .iter()
-                                                        .find(|s| &s.id == id)
-                                                        .map(|s| s.title.as_str())
-                                                })
-                                                .collect::<Vec<_>>()
-                                                .join(" · ");
-                                            ui.text(format_args!(
-                                                "{}  {targets}",
-                                                assets::t("workflow.sendBackTargets")
-                                            ))
-                                            .text_sm()
-                                            .muted()
-                                            .w_fill();
                                         }
                                         super::step_actions(
                                             ui,
@@ -327,7 +539,7 @@ impl Conversation {
                                             connected,
                                         );
                                     });
-                            });
+                            }
                         });
                     }
                 });
@@ -430,6 +642,17 @@ impl Conversation {
         let mut load = false;
         let mut stop = false;
         let mut resume = false;
+        // Resend after the user checked the history above and found no such submission.
+        let mut resend = false;
+        let ended = matches!(
+            run.status,
+            super::WorkflowRunStatus::Done | super::WorkflowRunStatus::Stopped
+        );
+        let unknown = !ended
+            && run
+                .team
+                .as_ref()
+                .is_some_and(|t| t.unknown_delivery.contains(&step.step_id));
         let theme = ui.theme();
         ui.column()
             .w_fill()
@@ -480,9 +703,16 @@ impl Conversation {
                             .w_fill()
                             .truncate();
                         use arco_proto::rpc::WorkflowRemedy as R;
+                        // An ended run continues nothing; a session still busy has its own Stop
+                        // below. Unknown delivery is resent only after the check further down.
                         if let Some(label) = match a.remedy {
+                            _ if ended || unknown => None,
                             R::RaiseLimit
-                                if step.send_back_used < arco_proto::rpc::MAX_SEND_BACK_LIMIT =>
+                                if (if run.team.is_some() {
+                                    super::team_run::review_used(&run)
+                                } else {
+                                    step.send_back_used
+                                }) < arco_proto::rpc::MAX_SEND_BACK_LIMIT =>
                             {
                                 Some("workflow.oneMore")
                             }
@@ -496,6 +726,30 @@ impl Conversation {
                                 .clicked();
                         }
                     });
+                }
+                if unknown {
+                    ui.column()
+                        .w_fill()
+                        .p(10)
+                        .gap(7)
+                        .rounded(12)
+                        .bg(theme.danger.alpha(0.06))
+                        .children(|ui| {
+                            ui.text(assets::t("team.notDeliveredHere"))
+                                .text_size(12.)
+                                .w_fill();
+                            ui.row()
+                                .w_fill()
+                                .gap(6)
+                                .disabled(!self.product.connected || pending)
+                                .children(|ui| {
+                                    resend = ui
+                                        .button(assets::t("team.notDelivered"))
+                                        .small()
+                                        .outline()
+                                        .clicked();
+                                });
+                        });
                 }
                 if read_only {
                     ui.text(assets::t("thread.readOnly")).muted();
@@ -681,19 +935,40 @@ impl Conversation {
                     self.mark_draft(&thread);
                 }
             });
-        if stop && !active {
+        if stop && (!active || ended) {
             // An independent follow-up belongs to the step thread only. Its
-            // workflow has already consumed the result of the original turn.
+            // workflow has already consumed the result of the original turn. A stopped run's
+            // session that did not stop is stopped here too.
             self.action("threads.interrupt", json!({"threadId":thread}));
+        } else if resend {
+            view.error.clear();
+            self.rpc(
+                "workflows.resume",
+                json!({"runId":run.id,"stepId":step.step_id,"notDelivered":true,
+                    "runVersion":run.updated_at}),
+                Pending::Workflow(Request::Run),
+            );
         } else if stop || resume {
             view.error.clear();
+            let raise = !stop
+                && run.team.is_some()
+                && run.attention.iter().any(|a| {
+                    a.step_id == step.step_id
+                        && a.remedy == arco_proto::rpc::WorkflowRemedy::RaiseLimit
+                });
+            let mut params = json!({"runId":run.id,"stepId":step.step_id,"runVersion":run.team.as_ref().map(|_|run.updated_at)});
+            if raise {
+                params["limit"] = json!(super::team_run::review_used(&run) + 1);
+            }
             self.rpc(
                 if stop {
                     "workflows.stopStep"
+                } else if raise {
+                    "workflows.setLimit"
                 } else {
                     "workflows.resume"
                 },
-                json!({"runId":run.id,"stepId":step.step_id}),
+                params,
                 Pending::Workflow(Request::Run),
             );
         } else if ready && (load || change.is_some()) {
@@ -986,9 +1261,11 @@ impl StepView {
                         .w_fill()
                         .truncate();
                     if def.kind == WorkflowStepKind::Human {
+                        // A human step never runs itself: its round is the decision it is on, one
+                        // more than the send-backs it made.
                         ui.text(
                             assets::t("workflow.round")
-                                .replace("{n}", &step.rounds.max(1).to_string()),
+                                .replace("{n}", &(step.send_back_used + 1).to_string()),
                         )
                         .text_size(11.5)
                         .muted();
@@ -1060,21 +1337,49 @@ struct ResultPreview {
     markdown: crate::document::DeferredMarkdown,
 }
 
-// Only remove a final machine verdict on a review step. Preserve unrecognized
-// output, especially comments that may require a human decision.
-fn readable_result(result: &str, review: bool) -> &str {
-    if review
-        && let Some((body, tail)) = result.rsplit_once("```arco-review")
-        && let Some(json) = tail.trim_end().strip_suffix("```")
-        && let Ok(value) = serde_json::from_str::<serde_json::Value>(json)
+/// A review's final verdict: the last thing in its answer, on fence lines of its own, holding an
+/// object with `pass`. Returns the text before it and whether it passed without comments.
+fn final_pass(result: &str) -> Option<&str> {
+    let mut lines = Vec::new();
+    let mut at = 0;
+    for line in result.split_inclusive('\n') {
+        lines.push((at, line));
+        at += line.len();
+    }
+    let fence = |line: &str, mark: &str| {
+        let line = line.trim_end();
+        let text = line.trim_start_matches(' ');
+        line.len() - text.len() <= 3 && text == mark
+    };
+    let open = lines
+        .iter()
+        .rposition(|(_, l)| fence(l, "```arco-review"))?;
+    let close = (open + 1..lines.len()).find(|&j| fence(lines[j].1, "```"))?;
+    if !result[lines[close].0 + lines[close].1.len()..]
+        .trim()
+        .is_empty()
+    {
+        return None;
+    }
+    let body = result[lines[open].0 + lines[open].1.len()..lines[close].0].trim();
+    let value = serde_json::from_str::<serde_json::Value>(body).ok()?;
+    let clean = value.is_object()
         && value["pass"] == true
         && value
             .get("comments")
-            .is_none_or(|v| v.as_array().is_some_and(Vec::is_empty))
-    {
-        return body.trim_end();
+            .is_none_or(|v| v.as_array().is_some_and(Vec::is_empty));
+    clean.then(|| result[..lines[open].0].trim_end())
+}
+
+/// What a person reads of a step's result. Only a review's final passing verdict is for Arco; it
+/// is replaced by its conclusion. Anything else, a failing verdict with its comments included,
+/// stays as it is.
+pub(super) fn readable(result: &str, review: bool) -> String {
+    match final_pass(result).filter(|_| review) {
+        Some("") => assets::t("team.verdictPass").to_owned(),
+        Some(text) => format!("{text}\n\n**{}**", assets::t("team.verdictPass")),
+        None => result.to_owned(),
     }
-    result
 }
 
 impl Conversation {
@@ -1084,12 +1389,13 @@ impl Conversation {
         run: &WorkflowRun,
         source: &WorkflowStep,
         result: &str,
+        tag: Option<&str>,
         preview: &mut ResultPreview,
     ) -> bool {
         if preview.revision != Some(run.updated_at) {
-            let body = readable_result(result, !source.send_back.is_empty());
+            let body = readable(result, !source.send_back.is_empty());
             if body != preview.text {
-                preview.text = body.to_owned();
+                preview.text = body;
                 preview.markdown = Default::default();
             }
             preview.revision = Some(run.updated_at);
@@ -1109,6 +1415,16 @@ impl Conversation {
                     ui.row().w_fill().items_center().gap(8).children(|ui| {
                         canvas::sized_mark(ui, source.agent_id.as_deref(), 22.);
                         ui.text(&source.title).font_semibold().w_fill().truncate();
+                        if let Some(tag) = tag {
+                            ui.row()
+                                .px(8)
+                                .py(2)
+                                .rounded_full()
+                                .bg(theme.foreground.alpha(0.07))
+                                .children(|ui| {
+                                    ui.text(tag).text_size(11.).muted().truncate();
+                                });
+                        }
                         open = assets::button(ui, "arrow-right", &source.title);
                     });
                     if preview.text.is_empty() {

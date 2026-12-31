@@ -53,49 +53,51 @@ impl Repository {
         query: impl FnOnce(&gix::Repository) -> Result<T> + Send + 'static,
     ) -> Result<T> {
         let root = self.root.clone();
-        tokio::task::spawn_blocking(move || {
-            let mut repo = gix::open_opts(&root, crate::git::open_options()).map_err(internal)?;
-            if files::normalize(repo.workdir().unwrap_or(repo.git_dir())) != root {
-                return Err(bad_request("Git workspace changed"));
-            }
-            // Strip whole sections, including duplicate filter definitions, before
-            // constructing any pipeline (status and rename detection use them too).
-            use gix::filter::plumbing::eol::AutoCrlf;
-            let auto = repo.config_snapshot().string("core.autocrlf").is_none();
-            let mut config = repo.config_snapshot_mut();
-            for name in ["filter", "diff"] {
-                let ids: Vec<_> = config
-                    .sections_and_ids_by_name(name)
-                    .into_iter()
-                    .flatten()
-                    .filter(|(s, _)| s.header().subsection_name().is_some())
-                    .map(|(_, id)| id)
-                    .collect();
-                for id in ids {
-                    config.remove_section_by_id(id);
-                }
-            }
-            if auto {
-                let value = match crate::git::system_auto_crlf() {
-                    AutoCrlf::Enabled => "true",
-                    AutoCrlf::Input => "input",
-                    AutoCrlf::Disabled => "false",
-                };
-                config
-                    .append_config([format!("core.autocrlf={value}")], gix::config::Source::Api)
-                    .map_err(internal)?;
-            }
-            // Git for Windows records sub-second timestamps. Without them, a
-            // checkout in the same second as the index causes a full content scan.
-            config
-                .append_config(["gitoxide.core.useNsec=true"], gix::config::Source::Api)
-                .map_err(internal)?;
-            config.commit().map_err(internal)?;
-            query(&repo)
-        })
-        .await
-        .map_err(internal)?
+        tokio::task::spawn_blocking(move || query(&open_for_status(&root)?))
+            .await
+            .map_err(internal)?
     }
+}
+
+pub(crate) fn open_for_status(root: &Path) -> Result<gix::Repository> {
+    let mut repo = gix::open_opts(root, crate::git::open_options()).map_err(internal)?;
+    if files::normalize(repo.workdir().unwrap_or(repo.git_dir())) != root {
+        return Err(bad_request("Git workspace changed"));
+    }
+    // Strip whole sections, including duplicate filter definitions, before
+    // constructing any pipeline (status and rename detection use them too).
+    use gix::filter::plumbing::eol::AutoCrlf;
+    let auto = repo.config_snapshot().string("core.autocrlf").is_none();
+    let mut config = repo.config_snapshot_mut();
+    for name in ["filter", "diff"] {
+        let ids: Vec<_> = config
+            .sections_and_ids_by_name(name)
+            .into_iter()
+            .flatten()
+            .filter(|(s, _)| s.header().subsection_name().is_some())
+            .map(|(_, id)| id)
+            .collect();
+        for id in ids {
+            config.remove_section_by_id(id);
+        }
+    }
+    if auto {
+        let value = match crate::git::system_auto_crlf() {
+            AutoCrlf::Enabled => "true",
+            AutoCrlf::Input => "input",
+            AutoCrlf::Disabled => "false",
+        };
+        config
+            .append_config([format!("core.autocrlf={value}")], gix::config::Source::Api)
+            .map_err(internal)?;
+    }
+    // Git for Windows records sub-second timestamps. Without them, a
+    // checkout in the same second as the index causes a full content scan.
+    config
+        .append_config(["gitoxide.core.useNsec=true"], gix::config::Source::Api)
+        .map_err(internal)?;
+    config.commit().map_err(internal)?;
+    Ok(repo)
 }
 
 pub(super) fn head_id(repo: &gix::Repository) -> Result<Option<ObjectId>> {
@@ -177,7 +179,7 @@ pub(super) fn worktrees(repo: &gix::Repository, root: &Path) -> Result<Worktrees
     Ok(result)
 }
 
-pub(super) fn scan(
+pub(crate) fn scan(
     repo: &gix::Repository,
     stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 ) -> Result<gix::status::Iter> {

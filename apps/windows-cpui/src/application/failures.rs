@@ -124,6 +124,12 @@ impl Conversation {
                 _ => {}
             }
         }
+        if let Pending::Workflow(crate::workflows::Request::TeamPreview(generation)) = &pending {
+            // The launch card shows its own failure, and a late one for an earlier project,
+            // mode or model changes nothing anywhere: never the global status.
+            self.team_preview_failed(*generation, &message);
+            return;
+        }
         if let Pending::Workflow(request) = &pending {
             self.workflow_failed(request);
         }

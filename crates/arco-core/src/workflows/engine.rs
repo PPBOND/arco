@@ -4,12 +4,18 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use arco_agent_api::Result;
+use arco_proto::rpc::{TEAM_ACCEPTANCE, TEAM_SYNTHESIS, TeamReview, TeamReviewRecord, TeamRoute};
 use arco_proto::rpc::{
-    WorkflowAttention, WorkflowDecision, WorkflowFeedback, WorkflowRemedy, WorkflowRun,
-    WorkflowRunStatus, WorkflowStep, WorkflowStepKind, WorkflowStepState, WorkflowStepStatus,
+    TEAM_AUTHOR, TEAM_COORDINATOR, TEAM_REVIEWER, TEAM_VERIFIER, WorkflowAttention,
+    WorkflowDecision, WorkflowFeedback, WorkflowRemedy, WorkflowRun, WorkflowRunStatus,
+    WorkflowRunTeam, WorkflowSettingDrift, WorkflowStep, WorkflowStepKind, WorkflowStepState,
+    WorkflowStepStatus, WorkflowTeamMember, WorkflowTeamRole,
 };
 
-use super::texts::{self, Lang, Verdict};
+use super::{
+    team,
+    texts::{self, Lang, Verdict},
+};
 use crate::bad_request;
 
 /// A session action the caller performs after the change is saved.
@@ -21,13 +27,27 @@ pub(super) enum Effect {
         cwd: String,
         options: BTreeMap<String, String>,
         text: String,
+        guard: Option<Guard>,
     },
     Send {
         step: String,
         thread: String,
         text: String,
+        guard: Option<Guard>,
     },
 }
+
+/// What a team step's session must still be before Arco writes to it.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct Guard {
+    pub agent: String,
+    pub account: Option<String>,
+    /// The agreed settings, after explicit changes in the step's session.
+    pub settings: BTreeMap<String, String>,
+}
+
+/// A team run keeps this many past send-backs with their reasons.
+const SEND_BACK_NOTES: usize = 50;
 
 /// Results longer than this are cut before they are stored and passed on.
 const RESULT_BYTES: usize = 4096;
@@ -36,6 +56,8 @@ pub(super) struct Machine<'a> {
     pub(super) run: &'a mut WorkflowRun,
     lang: Lang,
     pub(super) effects: Vec<Effect>,
+    /// The send-back under way was decided by the user.
+    manual: bool,
 }
 
 use WorkflowStepStatus as S;
@@ -46,50 +68,327 @@ impl<'a> Machine<'a> {
             run,
             lang,
             effects: Vec::new(),
+            manual: false,
         }
     }
 
     pub(super) fn begin(&mut self) {
+        self.split_reviews();
         for id in start_steps(self.run) {
             self.schedule(&id);
         }
     }
 
-    pub(super) fn started(&mut self, step: &str, thread: String) {
+    /// The step's session exists. `awaiting` says that the agent has yet to confirm the task: a
+    /// team keeps its text until it does.
+    pub(super) fn started(&mut self, step: &str, thread: String, awaiting: bool) {
         let state = self.state(step);
         if state.status != S::Queued {
             return;
         }
         state.thread_id = Some(thread);
         state.status = S::Running;
-        state.pending_message = None;
+        self.taken(step, awaiting);
     }
 
-    pub(super) fn sent(&mut self, step: &str) {
-        let state = self.state(step);
-        if state.status == S::Queued {
-            state.status = S::Running;
-            state.pending_message = None;
+    /// The session took the message. `awaiting` as for [`Self::started`].
+    pub(super) fn sent(&mut self, step: &str, awaiting: bool) {
+        if self.state(step).status == S::Queued {
+            self.state(step).status = S::Running;
+            self.taken(step, awaiting);
         }
     }
 
-    /// Starting or writing to the step's session failed.
-    pub(super) fn delivery_failed(&mut self, step: &str, error: &str) {
-        if self.state(step).status == S::Queued {
-            let reason = texts::delivery_failed(self.lang, error);
+    fn taken(&mut self, step: &str, awaiting: bool) {
+        match &mut self.run.team {
+            Some(team) if awaiting => {
+                if !team.queued.iter().any(|s| s == step) {
+                    team.queued.push(step.into());
+                }
+            }
+            _ => self.state(step).pending_message = None,
+        }
+    }
+
+    /// A start that returned after the step was stopped. The agent has the task when it says so,
+    /// so Continue goes on in that session without the task or a confirmation of non-delivery.
+    pub(super) fn started_late(&mut self, step: &str, thread: String, awaiting: bool) {
+        let state = self.state(step);
+        if state.thread_id.is_some() {
+            return;
+        }
+        state.thread_id = Some(thread);
+        if self.run.team.is_none() || awaiting {
+            return;
+        }
+        self.delivered(step);
+        self.state(step).pending_message = None;
+        if self.remedy(step) == Some(WorkflowRemedy::Continue) {
+            let reason = texts::stopped_by_user(self.lang);
             self.attention(step, WorkflowRemedy::Continue, reason);
         }
     }
 
+    /// A send the agent confirmed after the step was stopped. It reached the agent, so Continue
+    /// goes on in that session without it and without a confirmation of non-delivery. Returns
+    /// whether anything changed.
+    pub(super) fn sent_late(&mut self, step: &str) -> bool {
+        let Some(team) = &self.run.team else {
+            return false;
+        };
+        let marked = team.unknown_delivery.iter().any(|s| s == step)
+            || team.queued.iter().any(|s| s == step);
+        if !marked {
+            return false;
+        }
+        self.delivered(step);
+        self.state(step).pending_message = None;
+        if self.remedy(step) == Some(WorkflowRemedy::Continue) {
+            let reason = texts::stopped_by_user(self.lang);
+            self.attention(step, WorkflowRemedy::Continue, reason);
+        }
+        true
+    }
+
+    /// The message of a team step reached the agent: nothing of it is unknown any more.
+    pub(super) fn delivered(&mut self, step: &str) {
+        if let Some(team) = &mut self.run.team {
+            team.queued.retain(|s| s != step);
+            team.unknown_delivery.retain(|s| s != step);
+        }
+    }
+
+    /// What an agent said later about a team message it was given. Applies while the step waits
+    /// for that confirmation, also after a stop or an error paused it with the message's delivery
+    /// unknown. The caller has checked that the receipt is for that message, not an earlier one.
+    /// Returns whether anything changed.
+    pub(super) fn receipt(
+        &mut self,
+        step: &str,
+        reply: Option<arco_agent_api::SubmissionReply>,
+    ) -> bool {
+        use arco_agent_api::SubmissionReply as R;
+        let awaiting = self.run.team.as_ref().is_some_and(|t| {
+            t.queued.iter().any(|s| s == step) || t.unknown_delivery.iter().any(|s| s == step)
+        });
+        if !awaiting {
+            return false;
+        }
+        let open = matches!(
+            self.state_ref(step).status,
+            S::Running | S::AwaitingInput | S::Queued
+        );
+        // Paused on Continue in a run that goes on: the receipt says what Continue does.
+        let paused = !open
+            && self.run.status != WorkflowRunStatus::Stopped
+            && self.remedy(step) == Some(WorkflowRemedy::Continue);
+        match reply {
+            Some(R::Received) => {
+                self.delivered(step);
+                self.state(step).pending_message = None;
+                if paused {
+                    // The agent has it: Continue goes on in its session and never sends it again.
+                    let reason = texts::received_while_paused(self.lang);
+                    self.attention(step, WorkflowRemedy::Continue, reason);
+                }
+            }
+            Some(R::Rejected) => {
+                // Refused: the text stays for an ordinary retry.
+                if let Some(team) = &mut self.run.team {
+                    team.queued.retain(|s| s != step);
+                    team.unknown_delivery.retain(|s| s != step);
+                }
+                if open || paused {
+                    let reason = texts::delivery_failed(self.lang, "the agent refused the message");
+                    self.attention(step, WorkflowRemedy::Continue, reason);
+                }
+            }
+            Some(R::Unknown) | None => {
+                self.unknown_delivery(step);
+                if open {
+                    let reason = texts::delivery_unknown(self.lang);
+                    self.attention(step, WorkflowRemedy::Continue, reason);
+                }
+            }
+        }
+        true
+    }
+
+    /// Starting or writing to the step's session failed. `spent` says that the agent may have
+    /// the message anyway.
+    pub(super) fn delivery_failed(&mut self, step: &str, error: &str, spent: bool) {
+        if self.state(step).status != S::Queued {
+            return;
+        }
+        if self.run.team.is_none() {
+            if spent {
+                self.state(step).pending_message = None;
+            }
+            let reason = texts::delivery_failed(self.lang, error);
+            return self.attention(step, WorkflowRemedy::Continue, reason);
+        }
+        if spent {
+            // Keep the exact text: only a confirmed non-delivery may send it again.
+            self.unknown_delivery(step);
+            let reason = format!(
+                "{} {}",
+                texts::delivery_unknown(self.lang),
+                texts::delivery_failed(self.lang, error)
+            );
+            return self.attention(step, WorkflowRemedy::Continue, reason);
+        }
+        let reason = texts::delivery_failed(self.lang, error);
+        self.attention(step, WorkflowRemedy::Continue, reason);
+    }
+
+    /// A team step's settings differ from the agreed ones. Nothing was written.
+    pub(super) fn drifted(&mut self, step: &str, drift: Vec<WorkflowSettingDrift>) {
+        if self.state(step).status != S::Queued {
+            return;
+        }
+        let reason = texts::settings_drift(self.lang, &drift);
+        if let Some(team) = &mut self.run.team {
+            team.drift.retain(|d| d.step_id != step);
+            team.drift.extend(drift);
+        }
+        self.attention(step, WorkflowRemedy::Continue, reason);
+    }
+
+    /// The user changed settings in a team step's session and the agent confirmed them. They
+    /// become the step's effective settings. The roster keeps the values agreed at launch.
+    /// Only the settings the user changed count; a difference elsewhere stays drift.
+    pub(super) fn settings_confirmed(&mut self, step: &str, changes: &[(String, String)]) -> bool {
+        let Some(mut settings) = self.effective(step) else {
+            return false;
+        };
+        let codex = self
+            .member(step)
+            .and_then(|m| m.agent_id.as_deref())
+            .is_some_and(|a| arco_proto::harness_of(a) == "codex");
+        let before = settings.clone();
+        for (id, value) in changes {
+            if id == arco_proto::CHILD_SESSIONS_OPTION || value.is_empty() {
+                continue;
+            }
+            // Codex's two names for its sandbox: the one chosen replaces the other.
+            if codex {
+                match id.as_str() {
+                    "sandbox" => drop(settings.remove("permissions")),
+                    "permissions" => drop(settings.remove("sandbox")),
+                    _ => {}
+                }
+            }
+            settings.insert(id.clone(), value.clone());
+        }
+        if settings == before {
+            return false;
+        }
+        if let Some(team) = &mut self.run.team {
+            team.settings.insert(step.into(), settings);
+        }
+        true
+    }
+
     /// The step's session finished a turn normally with `answer` as its last message.
+    #[cfg(test)]
     pub(super) fn completed(&mut self, step: &str, answer: &str) {
+        self.completed_turn(step, answer, answer);
+    }
+
+    pub(super) fn checked_turn(
+        &mut self,
+        step: &str,
+        answer: &str,
+        whole: &str,
+        proof: Option<arco_proto::rpc::TeamEvidence>,
+        metrics: arco_proto::rpc::WorkflowMetrics,
+    ) {
+        if !matches!(
+            self.state_ref(step).status,
+            S::Queued | S::Running | S::AwaitingInput
+        ) {
+            return;
+        }
+        if self.run.team.is_some() {
+            let total = self.state(step).metrics.get_or_insert_default();
+            total.elapsed_ms = total.elapsed_ms.saturating_add(metrics.elapsed_ms);
+            for (sum, n) in [
+                (&mut total.input, metrics.input),
+                (&mut total.output, metrics.output),
+            ] {
+                if let Some(n) = n {
+                    *sum = Some(sum.unwrap_or(0).saturating_add(n));
+                }
+            }
+        }
+        if let Some(proof) = proof {
+            let failure = proof.failure.clone();
+            if step == TEAM_VERIFIER
+                && let Some(t) = &mut self.run.team
+            {
+                t.evidence = Some(proof);
+            }
+            if let Some(reason) = failure {
+                self.delivered(step);
+                self.state(step).pending_message = None;
+                return self.invalidate(&reason);
+            }
+        }
+        self.completed_turn(step, answer, whole);
+    }
+
+    pub(super) fn invalidate(&mut self, why: &str) {
+        let Some(team) = &mut self.run.team else {
+            return;
+        };
+        team.passed_reviews = 0;
+        team.blocked = None;
+        let proof = team.evidence.get_or_insert_default();
+        proof.failure = Some(why.to_owned());
+        self.run.attention.clear();
+        for state in self
+            .run
+            .steps
+            .iter_mut()
+            .skip_while(|s| s.step_id != TEAM_VERIFIER)
+        {
+            state.status = S::Pending;
+            state.result = None;
+        }
+        self.attention(TEAM_VERIFIER, WorkflowRemedy::Continue, why.to_owned());
+    }
+
+    /// The same, with `whole` holding every final answer of the turn. Only a coordinator's plan
+    /// reads it: a direct answer and a plan may come as two messages of one turn.
+    pub(super) fn completed_turn(&mut self, step: &str, answer: &str, whole: &str) {
         let state = self.state(step);
         if !matches!(state.status, S::Queued | S::Running | S::AwaitingInput) {
             // A chat the user continued after the step was done, or a stopped step.
             return;
         }
-        state.result = Some(cut(answer, RESULT_BYTES));
+        state.result = Some(if step == TEAM_VERIFIER && answer.len() > RESULT_BYTES {
+            let tail = answer.ceil_char_boundary(answer.len() - RESULT_BYTES / 2);
+            format!(
+                "{}\n…\n{}",
+                &answer[..answer.floor_char_boundary(RESULT_BYTES / 2 - 6)],
+                &answer[tail..]
+            )
+        } else {
+            cut(answer, RESULT_BYTES)
+        });
         state.pending_message = None;
+        if let Some(team) = &mut self.run.team {
+            // A completed turn had its message.
+            team.queued.retain(|s| s != step);
+            team.unknown_delivery.retain(|s| s != step);
+            team.truncated.retain(|s| s != step);
+            if answer.len() > RESULT_BYTES {
+                team.truncated.push(step.into());
+            }
+            if step == TEAM_COORDINATOR && team.selection.is_none() {
+                return self.plan(step, whole);
+            }
+        }
         if self.has_feedback(step) {
             self.state(step).status = S::Pending;
             return self.schedule(step);
@@ -98,14 +397,287 @@ impl<'a> Machine<'a> {
         if targets.is_empty() {
             return self.finish(step);
         }
-        match texts::parse_verdict(answer, &targets) {
-            Verdict::Pass => self.finish(step),
-            Verdict::Fail(groups) => self.reject(step, groups),
+        let blocking = self.is_review(step);
+        let verdict = texts::parse_verdict_with(answer, &targets, blocking);
+        if blocking {
+            self.record_review(
+                match &verdict {
+                    Verdict::Pass => "pass",
+                    Verdict::Fail(_) => "revise",
+                    Verdict::Blocked(_) => "blocked",
+                    Verdict::Unreadable => "invalid",
+                },
+                answer,
+            );
+        }
+        match verdict {
+            Verdict::Pass => self.pass(step),
+            Verdict::Fail(groups) => {
+                if blocking
+                    && self
+                        .run
+                        .team
+                        .as_ref()
+                        .and_then(|t| t.policy.as_ref())
+                        .is_some_and(|p| p.review == TeamReview::Once)
+                {
+                    return self.attention(
+                        step,
+                        WorkflowRemedy::Decide,
+                        texts::once_failed(self.lang),
+                    );
+                }
+                self.reject(step, groups, false)
+            }
+            Verdict::Blocked(reason) => {
+                let text = texts::review_blocked(self.lang, &reason);
+                if let Some(team) = &mut self.run.team {
+                    team.blocked = Some(reason);
+                }
+                // No automatic retry, and no send-back is used.
+                self.attention(step, WorkflowRemedy::Continue, text);
+            }
             Verdict::Unreadable => {
+                if self.strict_review(step) {
+                    let text = self.message(self.step(step));
+                    self.state(step).pending_message = Some(text);
+                    return self.attention(
+                        step,
+                        WorkflowRemedy::Continue,
+                        texts::retry_review(self.lang),
+                    );
+                }
                 let reason = texts::unreadable_verdict(self.lang);
                 self.attention(step, WorkflowRemedy::Decide, reason);
             }
         }
+    }
+
+    fn is_review(&self, step: &str) -> bool {
+        self.member(step)
+            .is_some_and(|m| m.role == WorkflowTeamRole::Reviewer)
+    }
+
+    fn strict_review(&self, step: &str) -> bool {
+        self.is_review(step)
+            && matches!(
+                self.run
+                    .team
+                    .as_ref()
+                    .and_then(|t| t.policy.as_ref())
+                    .map(|p| &p.review),
+                Some(TeamReview::Fixed(_) | TeamReview::Dimensions(_) | TeamReview::ByDiff)
+            )
+    }
+
+    /// Review topics have distinct sessions but share one revision budget.
+    fn used_limit(&self, step: &str) -> u32 {
+        if !self.is_review(step) {
+            return self.state_ref(step).send_back_used;
+        }
+        self.run
+            .steps
+            .iter()
+            .filter(|s| self.is_review(&s.step_id))
+            .map(|s| s.send_back_used)
+            .sum()
+    }
+
+    fn split_reviews(&mut self) {
+        let Some(team) = &mut self.run.team else {
+            return;
+        };
+        let Some(TeamReview::Dimensions(topics)) = team.policy.as_ref().map(|p| &p.review) else {
+            return;
+        };
+        if topics.len() <= 1 {
+            return;
+        }
+        let Some(member) = team
+            .members
+            .iter()
+            .find(|m| m.role_id == TEAM_REVIEWER)
+            .cloned()
+        else {
+            return;
+        };
+        let graph = &mut self.run.template.steps;
+        let Some(at) = graph.iter().position(|s| s.id == TEAM_REVIEWER) else {
+            return;
+        };
+        let mut extra = Vec::new();
+        let mut next = TEAM_REVIEWER.to_owned();
+        for i in (1..topics.len()).rev() {
+            let mut id = format!("review-topic-{i}");
+            while team.members.iter().any(|m| m.role_id == id) {
+                id.push('_');
+            }
+            let mut def = graph[at].clone();
+            def.id = id.clone();
+            def.title = format!("{} · {i}", def.title);
+            def.next = vec![next];
+            if let Some(notes) = &mut self.run.step_tasks
+                && let Some(note) = notes.get(TEAM_REVIEWER).cloned()
+            {
+                notes.insert(id.clone(), note);
+            }
+            team.members.push(WorkflowTeamMember {
+                role_id: id.clone(),
+                title: def.title.clone(),
+                ..member.clone()
+            });
+            next = id;
+            extra.push(def);
+        }
+        graph
+            .iter_mut()
+            .find(|s| s.id == TEAM_VERIFIER)
+            .expect("verification before review")
+            .next = vec![next];
+        extra.reverse();
+        self.run
+            .steps
+            .splice(at..at, extra.iter().map(|s| new_state(&s.id)));
+        graph.splice(at..at, extra);
+    }
+
+    fn record_review(&mut self, verdict: &str, answer: &str) {
+        let turn = self
+            .run
+            .steps
+            .iter()
+            .filter(|s| self.is_review(&s.step_id))
+            .map(|s| s.rounds)
+            .sum();
+        let Some(team) = &mut self.run.team else {
+            return;
+        };
+        let records = &mut team.review_records;
+        if records.len() >= 100 {
+            records.remove(0);
+        }
+        records.push(TeamReviewRecord {
+            turn,
+            pass_index: team.passed_reviews + 1,
+            verdict: verdict.into(),
+            summary: cut(
+                answer
+                    .rsplit_once("```arco-review")
+                    .map_or(answer, |(summary, _)| summary)
+                    .trim(),
+                768,
+            ),
+        });
+    }
+
+    fn pass(&mut self, step: &str) {
+        if self.is_review(step)
+            && let Some(team) = &mut self.run.team
+        {
+            team.passed_reviews += 1;
+            let required = match team.policy.as_ref().map(|p| &p.review) {
+                Some(TeamReview::Fixed(n)) => *n,
+                Some(TeamReview::ByDiff) => {
+                    team.evidence.as_ref().map_or(1, |e| e.topics.len() as u32)
+                }
+                _ => 1,
+            };
+            if team.passed_reviews < required {
+                self.state(step).status = S::Pending;
+                return self.schedule(step);
+            }
+        }
+        self.finish(step);
+    }
+
+    /// Read the plan once. Generated instructions need a separate user decision.
+    fn plan(&mut self, step: &str, answer: &str) {
+        let (members, mode) = match &self.run.team {
+            Some(team) => (team.members.clone(), team.mode),
+            None => return,
+        };
+        let roster: Vec<String> = members
+            .iter()
+            .filter(|m| m.role == WorkflowTeamRole::Specialist)
+            .map(|m| m.role_id.clone())
+            .collect();
+        let delegate = self
+            .run
+            .team
+            .as_ref()
+            .and_then(|t| t.policy.as_ref())
+            .is_some_and(|p| p.route == TeamRoute::Delegate);
+        let parsed = if delegate {
+            match team::assignments(answer, &roster, mode) {
+                Ok(tasks) if !tasks.is_empty() => {
+                    self.run.team.as_mut().unwrap().assignments = tasks;
+                    return self.attention(
+                        step,
+                        WorkflowRemedy::Decide,
+                        texts::confirm_plan(self.lang),
+                    );
+                }
+                Ok(_) => Ok(team::Plan {
+                    specialists: Vec::new(),
+                }),
+                Err(reason) => Err(reason),
+            }
+        } else {
+            team::parse_plan(answer, &roster, mode)
+        };
+        let plan = match parsed {
+            Ok(plan) => plan,
+            Err(reason) => {
+                let title = self.step(step).title.clone();
+                let correction = texts::plan_correction(
+                    self.lang,
+                    &self.run.template.name,
+                    &title,
+                    &reason,
+                    &roster,
+                    delegate,
+                );
+                self.state(step).pending_message = Some(correction);
+                let text = texts::plan_rejected(self.lang, &reason);
+                return self.attention(step, WorkflowRemedy::Continue, text);
+            }
+        };
+        if plan.specialists.is_empty() && mode == arco_proto::rpc::WorkflowTeamMode::Analysis {
+            let direct = team::without_plans(answer);
+            self.state(step).result = Some(cut(&direct, RESULT_BYTES));
+            if let Some(team) = &mut self.run.team {
+                team.truncated.retain(|id| id != step);
+                if direct.len() > RESULT_BYTES {
+                    team.truncated.push(step.to_owned());
+                }
+            }
+        }
+        self.expand(plan.specialists, members, mode);
+    }
+
+    fn expand(
+        &mut self,
+        selection: Vec<String>,
+        members: Vec<WorkflowTeamMember>,
+        mode: arco_proto::rpc::WorkflowTeamMode,
+    ) {
+        let step = TEAM_COORDINATOR;
+        let Some(saved) = self.run.template.team.clone() else {
+            let text = texts::plan_rejected(self.lang, "the run has no team");
+            return self.attention(step, WorkflowRemedy::Continue, text);
+        };
+        let (first, added, result) = team::expansion(&saved, &members, mode, &selection);
+        self.step_mut(step).next = first;
+        for def in added {
+            self.run.steps.push(new_state(&def.id));
+            self.run.template.steps.push(def);
+        }
+        if let Some(team) = &mut self.run.team {
+            team.selection = Some(selection);
+            team.result_step = result;
+        }
+        self.split_reviews();
+        self.finish(step);
     }
 
     /// The turn driver handles idle after the confirmation grace period.
@@ -147,22 +719,244 @@ impl<'a> Machine<'a> {
         Ok(())
     }
 
+    fn add_assignment(&mut self, step: &str, role: &str, task: &str) -> Result<()> {
+        let team = self
+            .run
+            .team
+            .as_ref()
+            .ok_or_else(|| bad_request("Not a team"))?;
+        let selected = team
+            .selection
+            .as_ref()
+            .ok_or_else(|| bad_request("Wait for dispatch"))?;
+        let join = if team.mode == arco_proto::rpc::WorkflowTeamMode::Analysis {
+            TEAM_SYNTHESIS
+        } else {
+            TEAM_AUTHOR
+        };
+        if step != join
+            || self.state_ref(join).status != S::Pending
+            || selected.is_empty()
+            || selected.len() >= 12
+            || task.trim().is_empty()
+            || task.len() > 2048
+            || task.contains('\0')
+            || !selected
+                .iter()
+                .any(|id| self.state_ref(id).status != S::Done)
+        {
+            return Err(bad_request(
+                "Add a task only while specialists are working (12 tasks, 2 KiB each)",
+            ));
+        }
+        let mut member = self
+            .member(role)
+            .filter(|m| m.role == WorkflowTeamRole::Specialist)
+            .ok_or_else(|| bad_request("Use a confirmed specialist"))?
+            .clone();
+        let saved = self
+            .run
+            .template
+            .team
+            .as_ref()
+            .ok_or_else(|| bad_request("Missing roster"))?;
+        let source = saved
+            .specialists
+            .iter()
+            .find(|s| s.id == role)
+            .ok_or_else(|| bad_request("Missing specialist"))?;
+        // Copies created for earlier jobs are never a source of inherited instructions.
+        if !team
+            .policy
+            .as_ref()
+            .is_some_and(|p| p.route == TeamRoute::Delegate)
+            || selected.iter().any(|id| id == role)
+        {
+            return Err(bad_request(
+                "Choose the original specialist in a delegated run",
+            ));
+        }
+        let mut def = team::step_for(source, &member);
+        let mut id = format!("extra-{}", selected.len() + 1);
+        while self.member(&id).is_some() {
+            id.push('_')
+        }
+        def.id = id.clone();
+        def.title = format!("{} · {}", def.title, selected.len() + 1);
+        def.prompt
+            .push_str("\n\n[Additional assignment from the user]\n");
+        def.prompt.push_str(task);
+        def.next = vec![join.into()];
+        if let Some(notes) = &mut self.run.step_tasks
+            && let Some(note) = notes.get(role).cloned()
+        {
+            notes.insert(id.clone(), note);
+        }
+        member.role_id = id.clone();
+        member.title = def.title.clone();
+        let state = self.run.team.as_mut().unwrap();
+        state.members.push(member);
+        state.selection.as_mut().unwrap().push(id.clone());
+        self.run
+            .template
+            .team
+            .as_mut()
+            .unwrap()
+            .specialists
+            .push(def.clone());
+        self.step_mut(TEAM_COORDINATOR).next.push(id.clone());
+        let at = self
+            .run
+            .steps
+            .iter()
+            .position(|s| s.step_id == join)
+            .unwrap();
+        self.run.steps.insert(at, new_state(&id));
+        self.run.template.steps.insert(at, def);
+        self.schedule(&id);
+        Ok(())
+    }
+
+    /// A team operation names the run version it was decided on, so that a late one cannot act on
+    /// a later round. An ordinary workflow checks it only when it is given.
+    pub(super) fn check_version(&self, version: Option<i64>) -> Result<()> {
+        check_version(self.run, version)
+    }
+}
+
+pub(super) fn check_version(run: &WorkflowRun, version: Option<i64>) -> Result<()> {
+    match version {
+        Some(v) if v != run.updated_at => Err(bad_request(
+            "The run changed since this was shown. Review it again.",
+        )),
+        None if run.team.is_some() => Err(bad_request(
+            "Reload the run: this decision does not name the version it was made on.",
+        )),
+        _ => Ok(()),
+    }
+}
+
+impl Machine<'_> {
     pub(super) fn decide(
         &mut self,
         step: &str,
         decision: WorkflowDecision,
         note: Option<&str>,
+        version: Option<i64>,
     ) -> Result<()> {
         self.check_step(step)?;
+        self.check_version(version)?;
         let status = self.state_ref(step).status;
+        if let WorkflowDecision::AddTask { role, task } = &decision {
+            return self.add_assignment(step, role, task);
+        }
+        if step == TEAM_VERIFIER
+            && status == S::NeedsAttention
+            && decision == WorkflowDecision::SendBack
+            && self
+                .run
+                .team
+                .as_ref()
+                .and_then(|t| t.evidence.as_ref())
+                .is_some_and(|e| e.failure.is_some())
+            && self.state_ref(step).pending_message.is_none()
+        {
+            let note = note
+                .filter(|n| !n.trim().is_empty())
+                .ok_or_else(|| bad_request("Explain the required changes"))?;
+            if self.state_ref(TEAM_ACCEPTANCE).send_back_used
+                >= self.step(TEAM_ACCEPTANCE).send_back_limit
+            {
+                return Err(bad_request("No manual returns left"));
+            }
+            self.clear_attention(step);
+            self.state(step).status = S::Pending;
+            self.reject(
+                TEAM_ACCEPTANCE,
+                vec![(TEAM_AUTHOR.into(), vec![note.into()])],
+                true,
+            );
+            return Ok(());
+        }
         let deciding = status == S::AwaitingDecision
             || (status == S::NeedsAttention && self.remedy(step) == Some(WorkflowRemedy::Decide));
         if !deciding {
             return Err(bad_request("This step is not waiting for a decision"));
         }
+        if step == TEAM_COORDINATOR
+            && self
+                .run
+                .team
+                .as_ref()
+                .is_some_and(|t| t.selection.is_none() && !t.assignments.is_empty())
+        {
+            if decision != WorkflowDecision::Dispatch {
+                return Err(bad_request(
+                    "Review and confirm the proposed assignments first",
+                ));
+            }
+            let (ids, members, mode) = team::authorize_assignments(self.run, self.lang)?;
+            self.clear_attention(step);
+            self.expand(ids, members, mode);
+            return Ok(());
+        }
         let targets = match decision {
-            WorkflowDecision::Approve => {
+            WorkflowDecision::Integrate => {
+                if step != TEAM_AUTHOR
+                    || self.state_ref(step).rounds != 0
+                    || !self
+                        .run
+                        .team
+                        .as_ref()
+                        .and_then(|t| t.policy.as_ref())
+                        .is_some_and(|p| p.writers.is_some())
+                {
+                    return Err(bad_request("No worktrees waiting for integration"));
+                }
+                self.state(step).status = S::Pending;
+                self.schedule_confirmed(step);
+                return Ok(());
+            }
+            WorkflowDecision::AddTask { .. } => unreachable!(),
+            WorkflowDecision::AcceptReport => {
+                if step != arco_proto::rpc::TEAM_ACCEPTANCE
+                    || self
+                        .run
+                        .team
+                        .as_ref()
+                        .is_none_or(|t| t.policy.as_ref().is_some_and(|p| p.check.is_some()))
+                {
+                    return Err(bad_request("No manual report to accept"));
+                }
                 self.clear_attention(step);
+                self.finish(step);
+                return Ok(());
+            }
+            WorkflowDecision::Dispatch => {
+                return Err(bad_request("No dispatch is waiting for approval"));
+            }
+            WorkflowDecision::Approve => {
+                if self.run.team.is_some() && step == TEAM_AUTHOR {
+                    return Err(bad_request("Confirm integration explicitly"));
+                }
+                if step == arco_proto::rpc::TEAM_ACCEPTANCE
+                    && self
+                        .run
+                        .team
+                        .as_ref()
+                        .is_some_and(|t| t.policy.as_ref().is_none_or(|p| p.check.is_none()))
+                {
+                    return Err(bad_request(
+                        "Acknowledge the report without a host test explicitly",
+                    ));
+                }
+                if self.strict_review(step) {
+                    return Err(bad_request("This check requires a valid reviewer verdict"));
+                }
+                self.clear_attention(step);
+                if self.is_review(step) {
+                    self.record_review("manual", note.unwrap_or_default());
+                }
                 self.finish(step);
                 return Ok(());
             }
@@ -179,13 +973,25 @@ impl<'a> Machine<'a> {
             self.attention(step, WorkflowRemedy::Decide, reason);
             return Ok(());
         }
+        let note = note.map(str::trim).filter(|note| !note.is_empty());
+        if self.run.team.is_some() {
+            // The author needs to know what to change, from whom: a reason is required.
+            if note.is_none() {
+                return Err(bad_request(
+                    "Say what should change before sending the work back",
+                ));
+            }
+            // Past the limit the decision stays open, so the work can still be approved.
+            if self.used_limit(step) >= self.step(step).send_back_limit {
+                return Err(bad_request(
+                    "No send-backs are left. Approve the work or stop the run.",
+                ));
+            }
+        }
         self.clear_attention(step);
-        let comment = note
-            .map(str::trim)
-            .filter(|note| !note.is_empty())
-            .map_or_else(|| texts::sent_back_by_hand(self.lang), str::to_owned);
+        let comment = note.map_or_else(|| texts::sent_back_by_hand(self.lang), str::to_owned);
         let groups = targets.into_iter().map(|t| (t, vec![comment.clone()]));
-        self.reject(step, groups.collect());
+        self.reject(step, groups.collect(), true);
         Ok(())
     }
 
@@ -199,29 +1005,92 @@ impl<'a> Machine<'a> {
                 super::MAX_LIMIT
             )));
         }
-        let used = self.state(step).send_back_used;
+        let used = self.used_limit(step);
         if limit < used {
             return Err(bad_request(
                 "The limit cannot be lower than the send-backs already used",
             ));
         }
-        self.step_mut(step).send_back_limit = limit;
-        if self.remedy(step) == Some(WorkflowRemedy::RaiseLimit) && limit > used {
-            self.clear_attention(step);
-            self.send_back(step);
+        if self.is_review(step) {
+            for def in &mut self.run.template.steps {
+                if def.kind == WorkflowStepKind::Agent && !def.send_back.is_empty() {
+                    def.send_back_limit = limit;
+                }
+            }
+        } else {
+            self.step_mut(step).send_back_limit = limit;
+        }
+        if limit > used {
+            // A shared budget can be edited on any topic. Resume the actual waiter.
+            let waiting = self
+                .run
+                .attention
+                .iter()
+                .find(|a| {
+                    a.remedy == WorkflowRemedy::RaiseLimit
+                        && (a.step_id == step
+                            || (self.is_review(step) && self.is_review(&a.step_id)))
+                })
+                .map(|a| a.step_id.clone());
+            if let Some(id) = waiting {
+                self.clear_attention(&id);
+                self.send_back(&id);
+            }
         }
         Ok(())
     }
 
-    /// Acts on a paused step the way its remedy says.
-    pub(super) fn resume(&mut self, step: &str) -> Result<()> {
+    /// Acts on a paused step the way its remedy says. `not_delivered` confirms that the user
+    /// found no submission of a message whose delivery is unknown.
+    pub(super) fn resume(
+        &mut self,
+        step: &str,
+        not_delivered: bool,
+        version: Option<i64>,
+    ) -> Result<()> {
         self.check_step(step)?;
+        self.check_version(version)?;
+        if let Some(team) = &self.run.team
+            && not_delivered != team.unknown_delivery.iter().any(|s| s == step)
+        {
+            return Err(bad_request(
+                "Check the delivery state before resuming this step",
+            ));
+        }
         match self.remedy(step) {
+            Some(WorkflowRemedy::RaiseLimit) if self.run.team.is_some() => Err(bad_request(
+                "Use setLimit to authorize additional revisions",
+            )),
             Some(WorkflowRemedy::RaiseLimit) => {
-                let limit = self.state(step).send_back_used + 1;
+                let limit = self.used_limit(step) + 1;
                 self.set_limit(step, limit)
             }
             Some(WorkflowRemedy::Continue) => {
+                if step == TEAM_VERIFIER
+                    && self
+                        .run
+                        .team
+                        .as_ref()
+                        .and_then(|t| t.evidence.as_ref())
+                        .is_some_and(|p| p.failure.is_some())
+                    && self.state_ref(step).pending_message.is_none()
+                {
+                    self.clear_attention(step);
+                    self.state(step).status = S::Pending;
+                    self.schedule(step);
+                    return Ok(());
+                }
+                let reviewer = self.is_review(step);
+                if let Some(team) = &mut self.run.team {
+                    if team.unknown_delivery.iter().any(|s| s == step) {
+                        team.unknown_delivery.retain(|s| s != step);
+                    }
+                    team.drift.retain(|d| d.step_id != step);
+                    if reviewer && team.blocked.take().is_some() {
+                        self.clear_attention(step);
+                        return Ok(self.recheck_blocked(step));
+                    }
+                }
                 self.clear_attention(step);
                 self.continue_step(step);
                 Ok(())
@@ -231,19 +1100,79 @@ impl<'a> Machine<'a> {
         }
     }
 
+    /// A blocked review goes on with a fresh verification, then a review. The author is not
+    /// touched and no send-back is used.
+    fn recheck_blocked(&mut self, review: &str) {
+        self.reset_between(&[TEAM_VERIFIER.to_owned()], review);
+        if let Some(team) = &mut self.run.team {
+            team.passed_reviews = 0;
+            team.evidence = None;
+        }
+        self.state(review).status = S::Pending;
+        let verify = self.state(TEAM_VERIFIER);
+        if verify.status == S::Done {
+            verify.status = S::Pending;
+        }
+        self.schedule(TEAM_VERIFIER);
+    }
+
     pub(super) fn stop_step(&mut self, step: &str) -> Result<()> {
         self.check_step(step)?;
         let state = self.state(step);
         if !matches!(state.status, S::Queued | S::Running | S::AwaitingInput) {
             return Err(bad_request("This step is not running"));
         }
-        state.pending_message = None;
+        if self.unconfirmed(step) {
+            // The write may be in flight. Its text stays for a confirmed retry.
+            self.unknown_delivery(step);
+            let reason = texts::delivery_unknown(self.lang);
+            return Ok(self.attention(step, WorkflowRemedy::Continue, reason));
+        }
+        self.state(step).pending_message = None;
         let reason = texts::stopped_by_user(self.lang);
         self.attention(step, WorkflowRemedy::Continue, reason);
         Ok(())
     }
 
+    /// A team step whose last message the agent may or may not have.
+    fn unconfirmed(&self, step: &str) -> bool {
+        let Some(team) = &self.run.team else {
+            return false;
+        };
+        let state = self.state_ref(step);
+        state.pending_message.is_some()
+            && (state.status == S::Queued || team.queued.iter().any(|s| s == step))
+    }
+
+    pub(super) fn unknown_delivery(&mut self, step: &str) {
+        if let Some(team) = &mut self.run.team {
+            team.queued.retain(|s| s != step);
+            if !team.unknown_delivery.iter().any(|s| s == step) {
+                team.unknown_delivery.push(step.into());
+            }
+        }
+    }
+
+    /// The step's session did not stop when asked. A stopped run stays stopped and keeps the
+    /// step stopped too: the reason says that its session needs its own stop.
+    pub(super) fn still_running(&mut self, step: &str, error: Option<&str>) {
+        let reason = texts::still_running(self.lang, error);
+        if self.run.status != WorkflowRunStatus::Stopped {
+            return self.attention(step, WorkflowRemedy::Continue, reason);
+        }
+        self.run.attention.retain(|a| a.step_id != step);
+        self.run.attention.push(WorkflowAttention {
+            step_id: step.into(),
+            reason,
+            remedy: WorkflowRemedy::Continue,
+        });
+    }
+
     pub(super) fn stop(&mut self) {
+        // A late stop leaves a finished run finished.
+        if self.run.status == WorkflowRunStatus::Done {
+            return;
+        }
         for state in &mut self.run.steps {
             if matches!(state.status, S::Pending | S::Done | S::Stopped) {
                 continue;
@@ -265,6 +1194,18 @@ impl<'a> Machine<'a> {
             .map(|state| state.step_id.clone())
             .collect();
         for step in interrupted {
+            // A team start interrupted before its session was linked, a write that was not
+            // recorded and a message still queued in the session are all unknown delivery.
+            let unknown = self.run.team.is_some()
+                && (self.unconfirmed(&step)
+                    || (self.state_ref(&step).status == S::Queued
+                        && self.state_ref(&step).thread_id.is_none()));
+            if unknown {
+                self.unknown_delivery(&step);
+                let reason = texts::delivery_unknown(self.lang);
+                self.attention(&step, WorkflowRemedy::Continue, reason);
+                continue;
+            }
             let reason = texts::interrupted_by_restart(self.lang);
             // The provider may have accepted a queued message before the crash.
             self.state(&step).pending_message = None;
@@ -304,11 +1245,44 @@ impl<'a> Machine<'a> {
         let text = state.pending_message.clone().unwrap_or_else(|| {
             texts::continue_text(self.lang, &self.run.template.name, &self.step(step).title)
         });
+        let guard = self.guard(step);
+        if guard.is_some() {
+            self.state(step).pending_message = Some(text.clone());
+        }
         self.effects.push(Effect::Send {
             step: step.into(),
             thread,
             text,
+            guard,
         });
+    }
+
+    /// The member of a team step.
+    fn member(&self, step: &str) -> Option<&WorkflowTeamMember> {
+        let team = self.run.team.as_ref()?;
+        team.members.iter().find(|m| m.role_id == step)
+    }
+
+    /// A team step's settings: the roster's, or the user's explicit choices since.
+    pub(super) fn effective(&self, step: &str) -> Option<BTreeMap<String, String>> {
+        let team = self.run.team.as_ref()?;
+        let member = self.member(step)?;
+        member.agent_id.as_ref()?;
+        Some(
+            team.settings
+                .get(step)
+                .cloned()
+                .unwrap_or_else(|| member.options.clone()),
+        )
+    }
+
+    fn guard(&self, step: &str) -> Option<Guard> {
+        let member = self.member(step)?;
+        Some(Guard {
+            agent: member.agent_id.clone()?,
+            account: member.account.clone(),
+            settings: self.effective(step)?,
+        })
     }
 
     /// Starts or continues `step` when it may run now.
@@ -323,19 +1297,53 @@ impl<'a> Machine<'a> {
         {
             return;
         }
-        let def = self.step(step).clone();
-        if def.kind == WorkflowStepKind::Human {
-            self.consume_feedback(step);
+        if step == TEAM_AUTHOR
+            && self.state_ref(step).rounds == 0
+            && self.state_ref(step).pending_message.is_none()
+            && self
+                .run
+                .team
+                .as_ref()
+                .and_then(|t| t.policy.as_ref())
+                .is_some_and(|p| p.writers.is_some())
+        {
             self.state(step).status = S::AwaitingDecision;
             return;
         }
-        let text = self.message(&def);
+        self.schedule_confirmed(step);
+    }
+
+    fn schedule_confirmed(&mut self, step: &str) {
+        let def = self.step(step).clone();
+        if def.kind == WorkflowStepKind::Human {
+            self.consume_feedback(step);
+            // A team's acceptance counts its rounds, so that a decision names the one it is for.
+            if self.run.team.is_some() {
+                self.state(step).rounds += 1;
+            }
+            self.state(step).status = S::AwaitingDecision;
+            return;
+        }
+        let guard = self.guard(step);
+        // A confirmed retry of a team start sends exactly the text it had.
+        let retained = guard
+            .as_ref()
+            .and_then(|_| self.state_ref(step).pending_message.clone());
+        let text = retained.unwrap_or_else(|| self.message(&def));
         self.consume_feedback(step);
         let cwd = self
             .state(step)
             .cwd
             .clone()
             .unwrap_or_else(|| self.run.cwd.clone());
+        let options = match &guard {
+            Some(guard) => {
+                let mut options = guard.settings.clone();
+                options.insert(arco_proto::CHILD_SESSIONS_OPTION.into(), "disabled".into());
+                options
+            }
+            None => def.options,
+        };
         let state = self.state(step);
         state.rounds += 1;
         state.status = S::Queued;
@@ -346,15 +1354,22 @@ impl<'a> Machine<'a> {
                     step: def.id,
                     thread,
                     text,
+                    guard,
                 }
             }
-            None => Effect::Start {
-                step: def.id,
-                agent: def.agent_id.unwrap_or_default(),
-                cwd,
-                options: def.options,
-                text,
-            },
+            None => {
+                if guard.is_some() {
+                    state.pending_message = Some(text.clone());
+                }
+                Effect::Start {
+                    step: def.id,
+                    agent: def.agent_id.unwrap_or_default(),
+                    cwd,
+                    options,
+                    text,
+                    guard,
+                }
+            }
         };
         self.effects.push(effect);
     }
@@ -372,8 +1387,129 @@ impl<'a> Machine<'a> {
         self.state(step).feedback = feedback;
     }
 
+    /// Upstream results for a team step: agent reports, never the planner's answer. The review
+    /// reads both the author's and the verification's report.
+    fn team_upstream(&self, team: &WorkflowRunTeam, def: &WorkflowStep) -> Vec<(String, String)> {
+        // The edge between topics orders checks. Never send another reviewer's conclusions.
+        let from = if self.is_review(&def.id) {
+            vec![TEAM_AUTHOR.into(), TEAM_VERIFIER.into()]
+        } else {
+            predecessors(self.run, &def.id)
+        };
+        from.into_iter()
+            .filter(|id| id != TEAM_COORDINATOR)
+            .enumerate()
+            .filter_map(|(index, id)| {
+                let result = self.state_ref(&id).result.clone()?;
+                let truncated = team.truncated.iter().any(|s| *s == id);
+                let title = if def.id == TEAM_SYNTHESIS
+                    && team
+                        .policy
+                        .as_ref()
+                        .is_some_and(|p| p.route == TeamRoute::Consult)
+                {
+                    format!("Proposal {}", (b'A' + index as u8) as char)
+                } else if let Some(path) = &self.state_ref(&id).cwd {
+                    format!("{} · Worktree: {path}", self.step(&id).title)
+                } else {
+                    self.step(&id).title.clone()
+                };
+                let label = texts::report_label(self.lang, &title, truncated);
+                Some((label, result))
+            })
+            .collect()
+    }
+
+    fn team_message(&self, team: &WorkflowRunTeam, def: &WorkflowStep) -> String {
+        let state = self.state_ref(&def.id);
+        let role = self
+            .member(&def.id)
+            .map_or(WorkflowTeamRole::Specialist, |m| m.role);
+        let upstream = self.team_upstream(team, def);
+        let context = texts::Context {
+            workflow: &self.run.template.name,
+            step: &def.title,
+            upstream: &upstream,
+            review: &[],
+        };
+        let specialists: Vec<(String, String, String)> = match (&self.run.template.team, role) {
+            (Some(saved), WorkflowTeamRole::Coordinator) => saved
+                .specialists
+                .iter()
+                .map(|s| (s.id.clone(), s.title.clone(), s.prompt.clone()))
+                .collect(),
+            _ => Vec::new(),
+        };
+        let notes = texts::TeamNotes {
+            role,
+            evidence: team.evidence.as_ref(),
+            policy: team.policy.as_ref(),
+            passed: team.passed_reviews,
+            mode: team.mode,
+            specialists: &specialists,
+            recheck: role == WorkflowTeamRole::Reviewer && state.send_back_used > 0,
+        };
+        if state.rounds == 0 {
+            let turn = texts::TeamTurn::First {
+                brief: &def.prompt,
+                task: self.run.task.as_deref(),
+                supplement: self
+                    .run
+                    .step_tasks
+                    .as_ref()
+                    .and_then(|notes| notes.get(&def.id))
+                    .map(String::as_str),
+            };
+            return texts::team_message(self.lang, &context, turn, &notes);
+        }
+        if self.has_feedback(&def.id) {
+            let due: Vec<_> = state
+                .feedback
+                .iter()
+                .filter(|f| self.state_ref(&f.from_step).send_back_used >= f.round)
+                .collect();
+            // Who sent the work back: the user, also at a review, says so.
+            let sources: Vec<String> = due
+                .iter()
+                .map(|f| {
+                    let title = &self.step(&f.from_step).title;
+                    let manual = team.send_back_notes.iter().any(|n| {
+                        n.manual
+                            && n.from_step == f.from_step
+                            && n.to_step == def.id
+                            && n.round == f.round
+                    });
+                    if manual {
+                        texts::manual_source(self.lang, title)
+                    } else {
+                        title.clone()
+                    }
+                })
+                .collect();
+            let feedback: Vec<_> = due
+                .iter()
+                .zip(&sources)
+                .map(|(f, source)| {
+                    let from = self.step(&f.from_step);
+                    texts::FeedbackText {
+                        from: source,
+                        round: f.round,
+                        limit: from.send_back_limit,
+                        comments: from.carry_feedback.then_some(&f.comments[..]),
+                    }
+                })
+                .collect();
+            let turn = texts::TeamTurn::Feedback(&feedback);
+            return texts::team_message(self.lang, &context, turn, &notes);
+        }
+        texts::team_message(self.lang, &context, texts::TeamTurn::Again, &notes)
+    }
+
     /// The labelled message for the step's next round.
     fn message(&self, def: &WorkflowStep) -> String {
+        if let Some(team) = &self.run.team {
+            return self.team_message(team, def);
+        }
         let state = self.state_ref(&def.id);
         let upstream: Vec<(String, String)> = predecessors(self.run, &def.id)
             .into_iter()
@@ -438,8 +1574,10 @@ impl<'a> Machine<'a> {
         }
     }
 
-    fn reject(&mut self, step: &str, groups: Vec<(String, Vec<String>)>) {
+    /// `manual` says that the user decided it, also at a review whose verdict was unreadable.
+    fn reject(&mut self, step: &str, groups: Vec<(String, Vec<String>)>, manual: bool) {
         let round = self.state(step).send_back_used + 1;
+        self.manual = manual;
         for (target, comments) in groups {
             let feedback = &mut self.state(&target).feedback;
             feedback.retain(|f| f.from_step != step);
@@ -468,9 +1606,16 @@ impl<'a> Machine<'a> {
             })
             .map(|s| s.step_id.clone())
             .collect();
-        if used >= self.step(step).send_back_limit {
-            let reason = texts::limit_reached(self.lang, used);
+        let total = self.used_limit(step);
+        if total >= self.step(step).send_back_limit {
+            let reason = texts::limit_reached(self.lang, total);
             return self.attention(step, WorkflowRemedy::RaiseLimit, reason);
+        }
+        self.record_notes(step, used + 1, &targets);
+        // Every revision, including a manual return, invalidates the earlier approvals.
+        if let Some(team) = &mut self.run.team {
+            team.passed_reviews = 0;
+            team.evidence = None;
         }
         self.state(step).send_back_used = used + 1;
         self.state(step).status = S::AwaitingFix;
@@ -489,6 +1634,37 @@ impl<'a> Machine<'a> {
         }
         for target in &targets {
             self.schedule(target);
+        }
+    }
+
+    /// Keeps the reasons of a send-back that goes ahead. The targets consume their feedback when
+    /// they run again; the reasons stay readable here, with who gave them.
+    fn record_notes(&mut self, step: &str, round: u32, targets: &[String]) {
+        let manual =
+            std::mem::take(&mut self.manual) || self.step(step).kind == WorkflowStepKind::Human;
+        if self.run.team.is_none() {
+            return;
+        }
+        let notes: Vec<_> = targets
+            .iter()
+            .map(|target| arco_proto::rpc::WorkflowSendBackNote {
+                from_step: step.into(),
+                to_step: target.clone(),
+                round,
+                comments: self
+                    .state_ref(target)
+                    .feedback
+                    .iter()
+                    .find(|f| f.from_step == step && f.round == round)
+                    .map(|f| f.comments.clone())
+                    .unwrap_or_default(),
+                manual,
+            })
+            .collect();
+        if let Some(team) = &mut self.run.team {
+            team.send_back_notes.extend(notes);
+            let excess = team.send_back_notes.len().saturating_sub(SEND_BACK_NOTES);
+            team.send_back_notes.drain(..excess);
         }
     }
 
@@ -513,6 +1689,20 @@ impl<'a> Machine<'a> {
     }
 
     pub(super) fn attention(&mut self, step: &str, remedy: WorkflowRemedy, reason: String) {
+        // A message whose receipt is still due may have reached the agent, whatever paused the
+        // step first, as an error of the session: only a confirmed non-delivery sends it again.
+        let awaiting = self
+            .run
+            .team
+            .as_ref()
+            .is_some_and(|t| t.queued.iter().any(|s| s == step))
+            && self.state_ref(step).pending_message.is_some();
+        let reason = if awaiting {
+            self.unknown_delivery(step);
+            format!("{} {reason}", texts::delivery_unknown(self.lang))
+        } else {
+            reason
+        };
         self.state(step).status = S::NeedsAttention;
         self.run.attention.retain(|a| a.step_id != step);
         self.run.attention.push(WorkflowAttention {
@@ -551,6 +1741,22 @@ impl<'a> Machine<'a> {
     fn state(&mut self, id: &str) -> &mut WorkflowStepState {
         let index = self.run.steps.iter().position(|s| s.step_id == id);
         &mut self.run.steps[index.expect("validated step id")]
+    }
+}
+
+pub(super) fn new_state(id: &str) -> WorkflowStepState {
+    WorkflowStepState {
+        metrics: None,
+        step_id: id.into(),
+        status: S::Pending,
+        thread_id: None,
+        cwd: None,
+        rounds: 0,
+        sent_back: 0,
+        send_back_used: 0,
+        feedback: Vec::new(),
+        pending_message: None,
+        result: None,
     }
 }
 

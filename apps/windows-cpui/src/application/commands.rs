@@ -3,6 +3,13 @@ use super::{Conversation, Pending, Ui, Value, json};
 impl Conversation {
     #[cfg(windows)]
     pub(crate) fn startup_updates(&mut self, waker: cpui::Waker) {
+        if self.product.prefs["desktopUpdateReminders"] == false {
+            if let Some(timer) = self.product.updates.timer.take() {
+                timer.abort();
+            }
+            self.product.updates.due = None;
+            return;
+        }
         if !self.product.ready
             || !self.product.connected
             || self.product.updates.checking

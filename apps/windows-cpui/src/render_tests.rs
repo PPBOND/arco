@@ -123,6 +123,8 @@ mod navigation;
 mod preferences;
 #[path = "render_tests/side_by_side.rs"]
 mod side_by_side;
+#[path = "render_tests/teams.rs"]
+mod teams;
 #[path = "render_tests/usage.rs"]
 mod usage;
 #[path = "render_tests/workflows.rs"]

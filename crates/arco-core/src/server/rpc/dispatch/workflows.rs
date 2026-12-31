@@ -28,6 +28,11 @@ impl RpcCall<'_> {
                 .map_err(internal)??;
             return output(WorkflowRunResult { run });
         }
+        if method == "workflows.previewTeam" {
+            // Read-only: it reads agent settings and writes nothing.
+            let params: WorkflowTeamPreviewParams = parse(params)?;
+            return output(core.preview_team(params).await?);
+        }
         let core = core.clone();
         let method = method.to_owned();
         // Reads and durable state changes can wait on the filesystem.

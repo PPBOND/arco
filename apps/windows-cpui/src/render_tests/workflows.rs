@@ -1252,6 +1252,9 @@ fn workflow_entry_and_creation_work_with_both_sidebar_widths() {
         }
         let mut d = crate::test_driver::Driver::with_size(app, 1300., 820.);
         d.frame();
+        d.click(Role::Button, assets::t("team.hub"));
+        d.frame();
+        assert!(matches!(d.app.0.product.workflows.page, Some(Page::Teams)));
         d.click(Role::Button, assets::t("workflow.sidebar"));
         for _ in 0..3 {
             d.frame();
@@ -1265,7 +1268,8 @@ fn workflow_entry_and_creation_work_with_both_sidebar_widths() {
                 .expect("workflow button")
                 .1
         };
-        let new = button(&d, assets::t("workflow.newTemplate"));
+        // The list offers a dynamic team and a fixed workflow side by side.
+        let new = button(&d, assets::t("team.flowEntry"));
         d.click_node(&new);
         for _ in 0..3 {
             d.frame();

@@ -565,6 +565,12 @@ impl Thread {
             let jump_queue = can_steer && matches!(mode, Some(ThreadSendMode::Steer));
             // What rests since a stop follows this message.
             let behind_queue = !state.queue.is_empty() && !jump_queue && !state.queue_rests;
+            // A team step's message goes out now with its checks, or not at all. It never waits
+            // in the queue, where an earlier turn could complete it.
+            let team = crate::workflows::team_write();
+            if team && (active || behind_queue || !state.queue.is_empty()) {
+                return Err(crate::conversation::busy());
+            }
             if state.session.is_some() && active && (behind_queue || !can_steer) {
                 state.enqueue(&core, content, attempt)?;
                 if state.managed && matches!(mode, Some(ThreadSendMode::Steer)) {
@@ -586,6 +592,10 @@ impl Thread {
             // The resume response may already contain a running turn before the core listener
             // consumes its status event, including turns waiting for approval and unable to steer.
             if queue_only && (state.active() || session.has_active_turn()) {
+                // The resumed session runs a turn of its own: a team message is not queued behind it.
+                if crate::workflows::team_write() {
+                    return Err(crate::conversation::busy());
+                }
                 state.enqueue(&core, content, attempt)?;
                 return Ok(true);
             }
@@ -767,6 +777,8 @@ impl Thread {
                 state.guidance.stopped = false;
                 state.guidance.workflow = Default::default();
                 state.queue_stopped = false;
+                // An approval counts for the plan of the turn it was given in.
+                state.user_resolved = false;
             }
             state.status = ThreadStatus::Running;
             state.update_status();

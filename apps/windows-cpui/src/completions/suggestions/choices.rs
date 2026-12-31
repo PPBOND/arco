@@ -97,20 +97,35 @@ impl Conversation {
                     .to_lowercase()
                     .contains(&trigger.query);
             for template in &self.product.workflows.templates {
-                if all || template.name.to_lowercase().contains(&trigger.query) {
+                let team = template.team.as_ref();
+                let team_match = team.is_some()
+                    && ("team".starts_with(&trigger.query)
+                        || assets::t("team.hub")
+                            .to_lowercase()
+                            .contains(&trigger.query));
+                if all || team_match || template.name.to_lowercase().contains(&trigger.query) {
                     state.choices.push(Choice {
                         label: format!(
                             "{}{}",
                             if trigger.command { "/" } else { "@" },
                             template.name
                         ),
-                        detail: template
-                            .steps
-                            .iter()
-                            .take(3)
-                            .map(|step| step.title.as_str())
-                            .collect::<Vec<_>>()
-                            .join(" · "),
+                        detail: if let Some(team) = team {
+                            format!(
+                                "{} · {}",
+                                assets::t("team.hub"),
+                                assets::t("team.roles")
+                                    .replace("{n}", &team.specialists.len().to_string())
+                            )
+                        } else {
+                            template
+                                .steps
+                                .iter()
+                                .take(3)
+                                .map(|step| step.title.as_str())
+                                .collect::<Vec<_>>()
+                                .join(" · ")
+                        },
                         insert: String::new(),
                         kind: Entry::Workflow(template.id.clone()),
                     });

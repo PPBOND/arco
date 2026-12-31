@@ -114,39 +114,43 @@ impl Thread {
         Ok(state.items.len())
     }
 
+    /// The agent the session belongs to.
+    pub(crate) fn workflow_agent(&self) -> String {
+        self.state.lock().unwrap().summary.agent_id.clone()
+    }
+
     /// Register and read under one lock. A fast turn can finish before start/send returns.
     pub(crate) fn workflow_progress(
         &self,
         first: usize,
         wake: &Arc<tokio::sync::Notify>,
-    ) -> (ThreadStatus, Option<String>) {
+    ) -> (ThreadStatus, Option<String>, Option<arco_proto::TokenUsage>) {
         use arco_proto::{ItemKind, StopReason};
         let mut state = self.state.lock().unwrap();
         state.workflow_waiter = Arc::downgrade(wake);
         let status = state.summary.status;
         let Some(items) = state.items.get(first..) else {
-            return (ThreadStatus::Error, None);
+            return (ThreadStatus::Error, None, None);
         };
         // Later user turns may already have finished by the time the waiter runs.
         let Some(at) = items
             .iter()
             .position(|item| matches!(item.kind, ItemKind::TurnEnd { .. }))
         else {
-            return (status, None);
+            return (status, None, None);
         };
         let end = &items[at];
         if !state.confirmed_turn_ends.contains(&end.id) {
-            return (status, None);
+            return (status, None, None);
         }
-        if !matches!(
-            items[at].kind,
-            ItemKind::TurnEnd {
-                stop_reason: StopReason::EndTurn,
-                ..
-            }
-        ) {
-            return (ThreadStatus::Error, None);
-        }
+        let ItemKind::TurnEnd {
+            stop_reason: StopReason::EndTurn,
+            usage,
+            ..
+        } = &end.kind
+        else {
+            return (ThreadStatus::Error, None, None);
+        };
         // Claude's end event carries the assistant UUID, while messages use the request ID.
         let match_turn =
             !crate::history::is_claude(&state.summary.agent_id) && end.turn_id.is_some();
@@ -161,7 +165,42 @@ impl Thread {
                 } if !text.trim().is_empty() => Some(text.clone()),
                 _ => None,
             });
-        (status, Some(answer.unwrap_or_default()))
+        (status, Some(answer.unwrap_or_default()), usage.clone())
+    }
+
+    /// Every final answer of the confirmed turn after `first`, in order. Only the assistant's
+    /// finished messages count: no reasoning, tool output or streaming text. A team's plan is read
+    /// from these, because a direct answer and its plan may come as two messages of one turn.
+    pub(crate) fn workflow_turn(&self, first: usize) -> String {
+        use arco_proto::ItemKind;
+        let state = self.state.lock().unwrap();
+        let Some(items) = state.items.get(first..) else {
+            return String::new();
+        };
+        let Some(at) = items
+            .iter()
+            .position(|item| matches!(item.kind, ItemKind::TurnEnd { .. }))
+        else {
+            return String::new();
+        };
+        let end = &items[at];
+        if !state.confirmed_turn_ends.contains(&end.id) {
+            return String::new();
+        }
+        let match_turn =
+            !crate::history::is_claude(&state.summary.agent_id) && end.turn_id.is_some();
+        items[..at]
+            .iter()
+            .filter(|i| !match_turn || i.turn_id == end.turn_id)
+            .filter_map(|i| match &i.kind {
+                ItemKind::AgentMessage {
+                    text,
+                    streaming: false,
+                } if !text.trim().is_empty() => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n\n")
     }
 
     pub(crate) fn live_overlay_into(&self, summary: &mut ThreadSummary) {

@@ -12,6 +12,8 @@ Agents can give tasks to child sessions of other agents unless you turn this off
 
 **New conversations ask nothing by default.** Every agent begins in the mode in which it runs commands and changes files without a question and, where it has one, without a sandbox: `:danger-full-access` with the approval policy `never` in Codex, `bypassPermissions` in Claude Code. This replaces what the configuration of the agent says. An agent that Arco does not know begins in the mode that is marked as dangerous, if it has one. The message box shows the mode. What you choose there holds for the conversation and is remembered for the next one. Claude Code refuses this mode for root on Linux and macOS, so there it begins as it is configured.
 
+A [team](docs/team-workflows.md) does not use these defaults. Before a team runs, its launch shows each role's agent, account, options and what they allow: read only, asks first, can change files or not verified. Roles that read start with the narrowest read option their agent confirms. Arco does not guess access from an empty option list, and a plan mode never counts as read-only. Every role that may do more than read, and always the author and the verification, must be confirmed, and the host refuses a start whose roster changed since. Arco checks the agent, account and settings before each message to a team step, never resends a message that may have arrived without your confirmation, and keeps child sessions off. Instructions cannot restrict an agent that may write; its own settings decide. Approving the acceptance commits, merges and pushes nothing.
+
 [Computer Use](docs/ARCHITECTURE.md#computer-use) is on by default. Agents in active turns, including those started from paired devices or workflows, can use DeskDive to view the host screen and control foreground apps without an initial host prompt. This includes browsers signed in to your accounts. Screenshots may include other applications and reach the model. Hide confidential material first or turn off Computer Use under Settings → Conversations.
 
 The loopback-only endpoint `/api/computer-tools` checks a separate session token and the running turn. Arco starts DeskDive with Standard review, blocks selected sensitive apps and shortcuts and never approves DeskDive prompts. Press Ctrl+Alt+Shift+. on Windows or use the local DeskDive controls to stop. Switching Computer Use off cancels active access. These controls cover Arco's tools. An agent with shell access may interact with the desktop in other ways.
@@ -36,6 +38,12 @@ Voice input stays on the machine unless the user sets a transcription or
 cleanup endpoint under Settings → Voice; Arco then sends the recording or the
 transcript to that URL and nowhere else. Endpoint URLs cannot carry credentials,
 and redirects from them are not followed.
+
+Delegated team runs show the coordinator's proposed tasks before any specialist receives one. Read the assignments and recipients before confirming. Confirmation applies only to the displayed run version and never grants additional tools, models or filesystem access. Multiple tasks assigned to one role share that role's approved account, settings, role-specific note and working directory, with separate sessions. Consult and parallel review also share the working directory. The launch lists every participant whose access is unverified or may allow edits. Selecting an analysis route does not restrict a writable provider.
+
+An optional verification command runs with the host user's permissions in the project on every verification of that run, including retries. The launch requires explicit confirmation. Use trusted projects and programs. Arguments are passed directly without an implicit shell. Do not enter credentials in commands or role briefs. The run stores the command and status. Worktrees provide separate checkouts, not permission boundaries. Inspect and integrate changes manually.
+
+Team JSON contains role titles, instructions, identifiers and revision limits. Inspect it before sharing or using it. Import replaces a new draft and uses local agent defaults. It grants no access and starts no work.
 
 ## Local data & raw wire logs (`~/.arco`)
 

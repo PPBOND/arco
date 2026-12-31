@@ -99,6 +99,8 @@ import type { WorkflowStepParams } from "./bindings/WorkflowStepParams";
 import type { WorkflowTemplateIdParams } from "./bindings/WorkflowTemplateIdParams";
 import type { WorkflowTemplateParams } from "./bindings/WorkflowTemplateParams";
 import type { WorkflowTemplatesResult } from "./bindings/WorkflowTemplatesResult";
+import type { WorkflowTeamPreview } from "./bindings/WorkflowTeamPreview";
+import type { WorkflowTeamPreviewParams } from "./bindings/WorkflowTeamPreviewParams";
 import type { Settings } from "./bindings/Settings";
 import type { SettingsUpdateParams } from "./bindings/SettingsUpdateParams";
 import type { ThreadAcknowledgeFailureParams } from "./bindings/ThreadAcknowledgeFailureParams";
@@ -256,6 +258,7 @@ export interface Methods {
   "workflows.saveTemplate": [WorkflowTemplateParams, WorkflowTemplateParams];
   "workflows.deleteTemplate": [WorkflowTemplateIdParams, Empty];
   "workflows.start": [WorkflowStartParams, WorkflowRunResult];
+  "workflows.previewTeam": [WorkflowTeamPreviewParams, WorkflowTeamPreview];
   "workflows.list": [WorkflowRunsParams, WorkflowRunsResult];
   "workflows.get": [WorkflowRunIdParams, WorkflowRunResult];
   "workflows.decide": [WorkflowDecideParams, WorkflowRunResult];

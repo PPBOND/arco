@@ -4,13 +4,15 @@
 
 mod canvas;
 mod editor;
+mod route;
 mod session;
+mod team_run;
 
 use std::{collections::BTreeMap, sync::Arc};
 
 use arco_proto::rpc::{
-    WorkflowRemedy, WorkflowRun, WorkflowRunStatus, WorkflowStep, WorkflowStepState,
-    WorkflowStepStatus, WorkflowTemplate,
+    ServerEvent, WorkflowRemedy, WorkflowRun, WorkflowRunStatus, WorkflowStep, WorkflowStepKind,
+    WorkflowStepState, WorkflowStepStatus, WorkflowTemplate,
 };
 use cpui::Ui;
 use serde_json::{Value, json};
@@ -30,6 +32,7 @@ pub(crate) fn access_option(option: &arco_proto::ConfigOption) -> bool {
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) enum Page {
     List,
+    Teams,
     Run(String),
     /// A saved template's id, or an unsaved new one.
     Template(Option<String>),
@@ -50,12 +53,27 @@ struct DecisionDraft {
     target: String,
 }
 
+/// Both the mailbox and the visible run can hold the same immutable event.
+/// Localizing a legacy placeholder is the only reason to fork its contents.
+#[derive(Clone)]
+pub(crate) struct RunSnapshot(Arc<ServerEvent>);
+
+impl std::ops::Deref for RunSnapshot {
+    type Target = WorkflowRun;
+    fn deref(&self) -> &Self::Target {
+        let ServerEvent::WorkflowUpdated { run } = &*self.0 else {
+            unreachable!()
+        };
+        run
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct State {
     #[cfg(test)]
     pub(crate) hide_entry: bool,
     pub(crate) page: Option<Page>,
-    pub(crate) runs: BTreeMap<String, Arc<WorkflowRun>>,
+    pub(crate) runs: BTreeMap<String, RunSnapshot>,
     sidebar: Option<[Vec<(String, usize)>; 3]>,
     expanded: Option<String>,
     before: Option<String>,
@@ -71,6 +89,11 @@ pub(crate) struct State {
     quick: Option<(u64, Box<Editor>)>,
     quick_drafts: std::collections::VecDeque<editor::LaunchDraft>,
     pub(crate) step_view: Option<Box<session::StepView>>,
+    /// Generations of `workflows.previewTeam` requests, so a late answer changes nothing.
+    team_generation: u64,
+    /// Whether a team run shows its route map. Wide windows start with it open.
+    team_map: Option<bool>,
+    reviews: team_run::History,
 }
 
 pub enum Request {
@@ -92,6 +115,8 @@ pub enum Request {
         start: Option<Value>,
     },
     Options(String),
+    /// A team preview, by its request generation.
+    TeamPreview(u64),
 }
 
 impl Request {
@@ -111,7 +136,10 @@ enum Act {
     More,
     OpenStep(String),
     Expand(Option<String>),
-    SetLimit(String, String, u32),
+    SetLimit(String, String, u32, Option<i64>),
+    /// A new template that starts as a team.
+    NewTeam,
+    LaunchTeam(String),
 }
 
 impl Conversation {
@@ -138,6 +166,7 @@ impl Conversation {
         state.editor = None;
         state.quick = None;
         state.notes.clear();
+        state.reviews = Default::default();
         state.selected = None;
         state.reveal_step = false;
         if let Page::Template(id) = &page {
@@ -232,7 +261,14 @@ impl Conversation {
         self.fetch_runs(None);
     }
 
-    pub(crate) fn workflow_updated(&mut self, mut run: WorkflowRun) {
+    pub(crate) fn workflow_updated(&mut self, run: WorkflowRun) {
+        self.workflow_event(Arc::new(ServerEvent::WorkflowUpdated { run }));
+    }
+
+    pub(crate) fn workflow_event(&mut self, event: Arc<ServerEvent>) {
+        let ServerEvent::WorkflowUpdated { run } = &*event else {
+            return;
+        };
         let runs = &mut self.product.workflows.runs;
         if runs
             .get(&run.id)
@@ -242,6 +278,25 @@ impl Conversation {
         }
         if matches!(&self.product.workflows.page, Some(Page::Run(id)) if *id == run.id) {
             self.product.workflows.notes.retain(|id, _| {
+                // An in-progress extra assignment survives other specialists finishing.
+                if matches!(
+                    id.as_str(),
+                    arco_proto::rpc::TEAM_AUTHOR | arco_proto::rpc::TEAM_SYNTHESIS
+                ) && run
+                    .team
+                    .as_ref()
+                    .and_then(|t| t.policy.as_ref())
+                    .is_some_and(|p| p.route == arco_proto::rpc::TeamRoute::Delegate)
+                    && run
+                        .steps
+                        .iter()
+                        .any(|s| s.step_id == *id && s.status == WorkflowStepStatus::Pending)
+                    && runs
+                        .get(&run.id)
+                        .is_some_and(|old| old.steps.len() == run.steps.len())
+                {
+                    return true;
+                }
                 run.steps
                     .iter()
                     .any(|s| s.step_id == *id && s.status == WorkflowStepStatus::AwaitingDecision)
@@ -275,7 +330,7 @@ impl Conversation {
                         })
                     })
                 }) {
-            session::landing_step(&run).map(str::to_owned)
+            session::landing_step(run).map(str::to_owned)
         } else {
             None
         };
@@ -283,8 +338,13 @@ impl Conversation {
         // role change. Localize only the display snapshot, never the store.
         let lang = assets::language(&self.product.prefs);
         let locale = &assets::product()["locales"][lang];
-        for (index, step) in run.template.steps.iter_mut().enumerate() {
-            if let Some(key) = placeholder(&step.title) {
+        let mut snapshot = RunSnapshot(event);
+        for index in 0..snapshot.template.steps.len() {
+            if let Some(key) = placeholder(&snapshot.template.steps[index].title) {
+                let ServerEvent::WorkflowUpdated { run } = Arc::make_mut(&mut snapshot.0) else {
+                    unreachable!()
+                };
+                let step = &mut run.template.steps[index];
                 let label = |k: &'static str| locale[k].as_str().unwrap_or_else(|| assets::t(k));
                 step.title = if step.kind == arco_proto::rpc::WorkflowStepKind::Human {
                     label("workflow.approval").into()
@@ -298,7 +358,7 @@ impl Conversation {
                 };
             }
         }
-        runs.insert(run.id.clone(), Arc::new(run));
+        runs.insert(snapshot.id.clone(), snapshot);
         self.product.workflows.sidebar = None;
         if let Some(id) = next {
             self.open_step_session(id);
@@ -311,13 +371,27 @@ impl Conversation {
     pub(crate) fn workflow_failed(&mut self, request: &Request) {
         let state = &mut self.product.workflows;
         match request {
-            Request::Saved { .. } | Request::StartedFromChat(_) if self.product.connected => {
-                self.fetch_templates()
-            }
+            Request::Saved { .. } if self.product.connected => self.fetch_templates(),
             Request::Runs => state.runs_load = Load::Failed,
             Request::Templates => state.templates_load = Load::Failed,
+            // The host refused a team launch, as when an agent's access changed since the
+            // preview: check again, and the user confirms what holds now.
+            Request::Started(_) | Request::StartedFromChat(_) => {
+                if let Some(editor) = state.editor.as_mut() {
+                    editor.launch_refused();
+                }
+                if let Some((_, editor)) = state.quick.as_mut() {
+                    editor.launch_refused();
+                }
+                if matches!(request, Request::StartedFromChat(_)) && self.product.connected {
+                    self.fetch_templates();
+                }
+            }
             Request::Options(agent) => {
                 if let Some(editor) = state.editor.as_mut() {
+                    editor.options_loaded(agent.clone(), &Value::Null);
+                }
+                if let Some((_, editor)) = state.quick.as_mut() {
                     editor.options_loaded(agent.clone(), &Value::Null);
                 }
             }
@@ -398,7 +472,7 @@ impl Conversation {
                                     && state
                                         .editor
                                         .as_ref()
-                                        .is_some_and(|e| e.unchanged(&reply.run.template))
+                                        .is_some_and(|e| e.launched(&reply.run.template))
                             }
                             Request::StartedFromChat(view) => {
                                 view == self.view
@@ -459,9 +533,41 @@ impl Conversation {
             }
             Request::Options(agent) => {
                 if let Some(editor) = state.editor.as_mut() {
+                    editor.options_loaded(agent.clone(), &value);
+                }
+                if let Some((_, editor)) = state.quick.as_mut() {
                     editor.options_loaded(agent, &value);
                 }
             }
+            Request::TeamPreview(generation) => {
+                let reply = serde_json::from_value::<arco_proto::rpc::WorkflowTeamPreview>(value)
+                    .map_err(|e| (e.to_string(), false));
+                for editor in state
+                    .editor
+                    .iter_mut()
+                    .chain(state.quick.iter_mut().map(|(_, e)| &mut **e))
+                {
+                    if editor.team_generation == generation {
+                        editor.team_preview(generation, reply);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    /// A failed preview fails closed. An older host without the method needs an upgrade; it
+    /// never gets an ordinary start instead.
+    pub(crate) fn team_preview_failed(&mut self, generation: u64, message: &str) {
+        let upgrade =
+            message.starts_with("Unknown workflow method") || message.starts_with("Unknown RPC");
+        let state = &mut self.product.workflows;
+        for editor in state
+            .editor
+            .iter_mut()
+            .chain(state.quick.iter_mut().map(|(_, e)| &mut **e))
+        {
+            editor.team_preview(generation, Err((message.to_owned(), upgrade)));
         }
     }
 
@@ -473,6 +579,12 @@ impl Conversation {
         }
         let active = self.workflows_open();
         let state = &mut self.product.workflows;
+        let in_team = match state.page.as_ref() {
+            Some(Page::Teams) => true,
+            Some(Page::Template(_)) => state.editor.as_ref().is_some_and(Editor::is_team),
+            Some(Page::Run(id)) => state.runs.get(id).is_some_and(|r| r.team.is_some()),
+            _ => false,
+        };
         let groups = state.sidebar.get_or_insert_with(|| {
             let mut groups: [Vec<(String, usize)>; 3] = Default::default();
             for run in state.runs.values().filter(|r| !r.archived) {
@@ -498,42 +610,60 @@ impl Conversation {
         let theme = ui.theme();
         let column = ui.column().w_fill().px(grid::EDGE).pb(4).gap(1);
         column.children(|ui| {
-            let label = assets::t("workflow.sidebar");
-            ui.row()
-                .w_fill()
-                .h(34)
-                .items_center()
-                .gap(2)
-                .children(|ui| {
-                    if ui
-                        .action_row(label, Some(active), |ui, r| {
-                            let share = if active { 1. } else { 0.25 };
-                            let icon_ink = theme.muted_foreground.mix(theme.foreground, share);
-                            let row = ui.row().w_fill().h(32).px(grid::PAD).gap(grid::PAD);
-                            let row = row.items_center().rounded(crate::sidebar::ROUND);
-                            let row = if active {
-                                crate::sidebar::open_row(row, &theme)
-                            } else {
-                                row.bg(if r.hovered() { hover } else { hover.alpha(0.) })
-                            };
-                            row.children(|ui| {
-                                let icon =
-                                    assets::icon_color_at(ui, "git-fork", false, icon_ink, 16.);
-                                ui.image(&icon).size(16, 16);
-                                ui.text(label).text_size(13.5).truncate().w_fill();
-                            });
-                        })
-                        .clicked()
-                        && (!active || !matches!(state.page, Some(Page::List)))
-                    {
-                        acts.push(Act::Open(Page::List));
-                    }
-                    if !matches!(state.page, Some(Page::Template(_)))
-                        && assets::button(ui, "plus", assets::t("workflow.newTemplate"))
-                    {
-                        acts.push(Act::Open(Page::Template(None)));
-                    }
+            for (team_page, label, icon, create) in [
+                (true, assets::t("team.hub"), "layers", "team.newTeam"),
+                (
+                    false,
+                    assets::t("workflow.sidebar"),
+                    "git-fork",
+                    "workflow.newTemplate",
+                ),
+            ] {
+                let page = if team_page { Page::Teams } else { Page::List };
+                let selected = active && team_page == in_team;
+                ui.key(label, |ui| {
+                    ui.row()
+                        .w_fill()
+                        .h(34)
+                        .items_center()
+                        .gap(2)
+                        .children(|ui| {
+                            if ui
+                                .action_row(label, Some(selected), |ui, r| {
+                                    let share = if selected { 1. } else { 0.25 };
+                                    let icon_ink =
+                                        theme.muted_foreground.mix(theme.foreground, share);
+                                    let row = ui.row().w_fill().h(32).px(grid::PAD).gap(grid::PAD);
+                                    let row = row.items_center().rounded(crate::sidebar::ROUND);
+                                    let row = if selected {
+                                        crate::sidebar::open_row(row, &theme)
+                                    } else {
+                                        row.bg(if r.hovered() { hover } else { hover.alpha(0.) })
+                                    };
+                                    row.children(|ui| {
+                                        let icon =
+                                            assets::icon_color_at(ui, icon, false, icon_ink, 16.);
+                                        ui.image(&icon).size(16, 16);
+                                        ui.text(label).text_size(13.5).truncate().w_fill();
+                                    });
+                                })
+                                .clicked()
+                                && (!active || state.page.as_ref() != Some(&page))
+                            {
+                                acts.push(Act::Open(page));
+                            }
+                            if !matches!(state.page, Some(Page::Template(_)))
+                                && assets::button(ui, "plus", assets::t(create))
+                            {
+                                acts.push(if team_page {
+                                    Act::NewTeam
+                                } else {
+                                    Act::Open(Page::Template(None))
+                                });
+                            }
+                        });
                 });
+            }
             if groups.iter().all(Vec::is_empty) {
                 return;
             }
@@ -639,14 +769,27 @@ impl Conversation {
         {
             self.load_workflows();
         }
-        let templates = &self.product.workflows.templates;
+        let state = &self.product.workflows;
+        let teams = matches!(state.page, Some(Page::Teams));
+        let templates: Vec<_> = state
+            .templates
+            .iter()
+            .filter(|t| t.team.is_some() == teams)
+            .collect();
+        let runs = || {
+            state
+                .runs
+                .values()
+                .rev()
+                .filter(|r| r.team.is_some() == teams)
+        };
         let writing: std::collections::HashSet<_> = self
             .product
             .pending
             .values()
             .filter_map(Request::writing_template)
             .collect();
-        let empty = templates.is_empty() && self.product.workflows.runs.is_empty();
+        let empty = templates.is_empty() && runs().next().is_none() && state.before.is_none();
         if empty {
             ui.column().fill().center().px(20).children(|ui| {
                 ui.column()
@@ -687,20 +830,26 @@ impl Conversation {
                                     });
                             }
                         });
-                        ui.text(assets::t("workflow.welcome"))
-                            .font_semibold()
-                            .text_size(21.)
-                            .text_align(cpui::Align::Center)
-                            .w_fill();
-                        ui.text(assets::t("workflow.intro"))
-                            .text_size(13.)
-                            .line_height(21.)
-                            .muted()
-                            .text_align(cpui::Align::Center)
-                            .w_fill();
-                        if new_button(ui) {
-                            acts.push(Act::Open(Page::Template(None)));
-                        }
+                        ui.text(assets::t(if teams {
+                            "team.hub"
+                        } else {
+                            "workflow.welcome"
+                        }))
+                        .font_semibold()
+                        .text_size(21.)
+                        .text_align(cpui::Align::Center)
+                        .w_fill();
+                        ui.text(assets::t(if teams {
+                            "team.hubHint"
+                        } else {
+                            "workflow.intro"
+                        }))
+                        .text_size(13.)
+                        .line_height(21.)
+                        .muted()
+                        .text_align(cpui::Align::Center)
+                        .w_fill();
+                        entry_card(ui, &mut acts, teams);
                     });
             });
             self.apply_workflow_acts(acts);
@@ -716,15 +865,17 @@ impl Conversation {
                     .gap(12)
                     .children(|ui| {
                         ui.row().w_fill().gap(8).items_center().children(|ui| {
-                            ui.text(assets::t("workflow.templates"))
-                                .text_size(20.)
-                                .font_semibold()
-                                .w_fill()
-                                .truncate();
-                            if new_button(ui) {
-                                acts.push(Act::Open(Page::Template(None)));
-                            }
+                            ui.text(assets::t(if teams {
+                                "team.hub"
+                            } else {
+                                "workflow.templates"
+                            }))
+                            .text_size(20.)
+                            .font_semibold()
+                            .w_fill()
+                            .truncate();
                         });
+                        entry_card(ui, &mut acts, teams);
                         for template in templates {
                             ui.row()
                                 .w_fill()
@@ -735,12 +886,23 @@ impl Conversation {
                                 .rounded(12)
                                 .border(1, theme.border)
                                 .children(|ui| {
-                                    let steps = template
-                                        .steps
-                                        .iter()
-                                        .map(|s| s.title.as_str())
-                                        .collect::<Vec<_>>()
-                                        .join(" → ");
+                                    let steps = match &template.team {
+                                        Some(team) => format!(
+                                            "{} · {} · {}",
+                                            assets::t("team.starter"),
+                                            assets::t("team.roles").replace(
+                                                "{n}",
+                                                &team.specialists.len().to_string()
+                                            ),
+                                            assets::t("team.delivery")
+                                        ),
+                                        None => template
+                                            .steps
+                                            .iter()
+                                            .map(|s| s.title.as_str())
+                                            .collect::<Vec<_>>()
+                                            .join(" → "),
+                                    };
                                     if ui
                                         .action_row(&template.name, None, |ui, _| {
                                             ui.column().w_fill().gap(2).children(|ui| {
@@ -761,6 +923,16 @@ impl Conversation {
                                             template.id.clone(),
                                         ))));
                                     }
+                                    if teams
+                                        && ui
+                                            .button(assets::t("workflow.run"))
+                                            .small()
+                                            .outline()
+                                            .disabled(!self.product.connected)
+                                            .clicked()
+                                    {
+                                        acts.push(Act::LaunchTeam(template.id.clone()));
+                                    }
                                     if ui.row().disabled(!self.product.connected).children(|ui| {
                                         assets::button(
                                             ui,
@@ -775,9 +947,9 @@ impl Conversation {
                                     }
                                 });
                         }
-                        if !self.product.workflows.runs.is_empty() {
+                        if runs().next().is_some() {
                             ui.text(assets::t("git.history")).font_semibold();
-                            for run in self.product.workflows.runs.values().rev() {
+                            for run in runs() {
                                 ui.row().w_fill().gap(6).children(|ui| {
                                     if run.archived {
                                         ui.text(assets::t("sidebar.archived")).muted();
@@ -822,17 +994,32 @@ impl Conversation {
         let board = canvas::board(&ui.theme());
         ui.column().fill().bg(board).gap(0).children(|ui| {
             run_header(ui, run, &mut acts, connected);
-            ui.column().w_fill().h_fill().children(|ui| {
-                run_canvas(
-                    ui,
-                    run,
-                    state.selected.as_deref(),
-                    reveal,
-                    &mut acts,
-                    &mut state.notes,
-                    connected,
-                )
-            });
+            if run.team.is_some() {
+                ui.column().w_fill().h_fill().children(|ui| {
+                    team_run::page(
+                        ui,
+                        run,
+                        state.selected.as_deref(),
+                        &mut acts,
+                        &mut state.notes,
+                        connected,
+                        &mut state.team_map,
+                        &mut state.reviews,
+                    )
+                });
+            } else {
+                ui.column().w_fill().h_fill().children(|ui| {
+                    run_canvas(
+                        ui,
+                        run,
+                        state.selected.as_deref(),
+                        reveal,
+                        &mut acts,
+                        &mut state.notes,
+                        connected,
+                    )
+                });
+            }
             run_bar(ui, run, &mut acts, connected);
         });
         // A card opened from the canvas never tears down the scrolling board.
@@ -897,14 +1084,18 @@ impl Conversation {
                     };
                     self.rpc(method, params, Pending::Workflow(request));
                 }
-                Act::SetLimit(run, step, limit) => {
+                Act::SetLimit(run, step, limit, version) => {
                     let pending = self.product.pending.values().any(|p| {
                         matches!(p, Pending::Workflow(Request::Limit(r,s)) if *r == run && *s == step)
                     });
                     if self.product.connected && !pending {
+                        let mut params = json!({"runId":run,"stepId":step,"limit":limit});
+                        if let Some(version) = version {
+                            params["runVersion"] = json!(version);
+                        }
                         self.rpc(
                             "workflows.setLimit",
-                            json!({"runId":run,"stepId":step,"limit":limit}),
+                            params,
                             Pending::Workflow(Request::Limit(run, step)),
                         );
                     }
@@ -913,6 +1104,23 @@ impl Conversation {
                 Act::Open(page) => self.open_workflows(page),
                 Act::OpenStep(step) => self.open_step_session(step),
                 Act::Expand(id) => self.product.workflows.expanded = id,
+                Act::NewTeam => {
+                    self.open_workflows(Page::Template(None));
+                    let agent = self
+                        .product
+                        .usable_agents()
+                        .find(|a| arco_proto::harness_of(&a.id) != "antigravity")
+                        .map(|a| a.id.clone());
+                    if let Some(editor) = self.product.workflows.editor.as_mut() {
+                        editor.apply_team(agent.as_deref());
+                    }
+                }
+                Act::LaunchTeam(id) => {
+                    self.open_workflows(Page::Template(Some(id)));
+                    if let Some(editor) = self.product.workflows.editor.as_mut() {
+                        editor.start_team_preview();
+                    }
+                }
             }
         }
     }
@@ -936,12 +1144,75 @@ fn placeholder(title: &str) -> Option<&'static str> {
     })
 }
 
-fn new_button(ui: &mut Ui<'_>) -> bool {
-    let plus = assets::icon_color_at(ui, "plus", false, ui.theme().accent_foreground, 16.);
-    ui.button(assets::t("workflow.newTemplate"))
-        .icon(&plus)
-        .primary()
-        .clicked()
+fn entry_card(ui: &mut Ui<'_>, acts: &mut Vec<Act>, teams: bool) {
+    let theme = ui.theme();
+    let card =
+        |ui: &mut Ui<'_>, title: &'static str, hint: &'static str, icon: &str, ink: cpui::Color| {
+            ui.key(title, |ui| {
+                ui.action_row(assets::t(title), None, |ui, r| {
+                    ui.row()
+                        .w_fill()
+                        .p(14)
+                        .gap(12)
+                        .rounded(16)
+                        .bg(theme.surface)
+                        .border(
+                            1,
+                            if r.hovered() || r.focused() {
+                                theme.accent
+                            } else {
+                                theme.border
+                            },
+                        )
+                        .children(|ui| {
+                            ui.column()
+                                .w(38)
+                                .h(38)
+                                .rounded(11)
+                                .bg(ink.alpha(0.12))
+                                .items_center()
+                                .justify_center()
+                                .children(|ui| {
+                                    ui.image(&assets::icon_color_at(ui, icon, false, ink, 19.))
+                                        .size(19, 19);
+                                });
+                            ui.column().w_fill().gap(3).children(|ui| {
+                                ui.row().gap(5).items_center().children(|ui| {
+                                    ui.image(&assets::icon_color_at(
+                                        ui,
+                                        "plus",
+                                        false,
+                                        theme.foreground,
+                                        13.,
+                                    ))
+                                    .size(13, 13);
+                                    ui.text(assets::t(title)).text_size(14.).font_semibold();
+                                });
+                                ui.text(assets::t(hint))
+                                    .text_size(12.5)
+                                    .line_height(18.)
+                                    .muted()
+                                    .w_fill();
+                            });
+                        });
+                })
+                .clicked()
+            })
+        };
+    if teams && card(ui, "team.entry", "team.entryHint", "layers", theme.accent) {
+        acts.push(Act::NewTeam);
+    }
+    if !teams
+        && card(
+            ui,
+            "team.flowEntry",
+            "team.flowEntryHint",
+            "git-fork",
+            theme.muted_foreground,
+        )
+    {
+        acts.push(Act::Open(Page::Template(None)));
+    }
 }
 
 fn completed(run: &WorkflowRun) -> usize {
@@ -1142,7 +1413,11 @@ fn toolbar(ui: &mut Ui<'_>, body: impl FnOnce(&mut Ui<'_>)) {
 fn run_header(ui: &mut Ui<'_>, run: &WorkflowRun, acts: &mut Vec<Act>, connected: bool) {
     toolbar(ui, |ui| {
         if assets::button(ui, "arrow-left", assets::t("workflow.templates")) {
-            acts.push(Act::Open(Page::List));
+            acts.push(Act::Open(if run.team.is_some() {
+                Page::Teams
+            } else {
+                Page::List
+            }));
         }
         assets::arco_mark(ui, 22.);
         ui.row().max_w(260).children(|ui| {
@@ -1212,10 +1487,97 @@ fn run_canvas(
     for hit in hits {
         match hit {
             Hit::Card(step) => acts.push(Act::OpenStep(step)),
-            Hit::Limit(step, limit) => acts.push(Act::SetLimit(run.id.clone(), step, limit)),
+            Hit::Limit(step, limit) => acts.push(Act::SetLimit(
+                run.id.clone(),
+                step,
+                limit,
+                run.team.as_ref().map(|_| run.updated_at),
+            )),
             Hit::Edit(_) => {}
         }
     }
+}
+
+/// Every send-back with what was asked, by whom, in which round, and the sessions that hold the
+/// rest. The run keeps these reasons after their step has taken them.
+fn team_history(ui: &mut Ui<'_>, run: &WorkflowRun, acts: &mut Vec<Act>) {
+    let Some(notes) = run.team.as_ref().map(|t| &t.send_back_notes) else {
+        return;
+    };
+    if notes.is_empty() {
+        return;
+    }
+    let theme = ui.theme();
+    let title = |id: &str| {
+        run.template
+            .steps
+            .iter()
+            .find(|s| s.id == id)
+            .map_or(id, |s| s.title.as_str())
+            .to_owned()
+    };
+    let linked = |id: &str| {
+        run.steps
+            .iter()
+            .any(|s| s.step_id == id && s.thread_id.is_some())
+    };
+    ui.column().w_fill().max_w(560).gap(8).children(|ui| {
+        ui.text(assets::t("team.history"))
+            .text_size(12.5)
+            .font_semibold()
+            .muted();
+        for (i, note) in notes.iter().enumerate() {
+            ui.key(("send-back", i), |ui| {
+                ui.column()
+                    .w_fill()
+                    .p(12)
+                    .gap(6)
+                    .rounded(14)
+                    .bg(theme.surface)
+                    .border(1, theme.danger.alpha(0.22))
+                    .children(|ui| {
+                        ui.row().w_fill().gap(8).items_center().children(|ui| {
+                            ui.text(format!(
+                                "{} → {}",
+                                team_run::note_source(run, note),
+                                title(&note.to_step)
+                            ))
+                            .text_size(13.)
+                            .font_semibold()
+                            .truncate()
+                            .w_fill();
+                            ui.text(
+                                assets::t("workflow.round").replace("{n}", &note.round.to_string()),
+                            )
+                            .text_size(12.)
+                            .muted();
+                        });
+                        for comment in &note.comments {
+                            ui.text(format_args!("• {comment}"))
+                                .text_size(12.5)
+                                .w_fill();
+                        }
+                        ui.row().w_fill().gap(6).flex_wrap().children(|ui| {
+                            for id in [note.from_step.as_str(), note.to_step.as_str()] {
+                                if linked(id)
+                                    && ui
+                                        .button(format!(
+                                            "{} · {}",
+                                            assets::t("team.openSession"),
+                                            title(id)
+                                        ))
+                                        .small()
+                                        .outline()
+                                        .clicked()
+                                {
+                                    acts.push(Act::OpenStep(id.to_owned()));
+                                }
+                            }
+                        });
+                    });
+            });
+        }
+    });
 }
 
 fn step_actions(
@@ -1227,16 +1589,63 @@ fn step_actions(
     notes: &mut BTreeMap<String, DecisionDraft>,
     connected: bool,
 ) {
+    let step = def.id.as_str();
+    let attention = run.attention.iter().find(|a| a.step_id == step);
+    if run.status == WorkflowRunStatus::Stopped
+        && let Some(attention) = attention
+    {
+        // The run is over but this step's session did not stop: its own stop ends it. Continue
+        // would be refused, so it is not offered.
+        let theme = ui.theme();
+        ui.column().w_fill().gap(8).children(|ui| {
+            ui.text(&attention.reason)
+                .text_size(11.)
+                .text_color(theme.danger)
+                .w_fill();
+            if state.thread_id.is_some()
+                && ui
+                    .button(assets::t("team.stopInSession"))
+                    .small()
+                    .outline()
+                    .clicked()
+            {
+                acts.push(Act::OpenStep(def.id.clone()));
+            }
+        });
+        return;
+    }
     if matches!(
         run.status,
         WorkflowRunStatus::Stopped | WorkflowRunStatus::Done
     ) {
         return;
     }
-    let step = def.id.as_str();
-    let attention = run.attention.iter().find(|a| a.step_id == step);
     let deciding = state.status == WorkflowStepStatus::AwaitingDecision
         || attention.is_some_and(|a| a.remedy == WorkflowRemedy::Decide);
+    if deciding
+        && step == arco_proto::rpc::TEAM_COORDINATOR
+        && let Some(team) = &run.team
+        && team.selection.is_none()
+        && !team.assignments.is_empty()
+    {
+        ui.column().w_fill().gap(8).children(|ui| {
+            ui.text(assets::t("team.proposed")).font_semibold().w_fill();
+            for (i, task) in team.assignments.iter().enumerate() {
+                let title = team.members.iter().find(|m| m.role_id == task.role).map_or(task.role.as_str(), |m| m.title.as_str());
+                ui.text(format!("{} · {}", i+1, title)).text_size(13.).font_medium().w_fill();
+                ui.text(&task.task).text_size(13.).w_fill();
+            }
+            ui.row().w_fill().gap(8).disabled(!connected).children(|ui| {
+                if ui.button(assets::t("team.dispatch")).primary().small().clicked() {
+                    acts.push(Act::Rpc("workflows.decide", json!({"runId": run.id, "stepId":step,"decision":"dispatch","runVersion":run.updated_at})));
+                }
+                if ui.button(assets::t("workflow.stopRun")).small().ghost().clicked() {
+                    acts.push(Act::Rpc("workflows.stop", json!({"runId":run.id})));
+                }
+            });
+        });
+        return;
+    }
     let running = matches!(
         state.status,
         WorkflowStepStatus::Running
@@ -1263,12 +1672,93 @@ fn step_actions(
                 decision_controls(ui, run, def, notes, connected, acts);
                 return;
             }
+            if step==arco_proto::rpc::TEAM_VERIFIER && attention.is_some() && state.pending_message.is_none() && run.team.as_ref().and_then(|t|t.evidence.as_ref()).is_some_and(|e|e.failure.is_some()) &&
+                run.template.steps.iter().zip(&run.steps).any(|(d,s)|d.id==arco_proto::rpc::TEAM_ACCEPTANCE && d.send_back_limit>s.send_back_used) {
+                let draft=notes.entry(step.into()).or_default();
+                ui.row().w_fill().gap(5).children(|ui|{
+                    ui.text_input(&mut draft.note).w_fill().placeholder(assets::t("team.sendBackReason")).aria_label(assets::t("team.sendBackReason"));
+                    if ui.button(assets::t("workflow.sendBack")).small().disabled(!connected||draft.note.trim().is_empty()).clicked(){
+                        acts.push(Act::Rpc("workflows.decide",json!({"runId":run.id,"stepId":step,"decision":"send_back","note":draft.note.trim(),"runVersion":run.updated_at})));
+                    }
+                });
+            }
+            // A team step that asks something waits for the user in its session.
+            if run.team.is_some()
+                && attention.is_none()
+                && state.status == WorkflowStepStatus::AwaitingInput
+            {
+                ui.text(assets::t("team.answerInSession"))
+                    .text_size(12.)
+                    .muted()
+                    .w_fill();
+                if state.thread_id.is_some()
+                    && ui
+                        .button(assets::t("team.openSession"))
+                        .small()
+                        .primary()
+                        .clicked()
+                {
+                    acts.push(Act::OpenStep(def.id.clone()));
+                }
+                return;
+            }
+            // Its last message may have arrived: resend only after checking the history.
+            if run
+                .team
+                .as_ref()
+                .is_some_and(|t| t.unknown_delivery.contains(&def.id))
+            {
+                let hint = if state.thread_id.is_some() {
+                    assets::t("team.notDeliveredHint").to_owned()
+                } else {
+                    unlinked_hint(run, step)
+                };
+                ui.text(hint).text_size(12.).muted().w_fill();
+                if state.thread_id.is_some()
+                    && ui
+                        .button(assets::t("team.checkHistory"))
+                        .small()
+                        .outline()
+                        .clicked()
+                {
+                    acts.push(Act::OpenStep(def.id.clone()));
+                }
+                ui.row()
+                    .w_fill()
+                    .gap(6)
+                    .disabled(!connected)
+                    .children(|ui| {
+                        if ui
+                            .button(assets::t("team.notDelivered"))
+                            .small()
+                            .outline()
+                            .clicked()
+                        {
+                            // Names the run the user checked: a late confirmation fails.
+                            acts.push(Act::Rpc(
+                                "workflows.resume",
+                                json!({"runId": run.id, "stepId": step, "notDelivered": true,
+                                    "runVersion": run.updated_at}),
+                            ));
+                        }
+                        if ui
+                            .button(assets::t("workflow.stopRun"))
+                            .small()
+                            .ghost()
+                            .clicked()
+                        {
+                            acts.push(Act::Rpc("workflows.stop", json!({"runId": run.id})));
+                        }
+                    });
+                return;
+            }
             ui.row()
                 .w_fill()
                 .gap(6)
                 .disabled(!connected)
                 .children(|ui| {
-                    let params = || json!({"runId": run.id, "stepId": step});
+                    let version=run.team.as_ref().map(|_|run.updated_at);
+                    let params = || json!({"runId": run.id, "stepId": step, "runVersion":version});
                     if attention.is_some() {
                         let label =
                             if attention.is_some_and(|a| a.remedy == WorkflowRemedy::RaiseLimit) {
@@ -1276,17 +1766,38 @@ fn step_actions(
                             } else {
                                 assets::t("workflow.continue")
                             };
+                        let used = if run.team.is_some() && def.kind == WorkflowStepKind::Agent {
+                            team_run::review_used(run)
+                        } else {
+                            state.send_back_used
+                        };
                         let exhausted = attention
                             .is_some_and(|a| a.remedy == WorkflowRemedy::RaiseLimit)
-                            && state.send_back_used >= arco_proto::rpc::MAX_SEND_BACK_LIMIT;
+                            && used >= arco_proto::rpc::MAX_SEND_BACK_LIMIT;
                         if !exhausted && ui.button(label).primary().small().clicked() {
-                            acts.push(Act::Rpc("workflows.resume", params()));
+                            if run.team.is_some() && attention.is_some_and(|a|a.remedy==WorkflowRemedy::RaiseLimit) {
+                                acts.push(Act::SetLimit(run.id.clone(),step.to_owned(),used+1,version));
+                            } else { acts.push(Act::Rpc("workflows.resume", params())); }
                         }
                     } else if ui.button(assets::t("workflow.stopStep")).small().clicked() {
                         acts.push(Act::Rpc("workflows.stopStep", params()));
                     }
                 });
         });
+}
+
+/// Where to check the history of a step that has no linked session: the agent's own list, in the
+/// run's folder.
+pub(crate) fn unlinked_hint(run: &WorkflowRun, step: &str) -> String {
+    let agent = run
+        .team
+        .as_ref()
+        .and_then(|t| t.members.iter().find(|m| m.role_id == step))
+        .and_then(|m| m.agent_id.clone())
+        .unwrap_or_default();
+    assets::t("team.notDeliveredUnlinked")
+        .replace("{agent}", &agent)
+        .replace("{cwd}", &run.cwd)
 }
 
 fn decision_controls(
@@ -1298,9 +1809,59 @@ fn decision_controls(
     acts: &mut Vec<Act>,
 ) {
     let step = def.id.as_str();
-    let allow_return = !def.send_back.is_empty();
+    let team = run.team.is_some();
+    let used = if team && def.kind == WorkflowStepKind::Agent {
+        team_run::review_used(run)
+    } else {
+        run.steps
+            .iter()
+            .find(|s| s.step_id == step)
+            .map_or(0, |s| s.send_back_used)
+    };
+    // A team sends back within its limit only; past it the work can still be approved.
+    let left = !team || used < def.send_back_limit;
+    let allow_return = !def.send_back.is_empty() && left;
+    // A team decision names the run it was made on, so it cannot settle a later round.
+    let version = team.then_some(run.updated_at);
+    let integrate = team
+        && step == arco_proto::rpc::TEAM_AUTHOR
+        && run
+            .team
+            .as_ref()
+            .and_then(|t| t.policy.as_ref())
+            .is_some_and(|p| p.writers.is_some());
+    let report = team
+        && step == arco_proto::rpc::TEAM_ACCEPTANCE
+        && run
+            .team
+            .as_ref()
+            .and_then(|t| t.policy.as_ref())
+            .is_none_or(|p| p.check.is_none());
+    if integrate {
+        ui.text(assets::t("team.integrateHint"))
+            .text_size(12.)
+            .w_fill();
+        for s in &run.steps {
+            if let Some(path) = &s.cwd {
+                ui.text(format!(
+                    "{} · {path}\n{}",
+                    s.step_id,
+                    s.result.as_deref().unwrap_or_default()
+                ))
+                .text_size(12.)
+                .w_fill()
+                .selectable();
+            }
+        }
+    }
     let mut empty = DecisionDraft::default();
     let draft = notes.get_mut(step).unwrap_or(&mut empty);
+    if !def.send_back.is_empty() && !left {
+        let text = assets::t("team.noSendBacksLeft")
+            .replace("{used}", &used.to_string())
+            .replace("{limit}", &def.send_back_limit.to_string());
+        ui.text(text).text_size(12.).muted().w_fill();
+    }
     if allow_return {
         let mut quiet = ui.theme();
         quiet.ring = quiet.accent.alpha(0.10);
@@ -1328,23 +1889,35 @@ fn decision_controls(
                     }
                 });
             }
-            let label = assets::t("review.add");
+            let label = assets::t(if team {
+                "team.sendBackReason"
+            } else {
+                "review.add"
+            });
             ui.text_input(&mut draft.note)
                 .aria_label(label)
                 .placeholder(label)
                 .w_fill();
         });
     }
+    // A team needs a reason to send back.
+    let reason = !team || !draft.note.trim().is_empty();
     ui.row().w_fill().gap(7).justify_end().disabled(!connected).children(|ui|{
-        if allow_return && ui.button(assets::t("workflow.sendBack")).small().outline().clicked(){
+        if allow_return
+            && ui.button(assets::t("workflow.sendBack")).small().outline().disabled(!reason).clicked()
+        {
             let decision=if draft.target.is_empty(){arco_proto::rpc::WorkflowDecision::SendBack}
                 else{arco_proto::rpc::WorkflowDecision::SendBackTo{target:draft.target.clone()}};
+            let note = draft.note.trim();
             acts.push(Act::Rpc("workflows.decide",json!({
-                "runId":run.id,"stepId":step,"decision":decision,"note":(!draft.note.is_empty()).then_some(&draft.note)
+                "runId":run.id,"stepId":step,"decision":decision,"note":(!note.is_empty()).then_some(note),
+                "runVersion":version
             })));
         }
-        if ui.button(assets::t("workflow.approve")).primary().small().clicked(){
-            acts.push(Act::Rpc("workflows.decide",json!({"runId":run.id,"stepId":step,"decision":"approve"})));
+        let (label,decision)=if integrate {("team.integrate","integrate")}else if report {("team.acceptReport","accept_report")}else{("workflow.approve","approve")};
+        if ui.button(assets::t(label)).primary().small().clicked(){
+            acts.push(Act::Rpc("workflows.decide",json!({"runId":run.id,"stepId":step,"decision":decision,
+                "runVersion":version})));
         }
     });
     if !empty.note.is_empty() || !empty.target.is_empty() {
@@ -1385,6 +1958,17 @@ fn run_bar(ui: &mut Ui<'_>, run: &WorkflowRun, acts: &mut Vec<Act>, connected: b
             .replace("{step}", &title(&attention.step_id))
             .replace("{reason}", &attention.reason);
         (theme.danger, text, Some(attention.step_id.clone()))
+    } else if let Some(state) = waiting.filter(|s| {
+        run.team.is_some()
+            && s.step_id == arco_proto::rpc::TEAM_ACCEPTANCE
+            && s.status == WorkflowStepStatus::AwaitingDecision
+    }) {
+        // A normal acceptance is not a run that got stuck.
+        (
+            theme.warning,
+            assets::t("team.awaitingAcceptance").to_owned(),
+            Some(state.step_id.clone()),
+        )
     } else if let Some(state) = waiting {
         let text = assets::t("workflow.runStuck")
             .replace("{step}", &title(&state.step_id))

@@ -8,7 +8,12 @@
 
 mod driver;
 mod engine;
+mod evidence;
+mod launch;
+#[cfg(windows)]
+mod review_watch;
 mod store;
+mod team;
 #[cfg(test)]
 mod tests;
 pub(crate) mod texts;
@@ -27,12 +32,15 @@ use arco_proto::{
         CreateWorktreeParams, ErrorCode, ServerEvent, ThreadStartParams, ThreadUpdateParams,
         WorkflowArchiveParams, WorkflowDecideParams, WorkflowRun, WorkflowRunStatus,
         WorkflowRunsParams, WorkflowRunsResult, WorkflowSetLimitParams, WorkflowStartParams,
-        WorkflowStepKind, WorkflowStepParams, WorkflowStepState, WorkflowStepStatus, WorkflowTask,
+        WorkflowStep, WorkflowStepKind, WorkflowStepParams, WorkflowStepStatus, WorkflowTask,
         WorkflowTemplate, WorkflowTemplatesResult,
     },
 };
 
 use crate::{Core, bad_request, files, home::WorkflowLink, internal, not_found, now};
+#[cfg(test)]
+use driver::drift as driver_drift;
+pub(crate) use driver::team_write;
 use engine::{Effect, Machine};
 pub(crate) use texts::Lang;
 
@@ -52,13 +60,41 @@ pub(crate) struct Workflows {
     book: Mutex<Book>,
     stopped: std::sync::Condvar,
     templates: Mutex<()>,
+    previews: launch::Previews,
 }
 
 #[derive(Default)]
 struct Book {
     // Only live runs need to stay resident. History is read by page on demand.
-    runs: HashMap<String, WorkflowRun>,
+    runs: HashMap<String, PublishedRun>,
+    // A hint for preflight only. The decision still reads the authoritative run under lock.
+    last_decision: Option<PublishedRun>,
+    #[cfg(windows)]
+    watches: HashMap<String, review_watch::Cache>,
     jobs: HashMap<(String, String), Arc<driver::Job>>,
+    /// The latest delivery launched per step, until its receipt settles or its job ends without
+    /// one. A late receipt applies only to its own message, never to one sent after it.
+    deliveries: HashMap<(String, String), u64>,
+}
+
+/// Keep the same immutable payload in the active cache and the event queue.
+/// A driver update needs no RPC reply, so only callers returning a run copy it.
+#[derive(Clone)]
+struct PublishedRun(Arc<ServerEvent>);
+
+impl PublishedRun {
+    fn new(run: WorkflowRun) -> Self {
+        Self(Arc::new(ServerEvent::WorkflowUpdated { run }))
+    }
+    fn run(&self) -> &WorkflowRun {
+        let ServerEvent::WorkflowUpdated { run } = &*self.0 else {
+            unreachable!()
+        };
+        run
+    }
+    fn reply(self) -> WorkflowRun {
+        self.run().clone()
+    }
 }
 
 fn active(s: WorkflowStepStatus) -> bool {
@@ -88,6 +124,15 @@ impl Core {
         if template.updated_at != previous.as_ref().map_or(0, |t| t.updated_at) {
             return Err(bad_request(
                 "Workflow changed or was deleted. Reopen the template before saving.",
+            ));
+        }
+        // An older client that drops `team` cannot turn a team into a graph, nor the reverse.
+        if previous
+            .as_ref()
+            .is_some_and(|p| p.team.is_some() != template.team.is_some())
+        {
+            return Err(bad_request(
+                "A team stays a team and a workflow stays a workflow. Create a new one instead.",
             ));
         }
         template.updated_at =
@@ -147,12 +192,14 @@ impl Core {
 
     fn read_run(&self, book: &Book, id: &str) -> Result<WorkflowRun> {
         if let Some(run) = book.runs.get(id) {
-            return Ok(run.clone());
+            return Ok(run.run().clone());
         }
-        let mut run: WorkflowRun = store::load(&self.home, store::RUNS, id)?
-            .ok_or_else(|| not_found("Unknown workflow run"))?;
+        let (mut run, team_file): (WorkflowRun, bool) =
+            store::load_run(&self.home, id)?.ok_or_else(|| not_found("Unknown workflow run"))?;
         check_shape(&run.template)?;
-        if run.id != id
+        // A team run outside its own folder is not one this core wrote.
+        if run.team.is_some() != team_file
+            || run.id != id
             || run.steps.len() != run.template.steps.len()
             || run.steps.iter().zip(&run.template.steps).any(|(s, d)| {
                 s.step_id != d.id
@@ -168,7 +215,12 @@ impl Core {
             m.restore();
             m.refresh();
             run.updated_at = now().max(run.updated_at.saturating_add(1));
-            store::save(&self.home, store::RUNS, id, &run)?;
+            store::save(
+                &self.home,
+                store::run_kind(run.team.is_some(), id),
+                id,
+                &run,
+            )?;
         }
         Ok(run)
     }
@@ -192,8 +244,14 @@ impl Core {
 
     pub(crate) async fn start_workflow(
         self: &Arc<Self>,
-        params: WorkflowStartParams,
+        mut params: WorkflowStartParams,
     ) -> Result<WorkflowRun> {
+        if let Some(WorkflowTask::Team { team }) = params
+            .task
+            .take_if(|task| matches!(task, WorkflowTask::Team { .. }))
+        {
+            return self.start_team(params, team).await;
+        }
         let core = self.clone();
         let mut run = tokio::task::spawn_blocking(move || {
             let template: WorkflowTemplate =
@@ -205,6 +263,11 @@ impl Core {
             {
                 return Err(bad_request(
                     "Workflow changed. Review the template before starting.",
+                ));
+            }
+            if template.team.is_some() {
+                return Err(bad_request(
+                    "Start a team with its preview and one task for the team",
                 ));
             }
             core.check_template(&template)?;
@@ -225,6 +288,7 @@ impl Core {
             let effects = machine.effects;
             let mut book = core.workflows.book.lock().unwrap();
             core.commit_run(&mut book, run, effects)
+                .map(PublishedRun::reply)
         })
         .await
         .map_err(internal)?
@@ -234,8 +298,61 @@ impl Core {
         self: &Arc<Self>,
         params: WorkflowDecideParams,
     ) -> Result<WorkflowRun> {
+        // Hash outside the book lock. The version is checked again before publishing.
+        if params.run_version.is_some()
+            && matches!(
+                params.decision,
+                arco_proto::rpc::WorkflowDecision::Approve
+                    | arco_proto::rpc::WorkflowDecision::AcceptReport
+            )
+        {
+            let recent = self.workflows.book.lock().unwrap().last_decision.clone();
+            let loaded;
+            let shown = if let Some(run) = recent
+                .as_ref()
+                .map(PublishedRun::run)
+                .filter(|r| r.id == params.run_id && Some(r.updated_at) == params.run_version)
+            {
+                run
+            } else {
+                loaded = self.workflow_run(&params.run_id)?;
+                &loaded
+            };
+            if shown.team.is_some()
+                && shown.steps.iter().any(|s| {
+                    s.step_id == params.step_id
+                        && (s.status == WorkflowStepStatus::AwaitingDecision
+                            || shown.attention.iter().any(|a| {
+                                a.step_id == params.step_id
+                                    && a.remedy == arco_proto::rpc::WorkflowRemedy::Decide
+                            }))
+                })
+                && (params.step_id == arco_proto::rpc::TEAM_ACCEPTANCE
+                    || shown.team.as_ref().is_some_and(|t| {
+                        t.members.iter().any(|m| {
+                            m.role_id == params.step_id
+                                && m.role == arco_proto::rpc::WorkflowTeamRole::Reviewer
+                        })
+                    }))
+            {
+                engine::check_version(shown, params.run_version)?;
+                if let Err(error) = evidence::current(shown) {
+                    self.apply(&params.run_id, |m| {
+                        m.check_version(params.run_version)?;
+                        m.invalidate(&error.message);
+                        Ok(())
+                    })?;
+                    return Err(error);
+                }
+            }
+        }
         self.apply(&params.run_id, |machine| {
-            machine.decide(&params.step_id, params.decision, params.note.as_deref())
+            machine.decide(
+                &params.step_id,
+                params.decision,
+                params.note.as_deref(),
+                params.run_version,
+            )
         })
     }
 
@@ -244,6 +361,7 @@ impl Core {
         params: WorkflowSetLimitParams,
     ) -> Result<WorkflowRun> {
         self.apply(&params.run_id, |machine| {
+            machine.check_version(params.run_version)?;
             machine.set_limit(&params.step_id, params.limit)
         })
     }
@@ -267,7 +385,11 @@ impl Core {
         }
         self.apply(&params.run_id, |machine| {
             self.recover_session(machine.run, &params.step_id);
-            machine.resume(&params.step_id)
+            machine.resume(
+                &params.step_id,
+                params.not_delivered.unwrap_or(false),
+                params.run_version,
+            )
         })
     }
 
@@ -275,7 +397,10 @@ impl Core {
         self: &Arc<Self>,
         params: WorkflowStepParams,
     ) -> Result<WorkflowRun> {
-        self.apply(&params.run_id, |machine| machine.stop_step(&params.step_id))
+        self.apply(&params.run_id, |machine| {
+            machine.check_version(params.run_version)?;
+            machine.stop_step(&params.step_id)
+        })
     }
 
     pub(crate) fn stop_workflow(self: &Arc<Self>, run_id: &str) -> Result<WorkflowRun> {
@@ -326,6 +451,7 @@ impl Core {
         machine.refresh();
         let effects = machine.effects;
         self.commit_run(&mut book, run, effects)
+            .map(PublishedRun::reply)
     }
 
     fn commit_run(
@@ -333,7 +459,7 @@ impl Core {
         book: &mut Book,
         mut run: WorkflowRun,
         effects: Vec<Effect>,
-    ) -> Result<WorkflowRun> {
+    ) -> Result<PublishedRun> {
         for effect in &effects {
             let step = match effect {
                 Effect::Start { step, .. } | Effect::Send { step, .. } => step,
@@ -343,7 +469,12 @@ impl Core {
             }
         }
         run.updated_at = now().max(run.updated_at.saturating_add(1));
-        store::save(&self.home, store::RUNS, &run.id, &run)?;
+        store::save(
+            &self.home,
+            store::run_kind(run.team.is_some(), &run.id),
+            &run.id,
+            &run,
+        )?;
         for ((id, step), job) in &book.jobs {
             if *id == run.id
                 && run
@@ -354,16 +485,41 @@ impl Core {
                 job.cancel();
             }
         }
+        let published = PublishedRun::new(run);
+        let run = published.run();
         if run.steps.iter().any(|s| active(s.status)) {
-            book.runs.insert(run.id.clone(), run.clone());
+            book.runs.insert(run.id.clone(), published.clone());
         } else {
+            // A delivery number stays until its receipt settles, also for a stopped step: the
+            // agent may still confirm the message. Its job or its receipt removes it.
             book.runs.remove(&run.id);
+            #[cfg(windows)]
+            book.watches.remove(&run.id);
         }
-        self.publish(ServerEvent::WorkflowUpdated { run: run.clone() });
+        if run.team.is_some()
+            && run.status == WorkflowRunStatus::NeedsAttention
+            && (run
+                .steps
+                .iter()
+                .any(|s| s.status == WorkflowStepStatus::AwaitingDecision)
+                || run
+                    .attention
+                    .iter()
+                    .any(|a| a.remedy == arco_proto::rpc::WorkflowRemedy::Decide))
+        {
+            book.last_decision = Some(published.clone());
+        } else if book
+            .last_decision
+            .as_ref()
+            .is_some_and(|r| r.run().id == run.id)
+        {
+            book.last_decision = None;
+        }
+        self.broadcast(published.0.clone());
         for effect in effects {
-            self.launch(book, &run.id, effect);
+            self.launch(book, run, effect);
         }
-        Ok(run)
+        Ok(published)
     }
 
     fn link_step(&self, run: &str, step: &str, thread: &str) -> Result<()> {
@@ -421,10 +577,19 @@ impl Core {
     }
 
     fn check_template(&self, template: &WorkflowTemplate) -> Result<()> {
-        check_shape(template)?;
+        let roles: Vec<&WorkflowStep> = match &template.team {
+            Some(team) => {
+                team::check_team(template)?;
+                team::roles(team).into_iter().map(|(_, s)| s).collect()
+            }
+            None => {
+                check_shape(template)?;
+                template.steps.iter().collect()
+            }
+        };
         let registry = self.registry();
-        for step in &template.steps {
-            if step.kind != WorkflowStepKind::Agent {
+        for step in roles {
+            if step.kind != WorkflowStepKind::Agent || step.agent_id.is_none() {
                 continue;
             }
             let agent = step.agent_id.as_deref().unwrap_or_default();
@@ -448,6 +613,9 @@ fn new_run(
     let (task, step_tasks) = match task {
         None => (None, None),
         Some(WorkflowTask::Shared(text)) => (Some(text), None),
+        Some(WorkflowTask::Team { .. }) => {
+            return Err(bad_request("Start a team from a saved team"));
+        }
         Some(WorkflowTask::Scoped { shared, mut steps }) => {
             if steps.len() > template.steps.len()
                 || steps.keys().any(|id| {
@@ -468,18 +636,7 @@ fn new_run(
     let steps = template
         .steps
         .iter()
-        .map(|step| WorkflowStepState {
-            step_id: step.id.clone(),
-            status: WorkflowStepStatus::Pending,
-            thread_id: None,
-            cwd: None,
-            rounds: 0,
-            sent_back: 0,
-            send_back_used: 0,
-            feedback: Vec::new(),
-            pending_message: None,
-            result: None,
-        })
+        .map(|step| engine::new_state(&step.id))
         .collect();
     let created = now();
     Ok(WorkflowRun {
@@ -490,6 +647,7 @@ fn new_run(
         step_tasks,
         status: WorkflowRunStatus::Running,
         steps,
+        team: None,
         send_backs: BTreeMap::new(),
         attention: Vec::new(),
         archived: false,

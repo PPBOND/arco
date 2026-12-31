@@ -8,7 +8,7 @@ import { ArcoMark } from "~/components/ArcoMark";
 import { isAccessOption, isDangerChoice, localizeOption } from "~/components/chat/composerOptions";
 import {
   ArrowLeftIcon, ArrowRightIcon, BotIcon, CircleCheckIcon, BrainIcon, ChevronDownIcon, CornerDownRightIcon,
-  ExternalLinkIcon, GitBranchIcon, HandIcon, LockIcon, PencilIcon, PlayIcon, PlusIcon,
+  ExternalLinkIcon, GitBranchIcon, HandIcon, LayersIcon, LockIcon, PencilIcon, PlayIcon, PlusIcon,
   SlidersHorizontalIcon, Trash2Icon, Undo2Icon, XIcon,
 } from "~/components/icons";
 import { Dialog, DialogPopup, DialogTitle } from "~/components/ui/overlay";
@@ -22,6 +22,9 @@ import { actions, useFullAccess, useStore } from "~/state/store";
 import { toast } from "~/state/toast";
 import { workflowActions } from "~/state/workflows";
 import { optionLabels, WorkflowCanvas, WorkflowMark } from "./WorkflowCanvas";
+import { blankTeam } from "./team";
+import { TeamEditor } from "./TeamEditor";
+import { TeamStartPanel } from "./TeamStart";
 
 /** Google does not allow orchestrators to dispatch tasks to Antigravity under consumer sign-in. */
 const POLICY_AGENT = "antigravity";
@@ -207,6 +210,9 @@ export function TemplateEditor({ initial }: { initial: WorkflowTemplate }) {
     return saved;
   };
 
+  // A team has no graph to draw: its roles have their own editor.
+  if (template.team) return <TeamEditor initial={template} />;
+
   return (
     <div className="wf-board flex-col">
         <div className="wf-toolbar">
@@ -249,11 +255,12 @@ export function TemplateEditor({ initial }: { initial: WorkflowTemplate }) {
               {([
                 { title: "workflow.addAgentStep", hint: "workflow.agentHint", icon: BotIcon, tone: "bg-primary/10 text-primary", select: () => addAfter("agent") },
                 { title: "workflow.addHumanStep", hint: "workflow.humanHint", icon: HandIcon, tone: "bg-warning/10 text-warning", select: () => addAfter("human") },
+                { title: "team.starter", hint: "team.starterHint", icon: LayersIcon, tone: "bg-primary/10 text-primary", select: () => setTemplate(blankTeam(t, defaultAgent)) },
                 { title: "workflow.fixFlow", hint: "workflow.fixHint", icon: CircleCheckIcon, tone: "bg-success/10 text-success", select: () => applyStarter(false) },
                 { title: "workflow.reviewFlow", hint: "workflow.reviewHint", icon: GitBranchIcon, tone: "bg-primary/10 text-primary", select: () => applyStarter(true) },
               ] as const).map(({ title, hint, icon: Icon, tone, select }) => (
                 <div key={title}>
-                  {title === "workflow.fixFlow" && <h3 className="mt-2 mb-3 text-sm font-semibold">{t("workflow.starters")}</h3>}
+                  {title === "team.starter" && <h3 className="mt-2 mb-3 text-sm font-semibold">{t("workflow.starters")}</h3>}
                   <button type="button" onClick={select}
                     className="flex w-full cursor-pointer items-center gap-3 rounded-2xl border bg-card p-4 text-start hover:border-primary focus-visible:ring-2 focus-visible:ring-primary">
                     <Icon className={cn("size-10 shrink-0 rounded-xl p-2.5", tone)} />
@@ -526,12 +533,22 @@ function parallelTitles(steps: WorkflowStep[]) {
   return agents.filter((a) => agents.some((b) => a.id !== b.id && !a.before.has(b.id) && !b.before.has(a.id))).map((s) => s.title);
 }
 
-export function StartPanel({ template, save, initialCwd, onClose }: {
+type StartProps = {
+  initialRoute?: import("~/api/bindings/TeamRoute").TeamRoute;
+  initialMode?: import("~/api/bindings/WorkflowTeamMode").WorkflowTeamMode;
+  draftText?: string;
   template: WorkflowTemplate;
   save?: (navigate: boolean) => Promise<WorkflowTemplate | null>;
   initialCwd?: string | null;
   onClose: () => void;
-}) {
+};
+
+/** A team starts from its confirmed preview, never as an ordinary graph. */
+export function StartPanel(props: StartProps) {
+  return props.template.team ? <TeamStartPanel {...props} /> : <GraphStartPanel {...props} />;
+}
+
+function GraphStartPanel({ template, save, initialCwd, onClose }: StartProps) {
   const t = useT();
   const projects = useStore((s) => s.projects).filter((p) => p.exists && !p.hidden);
   const isolates = useFullAccess();

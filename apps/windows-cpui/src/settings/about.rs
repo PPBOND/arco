@@ -9,6 +9,19 @@ impl Conversation {
             let (checking, busy) = self.update_activity();
             self.update_controls(ui, checking, busy);
             self.update_progress(ui, busy);
+            #[cfg(windows)]
+            if !self.remote_files() {
+                row_divider(ui);
+                let mut enabled = self.product.prefs["desktopUpdateReminders"] != false;
+                if switch_row(
+                    ui,
+                    "update.reminders",
+                    Some("update.remindersHint"),
+                    &mut enabled,
+                ) {
+                    self.pref("desktopUpdateReminders", json!(enabled));
+                }
+            }
             self.release_notes(ui);
         });
         self.host_info(ui);

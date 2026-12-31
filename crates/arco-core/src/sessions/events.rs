@@ -23,7 +23,13 @@ enum Delivery {
 type UsageJob = tokio::task::JoinHandle<()>;
 
 /// How agents call the mode in which they only plan.
-const PLAN: &str = "plan";
+pub(super) const PLAN: &str = "plan";
+
+/// The tools by which an agent asks to leave its plan mode. Approving one of them is the user's
+/// choice of the settings that follow; no other request is.
+pub(super) fn leaves_plan(tool: &str) -> bool {
+    matches!(tool, "ExitPlanMode" | "exit_plan_mode")
+}
 
 impl Thread {
     pub(super) fn listen(
@@ -209,15 +215,29 @@ impl Thread {
             else {
                 return;
             };
-            let (id, agent, before_plan) = {
-                let state = thread.state.lock().unwrap();
+            let (id, agent, before_plan, approved) = {
+                let mut state = thread.state.lock().unwrap();
                 let before_plan = state.before_plan.clone();
+                // Only the option that left the plan right after the user approved.
+                let approved = std::mem::take(&mut state.left_plan);
                 (
                     state.summary.id.clone(),
                     state.summary.agent_id.clone(),
                     before_plan,
+                    approved,
                 )
             };
+            if let Some(left) = approved
+                && let Some(option) = options.iter().find(|o| o.id == left)
+            {
+                // Approval to leave plan mode is an explicit choice for a team step.
+                let changes = vec![(option.id.clone(), option.current_value.clone())];
+                let (core, id) = (core.clone(), id.clone());
+                let _ = tokio::task::spawn_blocking(move || {
+                    core.workflow_settings_confirmed(&id, &changes)
+                })
+                .await;
+            }
             if core.managed_thread(&id) {
                 return;
             }
@@ -505,6 +525,9 @@ impl Timeline {
                 let options = session.and_then(|s| s.current_options()).unwrap_or(options);
                 let before = std::mem::take(&mut self.options);
                 self.set_options(&options);
+                // An answer of the user counts for the next change only, decided now: an approval
+                // ends the plan that follows it, and nothing that comes after another change.
+                let resolved = self.options != before && std::mem::take(&mut self.user_resolved);
                 for option in &self.options {
                     let was = before.iter().find(|before| before.id == option.id);
                     let Some(was) = was.filter(|was| was.current_value != option.current_value)
@@ -514,6 +537,9 @@ impl Timeline {
                     self.changed_options.push(option.id.clone());
                     if option.current_value == PLAN {
                         self.before_plan = Some(was.current_value.clone());
+                    }
+                    if was.current_value == PLAN && resolved {
+                        self.left_plan = Some(option.id.clone());
                     }
                 }
                 (before != self.options).then(|| ThreadEvent::Options {

@@ -148,9 +148,12 @@ export function WorkflowCanvas({
   onLimit,
   edit,
   renderExtra,
+  optional,
 }: {
   steps: WorkflowStep[];
   run?: WorkflowRun;
+  /** Steps that run only when a team's coordinator selects them. */
+  optional?: ReadonlySet<string>;
   selectedId: string | null;
   onSelect: (stepId: string) => void;
   onLimit: ApplyLimit;
@@ -392,6 +395,7 @@ export function WorkflowCanvas({
             className={cn(
               "wf-node group absolute flex cursor-pointer flex-col gap-2 rounded-[22px] border border-foreground/10 bg-card px-4 py-3.5 text-start transition-shadow outline-none focus-visible:ring-4 focus-visible:ring-primary/25",
               step.kind === "human" && "wf-human",
+              optional?.has(step.id) && "wf-optional",
               state && CARD_TONE[state.status],
               (focusedId === step.id || preview?.id === step.id) && "wf-selected",
               preview?.id === step.id && "z-10",
@@ -402,6 +406,7 @@ export function WorkflowCanvas({
             {!edit && step.next.length ? <span className="wf-port -bottom-1" /> : null}
             <div className={cn("flex items-center gap-2", edit && "pe-6")}>
               <span className="min-w-0 flex-1 truncate text-sm font-semibold">{step.title}</span>
+              {optional?.has(step.id) ? <span className="shrink-0 rounded-full border border-dashed border-foreground/20 px-2 py-0.5 text-[11px] font-medium text-muted-foreground">{t("team.ifSelected")}</span> : null}
               {state?.cwd ? (
                 <span title={state.cwd} className="flex items-center gap-0.5 rounded bg-muted px-1 text-[10px] text-muted-foreground">
                   <GitBranchIcon className="size-3" />

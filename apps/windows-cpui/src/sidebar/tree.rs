@@ -88,11 +88,139 @@ impl Conversation {
                     self.computer_actions(ui);
                     self.sidebar_entries(ui, hover);
                 }
+                #[cfg(windows)]
+                self.update_reminder(ui, collapsed);
                 self.sidebar_footer(ui, collapsed, hover);
             });
         self.search_dialog(ui);
         self.filters_dialog(ui);
         self.rename_dialog(ui);
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn update_reminder(&mut self, ui: &mut Ui<'_>, collapsed: bool) {
+        let status = &self.product.updates.status;
+        if status["available"] != true
+            || self.product.prefs["desktopUpdateReminders"] == false
+            || self.remote_files()
+            || self.product.updates.installer.is_some()
+            || (status["progress"].is_object() && status["progress"]["done"] != true)
+        {
+            return;
+        }
+        let Some(version) = status["latestVersion"]
+            .as_str()
+            .filter(|s| !s.is_empty() && s.len() <= 64)
+        else {
+            return;
+        };
+        if self.product.prefs["dismissedDesktopUpdate"] == version {
+            return;
+        }
+        let label = assets::t("update.available").replace("{version}", version);
+        let theme = ui.theme();
+        let mut open = false;
+        let mut dismiss = false;
+        ui.row()
+            .w_fill()
+            .px(if collapsed { 0. } else { grid::EDGE })
+            .justify_center()
+            .children(|ui| {
+                if collapsed {
+                    let icon = assets::icon_color_at(ui, "arrow-up", false, theme.accent, 14.);
+                    open = ui
+                        .button(&label)
+                        .small()
+                        .icon(&icon)
+                        .icon_only()
+                        .ghost()
+                        .tooltip(&label)
+                        .clicked();
+                    return;
+                }
+                let card = assets::color(&assets::current_palette()["card"]);
+                ui.row()
+                    .w_fill()
+                    .items_center()
+                    .pr(4)
+                    .gap(2)
+                    .rounded(11)
+                    .bg(card)
+                    .border(
+                        1,
+                        theme
+                            .foreground
+                            .alpha(if theme.is_dark() { 0.1 } else { 0.06 }),
+                    )
+                    .shadow(
+                        5,
+                        2,
+                        theme
+                            .foreground
+                            .alpha(if theme.is_dark() { 0. } else { 0.055 }),
+                    )
+                    .children(|ui| {
+                        ui.column().w_fill().children(|ui| {
+                            open = ui
+                                .action_row(&label, None, |ui, response| {
+                                    let hot = response.hovered() || response.focused();
+                                    ui.row()
+                                        .w_fill()
+                                        .pl(10)
+                                        .pr(4)
+                                        .py(7)
+                                        .gap(8)
+                                        .items_center()
+                                        .rounded(10)
+                                        .bg(theme.accent.alpha(if hot { 0.065 } else { 0. }))
+                                        .children(|ui| {
+                                            assets::arco_mark(ui, 16.);
+                                            ui.column().w_fill().gap(1).children(|ui| {
+                                                ui.text(assets::t("update.newVersion"))
+                                                    .font_semibold()
+                                                    .text_size(12.5)
+                                                    .w_fill();
+                                                ui.text(format!("v{version}"))
+                                                    .text_size(11.5)
+                                                    .muted()
+                                                    .w_fill()
+                                                    .tooltip(&label);
+                                            });
+                                            if ui.available_width() >= 132. * theme.text_scale {
+                                                ui.row()
+                                                    .px(9)
+                                                    .py(4)
+                                                    .rounded(7)
+                                                    .bg(theme.accent.alpha(if theme.is_dark() {
+                                                        0.18
+                                                    } else {
+                                                        0.09
+                                                    }))
+                                                    .children(|ui| {
+                                                        ui.text(assets::t("update.details"))
+                                                            .text_size(12.)
+                                                            .font_medium()
+                                                            .text_color(
+                                                                theme
+                                                                    .accent
+                                                                    .mix(theme.foreground, 0.15),
+                                                            );
+                                                    });
+                                            }
+                                        });
+                                })
+                                .clicked();
+                        });
+                        dismiss = assets::button(ui, "x", assets::t("update.dismissVersion"));
+                    });
+            });
+        if open || dismiss {
+            let version = version.to_owned();
+            self.pref("dismissedDesktopUpdate", serde_json::Value::String(version));
+            if open {
+                self.product.settings_page = Some("about".into());
+            }
+        }
     }
 
     fn sidebar_footer(&mut self, ui: &mut Ui<'_>, collapsed: bool, hover: cpui::Color) {
@@ -148,6 +276,9 @@ impl Conversation {
                 #[cfg(windows)]
                 self.return_local();
                 self.new_thread(None);
+            }
+            if assets::button(ui, "layers", assets::t("team.hub")) {
+                self.open_workflows(crate::workflows::Page::Teams);
             }
             if assets::button(ui, "git-fork", assets::t("workflow.sidebar")) {
                 self.open_workflows(crate::workflows::Page::List);

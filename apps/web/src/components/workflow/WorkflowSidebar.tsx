@@ -6,6 +6,7 @@ import { type MessageKey, useT } from "~/i18n";
 import { cn } from "~/lib/utils";
 import { actions, useStore } from "~/state/store";
 import { runGroup, useWorkflows } from "~/state/workflows";
+import { NEW_FLOW_ROUTE } from "./team";
 
 const RECENT = 5;
 
@@ -43,7 +44,7 @@ export function WorkflowSidebarSection() {
         </button>
         {!editing && (
           <button type="button" aria-label={t("workflow.newTemplate")} title={t("workflow.newTemplate")} className="grid size-7 cursor-pointer place-items-center rounded-lg text-sidebar-muted-foreground hover:bg-sidebar-row-hover hover:text-sidebar-foreground"
-            onClick={() => actions.navigate({ view: "workflow", runId: null, templateId: "new" })}>
+            onClick={() => actions.navigate({ view: "workflow", runId: null, templateId: NEW_FLOW_ROUTE })}>
             <PlusIcon className="size-4" />
           </button>
         )}

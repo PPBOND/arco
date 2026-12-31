@@ -179,18 +179,24 @@ impl Conversation {
                 });
                 let mut space = available - 30.;
                 let workflow = !frame.switching && self.workflow_entry_available();
-                let in_menu = space < 185. * theme.text_scale;
+                let in_menu = space < 220. * theme.text_scale;
                 ui.dropdown_menu(&add).side(cpui::Side::Top).children(|ui| {
                     self.attachment_menu(ui, frame);
                     if workflow && in_menu && self.product.connected {
-                        ui.submenu(assets::t("workflow.templates"))
-                            .children(|ui| self.workflow_menu(ui));
+                        for (key, team) in [("team.hub", true), ("workflow.templates", false)] {
+                            ui.submenu(assets::t(key))
+                                .children(|ui| self.workflow_menu(ui, team));
+                        }
                     }
                 });
                 if workflow && !in_menu {
-                    let compact = !self.selected.is_empty() || space < 315.;
-                    self.new_workflow_button(ui, compact);
-                    space -= if compact { 32. } else { 86. };
+                    let compact = !self.selected.is_empty() || space < 425. * theme.text_scale;
+                    for team in [true, false] {
+                        ui.key(("workflow-launch", team), |ui| {
+                            self.new_workflow_button(ui, compact, team)
+                        });
+                    }
+                    space -= if compact { 64. } else { 188. };
                 }
                 if !frame.switching || self.native_dario_selection(&frame.selected) {
                     self.option_controls(ui, space.max(28.));

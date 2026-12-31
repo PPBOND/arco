@@ -4,6 +4,11 @@ import type { WorkflowDecision } from "~/api/bindings/WorkflowDecision";
 import type { WorkflowRun } from "~/api/bindings/WorkflowRun";
 import type { WorkflowRunStatus } from "~/api/bindings/WorkflowRunStatus";
 import type { WorkflowTemplate } from "~/api/bindings/WorkflowTemplate";
+import type { WorkflowTeamPreview } from "~/api/bindings/WorkflowTeamPreview";
+import type { WorkflowTeamPreviewParams } from "~/api/bindings/WorkflowTeamPreviewParams";
+import type { WorkflowTeamStart } from "~/api/bindings/WorkflowTeamStart";
+import { RpcFailure } from "~/api/protocol";
+import { useStore } from "./store";
 import { errorMessage, toast } from "./toast";
 
 interface WorkflowState {
@@ -33,9 +38,16 @@ function upsertTemplate(template: WorkflowTemplate) {
   set({ templates: [template, ...templates] });
 }
 
-async function withRun(request: Promise<{ run: WorkflowRun }>) {
+/**
+ * The socket holds requests while it reconnects and sends them later. A decision or a start must
+ * never go out after the user has left the view that showed it, so writes need a live connection.
+ */
+export const isOnline = () => useStore.getState().connection === "open";
+
+async function withRun(request: () => Promise<{ run: WorkflowRun }>) {
+  if (!isOnline()) return null;
   try {
-    const { run } = await request;
+    const { run } = await request();
     upsertRun(run);
     return run;
   } catch (error) {
@@ -69,6 +81,13 @@ export const workflowActions = {
         if ((runs[run.id]?.updatedAt ?? -1) < run.updatedAt) runs[run.id] = run;
       }
       set({ templates: templates?.templates ?? get().templates, runs, before: page.nextBefore, loaded: true });
+      if (!more) {
+        // An older run that was live when the list was last read may have moved on meanwhile,
+        // as during a disconnect. The first page alone would leave it as it was.
+        const listed = new Set(page.runs.map((r) => r.id));
+        const stale = Object.values(runs).filter((r) => !listed.has(r.id) && (r.status === "running" || r.status === "needs_attention"));
+        for (const run of stale.slice(0, 20)) void workflowActions.get(run.id);
+      }
     } catch (error) {
       set({ loaded: true });
       toast.error(errorMessage(error));
@@ -77,8 +96,15 @@ export const workflowActions = {
     }
   },
 
-  get(runId: string) {
-    return withRun(client().request("workflows.get", { runId }));
+  async get(runId: string) {
+    try {
+      const { run } = await client().request("workflows.get", { runId });
+      upsertRun(run);
+      return run;
+    } catch (error) {
+      toast.error(errorMessage(error));
+      return null;
+    }
   },
 
   async saveTemplate(template: WorkflowTemplate) {
@@ -113,25 +139,46 @@ export const workflowActions = {
   },
 
   start(template: WorkflowTemplate, cwd: string, task: string | { shared: string | null; steps: Record<string, string> }, isolateParallel: boolean) {
-    return withRun(client().request("workflows.start", { templateId: template.id, templateUpdatedAt: template.updatedAt, cwd, task: task || undefined, isolateParallel }));
+    return withRun(() => client().request("workflows.start", { templateId: template.id, templateUpdatedAt: template.updatedAt, cwd, task: task || undefined, isolateParallel }));
   },
-  decide(runId: string, stepId: string, decision: WorkflowDecision, note?: string) {
-    return withRun(client().request("workflows.decide", { runId, stepId, decision, note }));
+  /** Fails closed: an older host without the method needs an upgrade, never an ordinary start. */
+  async previewTeam(params: WorkflowTeamPreviewParams): Promise<{ preview: WorkflowTeamPreview } | { error: string; upgrade: boolean }> {
+    try {
+      return { preview: await client().request("workflows.previewTeam", params) };
+    } catch (error) {
+      const upgrade = error instanceof RpcFailure && /^Unknown (workflow method|RPC|method)/.test(error.message);
+      return { error: errorMessage(error), upgrade };
+    }
   },
-  setLimit(runId: string, stepId: string, limit: number) {
-    return withRun(client().request("workflows.setLimit", { runId, stepId, limit }));
+  startTeam(template: WorkflowTemplate, cwd: string, team: WorkflowTeamStart) {
+    return withRun(() => client().request("workflows.start", { templateId: template.id, templateUpdatedAt: template.updatedAt, cwd, task: { team } }));
   },
-  resume(runId: string, stepId: string) {
-    return withRun(client().request("workflows.resume", { runId, stepId }));
+  /**
+   * `notDelivered` confirms that the user checked the agent's history and found no submission.
+   * It names the run as the user saw it, so a late confirmation cannot authorize a later message.
+   */
+  resumeNotDelivered(run: WorkflowRun, stepId: string) {
+    return withRun(() => client().request("workflows.resume", { runId: run.id, stepId, notDelivered: true, runVersion: run.updatedAt }));
   },
-  stopStep(runId: string, stepId: string) {
-    return withRun(client().request("workflows.stopStep", { runId, stepId }));
+  /** A team decision names the run it was made on, so that it cannot settle a later round. */
+  decide(run: WorkflowRun, stepId: string, decision: WorkflowDecision, note?: string) {
+    const runVersion = run.team ? run.updatedAt : undefined;
+    return withRun(() => client().request("workflows.decide", { runId: run.id, stepId, decision, note, runVersion }));
+  },
+  setLimit(run: WorkflowRun, stepId: string, limit: number) {
+    return withRun(() => client().request("workflows.setLimit", { runId: run.id, stepId, limit, runVersion: run.team ? run.updatedAt : undefined }));
+  },
+  resume(run: WorkflowRun, stepId: string) {
+    return withRun(() => client().request("workflows.resume", { runId: run.id, stepId, runVersion: run.team ? run.updatedAt : undefined }));
+  },
+  stopStep(run: WorkflowRun, stepId: string) {
+    return withRun(() => client().request("workflows.stopStep", { runId: run.id, stepId, runVersion: run.team ? run.updatedAt : undefined }));
   },
   stop(runId: string) {
-    return withRun(client().request("workflows.stop", { runId }));
+    return withRun(() => client().request("workflows.stop", { runId }));
   },
   archive(runId: string, archived: boolean) {
-    return withRun(client().request("workflows.archive", { runId, archived }));
+    return withRun(() => client().request("workflows.archive", { runId, archived }));
   },
 };
 

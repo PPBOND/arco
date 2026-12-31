@@ -21,6 +21,7 @@ import { errorMessage, toast } from "~/state/toast";
 import { Menu, MenuItem, MenuItemHint, MenuPopup, MenuTrigger, Popover, PopoverPopup, PopoverTrigger, Tip } from "../ui/overlay";
 import { Spinner, StopMark } from "../ui/primitives";
 import { OptionPicker, composerControlClass } from "./OptionPicker";
+import { WorkflowPicker } from "./WorkflowPicker";
 import { localizeOption, partitionOptions } from "./composerOptions";
 import { RateLimitBadge, type UsageTone, rateLimitSource, usageChipClass, usageValueClass } from "./RateLimits";
 import { VoiceButton } from "./VoiceButton";
@@ -953,6 +954,8 @@ export function Composer(props: ComposerProps) {
               </MenuPopup>
             </Menu>}
             {props.leading}
+            {!props.alone && !props.wordsOnly && !props.readOnly && props.cwd &&
+              <WorkflowPicker key={props.draftKey + "\n" + props.cwd} cwd={props.cwd} draftKey={props.draftKey} />}
             {primary.map((option) => (
               <OptionPicker
                 key={option.id}

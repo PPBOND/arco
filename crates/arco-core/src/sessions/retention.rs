@@ -133,6 +133,8 @@ impl Timeline {
             options_live: false,
             changed_options: Vec::new(),
             before_plan: None,
+            user_resolved: false,
+            left_plan: None,
             history_reload_needed: false,
             side_questions: 0,
             session_items: false,

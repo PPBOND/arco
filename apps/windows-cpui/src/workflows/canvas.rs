@@ -1043,18 +1043,21 @@ fn used_meter(ui: &mut Ui<'_>, used: u32, limit: u32, color: Color) {
 
 /// The model and effort values a step chose, for its card.
 pub(super) fn option_labels(step: &WorkflowStep) -> (Option<&str>, Option<&str>) {
-    let model = step
-        .options
+    inference_labels(&step.options)
+}
+pub(super) fn inference_labels(
+    options: &std::collections::BTreeMap<String, String>,
+) -> (Option<&str>, Option<&str>) {
+    let model = options
         .get("model")
         .or_else(|| {
-            step.options
+            options
                 .iter()
                 .find(|(id, _)| id.to_ascii_lowercase().contains("model"))
                 .map(|(_, v)| v)
         })
         .map(String::as_str);
-    let effort = step
-        .options
+    let effort = options
         .iter()
         .find(|(id, _)| {
             let id = id.to_ascii_lowercase();
