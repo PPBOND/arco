@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/PPBOND/arco/releases/download/v1.1.23/Arco-1.1.23-windows-x64-setup.exe"><img src="docs/images/arco/download.svg" width="17" height="17" alt="" align="absmiddle">&nbsp;<strong>下载安装版</strong></a> &emsp;·&emsp; <a href="https://github.com/PPBOND/arco/releases/download/v1.1.23/Arco-1.1.23-windows-x64-portable.zip">免安装版</a> &emsp;·&emsp; <a href="https://github.com/PPBOND/arco/releases/tag/v1.1.23">v1.1.23 更新说明</a>
+  <a href="https://github.com/PPBOND/arco/releases/download/v1.1.24/Arco-1.1.24-windows-x64-setup.exe"><img src="docs/images/arco/download.svg" width="17" height="17" alt="" align="absmiddle">&nbsp;<strong>下载安装版</strong></a> &emsp;·&emsp; <a href="https://github.com/PPBOND/arco/releases/download/v1.1.24/Arco-1.1.24-windows-x64-portable.zip">免安装版</a> &emsp;·&emsp; <a href="https://github.com/PPBOND/arco/releases/tag/v1.1.24">v1.1.24 更新说明</a>
   &emsp;·&emsp;
   <a href="#工作流编排">工作流</a>
   &emsp;·&emsp;
@@ -20,7 +20,7 @@
 </p>
 
 <p align="center">
-  <sub>Windows x64 · v1.1.23　<a href="https://github.com/PPBOND/arco/releases/download/v1.1.23/SHA256SUMS.txt">SHA-256 校验清单</a></sub>
+  <sub>Windows x64 · v1.1.24　<a href="https://github.com/PPBOND/arco/releases/download/v1.1.24/SHA256SUMS.txt">SHA-256 校验清单</a></sub>
 </p>
 
 <p align="center">
@@ -126,6 +126,8 @@
 ### 桌面端的团队协作和固定工作流
 
 桌面侧栏和会话输入框分别提供 **「团队协作」** 与 **「固定工作流」** 入口。选择团队时可以直接指定分工方式，也可以在输入框键入 `/team` 查找保存的团队。运行前填写本次任务，核对成员、权限和模型，确认后才会派发。固定工作流仍使用原来的步骤画布。两类运行在侧栏共用「需要你处理 / 运行中 / 最近」列表。
+
+在桌面团队编辑器里选择「自定义」，即可添加模型步骤和人工决策，连接并行分支，并为各步骤设置退回目标和次数。保存后，桌面端和配对浏览器都可以按这张图运行。切回「分析」或「实现」时，仍使用原有团队角色。
 
 在角色「设置」里选择账号、模型和代理支持的推理强度。启动时可以在「本次设置」里临时调整模型或推理强度，模板保留原值。切换模型后会重新获取可选强度。协调者直接答复时，流程会跳过专员和汇总。阶段用时来自已结束的轮次，多个并行任务的累计用时可能超过实际经过的时间。
 
@@ -517,6 +519,8 @@ Arco 采用工具上报的输出 Token 数。若同一条回复提供多次累�
 - **不提取或转发智能体凭证**：各工具自行管理登录与配置；Arco 只读访问它们的原生历史数据库，不修改也不做 SQLite WAL checkpoint。Windows 上选择记住的 SSH 密码仅保存在 Windows 凭据管理器中，不写入配置文件或日志。你填写的模型服务密钥和 MCP 服务器密钥单独存放在 Arco 数据目录，Windows 上由系统加密，设置页只显示是否填过，不显示密钥。
 - **本机数据边界**：Arco 的设置、搜索索引、草稿、工作流模板/运行记录、差异批注与原始通信环缓冲默认存放在 `~/.arco`（可通过 `ARCO_HOME` 更改）。配对设备与本机窗口权限相同，能打开你的账户可读的任何文件，包括智能体登录凭证和 `~/.ssh`；设备丢失后请立即撤销，并更换这些凭证。预览网页时，页面里的脚本读不到这些文件（详见 [SECURITY.md](SECURITY.md)）。
 - **明确的用户授权**：普通会话不注入隐藏提示词，工作流写入子会话的指令带清晰步骤标识；智能体互相派子会话的工具默认提供，可随时关闭；远程访问与内置浏览器 AI 脚本控制均默认关闭、按需授权；应用内更新通过内置 Ed25519 公钥校验签名与版本。
+
+「电脑操作」默认开启。正在执行任务的智能体可以查看主机屏幕、操作前台应用和已登录的浏览器，Arco 不会在首次操作前另行弹窗。截图可能包含其他窗口的内容。完全访问模式可启用无人值守操作。你可以在控制条上接管、交还或停止，或在「设置 → 会话」中关闭此功能。详见 [权限说明](SECURITY.md)。
 
 ### 常见问题
 
