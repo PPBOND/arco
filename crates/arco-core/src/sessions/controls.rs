@@ -275,9 +275,11 @@ impl Thread {
         {
             let thread = params.thread_id.clone();
             let changes = vec![(option.id.clone(), option.current_value.clone())];
+            let confirmed_full =
+                option.id == "mode" && crate::access::magpie_full_access(&updated.options);
             let core = core.clone();
             let _ = tokio::task::spawn_blocking(move || {
-                core.workflow_settings_confirmed(&thread, &changes)
+                core.workflow_settings_confirmed(&thread, &changes, confirmed_full)
             })
             .await;
         }

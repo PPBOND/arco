@@ -7,7 +7,8 @@ use arco_proto::{
     CHILD_SESSIONS_OPTION, ConfigCategory, ConfigOption,
     rpc::{
         TEAM_COORDINATOR, TeamRoute, WorkflowAccess, WorkflowRunTeam, WorkflowTeamMember,
-        WorkflowTeamPreview, WorkflowTeamPreviewParams, WorkflowTeamRole, WorkflowTeamStart,
+        WorkflowTeamMode, WorkflowTeamPreview, WorkflowTeamPreviewParams, WorkflowTeamRole,
+        WorkflowTeamStart,
     },
 };
 use sha2::{Digest, Sha256};
@@ -25,6 +26,31 @@ impl Default for Previews {
 
 /// How long a preview waits for an agent's live settings. A timeout leaves them unconfirmed.
 const OPTIONS_TIMEOUT: Duration = Duration::from_secs(20);
+
+#[derive(Default)]
+struct TeamMenu {
+    options: Vec<ConfigOption>,
+    effort_pending: bool,
+}
+
+fn reasoning(option: &ConfigOption) -> bool {
+    option.category == ConfigCategory::ThoughtLevel
+        && option.id != CHILD_SESSIONS_OPTION
+        && !arco_agent_api::is_access_option(option)
+}
+
+fn magpie_access(
+    agent: &str,
+    settings: &BTreeMap<String, String>,
+    choices: &[ConfigOption],
+) -> Option<bool> {
+    if harness_of(agent) != "magpie" || !settings.get("mode").is_some_and(|v| v == "full-access") {
+        return None;
+    }
+    // The same wire ID can grant workspace-only edits or full control. Bind that distinction
+    // to the host's live catalogue before the user confirms the preview.
+    crate::access::magpie_full_choice(choices)
+}
 
 impl Core {
     pub(crate) async fn preview_team(
@@ -49,6 +75,8 @@ impl Core {
         let id = params.template_id.clone();
         let revision = params.template_updated_at;
         let path = params.cwd.clone();
+        let policy = params.policy.clone().unwrap_or_default();
+        team::validate_policy(&policy, params.mode)?;
         let (template, cwd) = tokio::task::spawn_blocking(move || {
             let template: WorkflowTemplate = store::load(&core.home, store::TEMPLATES, &id)?
                 .ok_or_else(|| not_found("Unknown workflow template"))?;
@@ -60,7 +88,7 @@ impl Core {
             if template.team.is_none() {
                 return Err(bad_request("This workflow is not a team"));
             }
-            core.check_template(&template)?;
+            core.check_template_for_mode(&template, params.mode, policy.route)?;
             // The same path authorization as workflows.start.
             let cwd = files::directory(Path::new(&path))?;
             Ok((template, cwd.to_string_lossy().into_owned()))
@@ -68,10 +96,24 @@ impl Core {
         .await
         .map_err(internal)??;
         let team = template.team.as_ref().expect("checked");
-        let policy = params.policy.as_ref().cloned().unwrap_or_default();
-        team::validate_policy(&policy, params.mode)?;
-        let mut roles = team::roles(team);
-        roles.retain(|(role, _)| team::participates(*role, policy.route));
+        let custom = params.mode == WorkflowTeamMode::Custom;
+        let roles = if custom {
+            if team.custom != Some(true) {
+                return Err(bad_request("Save custom steps before starting this mode"));
+            }
+            template
+                .steps
+                .iter()
+                .map(|s| (WorkflowTeamRole::Custom, s))
+                .collect::<Vec<_>>()
+        } else {
+            team::roles(team)
+                .into_iter()
+                .filter(|(role, _)| {
+                    team::participates(*role, policy.route) && team::in_mode(*role, params.mode)
+                })
+                .collect()
+        };
         let efforts = policy.efforts.as_ref();
         for role in params
             .models
@@ -80,8 +122,7 @@ impl Core {
         {
             let known = roles.iter().any(|(kind, step)| {
                 step.id == *role
-                    && team::in_mode(*kind, params.mode)
-                    && !matches!(kind, WorkflowTeamRole::Acceptance)
+                    && step.kind == WorkflowStepKind::Agent
                     && (*kind != WorkflowTeamRole::Synthesis
                         || matches!(policy.route, TeamRoute::Consult | TeamRoute::ParallelReview))
             });
@@ -94,11 +135,9 @@ impl Core {
         // Identical reads are shared within one preview.
         let mut offered = HashMap::new();
         let mut effort_options = BTreeMap::new();
+        let mut effort_pending = Vec::new();
         let mut members = Vec::new();
         for (role, step) in roles {
-            if !team::in_mode(role, params.mode) {
-                continue;
-            }
             let conditional = matches!(policy.route, TeamRoute::Adaptive | TeamRoute::Delegate)
                 && matches!(
                     role,
@@ -113,6 +152,7 @@ impl Core {
                     account: None,
                     options: BTreeMap::new(),
                     access: WorkflowAccess::Read,
+                    magpie_full_access: None,
                     plan_note: false,
                     needs_confirmation: false,
                     conditional,
@@ -141,11 +181,32 @@ impl Core {
                 let read = self.team_offered(&agent, &cwd, key.1.as_deref()).await;
                 offered.insert(key.clone(), read);
             }
-            let choices = &offered[&key];
-            if let Some(model) = requested {
-                let option = choices
+            let catalogue = &offered[&key];
+            let choices = &catalogue.options;
+            let model_option = choices.iter().find(|o| o.category == ConfigCategory::Model);
+            let saved = model_option
+                .and_then(|o| options.get(&o.id))
+                .or_else(|| options.get("model"));
+            let changed = requested.is_some() && requested != saved;
+            let is_effort = |id: &str| {
+                choices
                     .iter()
-                    .find(|o| o.category == ConfigCategory::Model)
+                    .find(|o| o.id == id)
+                    .map_or_else(|| arco_proto::rpc::workflow_effort_id(id), reasoning)
+            };
+            if changed {
+                // An override applies to this launch only. Keep access and unrelated options.
+                options.retain(|id, _| !is_effort(id));
+            } else if let (Some(model), Some(option)) = (saved, model_option)
+                && !option.choices.is_empty()
+                && !option.choices.iter().any(|c| c.value == *model)
+            {
+                return Err(bad_request(format!(
+                    "{agent} does not offer the saved model {model}"
+                )));
+            }
+            if let Some(model) = requested {
+                let option = model_option
                     .filter(|o| o.choices.iter().any(|c| c.value == *model))
                     .ok_or_else(|| {
                         bad_request(format!("{agent} does not offer the model {model}"))
@@ -161,12 +222,29 @@ impl Core {
                 options.insert(option.id.clone(), option.current_value.clone());
             }
             let effort = efforts.and_then(|map| map.get(&step.id).or_else(|| map.get(&source.id)));
-            let menu = choices.iter().find(|o| {
-                o.category == ConfigCategory::ThoughtLevel
-                    && o.id != CHILD_SESSIONS_OPTION
-                    && !arco_agent_api::is_access_option(o)
-                    && !o.choices.is_empty()
-            });
+            let menu = choices
+                .iter()
+                .find(|o| reasoning(o) && !o.choices.is_empty());
+            if catalogue.effort_pending {
+                effort_pending.push(step.id.clone());
+            } else if model_option.is_some()
+                && options.keys().any(|id| {
+                    is_effort(id)
+                        && !choices.iter().any(|o| {
+                            o.id == *id
+                                && reasoning(o)
+                                && o.choices
+                                    .iter()
+                                    .any(|c| !c.danger && c.value == options[id])
+                        })
+                })
+                && effort.is_none()
+            {
+                return Err(bad_request(format!(
+                    "Review the saved reasoning effort for {}",
+                    step.title
+                )));
+            }
             if let Some(value) = effort {
                 let option = menu
                     .filter(|o| o.choices.iter().any(|c| !c.danger && c.value == *value))
@@ -176,6 +254,7 @@ impl Core {
                             step.title
                         ))
                     })?;
+                options.retain(|id, _| !is_effort(id));
                 options.insert(option.id.clone(), value.clone());
             }
             if let Some(menu) = menu {
@@ -198,7 +277,11 @@ impl Core {
             // against: the one chosen here, else the narrowest read the agent offers for a
             // reader, else what the agent runs with now. A choice of the approval alone leaves
             // the sandbox to be bound too, never to an unchecked catalogue default.
-            let fill = if team::reads(role) {
+            // The reader's "never" approval goes with the read-only sandbox only.
+            // Choosing a wider sandbox does not choose its approval policy.
+            let explicit_scope =
+                harness_of(&agent) == "codex" && team::covers(&agent, &options, "permissions");
+            let fill = if team::reads(role) && !explicit_scope {
                 team::reader_options(&agent, choices)
                     .unwrap_or_else(|| team::provider_access(choices))
             } else {
@@ -212,6 +295,7 @@ impl Core {
             options.remove(CHILD_SESSIONS_OPTION);
             let (access, plan_note) = team::classify(&agent, &options, choices);
             members.push(WorkflowTeamMember {
+                magpie_full_access: magpie_access(&agent, &options, choices),
                 role_id: step.id.clone(),
                 role,
                 title: step.title.clone(),
@@ -224,10 +308,16 @@ impl Core {
                 conditional,
             });
         }
-        let send_back_limit = policy
-            .max_revisions
-            .unwrap_or(team.reviewer.send_back_limit);
-        let acceptance_limit = team.acceptance.send_back_limit;
+        let (send_back_limit, acceptance_limit) = if custom {
+            (0, 0)
+        } else {
+            (
+                policy
+                    .max_revisions
+                    .unwrap_or(team.reviewer.send_back_limit),
+                team.acceptance.send_back_limit,
+            )
+        };
         let base = (
             &template.id,
             template.updated_at,
@@ -235,6 +325,7 @@ impl Core {
             params.mode,
             &params.models,
             &members,
+            &effort_pending,
             send_back_limit,
             acceptance_limit,
         );
@@ -243,6 +334,7 @@ impl Core {
             Some(policy) => token(&(base, policy))?,
         };
         let preview = WorkflowTeamPreview {
+            effort_pending: (!effort_pending.is_empty()).then_some(effort_pending),
             effort_options: (!effort_options.is_empty()).then_some(effort_options),
             policy: params.policy,
             template_id: template.id.clone(),
@@ -272,31 +364,67 @@ impl Core {
     }
 
     /// What the agent offers in this project. Empty when that is not known.
-    async fn team_offered(&self, agent: &str, cwd: &str, model: Option<&str>) -> Vec<ConfigOption> {
+    async fn team_offered(&self, agent: &str, cwd: &str, model: Option<&str>) -> TeamMenu {
         let selected = model
             .map(|v| BTreeMap::from([("model".to_string(), v.to_string())]))
             .unwrap_or_default();
         if matches!(harness_of(agent), "codex" | "magpie" | "dario") {
             let registry = self.registry();
             let Ok(handle) = registry.get(agent) else {
-                return Vec::new();
+                return TeamMenu::default();
             };
             let read = self.user_agent_call_on(&registry, agent, || {
                 handle.options(Some(Path::new(cwd)), &selected)
             });
-            return match tokio::time::timeout(OPTIONS_TIMEOUT, read).await {
+            let mut options = match tokio::time::timeout(OPTIONS_TIMEOUT, read).await {
                 Ok(Ok(options)) => options.options,
                 _ => Vec::new(),
             };
+            // ACP's session-free catalogue describes only the default model. Keep live access,
+            // but use reasoning choices only from a catalogue that confirms the selected model.
+            let mut effort_pending = false;
+            if matches!(harness_of(agent), "magpie" | "dario")
+                && let Some(model) = model
+            {
+                let matches_model = |menu: &[ConfigOption]| {
+                    menu.iter()
+                        .any(|o| o.category == ConfigCategory::Model && o.current_value == model)
+                };
+                if !matches_model(&options) {
+                    options.retain(|o| !reasoning(o));
+                    let cached = self.cached_catalogue(&arco_proto::rpc::AgentOptionsParams {
+                        agent_id: agent.into(),
+                        cwd: Some(cwd.into()),
+                        selected: Some(selected),
+                        prepare: None,
+                        thread_id: None,
+                    });
+                    if !options.is_empty()
+                        && !cached.needs_session
+                        && matches_model(&cached.options)
+                    {
+                        options.extend(cached.options.into_iter().filter(reasoning));
+                    } else {
+                        effort_pending = true;
+                    }
+                }
+            }
+            return TeamMenu {
+                options,
+                effort_pending,
+            };
         }
-        self.cached_catalogue(&arco_proto::rpc::AgentOptionsParams {
+        let cached = self.cached_catalogue(&arco_proto::rpc::AgentOptionsParams {
             agent_id: agent.into(),
             cwd: Some(cwd.into()),
             selected: Some(selected),
             prepare: None,
             thread_id: None,
-        })
-        .options
+        });
+        TeamMenu {
+            options: cached.options,
+            effort_pending: false,
+        }
     }
 
     pub(super) async fn start_team(
@@ -339,6 +467,19 @@ impl Core {
             return Err(bad_request(
                 "The team's effective settings changed. Review them again before starting.",
             ));
+        }
+        if let Some(pending) = &preview.effort_pending
+            && let Some(member) = preview.members.iter().find(|m| {
+                pending.contains(&m.role_id)
+                    && m.options
+                        .keys()
+                        .any(|id| arco_proto::rpc::workflow_effort_id(id))
+            })
+        {
+            return Err(bad_request(format!(
+                "Load the saved reasoning options for {} before starting",
+                member.title
+            )));
         }
         let needed: BTreeSet<&str> = preview
             .members
@@ -473,6 +614,7 @@ impl Core {
         self: &Arc<Self>,
         thread: &str,
         changes: &[(String, String)],
+        confirmed_full: bool,
     ) {
         let link = self.home.read_state(|state| {
             let overlay = state.threads.get(thread)?;
@@ -493,7 +635,7 @@ impl Core {
             return;
         }
         let mut machine = Machine::new(&mut run, self.interface_language());
-        if !machine.settings_confirmed(&link.step, changes) {
+        if !machine.settings_confirmed(&link.step, changes, confirmed_full) {
             return;
         }
         if let Err(error) = self.commit_run(&mut book, run, Vec::new()) {
@@ -518,19 +660,29 @@ fn new_team_run(
     supplements: BTreeMap<String, String>,
 ) -> Result<WorkflowRun> {
     let mut team = template.team.expect("a team");
-    team.reviewer.send_back_limit = preview.send_back_limit;
+    let custom = preview.mode == WorkflowTeamMode::Custom;
+    if !custom {
+        team.reviewer.send_back_limit = preview.send_back_limit;
+    }
     let route = preview
         .policy
         .as_ref()
         .map_or(TeamRoute::Adaptive, |p| p.route);
     let selection = match route {
+        _ if custom => Some(Vec::new()),
         TeamRoute::Direct => Some(Vec::new()),
         TeamRoute::Consult | TeamRoute::ParallelReview => {
             Some(team.specialists.iter().map(|s| s.id.clone()).collect())
         }
         _ => None,
     };
-    let (steps, result_step) = if let Some(selected) = &selection {
+    let (steps, result_step) = if custom {
+        let mut steps = template.steps;
+        for (step, member) in steps.iter_mut().zip(&preview.members) {
+            step.options.clone_from(&member.options);
+        }
+        (steps, None)
+    } else if let Some(selected) = &selection {
         let (_, steps, result) = team::expansion(&team, &preview.members, preview.mode, selected);
         (steps, result)
     } else {
@@ -559,7 +711,7 @@ fn new_team_run(
         template: WorkflowTemplate {
             id: template.id,
             name: template.name,
-            start: Vec::new(),
+            start: if custom { template.start } else { Vec::new() },
             steps,
             updated_at: template.updated_at,
             team: Some(team),
@@ -581,6 +733,7 @@ fn new_team_run(
             selection,
             result_step,
             settings: BTreeMap::new(),
+            magpie_grants: None,
             unknown_delivery: Vec::new(),
             queued: Vec::new(),
             truncated: Vec::new(),

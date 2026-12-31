@@ -1,9 +1,13 @@
 //! One JSON file per template or run under `<Arco home>/workflows/<kind>/`.
 
-use std::{fs, io, path::PathBuf};
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+};
 
 use arco_agent_api::Result;
-use serde::{Serialize, de::DeserializeOwned};
+use arco_proto::rpc::WorkflowTemplate;
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::{bad_request, home::Home, internal};
 
@@ -88,8 +92,42 @@ fn path(home: &Home, kind: &str, id: &str) -> Result<PathBuf> {
     Ok(home.workflows_dir(kind)?.join(format!("{id}.json")))
 }
 
+// A pre-team host ignores unknown fields and executes any valid top-level graph.
+// Keep the entire custom template under a required envelope so that even a host
+// that knows fixed teams cannot load and resave it without the custom graph.
+#[derive(Deserialize, Serialize)]
+#[serde(untagged)]
+enum TemplateFile<T> {
+    Custom {
+        #[serde(rename = "customTeam")]
+        template: T,
+    },
+    // Ordinary workflows, fixed teams and early unwrapped custom templates.
+    Plain(T),
+}
+
+pub(super) fn save_template(home: &Home, template: &WorkflowTemplate) -> Result<()> {
+    let file = if template.team.as_ref().and_then(|t| t.custom) == Some(true) {
+        TemplateFile::Custom { template }
+    } else {
+        TemplateFile::Plain(template)
+    };
+    save(home, TEMPLATES, &template.id, &file)
+}
+
+fn read<T: DeserializeOwned>(file: &Path, kind: &str) -> Result<Option<T>> {
+    if kind != TEMPLATES {
+        return Home::read_json(file);
+    }
+    Ok(
+        Home::read_json::<TemplateFile<T>>(file)?.map(|value| match value {
+            TemplateFile::Custom { template } | TemplateFile::Plain(template) => template,
+        }),
+    )
+}
+
 pub(super) fn load<T: DeserializeOwned>(home: &Home, kind: &str, id: &str) -> Result<Option<T>> {
-    Home::read_json(&path(home, kind, id)?)
+    read(&path(home, kind, id)?, kind)
 }
 
 /// Every readable file of `kind`. A damaged file is logged and skipped, never repaired.
@@ -101,7 +139,7 @@ pub(super) fn load_all<T: DeserializeOwned>(home: &Home, kind: &str) -> Result<V
         if file.extension().is_none_or(|ext| ext != "json") {
             continue;
         }
-        match Home::read_json(&file) {
+        match read(&file, kind) {
             Ok(Some(value)) => values.push(value),
             Ok(None) => {}
             Err(error) => home.log(&format!(

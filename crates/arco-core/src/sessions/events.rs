@@ -234,7 +234,7 @@ impl Thread {
                 let changes = vec![(option.id.clone(), option.current_value.clone())];
                 let (core, id) = (core.clone(), id.clone());
                 let _ = tokio::task::spawn_blocking(move || {
-                    core.workflow_settings_confirmed(&id, &changes)
+                    core.workflow_settings_confirmed(&id, &changes, false)
                 })
                 .await;
             }

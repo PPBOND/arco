@@ -42,6 +42,8 @@ pub(super) enum Effect {
 pub(super) struct Guard {
     pub agent: String,
     pub account: Option<String>,
+    /// The launch confirmed Magpie's unrestricted variant of the shared mode ID.
+    pub magpie_full_access: bool,
     /// The agreed settings, after explicit changes in the step's session.
     pub settings: BTreeMap<String, String>,
 }
@@ -257,21 +259,28 @@ impl<'a> Machine<'a> {
     /// The user changed settings in a team step's session and the agent confirmed them. They
     /// become the step's effective settings. The roster keeps the values agreed at launch.
     /// Only the settings the user changed count; a difference elsewhere stays drift.
-    pub(super) fn settings_confirmed(&mut self, step: &str, changes: &[(String, String)]) -> bool {
+    pub(super) fn settings_confirmed(
+        &mut self,
+        step: &str,
+        changes: &[(String, String)],
+        confirmed_full: bool,
+    ) -> bool {
         let Some(mut settings) = self.effective(step) else {
             return false;
         };
-        let codex = self
+        let harness = self
             .member(step)
             .and_then(|m| m.agent_id.as_deref())
-            .is_some_and(|a| arco_proto::harness_of(a) == "codex");
+            .map(arco_proto::harness_of);
+        let magpie_mode = harness == Some("magpie")
+            && changes.iter().any(|(id, v)| id == "mode" && !v.is_empty());
         let before = settings.clone();
         for (id, value) in changes {
             if id == arco_proto::CHILD_SESSIONS_OPTION || value.is_empty() {
                 continue;
             }
             // Codex's two names for its sandbox: the one chosen replaces the other.
-            if codex {
+            if harness == Some("codex") {
                 match id.as_str() {
                     "sandbox" => drop(settings.remove("permissions")),
                     "permissions" => drop(settings.remove("sandbox")),
@@ -280,10 +289,15 @@ impl<'a> Machine<'a> {
             }
             settings.insert(id.clone(), value.clone());
         }
-        if settings == before {
+        if settings == before && !magpie_mode {
             return false;
         }
         if let Some(team) = &mut self.run.team {
+            if magpie_mode {
+                team.magpie_grants
+                    .get_or_insert_default()
+                    .insert(step.into(), confirmed_full);
+            }
             team.settings.insert(step.into(), settings);
         }
         true
@@ -1281,6 +1295,15 @@ impl Machine<'_> {
         Some(Guard {
             agent: member.agent_id.clone()?,
             account: member.account.clone(),
+            magpie_full_access: self
+                .run
+                .team
+                .as_ref()?
+                .magpie_grants
+                .as_ref()
+                .and_then(|grants| grants.get(step).copied())
+                .or(member.magpie_full_access)
+                .unwrap_or(false),
             settings: self.effective(step)?,
         })
     }
@@ -1507,7 +1530,9 @@ impl Machine<'_> {
 
     /// The labelled message for the step's next round.
     fn message(&self, def: &WorkflowStep) -> String {
-        if let Some(team) = &self.run.team {
+        if let Some(team) = &self.run.team
+            && team.mode != arco_proto::rpc::WorkflowTeamMode::Custom
+        {
             return self.team_message(team, def);
         }
         let state = self.state_ref(&def.id);

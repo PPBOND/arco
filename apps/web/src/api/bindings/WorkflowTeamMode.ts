@@ -3,4 +3,4 @@
 /**
  * Chosen for each run. Only implementation runs an author.
  */
-export type WorkflowTeamMode = "analysis" | "implementation";
+export type WorkflowTeamMode = "analysis" | "implementation" | "custom";

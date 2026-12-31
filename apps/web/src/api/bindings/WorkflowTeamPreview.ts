@@ -11,7 +11,11 @@ export type WorkflowTeamPreview = {
 /**
  * Reasoning menus resolved for the selected models in this project.
  */
-effortOptions?: { [key in string]: ConfigOption }, policy?: TeamPolicy, templateId: string, templateUpdatedAt: number, cwd: string, mode: WorkflowTeamMode, models: { [key in string]: string }, members: Array<WorkflowTeamMember>,
+effortOptions?: { [key in string]: ConfigOption },
+/**
+ * Role IDs whose selected model still needs a prepared reasoning catalogue.
+ */
+effortPending?: Array<string>, policy?: TeamPolicy, templateId: string, templateUpdatedAt: number, cwd: string, mode: WorkflowTeamMode, models: { [key in string]: string }, members: Array<WorkflowTeamMember>,
 /**
  * Automated send-backs of the review for the whole run.
  */

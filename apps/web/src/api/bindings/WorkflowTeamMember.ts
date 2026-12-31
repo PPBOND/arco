@@ -19,6 +19,10 @@ account: string | null,
  */
 options: { [key in string]: string }, access: WorkflowAccess,
 /**
+ * True only when Magpie confirms Full Access for its overloaded full-access mode.
+ */
+magpieFullAccess?: boolean,
+/**
  * A plan mode that the agent may leave for edits once the user approves.
  */
 planNote: boolean,

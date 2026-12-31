@@ -244,6 +244,7 @@ fn append_team_notes(lang: Lang, text: &mut String, n: &TeamNotes<'_>) {
             }
             text.push_str("\n\n");
             text.push_str(match (lang, n.mode) {
+                (_, M::Custom) => unreachable!("custom graphs have no plan"),
                 (Lang::Zh, M::Analysis) => "这是一次分析。不需要专员时，请直接回答，并选择空列表。",
                 (Lang::En, M::Analysis) => "This run analyses. If no specialist is needed, answer directly and select an empty list.",
                 (Lang::Zh, M::Implementation) => "这是一次实现。之后总会由作者实现、验证、独立评审和人工验收；只选择对实现有帮助的专员，可以为空。",
@@ -341,7 +342,7 @@ fn append_team_notes(lang: Lang, text: &mut String, n: &TeamNotes<'_>) {
                 "Use pass true with no comments when it passes, comments for the author when it needs changes, and {\"pass\": false, \"blocked\": \"reason\"} when something outside the work prevents a review.",
             ));
         }
-        R::Specialist | R::Synthesis | R::Acceptance => {
+        R::Specialist | R::Synthesis | R::Acceptance | R::Custom => {
             if route == TeamRoute::ParallelReview {
                 text.push_str(pick(lang,
                     "独立检查任务指定的改动和测试。列出证据、触发条件和严重程度，汇总时去重并标明分歧。\n",

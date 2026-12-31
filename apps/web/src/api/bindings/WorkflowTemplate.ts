@@ -8,7 +8,6 @@ export type WorkflowTemplate = { id: string, name: string,
  */
 start: Array<string>, steps: Array<WorkflowStep>, updatedAt: number,
 /**
- * A saved team. Its `steps` and `start` stay empty, so an older host rejects it instead of
- * running an empty graph. The host builds a run's graph from these roles.
+ * A saved team. Only teams with an explicit custom graph also use `steps` and `start`.
  */
 team?: WorkflowTeam, };

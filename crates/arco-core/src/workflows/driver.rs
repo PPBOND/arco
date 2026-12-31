@@ -100,9 +100,9 @@ fn live_value<'o>(
     agent: &str,
     live: &'o [arco_proto::ConfigOption],
     id: &str,
-) -> Option<(&'o str, String)> {
+) -> Option<&'o arco_proto::ConfigOption> {
     if let Some(option) = live.iter().find(|o| o.id == id) {
-        return Some((option.name.as_str(), option.current_value.clone()));
+        return Some(option);
     }
     if arco_proto::harness_of(agent) != "codex" {
         return None;
@@ -112,16 +112,18 @@ fn live_value<'o>(
         "permissions" => "sandbox",
         _ => return None,
     };
-    let option = live.iter().find(|o| o.id == other)?;
-    Some((option.name.as_str(), option.current_value.clone()))
+    live.iter().find(|o| o.id == other)
 }
 
-fn same_value(agent: &str, id: &str, agreed: &str, current: &str) -> bool {
-    let profile = |v: &str| crate::access::codex_profile(v).unwrap_or(v).to_owned();
-    agreed == current
-        || (arco_proto::harness_of(agent) == "codex"
-            && matches!(id, "sandbox" | "permissions")
-            && profile(agreed) == profile(current))
+fn same_value(id: &str, agreed: &str, live: &arco_proto::ConfigOption) -> bool {
+    // Only live_value's Codex fallback can return a different option ID.
+    // A custom profile named "read-only" is distinct from both built-in spellings.
+    let current = live.current_value.as_str();
+    match (id, live.id.as_str()) {
+        ("sandbox", "permissions") => crate::access::codex_profile(agreed) == Some(current),
+        ("permissions", "sandbox") => crate::access::codex_profile(current) == Some(agreed),
+        _ => agreed == current,
+    }
 }
 
 /// The agreed settings that `live` does not hold, and Arco's child tools if they are on. With
@@ -140,12 +142,12 @@ pub(super) fn drift(
             continue;
         }
         match live_value(&guard.agent, live, id) {
-            Some((_, current)) if same_value(&guard.agent, id, agreed, &current) => {}
-            Some((name, current)) => found.push(arco_proto::rpc::WorkflowSettingDrift {
+            Some(option) if same_value(id, agreed, option) => {}
+            Some(option) => found.push(arco_proto::rpc::WorkflowSettingDrift {
                 step_id: step.into(),
-                setting: name.to_owned(),
+                setting: option.name.clone(),
                 agreed: Some(agreed.clone()),
-                current: Some(current),
+                current: Some(option.current_value.clone()),
             }),
             None if strict => found.push(arco_proto::rpc::WorkflowSettingDrift {
                 step_id: step.into(),
@@ -154,6 +156,53 @@ pub(super) fn drift(
                 current: None,
             }),
             None => {}
+        }
+    }
+    // A missing preview dimension is never consent to a live full-access default.
+    // Only the live menu can distinguish the two meanings of Magpie's shared ID.
+    if strict && found.is_empty() {
+        match harness_of(&guard.agent) {
+            "magpie" => {
+                let agreed = guard.magpie_full_access
+                    && guard
+                        .settings
+                        .get("mode")
+                        .is_some_and(|v| v == "full-access");
+                let current = crate::access::magpie_full_access(live);
+                if current != agreed {
+                    let label = |full| {
+                        if full {
+                            "Full Access"
+                        } else {
+                            "Full Access unconfirmed"
+                        }
+                    };
+                    found.push(arco_proto::rpc::WorkflowSettingDrift {
+                        step_id: step.into(),
+                        setting: "mode".into(),
+                        agreed: Some(label(agreed).into()),
+                        current: Some(label(current).into()),
+                    });
+                }
+            }
+            "codex"
+                if crate::access::Access::of(&guard.agent, live)
+                    == Some(crate::access::Access::Everything) =>
+            {
+                for option in live.iter().filter(|o| {
+                    matches!(o.id.as_str(), "sandbox" | "permissions" | "approvalPolicy")
+                }) {
+                    if !team::covers(&guard.agent, &guard.settings, &option.id) {
+                        found.push(arco_proto::rpc::WorkflowSettingDrift {
+                            step_id: step.into(),
+                            setting: option.name.clone(),
+                            agreed: None,
+                            current: Some(option.current_value.clone()),
+                        });
+                    }
+                }
+            }
+            _ => {}
         }
     }
     // Arco's child tools stay off in a team, whatever the session says.
@@ -190,16 +239,26 @@ fn team_rule(step: &str, guard: &Guard) -> arco_agent_api::AccessRule {
                 )
             })
             .collect();
+        if what.is_empty() {
+            return None;
+        }
         let change = guard
             .settings
             .iter()
             .filter(|(id, value)| {
+                // Codex can acknowledge a settings update before it reports the effective
+                // sandbox. Do not replace a conflicting start reply with that acknowledgement.
+                if harness_of(&guard.agent) == "codex"
+                    && matches!(id.as_str(), "permissions" | "sandbox" | "approvalPolicy")
+                {
+                    return false;
+                }
                 live_value(&guard.agent, live, id)
-                    .is_none_or(|(_, current)| !same_value(&guard.agent, id, value, &current))
+                    .is_none_or(|option| !same_value(id, value, option))
             })
             .map(|(id, value)| (id.clone(), value.clone()))
             .collect();
-        (!what.is_empty()).then(|| arco_agent_api::Excess {
+        Some(arco_agent_api::Excess {
             what: what.join(", "),
             change,
         })
@@ -766,6 +825,89 @@ impl Core {
             let published = PublishedRun::new(run);
             self.broadcast(published.0.clone());
             book.runs.insert(id, published);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn option(id: &str, value: &str, name: &str) -> arco_proto::ConfigOption {
+        serde_json::from_value(serde_json::json!({
+            "id": id, "name": id, "category": "mode", "currentValue": value,
+            "choices": [{"value": value, "name": name}]
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn magpie_mode_drift_cannot_be_repaired_by_reapplying_the_same_id() {
+        for full in [false, true] {
+            let guard = Guard {
+                agent: "magpie".into(),
+                account: None,
+                settings: BTreeMap::from([("mode".into(), "full-access".into())]),
+                magpie_full_access: full,
+            };
+            let rule = team_rule("step", &guard);
+            for (name, live_full) in [("Workspace Access", false), ("Full Access", true)] {
+                let live = [option("mode", "full-access", name)];
+                let refusal = rule(&live);
+                assert_eq!(refusal.is_some(), full != live_full);
+                if let Some(refusal) = refusal {
+                    assert!(refusal.change.is_empty());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_missing_dimension_cannot_authorize_full_access_on_start() {
+        let mut guard = Guard {
+            agent: "magpie".into(),
+            account: None,
+            settings: BTreeMap::new(),
+            magpie_full_access: false,
+        };
+        let full = option("mode", "full-access", "Full Access");
+        assert!(team_rule("step", &guard)(&[full]).is_some());
+        guard.agent = "codex".into();
+        guard
+            .settings
+            .insert("approvalPolicy".into(), "never".into());
+        let live = [
+            option("permissions", ":danger-full-access", "Full access"),
+            option("approvalPolicy", "never", "Never"),
+        ];
+        let refusal = team_rule("step", &guard)(&live).unwrap();
+        assert!(refusal.change.is_empty());
+        guard
+            .settings
+            .insert("permissions".into(), ":read-only".into());
+        let refusal = team_rule("step", &guard)(&live).unwrap();
+        assert!(refusal.change.is_empty());
+        guard
+            .settings
+            .insert("permissions".into(), ":danger-full-access".into());
+        assert!(team_rule("step", &guard)(&live).is_none());
+    }
+
+    #[test]
+    fn only_builtin_codex_profiles_match_the_legacy_sandbox() {
+        for (id, value, other, alias) in [
+            ("permissions", ":read-only", "sandbox", "read-only"),
+            ("sandbox", "read-only", "permissions", ":read-only"),
+        ] {
+            let guard = Guard {
+                agent: "codex".into(),
+                account: None,
+                settings: BTreeMap::from([(id.into(), value.into())]),
+                magpie_full_access: false,
+            };
+            let rule = team_rule("step", &guard);
+            assert!(rule(&[option(other, alias, "Read only")]).is_none());
+            assert!(rule(&[option("permissions", "read-only", "Custom")]).is_some());
         }
     }
 }

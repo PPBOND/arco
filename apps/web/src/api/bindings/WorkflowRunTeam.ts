@@ -34,6 +34,10 @@ resultStep?: string,
  */
 settings: { [key in string]: { [key in string]: string } },
 /**
+ * Effective Magpie grants changed in a session after launch, keyed by step ID.
+ */
+magpieGrants?: { [key in string]: boolean },
+/**
  * Steps whose last message may have reached the agent. Continue needs `notDelivered`.
  */
 unknownDelivery: Array<string>,

@@ -29,11 +29,11 @@ use arco_agent_api::{AgentError, Result};
 use arco_proto::{
     ContentBlock, harness_of,
     rpc::{
-        CreateWorktreeParams, ErrorCode, ServerEvent, ThreadStartParams, ThreadUpdateParams,
-        WorkflowArchiveParams, WorkflowDecideParams, WorkflowRun, WorkflowRunStatus,
-        WorkflowRunsParams, WorkflowRunsResult, WorkflowSetLimitParams, WorkflowStartParams,
-        WorkflowStep, WorkflowStepKind, WorkflowStepParams, WorkflowStepStatus, WorkflowTask,
-        WorkflowTemplate, WorkflowTemplatesResult,
+        CreateWorktreeParams, ErrorCode, ServerEvent, TeamRoute, ThreadStartParams,
+        ThreadUpdateParams, WorkflowArchiveParams, WorkflowDecideParams, WorkflowRun,
+        WorkflowRunStatus, WorkflowRunsParams, WorkflowRunsResult, WorkflowSetLimitParams,
+        WorkflowStartParams, WorkflowStepKind, WorkflowStepParams, WorkflowStepStatus,
+        WorkflowTask, WorkflowTeamMode, WorkflowTemplate, WorkflowTemplatesResult,
     },
 };
 
@@ -135,9 +135,16 @@ impl Core {
                 "A team stays a team and a workflow stays a workflow. Create a new one instead.",
             ));
         }
+        if previous.as_ref().and_then(|t| t.team.as_ref()?.custom) == Some(true)
+            && template.team.as_ref().and_then(|t| t.custom).is_none()
+        {
+            return Err(bad_request(
+                "Reopen this team in a client that supports custom steps",
+            ));
+        }
         template.updated_at =
             previous.map_or_else(now, |t| now().max(t.updated_at.saturating_add(1)));
-        store::save(&self.home, store::TEMPLATES, &template.id, &template)?;
+        store::save_template(&self.home, &template)?;
         Ok(template)
     }
 
@@ -577,29 +584,61 @@ impl Core {
     }
 
     fn check_template(&self, template: &WorkflowTemplate) -> Result<()> {
-        let roles: Vec<&WorkflowStep> = match &template.team {
-            Some(team) => {
-                team::check_team(template)?;
-                team::roles(team).into_iter().map(|(_, s)| s).collect()
-            }
-            None => {
-                check_shape(template)?;
-                template.steps.iter().collect()
-            }
-        };
+        self.validate_template(template, None)
+    }
+
+    fn check_template_for_mode(
+        &self,
+        template: &WorkflowTemplate,
+        mode: WorkflowTeamMode,
+        route: TeamRoute,
+    ) -> Result<()> {
+        self.validate_template(template, Some((mode, route)))
+    }
+
+    // Save validates the whole roster. A launch still enforces the automation
+    // policy everywhere, but only needs installed agents for this route.
+    fn validate_template(
+        &self,
+        template: &WorkflowTemplate,
+        launch: Option<(WorkflowTeamMode, TeamRoute)>,
+    ) -> Result<()> {
         let registry = self.registry();
-        for step in roles {
-            if step.kind != WorkflowStepKind::Agent || step.agent_id.is_none() {
-                continue;
-            }
-            let agent = step.agent_id.as_deref().unwrap_or_default();
+        let check_agent = |agent: &str, required: bool| -> Result<()> {
             if harness_of(agent) == POLICY_AGENT {
                 return Err(AgentError::new(
                     ErrorCode::BadRequest,
                     "Antigravity cannot run workflow steps: Google does not allow orchestrators to dispatch tasks to it under consumer sign-in (see docs/agents/antigravity.md)",
                 ));
             }
-            registry.get(agent)?;
+            if required {
+                registry.get(agent)?;
+            }
+            Ok(())
+        };
+        if let Some(team) = &template.team {
+            team::check_team(template)?;
+            for (role, step) in team::roles(team) {
+                // Synthesis can use the coordinator's agent without scheduling the coordinator.
+                if let Some(agent) = team::agent_of(team, role, step) {
+                    let required = launch.is_none_or(|(mode, route)| {
+                        mode != WorkflowTeamMode::Custom
+                            && team::in_mode(role, mode)
+                            && team::participates(role, route)
+                    });
+                    check_agent(agent, required)?;
+                }
+            }
+        } else {
+            check_shape(template)?;
+        }
+        let required = launch.is_none_or(|(mode, _)| mode == WorkflowTeamMode::Custom);
+        for step in &template.steps {
+            if step.kind == WorkflowStepKind::Agent
+                && let Some(agent) = step.agent_id.as_deref()
+            {
+                check_agent(agent, required)?;
+            }
         }
         Ok(())
     }

@@ -2,6 +2,21 @@ use super::*;
 
 pub const MAX_SEND_BACK_LIMIT: u32 = 100;
 
+/// Legacy templates store values without categories. Use these known reasoning IDs only
+/// when a model-specific catalogue is unavailable. A reported category takes precedence.
+pub fn workflow_effort_id(id: &str) -> bool {
+    matches!(
+        id,
+        "thought_level"
+            | "thinking_level"
+            | "thinking_effort"
+            | "reasoning_effort"
+            | "reasoningEffort"
+            | "effort"
+            | "thinking_budget"
+    )
+}
+
 // --- workflows ---------------------------------------------------------------------------------
 
 /// A step either runs an agent session or waits for the user's decision.
@@ -71,8 +86,7 @@ pub struct WorkflowTemplate {
     #[serde(default)]
     #[ts(type = "number")]
     pub updated_at: i64,
-    /// A saved team. Its `steps` and `start` stay empty, so an older host rejects it instead of
-    /// running an empty graph. The host builds a run's graph from these roles.
+    /// A saved team. Only teams with an explicit custom graph also use `steps` and `start`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub team: Option<WorkflowTeam>,
@@ -93,6 +107,10 @@ pub const MAX_TEAM_SPECIALISTS: usize = 6;
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct WorkflowTeam {
+    /// The template's graph is available for custom launches, independently of the fixed roles.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub custom: Option<bool>,
     /// Chooses specialists or proposes assignments for the user to confirm.
     pub coordinator: WorkflowStep,
     /// 1 to 6 optional specialists in roster order.
@@ -114,6 +132,7 @@ pub struct WorkflowTeam {
 pub enum WorkflowTeamMode {
     Analysis,
     Implementation,
+    Custom,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -195,6 +214,7 @@ pub struct TeamReviewRecord {
 #[serde(rename_all = "snake_case")]
 #[ts(export)]
 pub enum WorkflowTeamRole {
+    Custom,
     Coordinator,
     Specialist,
     Synthesis,
@@ -234,6 +254,10 @@ pub struct WorkflowTeamMember {
     /// The option values the session is started with.
     pub options: BTreeMap<String, String>,
     pub access: WorkflowAccess,
+    /// True only when Magpie confirms Full Access for its overloaded full-access mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub magpie_full_access: Option<bool>,
     /// A plan mode that the agent may leave for edits once the user approves.
     pub plan_note: bool,
     /// The user must confirm this role before the run starts.
@@ -268,6 +292,10 @@ pub struct WorkflowTeamPreview {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub effort_options: Option<BTreeMap<String, crate::ConfigOption>>,
+    /// Role IDs whose selected model still needs a prepared reasoning catalogue.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub effort_pending: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub policy: Option<TeamPolicy>,
@@ -355,6 +383,10 @@ pub struct WorkflowRunTeam {
     /// Settings per step after explicit changes in its session, the roster's before that.
     #[serde(default)]
     pub settings: BTreeMap<String, BTreeMap<String, String>>,
+    /// Effective Magpie grants changed in a session after launch, keyed by step ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub magpie_grants: Option<BTreeMap<String, bool>>,
     /// Steps whose last message may have reached the agent. Continue needs `notDelivered`.
     #[serde(default)]
     pub unknown_delivery: Vec<String>,

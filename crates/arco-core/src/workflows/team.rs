@@ -1,7 +1,7 @@
 //! Saved teams: validation, access classification, the coordinator's plan and the graph that a
 //! plan expands into. Nothing here does I/O, so the state machine and tests use it directly.
 //!
-//! A saved team has no graph. A run either starts on the route the user selected or asks a
+//! A team can have a custom graph. A built-in run starts on the route the user selected or asks a
 //! coordinator to select specialists. A planner never grants permission to implement.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -47,6 +47,7 @@ pub(super) fn roles(team: &WorkflowTeam) -> Vec<(WorkflowTeamRole, &WorkflowStep
 pub(super) fn in_mode(role: WorkflowTeamRole, mode: WorkflowTeamMode) -> bool {
     use WorkflowTeamRole as R;
     match role {
+        R::Custom => mode == WorkflowTeamMode::Custom,
         R::Coordinator | R::Specialist => true,
         R::Synthesis => mode == WorkflowTeamMode::Analysis,
         R::Author | R::Verifier | R::Reviewer | R::Acceptance => {
@@ -75,9 +76,36 @@ pub(super) fn check_team(template: &WorkflowTemplate) -> Result<()> {
     if template.name.trim().is_empty() {
         return Err(bad_request("A workflow needs a name"));
     }
-    if !template.steps.is_empty() || !template.start.is_empty() {
+    if team.custom == Some(true) {
+        super::check_shape(template)?;
+        for step in &template.steps {
+            if matches!(
+                step.id.as_str(),
+                TEAM_COORDINATOR
+                    | TEAM_AUTHOR
+                    | TEAM_VERIFIER
+                    | TEAM_REVIEWER
+                    | TEAM_ACCEPTANCE
+                    | TEAM_SYNTHESIS
+            ) || team.specialists.iter().any(|s| s.id == step.id)
+            {
+                return Err(bad_request(
+                    "Custom step IDs must be distinct from team roles",
+                ));
+            }
+            if step.title.trim().is_empty()
+                || step.options.contains_key(CHILD_SESSIONS_OPTION)
+                || (step.kind == WorkflowStepKind::Human
+                    && (step.agent_id.is_some() || !step.options.is_empty()))
+            {
+                return Err(bad_request(
+                    "Invalid title, agent or options for a custom team step",
+                ));
+            }
+        }
+    } else if !template.steps.is_empty() || !template.start.is_empty() {
         return Err(bad_request(
-            "A team has no graph of its own. Its roles decide the steps of each run.",
+            "Enable the custom team graph before saving steps",
         ));
     }
     if team.specialists.is_empty() || team.specialists.len() > MAX_TEAM_SPECIALISTS {
@@ -182,6 +210,12 @@ pub(super) fn covers(agent: &str, options: &BTreeMap<String, String>, id: &str) 
             && (options.contains_key("permissions") || options.contains_key("sandbox")))
 }
 
+fn offers_choice(offered: &[ConfigOption], id: &str, value: &str) -> bool {
+    offered
+        .iter()
+        .any(|o| o.id == id && o.choices.iter().any(|c| c.value == value))
+}
+
 /// The narrowest read or plan options that `offered` confirms. Never guesses an empty list.
 pub(super) fn reader_options(
     agent: &str,
@@ -190,11 +224,7 @@ pub(super) fn reader_options(
     if offered.is_empty() {
         return None;
     }
-    let offers = |id: &str, value: &str| {
-        offered
-            .iter()
-            .any(|o| o.id == id && o.choices.iter().any(|c| c.value == value))
-    };
+    let offers = |id: &str, value: &str| offers_choice(offered, id, value);
     if harness_of(agent) == "codex" {
         // A read-only sandbox, never only a plan mode.
         let scope = if offers("permissions", ":read-only") {
@@ -204,13 +234,21 @@ pub(super) fn reader_options(
         } else {
             return None;
         };
+        // An organization can restrict approval independently of the sandbox.
+        // Keep read-only even if the policy is custom or unavailable.
+        let mut read = BTreeMap::from([(scope.0.to_owned(), scope.1.to_owned())]);
+        let current = offered
+            .iter()
+            .find(|o| o.id == "approvalPolicy")
+            .map(|o| o.current_value.as_str());
         let approval = ["never", "on-request"]
             .into_iter()
-            .find(|value| offers("approvalPolicy", value))?;
-        return Some(BTreeMap::from([
-            (scope.0.to_owned(), scope.1.to_owned()),
-            ("approvalPolicy".to_owned(), approval.to_owned()),
-        ]));
+            .chain(current)
+            .find(|value| !value.is_empty() && offers("approvalPolicy", value));
+        if let Some(value) = approval {
+            read.insert("approvalPolicy".into(), value.to_owned());
+        }
+        return Some(read);
     }
     if !Access::knows(agent) {
         return None;
@@ -284,7 +322,20 @@ pub(super) fn classify(
     } else {
         Access::at_most(agent, &effective)
     };
+    // Synthetic entries preserve explicit settings, but a stale saved value cannot prove
+    // read-only when the current catalogue no longer offers it.
+    let offers = |id: &str, value: &str| offers_choice(offered, id, value);
     let access = match level {
+        Some(Access::Read)
+            if harness == "codex"
+                && !(offers("approvalPolicy", "never")
+                    && (offers("permissions", ":read-only") || offers("sandbox", "read-only"))) =>
+        {
+            WorkflowAccess::Unknown
+        }
+        Some(Access::Read) if harness == "magpie" && !offers("mode", "read-only") => {
+            WorkflowAccess::Unknown
+        }
         Some(Access::Read) => WorkflowAccess::Read,
         Some(Access::Ask) => WorkflowAccess::Asks,
         Some(Access::Edits | Access::Everything) => WorkflowAccess::Writable,
@@ -326,6 +377,17 @@ struct RawPlan {
 }
 
 pub(super) fn validate_policy(policy: &TeamPolicy, mode: WorkflowTeamMode) -> Result<()> {
+    if mode == WorkflowTeamMode::Custom
+        && *policy
+            != (TeamPolicy {
+                efforts: policy.efforts.clone(),
+                ..Default::default()
+            })
+    {
+        return Err(bad_request(
+            "Custom steps define their own execution and review order",
+        ));
+    }
     let analysis = mode == WorkflowTeamMode::Analysis;
     if analysis && (policy.check.is_some() || policy.writers.is_some()) {
         return Err(bad_request("Analysis cannot launch tests or writers"));
@@ -674,6 +736,7 @@ pub(super) fn expansion(
         }
     }
     let join = match mode {
+        WorkflowTeamMode::Custom => unreachable!("custom graphs do not expand"),
         WorkflowTeamMode::Analysis if selected.is_empty() => {
             return (Vec::new(), Vec::new(), Some(TEAM_COORDINATOR.into()));
         }
@@ -690,6 +753,7 @@ pub(super) fn expansion(
     };
     let fixed = |def: &WorkflowStep| member(&def.id).map(|m| step_for(def, m));
     match mode {
+        WorkflowTeamMode::Custom => unreachable!("custom graphs do not expand"),
         WorkflowTeamMode::Analysis => {
             added.extend(fixed(&team.synthesis));
             (first, added, Some(TEAM_SYNTHESIS.into()))
@@ -836,6 +900,65 @@ mod tests {
                 .unwrap()
             })
             .collect()
+    }
+
+    #[test]
+    fn restricted_approvals_never_discard_a_read_only_sandbox() {
+        for (id, default, read) in [
+            ("permissions", ":workspace", ":read-only"),
+            ("sandbox", "workspace-write", "read-only"),
+        ] {
+            let mut menu = offered(&[(id, default, &[default, read])]);
+            let settings = reader_options("codex", &menu).unwrap();
+            assert_eq!(settings[id], read);
+            assert!(!settings.contains_key("approvalPolicy"));
+            assert_eq!(
+                classify("codex", &settings, &menu).0,
+                WorkflowAccess::Unknown
+            );
+            menu.extend(offered(&[("approvalPolicy", "untrusted", &["untrusted"])]));
+            let settings = reader_options("codex", &menu).unwrap();
+            assert_eq!(settings[id], read);
+            assert_eq!(settings["approvalPolicy"], "untrusted");
+            assert_eq!(classify("codex", &settings, &menu).0, WorkflowAccess::Asks);
+        }
+    }
+
+    #[test]
+    fn saved_read_only_settings_need_current_catalogue_support() {
+        let settings = BTreeMap::from([
+            ("permissions".into(), ":read-only".into()),
+            ("approvalPolicy".into(), "never".into()),
+        ]);
+        let menu = offered(&[
+            ("permissions", ":read-only", &[":read-only"]),
+            ("approvalPolicy", "untrusted", &["untrusted"]),
+        ]);
+        assert_eq!(
+            classify("codex", &settings, &menu).0,
+            WorkflowAccess::Unknown
+        );
+        let menu = offered(&[("mode", "auto", &["auto", "full-access"])]);
+        let settings = BTreeMap::from([("mode".into(), "read-only".into())]);
+        assert_eq!(
+            classify("magpie", &settings, &menu).0,
+            WorkflowAccess::Unknown
+        );
+    }
+
+    #[test]
+    fn custom_codex_profiles_cannot_claim_read_only_from_their_name() {
+        let menu = offered(&[
+            ("permissions", "read-only", &["read-only", ":read-only"]),
+            ("approvalPolicy", "never", &["never"]),
+        ]);
+        let (access, plan) = classify("codex", &provider_access(&menu), &menu);
+        assert_eq!(access, WorkflowAccess::Unknown);
+        assert!(needs_confirmation(
+            WorkflowTeamRole::Specialist,
+            access,
+            plan
+        ));
     }
 
     #[test]

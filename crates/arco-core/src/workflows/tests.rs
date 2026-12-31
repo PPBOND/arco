@@ -38,6 +38,7 @@ struct Script {
     restricted: bool,
     options_unavailable: bool,
     model_menus: bool,
+    magpie_full: bool,
     interrupts: usize,
     slow_stop: bool,
     child_results: Vec<Result<String>>,
@@ -132,6 +133,30 @@ impl Agent for ScriptAgent {
         cwd: Option<&Path>,
         selected: &BTreeMap<String, String>,
     ) -> Result<AgentOptions> {
+        if self.id() == "magpie" {
+            let script = self.0.lock().unwrap();
+            let name = if script.magpie_full {
+                "Full Access"
+            } else {
+                "Workspace Access"
+            };
+            let mut options: Vec<ConfigOption> = serde_json::from_value(serde_json::json!([
+                {"id":"mode","name":"Permissions","category":"mode","currentValue":"auto",
+                 "choices":[{"value":"read-only","name":"Read Only"},{"value":"auto","name":"Ask every time"},
+                    {"value":"full-access","name":name,"danger":true}]}
+            ])).unwrap();
+            if script.model_menus {
+                // Like session/options, this always describes the default model.
+                options.push(serde_json::from_value(serde_json::json!({
+                    "id":"model","name":"Model","category":"model","currentValue":"basic",
+                    "choices":[{"value":"basic","name":"Basic"},{"value":"fable","name":"Fable"}]
+                })).unwrap());
+            }
+            return Ok(AgentOptions {
+                options,
+                commands: vec![],
+            });
+        }
         if self.id() == "codex" {
             let script = self.0.lock().unwrap();
             if script.options_unavailable {

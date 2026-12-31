@@ -7,6 +7,10 @@ import type { WorkflowStep } from "./WorkflowStep";
  */
 export type WorkflowTeam = {
 /**
+ * The template's graph is available for custom launches, independently of the fixed roles.
+ */
+custom?: boolean,
+/**
  * Chooses specialists or proposes assignments for the user to confirm.
  */
 coordinator: WorkflowStep,
