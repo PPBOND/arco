@@ -114,7 +114,7 @@ pub(crate) static TOOLS: LazyLock<Vec<Value>> = LazyLock::new(|| {
     );
     add(
         "session_status",
-        "Check the current DeskDive session or look up a pending action by get_result.",
+        "Check the current DeskDive session. For a reviewing action pass its decimal request_id as get_result, not the review_id or command_id. Never resubmit the action to check its result.",
         status,
         true,
     );
@@ -230,7 +230,7 @@ fn check_action(action: &Value) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn validate(name: &str, args: &Value) -> Result<()> {
+pub(super) fn validate(name: &str, args: &Value, review: Review) -> Result<()> {
     let schema = TOOLS
         .iter()
         .find(|t| t["name"] == name)
@@ -245,10 +245,17 @@ pub(super) fn validate(name: &str, args: &Value) -> Result<()> {
             "Specify exactly one action or workflow"
         );
         if let Some(steps) = args["workflow"]["steps"].as_array() {
+            let mut chars = 0;
             for step in steps {
-                check_action(step)?;
+                if review == Review::Standard {
+                    check_action(step)?;
+                }
+                if let Some(text) = step["type_text"]["text"].as_str() {
+                    chars += text.chars().count();
+                    ensure!(chars <= 256, "Workflow text exceeds 256 characters");
+                }
             }
-        } else {
+        } else if review == Review::Standard {
             check_action(&args["action"])?;
         }
     }

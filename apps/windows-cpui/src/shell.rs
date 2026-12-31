@@ -18,6 +18,7 @@ use windows::core::w;
 const TRAY_FALLBACK: std::time::Duration = std::time::Duration::from_secs(2);
 const NOTIFICATION_LIMIT: usize = 64;
 
+mod computer_bar;
 mod maximize;
 
 pub enum Event {
@@ -60,6 +61,7 @@ pub fn focused() -> bool {
         }
 }
 pub struct Shell {
+    bar: Option<computer_bar::Bar>,
     _tray: Option<TrayIcon>,
     menu: Option<Menu>,
     tray_deadline: std::time::Instant,
@@ -87,6 +89,7 @@ impl Shell {
         menu.append_items(&[&show, &quit])?;
         let (sender, events) = mpsc::channel();
         let activation = crate::activation::Activation::new(sender.clone(), waker.clone())?;
+        computer_bar::listen(waker.clone());
         static FALLBACK: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
         let tray_deadline = *FALLBACK.get_or_init(|| {
             let deadline = std::time::Instant::now() + TRAY_FALLBACK;
@@ -98,6 +101,7 @@ impl Shell {
             deadline
         });
         Ok(Self {
+            bar: None,
             _tray: None,
             menu: Some(menu),
             tray_deadline,
@@ -159,6 +163,10 @@ impl Shell {
             self.waker.wake();
         }
     }
+    pub fn sync_computer_bar(&mut self) -> windows::core::Result<()> {
+        computer_bar::sync(&mut self.bar, self.language)
+    }
+
     /// Adds the notification-area icon once the conversation list is on screen, or at once
     /// without a window. Explorer answers the request synchronously, which would otherwise hold
     /// up the first list by 10-20 ms.

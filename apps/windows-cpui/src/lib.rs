@@ -357,6 +357,8 @@ pub fn run() -> anyhow::Result<()> {
     if arco_core::computer::entry()? {
         return Ok(());
     }
+    #[cfg(windows)]
+    arco_core::computer::require_desktop_bar();
     startup_trace::process_mark("run-entered");
     #[cfg(windows)]
     let _instance = match shell::SingleInstance::acquire()? {

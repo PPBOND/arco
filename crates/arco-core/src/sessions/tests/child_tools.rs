@@ -620,6 +620,51 @@ async fn computer_credentials_follow_the_actual_process_across_accounts_fork_and
 }
 
 #[tokio::test]
+async fn computer_access_change_revokes_the_worker_until_the_next_turn() {
+    let setup = Setup::new();
+    setup
+        .core
+        .computer_tools
+        .listen("127.0.0.1:4777".parse().unwrap());
+    let parent = setup.parent("bypassPermissions").await;
+    let server = setup.world.computers.lock().unwrap()["s1"].clone();
+    let grant = setup.core.computer_tools.find(&server.token).unwrap();
+    let thread = setup.core.sessions.get(&parent.id).unwrap();
+    let status =
+        || {
+            setup.core.answer_computer(&grant,
+        json!({"id":1,"method":"tools/call","params":{"name":"session_status","arguments":{}}}))
+        };
+    assert!(
+        status()
+            .await
+            .unwrap()
+            .to_string()
+            .contains("desktop_observe")
+    );
+    setup
+        .world
+        .raised
+        .lock()
+        .unwrap()
+        .insert("s1".into(), "default".into());
+    {
+        let mut state = thread.state.lock().unwrap();
+        let live = state.session.as_ref().unwrap().current_options().unwrap();
+        state.set_options(&live);
+    }
+    assert!(status().await.unwrap().to_string().contains("stopped"));
+    thread.state.lock().unwrap().relay.start();
+    assert!(
+        status()
+            .await
+            .unwrap()
+            .to_string()
+            .contains("desktop_observe")
+    );
+}
+
+#[tokio::test]
 async fn computer_grants_are_separate_and_end_with_the_turn() {
     let setup = Setup::new();
     setup

@@ -184,24 +184,29 @@ pub(super) struct Driver {
 }
 
 impl Driver {
+    pub(super) async fn release(&self) -> Result<()> {
+        self.process.stop().await?;
+        Ok(())
+    }
+
     pub fn closed(&self) -> bool {
         self.broken || self.process.has_exited()
     }
-    pub async fn start(root: &Path) -> Result<Self> {
+    pub async fn start(root: &Path, review: Review) -> Result<Self> {
         let exe = executable(root).await?;
         let mut spec = SpawnSpec::new(exe);
         let policy = tempfile::tempdir_in(root.join("computer-use"))?;
         let path = policy.path().join("arco.toml");
-        tokio::fs::write(&path, approval::policy()).await?;
-        // The explicit review policy also prevents silently attaching to
-        // an independently running DeskDive daemon with different rules.
+        tokio::fs::write(&path, approval::policy(review)).await?;
+        // Only the local Owner launch can select Unattended. Supplying the
+        // flag also prevents attaching to a daemon with different rules.
         spec.cwd = Some(root.join("computer-use"));
         spec.args = vec![
             "mcp".into(),
             "--config".into(),
             path.into_os_string(),
             "--review-policy".into(),
-            "standard".into(),
+            review.as_str().into(),
         ];
         for key in [
             "SystemRoot",
@@ -294,10 +299,20 @@ impl Driver {
             if reply.get("method").is_some() || reply["id"] != self.next {
                 continue;
             }
-            ensure!(
-                reply.get("result").is_some(),
-                "DeskDive rejected the request"
-            );
+            if let Some(code) = reply["error"]["code"].as_i64() {
+                // An RPC rejection completes the exchange. Keep the Owner and
+                // its pending reviews alive. Raw messages can contain input.
+                self.broken = false;
+                if reply["error"]["message"].as_str().is_some_and(|message| {
+                    message.contains("Protected content window overlaps the selected display")
+                }) {
+                    bail!(
+                        "Protected content on the selected display. Use an unprotected monitor with desktop_observe or wait until the protected window closes."
+                    )
+                }
+                bail!("DeskDive rejected the request (RPC {code})")
+            }
+            ensure!(reply.get("result").is_some(), "Invalid DeskDive response");
             return Ok(reply["result"].take());
         }
     }
@@ -334,6 +349,37 @@ impl Drop for Driver {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    #[ignore = "requires bundled DeskDive and an idle interactive desktop"]
+    async fn computer_owner_reports_review_and_survives_invalid_result_lookup() {
+        let root = tempfile::tempdir().unwrap();
+        for review in [Review::Standard, Review::Unattended] {
+            let mut driver = Driver::start(root.path(), review).await.unwrap();
+            let status = driver.call("session_status", json!({})).await.unwrap();
+            let data: Value =
+                serde_json::from_str(status["content"][0]["text"].as_str().unwrap()).unwrap();
+            assert_eq!(
+                data["supervision"]["review"]["review_policy"],
+                review.as_str()
+            );
+            if review == Review::Unattended {
+                assert_eq!(data["supervision"]["review"]["app_scope"], "unrestricted");
+            }
+            let invalid = driver
+                .call("session_status", json!({"get_result":"mcp-2"}))
+                .await;
+            assert!(invalid.unwrap_err().to_string().contains("-32602"));
+            assert!(!driver.closed());
+            let again = driver.call("session_status", json!({})).await.unwrap();
+            let after: Value =
+                serde_json::from_str(again["content"][0]["text"].as_str().unwrap()).unwrap();
+            assert!(data["session_id"].is_string());
+            assert_eq!(after["session_id"], data["session_id"]);
+            driver.process.close_stdin();
+            let _ = driver.process.stop().await;
+        }
+    }
 
     #[test]
     fn reject_replaced_oversized_or_linked_driver() {

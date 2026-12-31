@@ -122,6 +122,11 @@ impl Conversation {
             }
         }
         let windowless = app.windows().is_empty();
+        if let Some(shell) = self.shell.as_mut()
+            && let Err(error) = shell.sync_computer_bar()
+        {
+            self.status = format!("Computer Use: {error}");
+        }
         if let Some(Err(error)) = self.shell.as_mut().map(|shell| shell.add_tray(windowless)) {
             self.shell = None;
             self.status = format!("Tray: {error:#}");
