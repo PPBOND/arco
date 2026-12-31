@@ -165,7 +165,7 @@ impl TurnTiming {
 }
 impl State {
     fn options(&self) -> Vec<ConfigOption> {
-        let mut options = self.catalog.options(&self.selected);
+        let mut options = self.catalog.live_options(&self.selected);
         // Arco's core knows which of the two holds.
         options.push(arco_agent_api::children::option(false));
         options
@@ -271,29 +271,43 @@ impl State {
     }
 }
 
+/// Start and resume are snapshots. Settings notifications can update just one dimension.
 fn update_access(selected: &mut BTreeMap<String, String>, response: &Value, sandbox_key: &str) {
-    if let Some(policy) = crate::catalog::choice_id(&response["approvalPolicy"]) {
-        selected.insert("approvalPolicy".into(), policy);
-    }
-    if let Some(profile) = response.get("activePermissionProfile") {
-        if let Some(id) = profile["id"].as_str() {
-            selected.insert("permissions".into(), id.into());
-        } else if profile.is_null() {
-            selected.remove("permissions");
+    let snapshot = sandbox_key == "sandbox";
+    if snapshot || response.get("approvalPolicy").is_some() {
+        selected.remove("approvalPolicy");
+        if let Some(policy) = crate::catalog::choice_id(&response["approvalPolicy"]) {
+            selected.insert("approvalPolicy".into(), policy);
         }
     }
-    if selected.contains_key("permissions") {
-        selected.remove("sandbox");
-    } else if let Some(sandbox) = response.get(sandbox_key) {
-        let mode = match sandbox["type"].as_str() {
-            Some("readOnly") => "read-only",
-            Some("workspaceWrite") => "workspace-write",
-            Some("dangerFullAccess") => "danger-full-access",
-            _ => {
-                selected.remove("sandbox");
-                return;
-            }
+    let profile = response.get("activePermissionProfile");
+    let sandbox = response.get(sandbox_key);
+    if !snapshot && profile.is_none() && sandbox.is_none() {
+        return;
+    }
+    // A requested profile must never hide a sandbox the server actually returned.
+    selected.remove("permissions");
+    selected.remove("sandbox");
+    let mode = match sandbox.and_then(|s| s["type"].as_str()) {
+        Some("readOnly") => Some("read-only"),
+        Some("workspaceWrite") => Some("workspace-write"),
+        Some("dangerFullAccess") => Some("danger-full-access"),
+        _ => None,
+    };
+    if let Some(profile) = profile.filter(|p| !p.is_null()) {
+        let Some(id) = profile["id"].as_str().filter(|id| !id.is_empty()) else {
+            return;
         };
+        // An inconsistent built-in profile cannot prove either scope. Custom profiles
+        // keep their own identity even when their legacy sandbox projection is coarser.
+        if matches!(id, ":read-only" | ":workspace" | ":danger-full-access")
+            && sandbox.is_some()
+            && mode.and_then(crate::catalog::profile_for_sandbox) != Some(id)
+        {
+            return;
+        }
+        selected.insert("permissions".into(), id.into());
+    } else if let Some(mode) = mode {
         selected.insert("sandbox".into(), mode.into());
     }
 }
@@ -389,3 +403,70 @@ mod provider;
 mod registration;
 #[path = "session/stream.rs"]
 mod stream;
+
+#[cfg(test)]
+mod access_tests {
+    use super::*;
+
+    fn requested() -> BTreeMap<String, String> {
+        BTreeMap::from([
+            ("permissions".into(), ":read-only".into()),
+            ("approvalPolicy".into(), "never".into()),
+        ])
+    }
+
+    #[test]
+    fn a_legacy_start_reply_overrides_requested_permissions_even_without_a_profile_field() {
+        for profile in [None, Some(Value::Null)] {
+            let mut selected = requested();
+            let mut reply = json!({"sandbox":{"type":"dangerFullAccess"},"approvalPolicy":"never"});
+            if let Some(profile) = profile {
+                reply["activePermissionProfile"] = profile;
+            }
+            update_access(&mut selected, &reply, "sandbox");
+            assert!(!selected.contains_key("permissions"));
+            assert_eq!(selected["sandbox"], "danger-full-access");
+            assert_eq!(selected["approvalPolicy"], "never");
+        }
+    }
+
+    #[test]
+    fn conflicting_or_missing_access_is_not_inherited_from_the_request() {
+        for reply in [
+            json!({}),
+            json!({"activePermissionProfile":{"id":":read-only"},
+                   "sandbox":{"type":"workspaceWrite"}}),
+            json!({"sandbox":{"type":"unknown"}}),
+        ] {
+            let mut selected = requested();
+            update_access(&mut selected, &reply, "sandbox");
+            assert!(selected.is_empty());
+        }
+    }
+
+    #[test]
+    fn partial_settings_reports_replace_only_the_access_they_describe() {
+        let mut selected = requested();
+        update_access(
+            &mut selected,
+            &json!({"approvalPolicy":"on-request"}),
+            "sandboxPolicy",
+        );
+        assert_eq!(selected["permissions"], ":read-only");
+        update_access(
+            &mut selected,
+            &json!({"sandboxPolicy":{"type":"workspaceWrite"}}),
+            "sandboxPolicy",
+        );
+        assert_eq!(selected["sandbox"], "workspace-write");
+        assert!(!selected.contains_key("permissions"));
+        update_access(
+            &mut selected,
+            &json!({"activePermissionProfile":{"id":"read-only"}}),
+            "sandboxPolicy",
+        );
+        assert!(!selected.contains_key("sandbox"));
+        assert_eq!(selected["permissions"], "read-only");
+        assert_eq!(selected["approvalPolicy"], "on-request");
+    }
+}

@@ -68,6 +68,35 @@ pub(crate) fn codex_profile(sandbox: &str) -> Option<&'static str> {
     }
 }
 
+/// Magpie also uses this mode ID for Workspace Access, which still asks before commands.
+pub(crate) fn magpie_full_access(options: &[arco_proto::ConfigOption]) -> bool {
+    options
+        .iter()
+        .any(|o| o.id == "mode" && o.current_value == "full-access")
+        && magpie_full_choice(options) == Some(true)
+}
+
+/// None means that even the name of the grant is unverified.
+pub(crate) fn magpie_full_choice(options: &[arco_proto::ConfigOption]) -> Option<bool> {
+    let mut modes = options.iter().filter(|o| o.id == "mode");
+    let mode = modes.next()?;
+    if modes.next().is_some() {
+        return None;
+    }
+    let mut choices = mode.choices.iter().filter(|c| c.value == "full-access");
+    let name = &choices.next()?.name;
+    if choices.next().is_some() {
+        return None;
+    }
+    if name.eq_ignore_ascii_case("Full Access") {
+        Some(true)
+    } else if name.eq_ignore_ascii_case("Workspace Access") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
 fn mode_key(harness: &str) -> &'static str {
     if harness == "pi" {
         ACCESS_OPTION
@@ -95,18 +124,25 @@ impl Access {
                 return Some(Self::Read);
             }
             let asks = get("approvalPolicy")? != "never";
-            return Some(match get("permissions").or_else(|| get("sandbox"))? {
-                ":read-only" | "read-only" if asks => Self::Ask,
-                ":read-only" | "read-only" => Self::Read,
-                ":danger-full-access" | "danger-full-access" if !asks => Self::Everything,
-                ":workspace" | "workspace-write" | ":danger-full-access" | "danger-full-access" => {
-                    Self::Edits
-                }
+            // Unprefixed profile IDs are user-defined, even if they spell a legacy sandbox.
+            let profile = match (get("permissions"), get("sandbox")) {
+                (Some(profile), None) => profile,
+                (None, Some(sandbox)) => codex_profile(sandbox)?,
+                _ => return None,
+            };
+            return Some(match profile {
+                ":read-only" if asks => Self::Ask,
+                ":read-only" => Self::Read,
+                ":danger-full-access" if !asks => Self::Everything,
+                ":workspace" | ":danger-full-access" => Self::Edits,
                 // Only the user knows what a profile of their own allows.
                 _ => return None,
             });
         }
         let mode = get(mode_key(harness));
+        if harness == "magpie" && mode == Some("full-access") && !magpie_full_access(options) {
+            return Some(Self::Edits);
+        }
         // Pi leaves out the choice where it cannot ask at all.
         if harness == "pi" && mode.is_none() {
             return Some(Self::Everything);
@@ -329,11 +365,7 @@ mod tests {
                 vec![("mode", "accept-edits")],
                 Some(Access::Edits),
             ),
-            (
-                "magpie",
-                vec![("mode", "full-access")],
-                Some(Access::Everything),
-            ),
+            ("magpie", vec![("mode", "full-access")], Some(Access::Edits)),
             ("opencode", vec![("mode", "build")], None),
         ] {
             assert_eq!(Access::of(agent, &options(&values)), expected, "{agent}");
@@ -342,6 +374,41 @@ mod tests {
         assert!(Access::Edits.options("opencode", &[]).is_none());
         assert!(!Access::Edits.covers("opencode", &options(&[("mode", "build")])));
         assert!(Access::Everything.covers("opencode", &options(&[("mode", "build")])));
+    }
+
+    #[test]
+    fn codex_profile_ids_are_not_legacy_sandbox_values() {
+        for name in ["read-only", "workspace-write", "danger-full-access"] {
+            let custom = options(&[("permissions", name), ("approvalPolicy", "never")]);
+            assert_eq!(Access::of("codex", &custom), None);
+            let legacy = options(&[("sandbox", name), ("approvalPolicy", "never")]);
+            let native = options(&[
+                ("permissions", codex_profile(name).unwrap()),
+                ("approvalPolicy", "never"),
+            ]);
+            assert!(Access::of("codex", &legacy).is_some());
+            assert_eq!(Access::of("codex", &legacy), Access::of("codex", &native));
+        }
+        assert_eq!(
+            Access::of("codex", &options(&[("approvalPolicy", "never")])),
+            None
+        );
+    }
+
+    #[test]
+    fn magpie_requires_the_active_choice_to_confirm_full_access() {
+        let mut live = options(&[("mode", "full-access")]);
+        live[0].choices[0].name = "Workspace Access".into();
+        assert!(!magpie_full_access(&live));
+        assert_eq!(Access::of("magpie", &live), Some(Access::Edits));
+        live[0].choices[0].name = "Full Access".into();
+        assert!(magpie_full_access(&live));
+        assert_eq!(Access::of("magpie", &live), Some(Access::Everything));
+        live[0].current_value = "auto".into();
+        assert!(!magpie_full_access(&live));
+        live[0].current_value = "full-access".into();
+        live[0].choices.clear();
+        assert!(!magpie_full_access(&live));
     }
 
     #[test]

@@ -145,6 +145,24 @@ impl Catalog {
         options
     }
 
+    /// Keep the choices available without presenting configuration defaults as live grants.
+    pub(crate) fn live_options(&self, selected: &BTreeMap<String, String>) -> Vec<ConfigOption> {
+        let mut options = self.options(selected);
+        for option in &mut options {
+            let confirmed = match option.id.as_str() {
+                "permissions" | "sandbox" => {
+                    selected.contains_key("permissions") || selected.contains_key("sandbox")
+                }
+                "approvalPolicy" => selected.contains_key("approvalPolicy"),
+                _ => true,
+            };
+            if !confirmed {
+                option.current_value.clear();
+            }
+        }
+        options
+    }
+
     fn inference_options(&self, selected: &BTreeMap<String, String>) -> [ConfigOption; 3] {
         let model = self.model(selected);
         let models = self.models.iter().filter_map(Self::model_choice);
@@ -432,7 +450,7 @@ impl Catalog {
     }
 }
 
-fn profile_for_sandbox(mode: &str) -> Option<&'static str> {
+pub(crate) fn profile_for_sandbox(mode: &str) -> Option<&'static str> {
     match mode {
         "read-only" => Some(":read-only"),
         "workspace-write" => Some(":workspace"),

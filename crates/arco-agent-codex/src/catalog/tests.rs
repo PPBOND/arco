@@ -1,6 +1,30 @@
 use super::*;
 
 #[test]
+fn missing_live_access_cannot_be_supplied_by_the_catalogue() {
+    let mut catalog = Catalog {
+        permissions: vec![json!({"id":":read-only"})],
+        default_permissions: Some(":read-only".into()),
+        default_sandbox: Some("read-only".into()),
+        default_approval: Some("never".into()),
+        ..Default::default()
+    };
+    for id in ["permissions", "sandbox"] {
+        let selected = BTreeMap::new();
+        let draft = catalog.options(&selected);
+        let live = catalog.live_options(&selected);
+        for key in [id, "approvalPolicy"] {
+            let before = draft.iter().find(|o| o.id == key).unwrap();
+            let now = live.iter().find(|o| o.id == key).unwrap();
+            assert!(!before.current_value.is_empty());
+            assert!(now.current_value.is_empty());
+            assert_eq!(now.choices.len(), before.choices.len());
+        }
+        catalog.permissions.clear();
+    }
+}
+
+#[test]
 fn live_sandbox_or_profile_takes_precedence_over_cached_defaults() {
     let mut catalog = Catalog {
         permissions: vec![
@@ -12,7 +36,7 @@ fn live_sandbox_or_profile_takes_precedence_over_cached_defaults() {
         ..Default::default()
     };
     let current = |c: &Catalog, key: &str, value: &str, output: &str| {
-        c.options(&BTreeMap::from([(key.into(), value.into())]))
+        c.live_options(&BTreeMap::from([(key.into(), value.into())]))
             .into_iter()
             .find(|o| o.id == output)
             .unwrap()
