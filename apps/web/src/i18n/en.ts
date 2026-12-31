@@ -1028,6 +1028,8 @@ export const en = {
   "team.taskExample": "e.g. Find out why order 4471 was charged twice",
   "team.resultAnalysis": "You get a written conclusion. Roles run read only where their agent confirms it.",
   "team.resultImplementation": "The project is changed, verified and reviewed, then waits for your acceptance. Nothing is committed.",
+  "team.custom": "Custom",
+  "team.resultCustom": "Run the steps, connections and send-back rules saved with this team.",
   "team.writers": "Can change files: {names}",
   "team.noWriters": "No role is set to change files.",
   "team.optional": "Optional",

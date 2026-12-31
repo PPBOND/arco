@@ -1030,6 +1030,8 @@ export const es: Record<MessageKey, string> = {
   "team.taskExample": "p. ej., averigua por qué el pedido 4471 se cobró dos veces",
   "team.resultAnalysis": "Recibes una conclusión escrita. Los roles se ejecutan en solo lectura donde su agente lo confirma.",
   "team.resultImplementation": "Se cambia el proyecto, se verifica y revisa, y espera tu aceptación. No se hace commit.",
+  "team.custom": "Personalizado",
+  "team.resultCustom": "Usa los pasos, conexiones y reglas de devolución del equipo.",
   "team.writers": "Pueden cambiar archivos: {names}",
   "team.noWriters": "Ningún rol puede cambiar archivos.",
   "team.optional": "Opcional",

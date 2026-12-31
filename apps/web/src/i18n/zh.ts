@@ -1030,6 +1030,8 @@ export const zh: Record<MessageKey, string> = {
   "team.taskExample": "例如：查明订单 4471 为什么被重复扣款",
   "team.resultAnalysis": "得到一份书面结论。代理确认支持时，各角色以只读方式运行。",
   "team.resultImplementation": "修改项目，经验证和评审后等你验收，不会提交。",
+  "team.custom": "自定义",
+  "team.resultCustom": "按团队中保存的步骤、连线和退回规则执行。",
   "team.writers": "可修改文件：{names}",
   "team.noWriters": "没有角色被设为可修改文件。",
   "team.optional": "可选",

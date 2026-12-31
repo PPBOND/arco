@@ -1030,6 +1030,8 @@ export const zhHant: Record<MessageKey, string> = {
   "team.taskExample": "例如：查明訂單 4471 為什麼被重複扣款",
   "team.resultAnalysis": "得到一份書面結論。代理確認支援時，各角色以唯讀方式執行。",
   "team.resultImplementation": "修改專案，經驗證和評審後等你驗收，不會提交。",
+  "team.custom": "自訂",
+  "team.resultCustom": "依團隊中儲存的步驟、連線和退回規則執行。",
   "team.writers": "可修改檔案：{names}",
   "team.noWriters": "沒有角色被設為可修改檔案。",
   "team.optional": "可選",

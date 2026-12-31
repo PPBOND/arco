@@ -1030,6 +1030,8 @@ export const fr: Record<MessageKey, string> = {
   "team.taskExample": "ex. : trouver pourquoi la commande 4471 a été débitée deux fois",
   "team.resultAnalysis": "Vous obtenez une conclusion écrite. Les rôles s’exécutent en lecture seule là où leur agent le confirme.",
   "team.resultImplementation": "Le projet est modifié, vérifié et relu, puis attend votre validation. Rien n'est commité.",
+  "team.custom": "Personnalisé",
+  "team.resultCustom": "Utilise les étapes, les liens et les règles de renvoi de cette équipe.",
   "team.writers": "Peuvent modifier des fichiers : {names}",
   "team.noWriters": "Aucun rôle ne peut modifier de fichiers.",
   "team.optional": "Facultatif",

@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { client } from "~/api/client";
 import type { WorkflowTeamMember } from "~/api/bindings/WorkflowTeamMember";
 import type { WorkflowTeamMode } from "~/api/bindings/WorkflowTeamMode";
 import type { TeamPolicy } from "~/api/bindings/TeamPolicy";
@@ -6,7 +7,7 @@ import type { TeamRoute } from "~/api/bindings/TeamRoute";
 import type { TeamReview } from "~/api/bindings/TeamReview";
 import type { WorkflowTeamPreview } from "~/api/bindings/WorkflowTeamPreview";
 import type { WorkflowTemplate } from "~/api/bindings/WorkflowTemplate";
-import { ChevronDownIcon, CircleAlertIcon, CircleCheckIcon, LayersIcon, PlayIcon, SearchIcon, TriangleAlertIcon } from "~/components/icons";
+import { ChevronDownIcon, CircleAlertIcon, CircleCheckIcon, GitBranchIcon, LayersIcon, PlayIcon, SearchIcon, TriangleAlertIcon } from "~/components/icons";
 import { Dialog, DialogPopup, DialogTitle } from "~/components/ui/overlay";
 import { Button } from "~/components/ui/button";
 import { Label, Spinner, Textarea } from "~/components/ui/primitives";
@@ -14,7 +15,7 @@ import { type MessageKey, useT } from "~/i18n";
 import { cn } from "~/lib/utils";
 import { actions, useStore } from "~/state/store";
 import { useWorkflows, workflowActions } from "~/state/workflows";
-import { ACCESS_TONE, previewKey } from "./team";
+import { ACCESS_TONE, launchModes, previewKey } from "./team";
 import { useAgentOptions } from "./agentOptions";
 import { optionLabels, WorkflowMark } from "./WorkflowCanvas";
 
@@ -68,8 +69,9 @@ export function TeamStartPanel({ template, initialCwd, initialMode = "analysis",
     && (kind !== "fixed" || (/^\d+$/.test(rounds) && Number(rounds) > 0 && Number(rounds) <= 100))
     && (kind !== "dimensions" || !!topics.trim()));
   const execute = !!(policy.check || policy.writers);
-  const custom = execute || route !== "adaptive" || review !== "until_pass" || policy.maxRevisions != null;
-  const requested = custom ? policy : undefined;
+  const custom = mode === "custom";
+  const hasPolicy = execute || route !== "adaptive" || review !== "until_pass" || policy.maxRevisions != null;
+  const requested = !custom && hasPolicy ? policy : undefined;
   const [task, setTask] = useState("");
   const [models, setModels] = useState<Record<string, string>>({});
   // Notes for this run by role. Drafts survive a mode switch, but only roles of the current
@@ -78,6 +80,7 @@ export function TeamStartPanel({ template, initialCwd, initialMode = "analysis",
   const [openNotes, setOpenNotes] = useState<ReadonlySet<string>>(new Set());
   const [check, setCheck] = useState<Check>({ state: "checking" });
   const [attempt, setAttempt] = useState(0);
+  const [failedLoad, setFailedLoad] = useState<string | null>(null);
   // The acknowledgement belongs to one preview. Any change of project, mode, revision or model clears it.
   const [acknowledged, setAcknowledged] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -106,10 +109,16 @@ export function TeamStartPanel({ template, initialCwd, initialMode = "analysis",
     const timer = setTimeout(() => void workflowActions.previewTeam({ templateId: template.id, templateUpdatedAt: template.updatedAt, cwd, mode, models, policy: requested }).then((result) => {
       // A late answer for an earlier team, project or mode must not replace the current one.
       if (!live.current || mine !== generation.current) return;
-      if ("preview" in result && requested && (!result.preview.policy || result.preview.policy.check !== requested.check ||
-        JSON.stringify(result.preview.policy.writers) !== JSON.stringify(requested.writers))) {
-        setCheck({ state: "failed", upgrade: true, error: "" });
-        return;
+      if ("preview" in result) {
+        const { mode: returned, members, policy } = result.preview;
+        const wrongGraph = custom && (members.length !== template.steps.length ||
+          members.some((m, i) => m.role !== "custom" || m.roleId !== template.steps[i]?.id));
+        const wrongPolicy = requested && (!policy || policy.check !== requested.check ||
+          JSON.stringify(policy.writers) !== JSON.stringify(requested.writers));
+        if (returned !== mode || wrongGraph || wrongPolicy) {
+          setCheck({ state: "failed", upgrade: true, error: "" });
+          return;
+        }
       }
       setCheck("preview" in result ? { state: "ready", key, preview: result.preview } : { state: "failed", ...result });
       if ("preview" in result) {
@@ -121,17 +130,44 @@ export function TeamStartPanel({ template, initialCwd, initialMode = "analysis",
           return next;
         });
       }
-    }), custom ? 220 : 0);
+    }), requested ? 220 : 0);
     return () => clearTimeout(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [key, attempt]);
   const preview = valid && check.state === "ready" && check.key === key ? check.preview : null;
   const confirm = preview?.members.filter((m) => m.needsConfirmation) ?? [];
   const confirmed = !confirm.length || acknowledged === preview?.token;
-  const ready = !!preview && !!task.trim() && confirmed && (!execute || execution === preview.token) && !busy && connected &&
+  const pending = preview?.members.filter(m => preview.effortPending?.includes(m.roleId) &&
+    m.agentId && m.options.model && (m.role !== "synthesis" || !m.conditional)) ?? [];
+  const needsEffort = pending.some(m => Object.keys(m.options).some(id =>
+    /^(thought_level|thinking_level|thinking_effort|reasoning_effort|reasoningEffort|effort|thinking_budget)$/.test(id)));
+  const prepare = async (member: WorkflowTeamMember) => {
+    const model = member.options.model;
+    if (!member.agentId || !model || busy) return;
+    const mine = generation.current;
+    setBusy(true);
+    setAcknowledged(null);
+    setExecution(null);
+    try {
+      const menu = await client().request("agents.options", { agentId: member.agentId, cwd, selected: { model }, prepare: true });
+      if (!live.current || mine !== generation.current) return;
+      if (menu.needsSession || !menu.options.some(o => o.category === "model" && o.currentValue === model)) {
+        setFailedLoad(member.roleId);
+      } else {
+        setFailedLoad(null);
+        setAttempt(n => n + 1);
+      }
+    } catch {
+      if (live.current && mine === generation.current) setFailedLoad(member.roleId);
+    } finally {
+      if (live.current) setBusy(false);
+    }
+  };
+  const ready = !!preview && !needsEffort && !!task.trim() && confirmed && (!execute || execution === preview.token) && !busy && connected &&
     (cwd === initialCwd || projects.some((p) => p.path === cwd));
   const groups = useMemo(() => {
     const members = preview?.members ?? [];
+    if (preview?.mode === "custom") return [{ title: t("team.custom"), members }];
     return [
       { title: t("team.coordination"), members: members.filter((m) => m.role === "coordinator") },
       { title: t("team.specialists"), members: members.filter((m) => m.role === "specialist") },
@@ -165,7 +201,7 @@ export function TeamStartPanel({ template, initialCwd, initialMode = "analysis",
           <div className="flex items-center gap-2 pe-8">
             <DialogTitle className="min-w-0 truncate">{template.name}</DialogTitle>
             <span className="team-tag"><LayersIcon className="size-3.5" />{t("team.starter")}</span>
-            {last?.policy && <Button size="xs" variant="ghost-muted" disabled={busy} onClick={() => {
+            {!custom && last?.policy && <Button size="xs" variant="ghost-muted" disabled={busy} onClick={() => {
               const p = last.policy!;
               setMode(last.mode);
               setModels({});
@@ -183,22 +219,22 @@ export function TeamStartPanel({ template, initialCwd, initialMode = "analysis",
           {draftText?.trim() && !task && <Button size="xs" variant="outline" className="self-start" disabled={busy} onClick={() => setTask(draftText)}>{t("team.copyDraft")}</Button>}
           {/* What each mode produces, in plain words. */}
           <div className="team-modes" role="radiogroup" aria-label={t("team.route")}>
-            {(["analysis", "implementation"] as const).map((m) => {
-              const Icon = m === "analysis" ? SearchIcon : CircleCheckIcon;
+            {launchModes(template).map((m) => {
+              const Icon = m === "custom" ? GitBranchIcon : m === "analysis" ? SearchIcon : CircleCheckIcon;
               return (
                 <button key={m} type="button" role="radio" aria-checked={mode === m} disabled={busy}
                   className={cn("team-mode-card", m === "implementation" && "team-mode-impl")}
                   onClick={() => { if (m !== mode) { setMode(m); setRoute("adaptive"); setModels({}); } }}>
                   <Icon className="size-4 shrink-0" />
                   <span className="min-w-0">
-                    <span className="block font-semibold">{t(m === "analysis" ? "team.analysis" : "team.implementation")}</span>
-                    <span className="block text-xs leading-snug text-muted-foreground">{t(m === "analysis" ? "team.resultAnalysis" : "team.resultImplementation")}</span>
+                    <span className="block font-semibold">{t(`team.${m}`)}</span>
+                    <span className="block text-xs leading-snug text-muted-foreground">{t(m === "custom" ? "team.resultCustom" : m === "analysis" ? "team.resultAnalysis" : "team.resultImplementation")}</span>
                   </span>
                 </button>
               );
             })}
           </div>
-          <fieldset className="team-policy" disabled={busy}>
+          {!custom && <fieldset className="team-policy" disabled={busy}>
             <label>{t("team.collab")}
               <select value={route} onChange={(e) => { setRoute(e.target.value as TeamRoute); setModels({}); }}>
                 <option value="adaptive">{t("team.adaptive")}</option>
@@ -231,7 +267,7 @@ export function TeamStartPanel({ template, initialCwd, initialMode = "analysis",
               {implementation && !policy.check && <span className="mt-1 block">{t("team.reportOnly")}</span>}
               {policy.writers && <span className="mt-1 block">{t("team.integrateHint")}</span>}
             </p>
-          </fieldset>
+          </fieldset>}
           <Label className="flex flex-col gap-1.5">
             {t("workflow.project")}
             <select className="h-9 w-full rounded-lg border bg-popover px-2 font-normal" value={cwd} disabled={busy} onChange={(e) => { setCwd(e.target.value); setModels({}); }}>
@@ -243,6 +279,11 @@ export function TeamStartPanel({ template, initialCwd, initialMode = "analysis",
           </Label>
           <section className="team-roster" aria-label={t("team.roster")}>
             <h3>{t("team.roster")}</h3>
+            {pending.map(m => <div key={m.roleId} className="flex items-center gap-2 text-xs">
+              <span>{m.title} · {t("workflow.effort")}</span>
+              <Button size="xs" variant="outline" disabled={busy || !connected} title={t("composer.callLoadHint")}
+                onClick={() => void prepare(m)}>{t(failedLoad === m.roleId ? "common.retry" : "composer.callLoad")}</Button>
+            </div>)}
             {preview ? (() => {
               // Read only is promised only where every agent role is known to be read only.
               const agents = preview.members.filter((m) => m.agentId);
@@ -355,7 +396,15 @@ function MemberRow({ member, template, model, cwd, base, note, noteOpen, toggleN
   // Each access value by the name its agent gives it, where the menu says; else as it is.
   const access = Object.entries(member.options)
     .filter(([id]) => !/model|effort|thought/i.test(id))
-    .map(([id, value]) => options.find((o) => o.id === id)?.choices.find((c) => c.value === value)?.name ?? value.replace(/^:/, ""));
+    .map(([id, value]) => {
+      const name = options.find((o) => o.id === id)?.choices.find((c) => c.value === value)?.name;
+      // A cached menu can describe another Magpie build using the same mode ID.
+      if (id === "mode" && value === "full-access" && member.agentId === "magpie") {
+        if (member.magpieFullAccess == null) return t("team.access.unknown");
+        return member.magpieFullAccess ? "Full Access" : "Workspace Access";
+      }
+      return name ?? value.replace(/^:/, "");
+    });
   // With a choice made, the preview shows that one; going back restores the model from before.
   const saved = (model ? base : undefined) ?? optionLabels({ ...template.team!.coordinator, options: member.options, agentId: member.agentId }).model;
   return (

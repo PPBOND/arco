@@ -1030,6 +1030,8 @@ export const ko: Record<MessageKey, string> = {
   "team.taskExample": "예: 주문 4471이 왜 두 번 결제됐는지 찾기",
   "team.resultAnalysis": "서면 결론을 받습니다. 에이전트가 확인하는 역할은 읽기 전용으로 실행됩니다.",
   "team.resultImplementation": "프로젝트를 바꾸고 검증·리뷰 후 승인을 기다립니다. 커밋하지 않습니다.",
+  "team.custom": "사용자 지정",
+  "team.resultCustom": "팀에 저장된 단계, 연결 및 반려 규칙을 실행합니다.",
   "team.writers": "파일 변경 가능: {names}",
   "team.noWriters": "파일 변경으로 설정된 역할이 없습니다.",
   "team.optional": "선택",

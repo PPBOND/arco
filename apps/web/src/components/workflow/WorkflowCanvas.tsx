@@ -338,7 +338,9 @@ export function WorkflowCanvas({
 
       {backs.map(({ from, to, lane }) => {
         const path = backPath(layout.boxes[from.id]!, layout.boxes[to]!, layout, lane);
-        const used = run?.sendBacks[`${from.id}>${to}`] ?? 0;
+        const used = run?.team?.mode === "custom"
+          ? states.get(from.id)?.sendBackUsed ?? 0
+          : run?.sendBacks[`${from.id}>${to}`] ?? 0;
         const key = `badge-${from.id}<${to}`;
         const style = { left: path.badgeX, top: path.badgeY };
         if (!ended && limitFor === key) return (

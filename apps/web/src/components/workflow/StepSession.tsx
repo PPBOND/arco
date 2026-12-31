@@ -21,7 +21,7 @@ import { cn } from "~/lib/utils";
 import { actions, useFullAccess, useStore } from "~/state/store";
 import { errorMessage, toast } from "~/state/toast";
 import { useWorkflows, workflowActions } from "~/state/workflows";
-import { effectiveStep, reviewUsed } from "./team";
+import { effectiveStep, sendBackUsed } from "./team";
 import { UnknownDelivery } from "./TeamRun";
 import { optionLabels, WorkflowMark } from "./WorkflowCanvas";
 
@@ -151,7 +151,7 @@ function SessionBody({ run, state, threadId }: Pick<Props, "run" | "state"> & { 
   const ended = run.status === "done" || run.status === "stopped";
   // Unknown delivery needs the check of the agent's history first, never a plain Continue.
   const unknown = !ended && !!run.team?.unknownDelivery.includes(state.stepId);
-  const used = run.team ? reviewUsed(run) : state.sendBackUsed;
+  const used = sendBackUsed(run, state.stepId);
   const canResume = !ended && !unknown && (attention?.remedy === "continue" || (attention?.remedy === "raise_limit" && used < MAX_SEND_BACK_LIMIT));
   // A stopped run whose step session goes on: that session's own stop ends it.
   const stopSession = ended && !!attention && busy;

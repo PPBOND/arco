@@ -76,6 +76,14 @@ const team: WorkflowTemplate = {
   },
 };
 
+const custom: WorkflowTemplate = {
+  ...team, id: "wf-custom", name: "Investigation and sign-off", team: { ...team.team!, custom: true },
+  steps: [
+    step("investigate", "Investigate", ["gate"]),
+    step("gate", "Sign off", [], { kind: "human", agentId: null, options: {}, prompt: "Accept the findings?", sendBack: ["investigate"] }),
+  ],
+};
+
 /** The graph the host builds once the coordinator selected `chosen`. */
 function expand(saved: WorkflowTeam, mode: WorkflowTeamMode, chosen: string[], team?: WorkflowRun["team"]): WorkflowStep[] {
   if (mode === "analysis" && !chosen.length) return [{ ...saved.coordinator, next: [] }];
@@ -245,7 +253,7 @@ type Handlers = {
 
 /** A small timed simulation of the core's workflow engine, for the browser mock. */
 export class MockWorkflows {
-  private templates: WorkflowTemplate[] = [team, demo];
+  private templates: WorkflowTemplate[] = [team, demo, custom];
   private runs = new Map<string, WorkflowRun>(seededRuns(Date.now()).map((run) => [run.id, run]));
 
   constructor(private host: MockHost) {}
@@ -256,7 +264,12 @@ export class MockWorkflows {
     if (template.updatedAt !== params.templateUpdatedAt) throw new RpcFailure("bad_request", "Workflow changed. Review the team before starting.");
     const models = params.models ?? {};
     const route = params.policy?.route;
-    const roster = members(template.team, params.mode, models).filter((m) =>
+    if (params.mode === "custom" && !template.team.custom) throw new RpcFailure("bad_request", "No custom graph");
+    const roster: WorkflowTeamMember[] = params.mode === "custom" ? template.steps.map(s => ({
+      role: "custom", roleId: s.id, title: s.title, agentId: s.agentId, account: null,
+      options: { ...s.options, ...(Object.hasOwn(models, s.id) && { model: models[s.id] }) },
+      access: s.agentId ? "unknown" : "read", planNote: false, needsConfirmation: !!s.agentId, conditional: false,
+    })) : members(template.team, params.mode, models).filter((m) =>
       route === "direct" ? !["coordinator","specialist"].includes(m.role) :
         route === "consult" || route === "parallel_review" ? m.role !== "coordinator" : true);
     if (route === "consult" || route === "parallel_review") for (const m of roster) m.conditional = false;
@@ -409,11 +422,14 @@ export class MockWorkflows {
       const needed = preview.members.filter((m) => m.needsConfirmation).map((m) => m.roleId).sort();
       if (JSON.stringify(needed) !== JSON.stringify([...start.acknowledged].sort())) throw new RpcFailure("bad_request", "Confirm the access of every role that may do more than read before starting");
       if (!start.task.trim()) throw new RpcFailure("bad_request", "Describe the task for the team");
-      graph = { ...graph, steps: [{ ...template.team.coordinator, next: [] }] };
+      if (start.mode !== "custom") graph = { ...graph, start: [], steps: [{ ...template.team.coordinator, next: [] }] };
       runTeam = { mode: start.mode, members: preview.members, preview: preview.token, settings: {}, unknownDelivery: [], queued: [], truncated: [], drift: [], sendBackNotes: [],
         policy:start.policy, assignments:[], reviewRecords:[], passedReviews:0 };
       graph.team!.reviewer.sendBackLimit = preview.sendBackLimit;
-      if (start.policy && !["adaptive","delegate"].includes(start.policy.route)) {
+      if (start.mode === "custom") {
+        runTeam.selection = [];
+        graph.steps.forEach((s, i) => { s.options = preview.members[i]!.options; });
+      } else if (start.policy && !["adaptive","delegate"].includes(start.policy.route)) {
         const direct = start.policy.route === "direct";
         runTeam.selection = direct ? [] : graph.team!.specialists.map((s) => s.id);
         graph.steps = expand(graph.team!, start.mode, runTeam.selection, runTeam).slice(1);

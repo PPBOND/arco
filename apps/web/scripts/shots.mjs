@@ -42,7 +42,20 @@ const policyRun = (route, review = null) => [
   { type: "wait", ms: 850 }, {type:"click",selector:".team-confirm input"}, {type:"wait",ms:150},
 ];
 
+const customLaunch = [
+  { type: "click", text: "运行" }, { type: "wait", ms: 450 },
+  { type: "focus", selector: ".team-start textarea" }, { type: "text", text: "核对异常订单并提交人工确认" },
+  { type: "click", selector: ".team-start [role=radio]:last-child" }, { type: "wait", ms: 600 },
+  { type: "expect", text: "Sign off" },
+];
+
 const shots = [
+  ["custom-graph-launch", "/w/template/wf-custom?theme=light&lang=zh", desktop, customLaunch],
+  ["custom-graph-run", "/w/template/wf-custom?theme=light&lang=zh", desktop, [
+    ...customLaunch, { type: "click", selector: ".team-confirm input" }, { type: "wait", ms: 150 },
+    { type: "click", selector: ".team-start-footer button:last-child" }, { type: "wait", ms: 2200 },
+    { type: "expect", text: "Accept the findings?" },
+  ]],
   ["team-choice-chat", `/t/${MAIN}?lang=zh&theme=light`, desktop, [{type:"click",selector:'[aria-label="协作方式"]'}, {type:"wait",ms:300}, {type:"expect",text:"自动分工"}]],
   ["team-choice-review", "/w/template/wf-team?theme=light&lang=zh", desktop, policyRun("direct","fixed")],
   ["team-choice-host", "/w/template/wf-team?theme=light&lang=zh", desktop, [...policyRun("direct","by_diff"),

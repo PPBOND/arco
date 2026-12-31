@@ -14,9 +14,39 @@ test("portable roles round trip without agent, access or execution settings", ()
   assert.equal(parseTeam(text.replace('"code"', '"review"'), t, "local"), null);
   assert.equal(parseTeam(text.replace("{", '{"check":"no",'), t, "local"), null);
 });
-import { effectiveStep, menuKey, previewKey, currentReview, reviewUsed, teamStages } from "../src/components/workflow/team.ts";
+import { effectiveStep, launchModes, menuKey, previewKey, currentReview, reviewUsed, sendBackUsed, teamStages, usesTeamRoute } from "../src/components/workflow/team.ts";
 
 const template = { id: "team-1", updatedAt: 7 };
+
+test("only saved custom teams offer the graph, and only custom launches use it", () => {
+  const fixed = blankTeam((key) => key, "codex");
+  assert.deepEqual(launchModes(fixed), ["analysis", "implementation"]);
+  fixed.team.custom = true;
+  assert.deepEqual(launchModes(fixed), ["analysis", "implementation"]);
+  fixed.steps = [{ id: "draft" }];
+  assert.deepEqual(launchModes(fixed), ["analysis", "implementation", "custom"]);
+  for (const mode of launchModes(fixed)) {
+    assert.equal(usesTeamRoute({ template: fixed, team: { mode } }), mode !== "custom");
+  }
+  assert.equal(usesTeamRoute({ template: { steps: fixed.steps } }), false);
+  fixed.team.custom = false;
+  assert.deepEqual(launchModes(fixed), ["analysis", "implementation"]);
+});
+
+test("custom reviewers and human gates never borrow another step's send-back count", () => {
+  const steps = ["first", "second", "gate"].map((id) => ({
+    id, kind: id === "gate" ? "human" : "agent", sendBack: ["draft"], sendBackLimit: 1,
+  }));
+  const run = {
+    template: { steps }, team: { mode: "custom", members: steps.map(({id}) => ({roleId: id, role: "custom"})) },
+    steps: steps.map(({id}) => ({ stepId: id, sendBackUsed: id === "first" ? 1 : 0 })),
+  };
+  assert.equal(sendBackUsed(run, "second"), 0);
+  assert.equal(sendBackUsed(run, "gate"), 0);
+  run.steps[1].sendBackUsed = 1;
+  assert.equal(sendBackUsed(run, "second") + 1, 2);
+  assert.equal(sendBackUsed(run, "gate"), 0);
+});
 
 test("direct runs skip planning and report active topic and aggregate revision count", () => {
   const steps = ["author", "verify", "review-topic-1", "review", "accept"].map((id) => ({
@@ -26,6 +56,9 @@ test("direct runs skip planning and report active topic and aggregate revision c
     ({stepId:id, status:id === "review-topic-1" ? "running" : "pending", sendBackUsed: id.startsWith("review") || id === "accept" ? 1 : 0})) };
   assert.equal(currentReview(run).id, "review-topic-1");
   assert.equal(reviewUsed(run), 2);
+  run.team.members = steps.map(({id}) => ({roleId: id, role: id.startsWith("review") ? "reviewer" : id}));
+  assert.equal(sendBackUsed(run, "review-topic-1"), 2);
+  assert.equal(sendBackUsed(run, "accept"), 1);
   assert.deepEqual(teamStages(run, (key) => key).filter((s) => s.state !== "skipped").map((s) => s.key),
     ["author", "verify", "review-topic-1", "accept"]);
 });

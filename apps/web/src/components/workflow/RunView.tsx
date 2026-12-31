@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type { WorkflowRun } from "~/api/bindings/WorkflowRun";
 import { MAX_SEND_BACK_LIMIT } from "~/api/protocol";
 import { ArcoMark } from "~/components/ArcoMark";
@@ -9,9 +9,8 @@ import { cn } from "~/lib/utils";
 import { actions, useStore } from "~/state/store";
 import { workflowActions } from "~/state/workflows";
 import { StepSession } from "./StepSession";
-import { TEAM } from "./team";
+import { effectiveStep, sendBackUsed, TEAM, usesTeamRoute } from "./team";
 import { TeamRoute } from "./TeamRoute";
-import { reviewUsed } from "./team";
 import { TeamAcceptance, TeamHistory, TeamProcess, TeamStatus, UnknownDelivery } from "./TeamRun";
 import { WorkflowCanvas } from "./WorkflowCanvas";
 
@@ -30,7 +29,8 @@ export function RunView({ run }: { run: WorkflowRun }) {
   const [notes, setNotes] = useState<Record<string, string>>({});
   const [targets, setTargets] = useState<Record<string, string>>({});
   const canvasRef = useRef<HTMLDivElement>(null);
-  const steps = run.template.steps;
+  const steps = useMemo(() => run.team?.mode === "custom"
+    ? run.template.steps.map((step) => effectiveStep(run, step)) : run.template.steps, [run]);
   const step = steps.find((s) => s.id === selected);
   const state = run.steps.find((s) => s.stepId === selected);
   useEffect(() => {
@@ -120,7 +120,7 @@ export function RunView({ run }: { run: WorkflowRun }) {
     // new round of an unreadable review, starts empty.
     const key = JSON.stringify([run.id, stepId, state?.rounds, state?.sendBackUsed]);
     const target = targets[key];
-    const used = team && stepId !== TEAM.acceptance ? reviewUsed(run) : state?.sendBackUsed ?? 0;
+    const used = sendBackUsed(run, stepId);
     const exhausted = attention?.remedy === "raise_limit" && used >= MAX_SEND_BACK_LIMIT;
     const note = notes[key] ?? "";
     const failed = attention && team?.evidence?.failure && stepId === TEAM.verifier && !state?.pendingMessage &&
@@ -171,6 +171,7 @@ export function RunView({ run }: { run: WorkflowRun }) {
           <Button variant="ghost-muted" size="icon-xs" aria-label={t("workflow.templates")} onClick={() => actions.navigate({ view: "workflow", runId: null, templateId: null })}><ArrowLeftIcon /></Button>
           <ArcoMark className="size-6" />
           <span className="truncate text-sm font-semibold">{run.template.name}</span>
+          {team?.mode === "custom" && <span className="team-mode-pill">{t("team.custom")}</span>}
           <i />
           <span className="min-w-0 text-xs" title={run.cwd}>
             {run.task && <span className="block truncate">{run.task}</span>}
@@ -183,7 +184,7 @@ export function RunView({ run }: { run: WorkflowRun }) {
           </Button>
         </div>
         <div ref={canvasRef} className="relative min-h-0 flex-1 overflow-auto">
-          {team && run.template.team ? (
+          {team && run.template.team && usesTeamRoute(run) ? (
             // A step's panel takes the side; the route map then folds below the progress.
             <div className={cn("team-run", sidePanel && "team-run-single")}>
               <div className="team-run-main">
@@ -199,14 +200,17 @@ export function RunView({ run }: { run: WorkflowRun }) {
               </details>
             </div>
           ) : (
-            <WorkflowCanvas
-              steps={steps}
-              run={run}
-              selectedId={selected}
-              onSelect={select}
-              renderExtra={extra}
-              onLimit={(id, limit) => workflowActions.setLimit(run, id, limit)}
-            />
+            <>
+              <WorkflowCanvas
+                steps={steps}
+                run={run}
+                selectedId={selected}
+                onSelect={select}
+                renderExtra={extra}
+                onLimit={(id, limit) => workflowActions.setLimit(run, id, limit)}
+              />
+              {team?.mode === "custom" && <TeamHistory run={run} onOpen={select} />}
+            </>
           )}
         </div>
         <RunBar run={run} live={live} connected={connected} activeTitles={activeTitles} onLocate={(id) => {

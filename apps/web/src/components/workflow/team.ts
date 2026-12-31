@@ -163,12 +163,28 @@ export function effectiveStep(run: WorkflowRun, step: WorkflowStep): WorkflowSte
   const team = run.team;
   if (!team) return step;
   const member = team.members.find((m) => m.roleId === step.id);
-  const options = team.settings[step.id] ?? member?.options;
+  const options = Object.hasOwn(team.settings, step.id) ? team.settings[step.id] : member?.options;
   return { ...step, agentId: member?.agentId ?? step.agentId, options: options ?? step.options };
 }
 
 export function reviewUsed(run: WorkflowRun) {
   return run.template.steps.reduce((n, step, i) => n + (step.kind === "agent" && step.sendBack.length ? run.steps[i]?.sendBackUsed ?? 0 : 0), 0);
+}
+
+/** Only the built-in reviewers share a revision budget. Custom steps and human decisions each have their own. */
+export function sendBackUsed(run: WorkflowRun, stepId: string) {
+  if (run.team?.mode === "implementation" && run.team.members.some((m) => m.roleId === stepId && m.role === "reviewer")) {
+    return reviewUsed(run);
+  }
+  return run.steps.find((s) => s.stepId === stepId)?.sendBackUsed ?? 0;
+}
+
+export function usesTeamRoute(run: WorkflowRun) {
+  return !!run.team && run.team.mode !== "custom";
+}
+
+export function launchModes(template: WorkflowTemplate): WorkflowTeamMode[] {
+  return template.team?.custom && template.steps.length ? ["analysis", "implementation", "custom"] : ["analysis", "implementation"];
 }
 
 export function currentReview(run: WorkflowRun) {

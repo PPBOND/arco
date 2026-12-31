@@ -1030,6 +1030,8 @@ export const ja: Record<MessageKey, string> = {
   "team.taskExample": "例：注文 4471 が二重に請求された理由を調べる",
   "team.resultAnalysis": "書面の結論が得られます。エージェントが確認できる役割は読み取り専用で動きます。",
   "team.resultImplementation": "プロジェクトを変更し、検証とレビューの後にあなたの承認を待ちます。コミットはしません。",
+  "team.custom": "カスタム",
+  "team.resultCustom": "チームに保存された手順、接続、差し戻しルールに従って実行します。",
   "team.writers": "ファイルを変更できる役割: {names}",
   "team.noWriters": "ファイルを変更する設定の役割はありません。",
   "team.optional": "任意",
