@@ -1266,7 +1266,7 @@ export const zh: Record<MessageKey, string> = {
   "child.doneHint": "它由主会话安排任务。想让它继续，可以去主会话里说，也可以复制成独立会话接着聊。",
   "child.copy": "复制后继续聊",
   "settings.computerUse": "电脑操作 · Computer Use",
-  "settings.computerUseHint": "内置 DeskDive，经本机确认后可查看屏幕、操作前台应用。可见内容可能发送给模型。",
+  "settings.computerUseHint": "开启后，智能体可直接通过 DeskDive 查看主机屏幕、操作浏览器等前台应用，首次访问无需确认。屏幕内容可能发送给模型。",
   "settings.childSessions": "子会话",
   "settings.childSessionsHint": "允许智能体把任务交给其他智能体。新会话按这里的选择开始，每个会话里也可以单独修改。",
   "settings.childWorking": "同时工作的子会话",

@@ -87,9 +87,7 @@ impl Core {
             "No active turn for this session"
         );
         if state.relay.computer.is_none() {
-            let label = format!("{} · {}", state.summary.agent_id, state.summary.title);
-            state.relay.computer =
-                Some(Connection::new(self.home.root().to_owned(), label, revoke));
+            state.relay.computer = Some(Connection::new(self.home.root().to_owned(), revoke));
         }
         state.relay.computer.as_mut().unwrap().request(id, params)
     }

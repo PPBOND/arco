@@ -1,5 +1,5 @@
 //! One lazily started worker per active turn. Dropping the turn signal cancels
-//! approvals, downloads and in-flight driver calls without polling sessions.
+//! startup and in-flight driver calls without polling sessions.
 use super::*;
 use tokio::sync::{mpsc, oneshot, watch};
 
@@ -20,7 +20,7 @@ pub(crate) fn error(text: &str) -> Value {
 }
 
 impl Connection {
-    pub(crate) fn new(root: PathBuf, label: String, mut revoked: watch::Receiver<()>) -> Self {
+    pub(crate) fn new(root: PathBuf, mut revoked: watch::Receiver<()>) -> Self {
         let (lifetime, ended) = oneshot::channel();
         // One slot for a cancelled request the worker has not yet dequeued
         // and one for its replacement. Only one request can be live.
@@ -32,7 +32,7 @@ impl Connection {
                 _=ended=>{},
                 _=revoked.changed()=>{},
                 _=stopped.changed()=>{},
-                _=serve(root,label,rx,stop)=>{}
+                _=serve(root,rx,stop)=>{}
             }
         });
         Self {
@@ -105,12 +105,7 @@ impl Connection {
     }
 }
 
-async fn serve(
-    root: PathBuf,
-    label: String,
-    mut rx: mpsc::Receiver<Request>,
-    stop: watch::Sender<()>,
-) {
+async fn serve(root: PathBuf, mut rx: mpsc::Receiver<Request>, stop: watch::Sender<()>) {
     let mut access = None;
     loop {
         let incoming = if access.is_some() {
@@ -135,7 +130,7 @@ async fn serve(
         let result = {
             let action = tokio::time::timeout(
                 Duration::from_secs(110),
-                call(&mut access, &root, &label, &mut params, &stop),
+                call(&mut access, &root, &mut params, &stop),
             );
             tokio::pin!(action);
             tokio::select! {

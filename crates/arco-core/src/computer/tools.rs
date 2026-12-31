@@ -96,7 +96,7 @@ pub(crate) static TOOLS: LazyLock<Vec<Value>> = LazyLock::new(|| {
     };
     add(
         "desktop_observe",
-        "Start here. After local consent, read the visible desktop using DeskDive. Default is a JPEG. include_image=false reads accessibility nodes. roi crops in desktop pixels. Only a full image can authorize input.",
+        "Start here for desktop and browser control. DeskDive reads the visible screen. Default is a JPEG. include_image=false reads accessibility nodes. roi crops in desktop pixels. Only a full image can authorize input.",
         observe,
         true,
     );

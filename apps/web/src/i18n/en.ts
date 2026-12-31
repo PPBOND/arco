@@ -1264,7 +1264,7 @@ export const en = {
   "child.doneHint": "Its parent gives it work. To go on, ask there, or copy it into a conversation of its own.",
   "child.copy": "Continue in a copy",
   "settings.computerUse": "Computer Use",
-  "settings.computerUseHint": "Use the included DeskDive to view the screen and control foreground apps after local approval. Visible content may reach the model.",
+  "settings.computerUseHint": "Agents can use DeskDive to view the host screen and control foreground apps, including browsers, without an initial prompt. Visible content may reach the model.",
   "settings.childSessions": "Child sessions",
   "settings.childSessionsHint": "Agents may give tasks to other agents. New conversations start with this choice, and you can change it in each one.",
   "settings.childWorking": "Child sessions at work",

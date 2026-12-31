@@ -20,6 +20,19 @@ impl App {
             .map(str::to_owned)
             .collect();
         spawn.args.insert(0, "app-server".into());
+        // Arco owns desktop and browser control. Keep these overrides local to its app-server.
+        for key in [
+            "features.computer_use",
+            "features.browser_use",
+            "plugins.computer-use@openai-bundled.enabled",
+            "plugins.unified-computer-use@openai-bundled.enabled",
+            "plugins.browser@openai-bundled.enabled",
+            "plugins.chrome@openai-bundled.enabled",
+        ] {
+            spawn
+                .args
+                .extend(["-c".into(), format!("{key}=false").into()]);
+        }
         let log = WireLog::default().multiplexed().with_filter(|text| {
             if !text.contains("\"userCode\"") && !text.contains("\"authUrl\"") {
                 return true;

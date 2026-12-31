@@ -1266,7 +1266,7 @@ export const ko: Record<MessageKey, string> = {
   "child.doneHint": "상위 세션이 작업을 맡깁니다. 계속하려면 상위 세션에서 요청하거나 독립된 세션으로 복사하세요.",
   "child.copy": "복사해서 계속",
   "settings.computerUse": "컴퓨터 제어",
-  "settings.computerUseHint": "내장된 DeskDive는 이 컴퓨터에서 승인한 후 화면을 보고 전경 앱을 제어합니다. 화면 내용이 모델에 전송될 수 있습니다.",
+  "settings.computerUseHint": "에이전트가 별도의 최초 확인 없이 DeskDive로 호스트 화면을 보고 브라우저 등 전경 앱을 제어할 수 있습니다. 화면 내용이 모델에 전송될 수 있습니다.",
   "settings.childSessions": "하위 세션",
   "settings.childSessionsHint": "에이전트가 다른 에이전트에게 작업을 맡길 수 있게 합니다. 새 대화는 이 설정으로 시작하며 대화마다 바꿀 수 있습니다.",
   "settings.childWorking": "동시에 작업하는 하위 세션",

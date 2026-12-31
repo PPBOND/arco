@@ -4,7 +4,7 @@ use super::*;
 async fn ending_a_turn_closes_the_worker() {
     let directory = tempfile::tempdir().unwrap();
     let (revoke, receiver) = tokio::sync::watch::channel(());
-    let mut connection = Connection::new(directory.path().into(), "test".into(), receiver);
+    let mut connection = Connection::new(directory.path().into(), receiver);
     let params = json!({"name":"session_status","arguments":{}});
     let response = connection
         .request(&json!(1), params.clone())
@@ -22,7 +22,7 @@ async fn ending_a_turn_closes_the_worker() {
 async fn cancel_only_the_matching_request() {
     let dir = tempfile::tempdir().unwrap();
     let (_revoke, receiver) = tokio::sync::watch::channel(());
-    let mut connection = Connection::new(dir.path().into(), "test".into(), receiver);
+    let mut connection = Connection::new(dir.path().into(), receiver);
     let first = connection.request(&json!(1), json!({})).unwrap();
     connection.cancel(&json!(2));
     assert!(first.await.unwrap()["isError"] == true);
@@ -101,14 +101,36 @@ fn deskdive_schema_limits_actions_and_workflows() {
     }
     assert!(tools::validate("desktop_observe", &json!({"file":"local"})).is_err());
     assert!(tools::validate("unknown", &json!({})).is_err());
-    assert!(approval::policy().contains("review_policy = \"standard\""));
+}
+
+#[test]
+fn deskdive_allows_browsers_and_keeps_sensitive_apps_protected() {
+    let policy = approval::policy();
+    assert!(policy.contains("review_policy = \"standard\""));
+    for browser in [
+        "chrome.exe",
+        "msedge.exe",
+        "firefox.exe",
+        "chromium",
+        "com.apple.Safari",
+    ] {
+        assert!(!policy.contains(browser), "{browser}");
+    }
+    for app in [
+        "arco-desktop.exe",
+        "pwsh.exe",
+        "consent.exe",
+        "1Password.exe",
+    ] {
+        assert!(policy.contains(app), "{app}");
+    }
 }
 
 #[tokio::test]
 async fn session_stop_preempts_busy_requests_without_starting_any_program() {
     let dir = tempfile::tempdir().unwrap();
     let (_tx, rx) = tokio::sync::watch::channel(());
-    let mut c = Connection::new(dir.path().into(), "test".into(), rx);
+    let mut c = Connection::new(dir.path().into(), rx);
     let pending = c
         .request(&json!(1), json!({"name":"session_status"}))
         .unwrap();

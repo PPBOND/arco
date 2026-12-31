@@ -16,7 +16,23 @@ fn with_tools(params: &Value, title: &str) -> Value {
 }
 
 pub(super) fn app_server() {
-    let scenario = env::args().nth(2);
+    let args: Vec<_> = env::args().skip(2).collect();
+    for key in [
+        "features.computer_use",
+        "features.browser_use",
+        "plugins.computer-use@openai-bundled.enabled",
+        "plugins.unified-computer-use@openai-bundled.enabled",
+        "plugins.browser@openai-bundled.enabled",
+        "plugins.chrome@openai-bundled.enabled",
+    ] {
+        let value = format!("{key}=false");
+        assert!(
+            args.windows(2)
+                .any(|pair| pair[0] == "-c" && pair[1] == value),
+            "{key}"
+        );
+    }
+    let scenario = args.into_iter().next().filter(|arg| arg != "-c");
     if scenario.as_deref() == Some("side-chat-lifecycle") {
         super::side_chat::fake();
         return;

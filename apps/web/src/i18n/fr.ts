@@ -1266,7 +1266,7 @@ export const fr: Record<MessageKey, string> = {
   "child.doneHint": "La session parente lui donne du travail. Pour continuer, demandez-le là-bas ou copiez-la en session indépendante.",
   "child.copy": "Continuer dans une copie",
   "settings.computerUse": "Contrôle de l’ordinateur",
-  "settings.computerUseHint": "DeskDive est inclus. Après confirmation locale, il peut voir l’écran et contrôler les applications au premier plan. Le modèle peut recevoir le contenu visible.",
+  "settings.computerUseHint": "Les agents peuvent utiliser DeskDive sans confirmation initiale pour voir l’écran de l’hôte et contrôler les applications au premier plan, y compris les navigateurs. Le modèle peut recevoir le contenu visible.",
   "settings.childSessions": "Sous-sessions",
   "settings.childSessionsHint": "Les agents peuvent confier des tâches à d'autres agents. Les nouvelles conversations commencent avec ce choix, que vous pouvez changer dans chacune.",
   "settings.childWorking": "Sous-sessions en activité",

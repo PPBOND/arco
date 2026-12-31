@@ -246,7 +246,7 @@ Install NSIS 3 and run PowerShell 7 from the repository root. The executable mus
 ./apps/windows-cpui/installer/package.ps1 -Executable target/x86_64-pc-windows-msvc/release/arco-desktop.exe -MakeNsis "${env:ProgramFiles(x86)}/NSIS/makensis.exe"
 ```
 
-The installer and portable ZIP both include `DeskDive.zip`. Keep it and `WebView2Loader.dll` beside the executable when extracting the portable build. The packaging host needs Node.js, tar and curl. To package offline, pass `-DeskDiveArchive <path>` with the [pinned Windows archive](../../crates/arco-core/src/computer/releases.json). Arco verifies and extracts the included archive on first approved use without a network request. See [Computer Use](../../docs/ARCHITECTURE.md#computer-use).
+The installer and portable ZIP both include `DeskDive.zip`. Keep it and `WebView2Loader.dll` beside the executable when extracting the portable build. The packaging host needs Node.js, tar and curl. To package offline, pass `-DeskDiveArchive <path>` with the [pinned Windows archive](../../crates/arco-core/src/computer/releases.json). Arco verifies and extracts the included archive on first use without a network request. See [Computer Use](../../docs/ARCHITECTURE.md#computer-use).
 
 The script writes the executable, portable ZIP, per-user installer and SHA-256 checksums to `target/windows-bundle`. Pass `-OutputDirectory` to choose another directory. An optional `-CertificateThumbprint` enables Windows SDK Authenticode signing of the application, uninstaller and installer. The native resource build uses `windres` or the Windows SDK resource compiler.
 

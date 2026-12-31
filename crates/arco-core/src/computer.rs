@@ -1,4 +1,4 @@
-//! Session-bound desktop tools. Only the core can ask for local approval and start DeskDive.
+//! Session-bound desktop tools. Only the core can start DeskDive for an active turn.
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::{
@@ -53,11 +53,7 @@ fn envelope(result: &Value) -> Option<Value> {
 }
 
 impl Access {
-    async fn open(
-        root: &Path,
-        agent: &str,
-        _stop: &tokio::sync::watch::Sender<()>,
-    ) -> Result<Self> {
+    async fn open(root: &Path, _stop: &tokio::sync::watch::Sender<()>) -> Result<Self> {
         let lock = std::fs::File::options()
             .create(true)
             .truncate(false)
@@ -68,7 +64,6 @@ impl Access {
             .map_err(|_| anyhow::anyhow!("Another session is using Computer Use"))?;
         #[cfg(windows)]
         let stop = approval::Stop::listen(_stop.clone())?;
-        approval::ask(agent).await?;
         Ok(Self {
             driver: driver::Driver::start(root).await?,
             _lock: lock,
@@ -114,7 +109,6 @@ impl Access {
 async fn call(
     access: &mut Option<Access>,
     root: &Path,
-    agent: &str,
     params: &mut Value,
     stop: &tokio::sync::watch::Sender<()>,
 ) -> Result<Value> {
@@ -127,9 +121,9 @@ async fn call(
     if access.is_none() {
         ensure!(
             name == "desktop_observe",
-            "Start with desktop_observe to request local desktop access"
+            "Start with desktop_observe to read the desktop"
         );
-        *access = Some(Access::open(root, agent, stop).await?);
+        *access = Some(Access::open(root, stop).await?);
     }
     access.as_mut().unwrap().run(name, args).await
 }
