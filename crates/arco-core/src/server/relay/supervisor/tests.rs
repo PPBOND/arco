@@ -124,6 +124,49 @@ async fn relay_saved_settings_and_rotation_preserve_identity() -> Result<()> {
 }
 
 #[tokio::test]
+async fn configured_relay_resumes_at_each_launch_until_stopped() -> Result<()> {
+    let (dir, mut server, _, _) = fixture().await?;
+    let state = &server.state;
+    state
+        .core
+        .update_settings(arco_proto::rpc::SettingsUpdateParams {
+            patch: json!({"remoteResume":true}),
+        })
+        .await?;
+    state
+        .auth
+        .change(
+            state,
+            serde_json::from_value(json!({"enabled":true,"relayProfileId":"fixture"}))?,
+        )
+        .await?;
+
+    let launch = async || -> Result<Server> {
+        let home = crate::home::Home::open(dir.path().join(".arco"), dir.path().into())?;
+        let registry =
+            crate::registry::Registry::new(Vec::<Arc<dyn arco_agent_api::Agent>>::new())?;
+        let server = Server::bind(crate::Core::new(home, registry), Some(0)).await?;
+        server.state.auth.resume(&server.state).await;
+        Ok(server)
+    };
+    for _ in 0..2 {
+        drop(server);
+        server = launch().await?;
+        assert!(server.state.auth.relay.active());
+    }
+
+    let state = &server.state;
+    state
+        .auth
+        .change(state, serde_json::from_value(json!({"enabled":false}))?)
+        .await?;
+    drop(server);
+    let server = launch().await?;
+    assert!(!server.state.auth.relay.active());
+    Ok(())
+}
+
+#[tokio::test]
 async fn relay_pair_recover_authorize_and_revoke() -> Result<()> {
     paired_session(Scenario::Normal).await
 }
