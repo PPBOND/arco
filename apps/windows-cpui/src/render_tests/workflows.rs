@@ -1722,7 +1722,7 @@ fn run_follows_a_finished_step_unless_it_holds_a_draft() {
     }
 }
 
-fn three_reviews() -> WorkflowRun {
+pub(super) fn three_reviews() -> WorkflowRun {
     use arco_proto::rpc::{WorkflowRunStatus, WorkflowStepStatus};
     let mut run = paused_run();
     run.attention.clear();

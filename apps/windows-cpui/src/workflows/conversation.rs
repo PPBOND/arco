@@ -401,102 +401,164 @@ impl Conversation {
     }
 }
 
-pub(super) fn team_tree(
-    ui: &mut Ui<'_>,
-    room: f32,
+pub(super) struct TeamGroup {
+    id: String,
+    saved: Option<usize>,
+    runs: Vec<(String, usize)>,
+}
+
+fn team_groups(
     runs: &BTreeMap<String, RunSnapshot>,
     templates: &[WorkflowTemplate],
-    cache: &mut Option<Vec<(String, Vec<(String, usize)>)>>,
+) -> Vec<TeamGroup> {
+    let mut map = BTreeMap::new();
+    for (index, team) in templates.iter().enumerate() {
+        if team.team.is_some() && !team.profile_only() {
+            map.insert(
+                team.id.as_str(),
+                TeamGroup {
+                    id: team.id.clone(),
+                    saved: Some(index),
+                    runs: Vec::new(),
+                },
+            );
+        }
+    }
+    for run in runs.values().filter(|r| r.team.is_some() && !r.archived) {
+        map.entry(run.template.id.as_str())
+            .or_insert_with(|| TeamGroup {
+                id: run.template.id.clone(),
+                saved: None,
+                runs: Vec::new(),
+            })
+            .runs
+            .push((run.id.clone(), completed(run)));
+    }
+    let sort = |id: &str| {
+        let run = &runs[id];
+        (
+            matches!(
+                run.status,
+                WorkflowRunStatus::Done | WorkflowRunStatus::Stopped
+            ),
+            std::cmp::Reverse(run.updated_at),
+        )
+    };
+    let mut groups: Vec<_> = map.into_values().collect();
+    for group in &mut groups {
+        group.runs.sort_by_key(|(id, _)| sort(id));
+    }
+    groups.sort_by_key(|group| {
+        group.runs.first().map_or_else(
+            || {
+                (
+                    true,
+                    std::cmp::Reverse(templates[group.saved.expect("saved team")].updated_at),
+                )
+            },
+            |(id, _)| sort(id),
+        )
+    });
+    groups
+}
+
+pub(super) fn team_tree(
+    ui: &mut Ui<'_>,
+    runs: &BTreeMap<String, RunSnapshot>,
+    templates: &[WorkflowTemplate],
+    cache: &mut Option<Vec<TeamGroup>>,
     folded: &mut BTreeSet<String>,
-    open: Option<&str>,
+    open_run: Option<&str>,
+    open_team: Option<&str>,
+    open_step: Option<&str>,
     expanded: Option<&str>,
     hover: cpui::Color,
     acts: &mut Vec<Act>,
 ) {
-    let groups = cache.get_or_insert_with(|| {
-        let mut map = BTreeMap::<String, Vec<(String, usize)>>::new();
-        for run in runs.values().filter(|r| r.team.is_some() && !r.archived) {
-            map.entry(run.template.id.clone())
-                .or_default()
-                .push((run.id.clone(), completed(run)));
-        }
-        let sort = |id: &String| {
-            let r = &runs[id];
-            (
-                matches!(
-                    r.status,
-                    WorkflowRunStatus::Done | WorkflowRunStatus::Stopped
-                ),
-                std::cmp::Reverse(r.updated_at),
-            )
-        };
-        let mut groups: Vec<_> = map.into_iter().collect();
-        for (_, ids) in &mut groups {
-            ids.sort_by_key(|(id, _)| sort(id));
-        }
-        groups.sort_by_key(|(_, ids)| sort(&ids[0].0));
-        groups
-    });
+    let groups = cache.get_or_insert_with(|| team_groups(runs, templates));
     if groups.is_empty() {
         return;
     }
     let theme = ui.theme();
-    ui.scroll().w_fill().max_h(room).children(|ui| {
-        for (key, ids) in groups.iter() {
-            let name = templates
-                .iter()
-                .find(|t| &t.id == key)
-                .map_or(&runs[&ids[0].0].template.name, |t| &t.name);
-            let closed = folded.contains(key);
-            ui.key(("team-folder", key), |ui| {
-                if ui
-                    .action_row(name, None, |ui, r| {
-                        ui.row()
+    ui.column().w_fill().gap(1).children(|ui| {
+        for group in groups.iter() {
+            let TeamGroup {
+                id,
+                saved,
+                runs: ids,
+            } = group;
+            let name = saved.map_or_else(
+                || &runs[&ids[0].0].template.name,
+                |index| &templates[index].name,
+            );
+            let closed = folded.contains(id);
+            let selected = saved.is_some() && open_team == Some(id.as_str());
+            ui.key(("team-folder", id), |ui| {
+                ui.row().w_fill().pl(12).items_center().children(|ui| {
+                    let response = ui.action_row(name, Some(selected), |ui, r| {
+                        let row = ui
+                            .row()
                             .w_fill()
-                            .h(27)
-                            .items_center()
-                            .pl(14)
-                            .pr(9)
+                            .h(28)
+                            .px(6)
                             .gap(7)
-                            .rounded(6)
-                            .bg(if r.hovered() { hover } else { hover.alpha(0.) })
-                            .children(|ui| {
-                                ui.image(&assets::icon_color_at(
-                                    ui,
-                                    if closed {
-                                        "chevron-right"
-                                    } else {
-                                        "chevron-down"
-                                    },
-                                    false,
-                                    theme.muted_foreground,
-                                    13.,
-                                ))
-                                .size(13, 13);
-                                ui.text(name)
-                                    .font_medium()
-                                    .text_size(13.)
-                                    .w_fill()
-                                    .truncate();
-                                ui.text(ids.len().to_string()).muted().text_size(11.);
-                            });
-                    })
-                    .clicked()
-                    && !folded.remove(key)
-                {
-                    folded.insert(key.clone());
-                }
+                            .items_center()
+                            .rounded(crate::sidebar::ROUND);
+                        let row = if selected {
+                            crate::sidebar::open_row(row, &theme)
+                        } else {
+                            row.bg(if r.hovered() { hover } else { hover.alpha(0.) })
+                        };
+                        row.children(|ui| {
+                            ui.image(&assets::icon_color_at(
+                                ui,
+                                "layers",
+                                false,
+                                theme.muted_foreground,
+                                15.,
+                            ))
+                            .size(15, 15);
+                            ui.text(name).text_size(13.5).w_fill().truncate();
+                            if !ids.is_empty() {
+                                group_count(ui, ids.len());
+                            }
+                        });
+                    });
+                    if response.clicked() {
+                        if saved.is_some() {
+                            if !selected {
+                                acts.push(Act::Open(Page::Template(Some(id.clone()))));
+                            }
+                        } else if !folded.remove(id) {
+                            folded.insert(id.clone());
+                        }
+                    }
+                    if !ids.is_empty()
+                        && assets::button(
+                            ui,
+                            if closed {
+                                "chevron-right"
+                            } else {
+                                "chevron-down"
+                            },
+                            format!("{} · {name}", assets::t("git.history")),
+                        )
+                        && !folded.remove(id)
+                    {
+                        folded.insert(id.clone());
+                    }
+                });
                 if !closed {
                     for (id, done) in ids {
                         let run = &runs[id];
                         ui.key(id, |ui| {
-                            ui.column().pl(12).w_fill().children(|ui| {
+                            ui.column().pl(22).w_fill().children(|ui| {
                                 run_row(
                                     ui,
                                     run,
-                                    open == Some(id.as_str()),
+                                    open_run == Some(id.as_str()),
                                     hover,
-                                    Some((*done, expanded == Some(id.as_str()))),
+                                    Some((*done, expanded == Some(id.as_str()), open_step)),
                                     acts,
                                 );
                             });
@@ -508,12 +570,97 @@ pub(super) fn team_tree(
     });
 }
 
-// Positions refer only to the current saved template snapshot. The owning
-// state discards this index on every replacement, save and deletion.
-pub(super) type SpecialistGroups = Vec<(Option<String>, Vec<(usize, usize)>)>;
+// Only empty categories need a separate home. Assigned categories travel with their profiles.
+pub(super) const CATEGORIES: &str = "specialistCategories";
 
-fn specialist_groups(templates: &[WorkflowTemplate]) -> SpecialistGroups {
+pub(super) fn categories(prefs: &Value) -> &[Value] {
+    prefs[CATEGORIES].as_array().map_or(&[], Vec::as_slice)
+}
+
+fn category_input(
+    ui: &mut Ui<'_>,
+    draft: &mut Option<String>,
+    groups: &SpecialistGroups,
+    acts: &mut Vec<Act>,
+) {
+    let Some(value) = draft.as_mut() else { return };
+    let theme = ui.theme();
+    let mut duplicate = false;
+    let finished = ui
+        .row()
+        .w_fill()
+        .pl(10)
+        .py(4)
+        .gap(4)
+        .items_center()
+        .children(|ui| {
+            let label = assets::t("team.categoryName");
+            let field = ui
+                .text_input(value)
+                .small()
+                .max_length(64)
+                .w_fill()
+                .placeholder(label)
+                .aria_label(label)
+                .autofocus()
+                .response();
+            let name = value.trim();
+            duplicate = name == assets::t("team.uncategorized")
+                || groups
+                    .rows
+                    .iter()
+                    .any(|(kind, _)| kind.as_deref() == Some(name));
+            let valid = !name.is_empty() && !duplicate && !name.contains(char::is_control);
+            let add = assets::t("composer.add");
+            let check = assets::icon_color_at(ui, "check", false, theme.accent, 16.);
+            let confirm = ui
+                .button(add)
+                .small()
+                .icon(&check)
+                .icon_only()
+                .icon_size(16.)
+                .ghost()
+                .disabled(!valid)
+                .tooltip(add)
+                .clicked();
+            let cancel = assets::button(ui, "x", assets::t("common.cancel"));
+            if valid && (field.submitted() || confirm) {
+                acts.push(Act::AddCategory(name.to_owned()));
+                return true;
+            }
+            cancel
+                || (field.focused()
+                    && ui.input().preedit.is_empty()
+                    && ui.take_key(cpui::Key::Escape))
+        });
+    if finished {
+        *draft = None;
+        ui.request_repaint();
+    } else if duplicate {
+        ui.row().w_fill().pl(12).pb(4).children(|ui| {
+            ui.text(assets::t("team.categoryExists"))
+                .text_size(12.)
+                .text_color(theme.danger)
+                .w_fill();
+        });
+    }
+}
+
+// Template positions are valid until the next list, save or deletion.
+pub(super) struct SpecialistGroups {
+    categories: Vec<Value>,
+    rows: Vec<(Option<String>, Vec<(usize, usize)>)>,
+}
+
+fn specialist_groups(templates: &[WorkflowTemplate], categories: &[Value]) -> SpecialistGroups {
     let mut groups = BTreeMap::<Option<&str>, Vec<_>>::new();
+    for kind in categories
+        .iter()
+        .filter_map(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        groups.entry(Some(kind)).or_default();
+    }
     let mut seen = HashSet::new();
     let indexed = templates.iter().enumerate();
     for (owner, template) in indexed
@@ -533,19 +680,23 @@ fn specialist_groups(templates: &[WorkflowTemplate]) -> SpecialistGroups {
             }
         }
     }
-    groups
-        .into_iter()
-        .map(|(kind, roles)| (kind.map(str::to_owned), roles))
-        .collect()
+    SpecialistGroups {
+        categories: categories.to_vec(),
+        rows: groups
+            .into_iter()
+            .map(|(kind, roles)| (kind.map(str::to_owned), roles))
+            .collect(),
+    }
 }
 
 pub(super) fn specialists(
     ui: &mut Ui<'_>,
-    room: f32,
+    categories: &[Value],
     templates: &[WorkflowTemplate],
     cache: &mut Option<SpecialistGroups>,
     open: &mut bool,
-    folded: &mut BTreeSet<String>,
+    draft: &mut Option<String>,
+    folded: &mut BTreeSet<Option<String>>,
     selected: Option<(&str, &str)>,
     hover: cpui::Color,
     acts: &mut Vec<Act>,
@@ -596,6 +747,9 @@ pub(super) fn specialists(
             {
                 *open = !*open;
             }
+            if *open && assets::button(ui, "folder-plus", assets::t("team.addCategory")) {
+                *draft = draft.is_none().then(String::new);
+            }
             let plus = assets::icon_color_at(ui, "plus", false, theme.muted_foreground, 16.);
             let trigger = ui
                 .button(assets::t("team.addSpecialist"))
@@ -607,72 +761,82 @@ pub(super) fn specialists(
                 .response();
             if trigger.clicked() {
                 *open = true;
-                acts.push(Act::NewSpecialist);
+                acts.push(Act::NewSpecialist(None));
             }
         });
     if !*open {
         return;
     }
-    let groups = cache.get_or_insert_with(|| specialist_groups(templates));
-    if groups.is_empty() {
-        if ui
-            .button(assets::t("team.addSpecialist"))
-            .ghost()
-            .small()
-            .clicked()
+    if cache
+        .as_ref()
+        .is_some_and(|groups| groups.categories != categories)
+    {
+        *cache = None;
+    }
+    let groups = cache.get_or_insert_with(|| specialist_groups(templates, categories));
+    ui.key("new-category", |ui| category_input(ui, draft, groups, acts));
+    if groups.rows.is_empty() {
+        if draft.is_none()
+            && ui
+                .button(assets::t("team.addSpecialist"))
+                .ghost()
+                .small()
+                .clicked()
         {
-            acts.push(Act::NewSpecialist);
+            acts.push(Act::NewSpecialist(None));
         }
         return;
     }
     ui.key("specialists", |ui| {
-        ui.scroll().w_fill().max_h(room).children(|ui| {
-            for (kind, roles) in groups.iter() {
-                let kind = kind
+        ui.column().w_fill().gap(0).children(|ui| {
+            for (category, roles) in &groups.rows {
+                let kind = category
                     .as_deref()
                     .unwrap_or_else(|| assets::t("team.uncategorized"));
-                let closed = folded.contains(kind);
-                if ui.key(kind, |ui| {
-                    ui.action_row(kind, None, |ui, r| {
-                        ui.row()
-                            .w_fill()
-                            .h(26)
-                            .items_center()
-                            .pl(14)
-                            .pr(9)
-                            .gap(7)
-                            .rounded(6)
-                            .bg(if r.hovered() { hover } else { hover.alpha(0.) })
-                            .children(|ui| {
-                                ui.image(&assets::icon_color_at(
-                                    ui,
-                                    if closed {
-                                        "chevron-right"
-                                    } else {
-                                        "chevron-down"
-                                    },
-                                    false,
-                                    theme.muted_foreground,
-                                    13.,
-                                ))
-                                .size(13, 13);
-                                ui.text(kind)
-                                    .text_size(12.)
-                                    .font_medium()
-                                    .truncate()
-                                    .w_fill();
-                                ui.text(roles.len().to_string()).muted().text_size(11.);
-                            });
-                    })
-                    .clicked()
-                }) && !folded.remove(kind)
-                {
-                    folded.insert(kind.into());
-                }
+                let closed = folded.contains(category);
+                ui.key(category, |ui| {
+                    ui.row().w_fill().items_center().gap(2).children(|ui| {
+                        if group_toggle(ui, kind, kind, roles.len(), !closed, hover)
+                            && !folded.remove(category)
+                        {
+                            folded.insert(category.clone());
+                        }
+                        if roles.is_empty()
+                            && assets::button(ui, "x", assets::t("team.removeCategory"))
+                        {
+                            acts.push(Act::RemoveEmptyCategory(kind.to_owned()));
+                        }
+                        if category.is_some() {
+                            let plus = assets::icon_color_at(
+                                ui,
+                                "plus",
+                                false,
+                                theme.muted_foreground,
+                                14.,
+                            );
+                            let label = assets::t("team.addSpecialist");
+                            if ui
+                                .button(format_args!("{label} · {kind}"))
+                                .icon(&plus)
+                                .icon_only()
+                                .icon_size(14.)
+                                .ghost()
+                                .small()
+                                .tooltip(label)
+                                .clicked()
+                            {
+                                folded.remove(category);
+                                acts.push(Act::NewSpecialist(category.clone()));
+                            }
+                        } else {
+                            ui.row().w(28).children(|_| {});
+                        }
+                    });
+                });
                 if closed {
                     continue;
                 }
-                for &(owner, index) in roles {
+                for (position, &(owner, index)) in roles.iter().enumerate() {
                     let template = &templates[owner];
                     let Some(team) = &template.team else { continue };
                     let step = &team.specialists[index];
@@ -682,28 +846,8 @@ pub(super) fn specialists(
                         .and_then(|m| m.get(&step.id));
                     let on = selected == Some((template.id.as_str(), step.id.as_str()));
                     ui.key(("specialist", &template.id, &step.id), |ui| {
-                        let response = ui.action_row(&step.title, Some(on), |ui, r| {
-                            let row = ui
-                                .row()
-                                .w_fill()
-                                .h(30)
-                                .pl(32)
-                                .pr(8)
-                                .gap(7)
-                                .items_center()
-                                .rounded(crate::sidebar::ROUND);
-                            let row = if on {
-                                crate::sidebar::open_row(row, &theme)
-                            } else {
-                                row.bg(if r.hovered() { hover } else { hover.alpha(0.) })
-                            };
-                            row.children(|ui| {
-                                canvas::sized_mark(
-                                    ui,
-                                    step.agent_id.as_deref().map(arco_proto::harness_of),
-                                    16.,
-                                );
-                                ui.text(&step.title).text_size(12.5).truncate().w_fill();
+                        let response =
+                            child_row(ui, step, on, position + 1 == roles.len(), hover, |ui| {
                                 if let Some(alias) = alias {
                                     ui.row().max_w(78).children(|ui| {
                                         ui.text(format_args!("@{alias}"))
@@ -713,8 +857,12 @@ pub(super) fn specialists(
                                     });
                                 }
                             });
-                        });
-                        ui.tooltip(&response, &format!("{} · {}", template.name, step.title));
+                        if response.hovered() || response.focused() {
+                            ui.tooltip(
+                                &response,
+                                format_args!("{} · {}", template.name, step.title),
+                            );
+                        }
                         if response.clicked() && !on {
                             acts.push(Act::EditSpecialist(
                                 template.id.clone(),

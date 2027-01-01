@@ -163,6 +163,7 @@ pub(super) fn page(
     ui: &mut Ui<'_>,
     editor: &mut Editor,
     agents: &[(String, String)],
+    categories: &[Value],
 ) -> Option<String> {
     let theme = ui.theme();
     let width = ui.available_width();
@@ -206,11 +207,9 @@ pub(super) fn page(
                             }
                             let (result, area) =
                                 ui.scroll().w_fill().h_fill().children_with_response(|ui| {
-                                    ui.column()
-                                        .w((side - 10.).max(0.))
-                                        .gap(16)
-                                        .pb(24)
-                                        .children(|ui| roles(ui, editor, agents, templates))
+                                    ui.column().w((side - 10.).max(0.)).gap(16).pb(24).children(
+                                        |ui| roles(ui, editor, agents, templates, categories),
+                                    )
                                 });
                             remember_offset(ui, editor, &area, 1);
                             result
@@ -221,7 +220,7 @@ pub(super) fn page(
         let (result, area) = ui.scroll().fill().children_with_response(|ui| {
             ui.column().w_fill().px(12).pb(24).gap(14).children(|ui| {
                 route_panel(ui, editor, false);
-                roles(ui, editor, agents, templates)
+                roles(ui, editor, agents, templates, categories)
             })
         });
         remember_offset(ui, editor, &area, 2);
@@ -1202,6 +1201,7 @@ fn roles(
     editor: &mut Editor,
     agents: &[(String, String)],
     templates: &[WorkflowTemplate],
+    categories: &[Value],
 ) -> Option<String> {
     ui.column().w_fill().gap(5).children(|ui| {
         share_controls(ui, editor, agents.first().map(|a| a.0.as_str()));
@@ -1292,7 +1292,7 @@ fn roles(
                 let saved = editor.template.team.as_mut().unwrap();
                 controls.apply(saved, id);
                 if open {
-                    category_picker(ui, saved, id, templates, &mut editor.editing_types);
+                    category_picker(ui, saved, id, templates, categories);
                 }
                 if let Some(links) = &mut saved.specialist_links
                     && let Some(key) = links.get(id)
@@ -2522,7 +2522,7 @@ fn category_picker(
     team: &mut WorkflowTeam,
     id: &str,
     templates: &[WorkflowTemplate],
-    editing: &mut HashMap<String, String>,
+    categories: &[Value],
 ) {
     let mut alias = team
         .specialist_aliases
@@ -2532,13 +2532,19 @@ fn category_picker(
         .unwrap_or_default();
     ui.row().w_fill().items_center().gap(8).children(|ui| {
         let label = assets::t("team.alias");
-        ui.text(label).text_size(12.).muted();
-        let old = alias.clone();
-        ui.text_input(&mut alias)
+        ui.text(label)
+            .w(82)
+            .text_size(12.)
+            .muted()
+            .truncate()
+            .tooltip(label);
+        if ui
+            .text_input(&mut alias)
             .aria_label(label)
             .placeholder(assets::t("team.aliasHint"))
-            .w_fill();
-        if alias != old {
+            .w_fill()
+            .changed()
+        {
             let aliases = team.specialist_aliases.get_or_insert_default();
             let name = alias
                 .trim_start()
@@ -2560,12 +2566,13 @@ fn category_picker(
         assets::t("team.kindTesting"),
         assets::t("team.kindDiagnosis"),
     ]);
-    for template in templates {
-        if let Some(map) = template
-            .team
-            .as_ref()
-            .and_then(|t| t.specialist_types.as_ref())
-        {
+    types.extend(categories.iter().filter_map(Value::as_str));
+    for source in templates
+        .iter()
+        .filter_map(|t| t.team.as_ref())
+        .chain([&*team])
+    {
+        if let Some(map) = &source.specialist_types {
             types.extend(map.values().map(String::as_str));
         }
     }
@@ -2573,58 +2580,48 @@ fn category_picker(
         .specialist_types
         .as_ref()
         .and_then(|m| m.get(id))
-        .cloned()
+        .map(String::as_str)
         .unwrap_or_default();
     let mut menu = vec![("", assets::t("team.uncategorized"))];
-    if !name.is_empty() {
-        types.insert(&name);
-    }
     menu.extend(types.iter().map(|&s| (s, s)));
-    menu.push(("\0", assets::t("team.newType")));
-    let entering = editing.contains_key(id);
-    let mut pick = name.as_str();
+    let mut pick = name;
+    let mut created = None;
     let label = assets::t("team.specialistType");
-    let mut next = editing.get(id).cloned().unwrap_or_else(|| name.clone());
-    let before = next.clone();
-    ui.row().w_fill().items_center().gap(8).children(|ui| {
-        ui.text(label).text_size(12.).muted();
-        if entering {
-            ui.text_input(&mut next)
-                .autofocus()
-                .aria_label(assets::t("team.newType"))
-                .placeholder(assets::t("team.newType"))
+    ui.column().w_fill().gap(6).children(|ui| {
+        ui.row().w_fill().items_center().gap(8).children(|ui| {
+            ui.text(label)
+                .w(82)
+                .text_size(12.)
+                .muted()
+                .truncate()
+                .tooltip(label);
+            ui.combobox(&mut pick, &menu)
+                .creatable(&mut created)
+                .aria_label(label)
+                .aria_description(assets::t("team.chooseCategory"))
                 .w_fill();
-            if ui
-                .button(assets::t("team.existingType"))
-                .ghost()
-                .small()
-                .clicked()
-            {
-                editing.remove(id);
+            if !name.is_empty() && assets::button(ui, "x", assets::t("team.uncategorized")) {
+                pick = "";
             }
-        } else if ui
-            .select(&mut pick, &menu)
-            .aria_label(label)
-            .small()
-            .w_fill()
-            .changed()
-        {
-            if pick == "\0" {
-                editing.insert(id.to_owned(), String::new());
-            } else {
-                next = pick.into();
-            }
-        }
+        });
+        ui.row().w_fill().pl(90).children(|ui| {
+            ui.text(assets::t("team.chooseCategory"))
+                .text_size(11.5)
+                .muted()
+                .w_fill();
+        });
     });
-    if next != before {
-        if let Some(draft) = editing.get_mut(id) {
-            draft.clone_from(&next);
+    let next = created.as_deref().unwrap_or(pick);
+    if next != name {
+        if next.chars().count() > 64 || next.contains(char::is_control) {
+            ui.toast(assets::t("team.categoryLength"));
+            return;
         }
+        let next = next.to_owned();
         let types = team.specialist_types.get_or_insert_default();
-        if next.trim().is_empty() {
+        if next.is_empty() {
             types.remove(id);
         } else {
-            next = next.chars().filter(|c| !c.is_control()).take(64).collect();
             types.insert(id.into(), next);
         }
     }
@@ -2636,6 +2633,7 @@ pub(super) fn profile(
     id: &str,
     agents: &[(String, String)],
     templates: &[WorkflowTemplate],
+    categories: &[Value],
 ) -> Option<String> {
     let team = editor.template.team.as_mut()?;
     let theme = ui.theme();
@@ -2668,7 +2666,7 @@ pub(super) fn profile(
                         .placeholder(assets::t("workflow.stepTitle"))
                         .w_fill();
                 });
-                category_picker(ui, team, id, templates, &mut editor.editing_types);
+                category_picker(ui, team, id, templates, categories);
                 let step = team.specialists.iter_mut().find(|s| s.id == id)?;
                 ui.separator();
                 let load = agent_fields(

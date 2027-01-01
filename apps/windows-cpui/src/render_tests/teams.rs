@@ -1417,7 +1417,12 @@ fn the_list_offers_a_team_and_a_fixed_workflow_and_a_run_says_who_works_now() {
         app.0.open_workflows(Page::List);
         let (state, _) = render(&mut app, width, 900.);
         assert!(labels(&state, Role::Button).contains(&assets::t("team.flowEntry").to_string()));
-        assert!(!labels(&state, Role::Button).contains(&team().name));
+        let content = bounds(&state, assets::t("team.flowEntry"));
+        assert!(
+            labelled(&state, &team().name)
+                .iter()
+                .all(|row| row.x1 <= content.x0)
+        );
     }
     for (width, theme, name) in [
         (1440., "light", "team-run-revision"),
@@ -1676,6 +1681,59 @@ fn a_team_run_shows_its_route_and_accepts_beside_all_three_reports() {
             "{name}: {buttons:?}"
         );
     }
+}
+
+#[test]
+fn saved_team_remains_in_the_sidebar_with_only_archived_runs() {
+    use crate::backend::{Backend, Command};
+
+    let mut app = with_team("light");
+    super::files::gallery_settings(&mut app.0);
+    app.0.product.workflows.templates.clear();
+    app.0.snapshot_ready = false;
+    let mut archived = accepting_run();
+    archived.archived = true;
+    archived.status = arco_proto::rpc::WorkflowRunStatus::Done;
+    app.0.workflow_updated(archived);
+    let (backend, mut wire) = Backend::recording();
+    app.0.backend = Some(backend);
+    let mut d = crate::test_driver::Driver::with_size(app, 1440., 960.);
+    let request = std::iter::from_fn(|| wire.try_recv().ok())
+        .find_map(|command| match command {
+            Command::Rpc(id, "workflows.templates", _) => Some(id),
+            _ => None,
+        })
+        .expect("the sidebar reads saved teams while the conversation loads");
+
+    let mut saved = team();
+    saved.name = "界面评审团队".into();
+    let mut profile = team();
+    profile.id = "profile-only".into();
+    profile.name = "共享专员资料".into();
+    profile.team.as_mut().unwrap().profile_only = Some(true);
+    d.app
+        .0
+        .receive_reply(request, json!({"templates":[profile, saved]}));
+    for _ in 0..4 {
+        d.frame();
+    }
+    let team = bounds(&d.ctx, "界面评审团队");
+    assert!(bounds(&d.ctx, assets::t("team.hub")).y0 < team.y0);
+    assert!(team.y0 < bounds(&d.ctx, assets::t("team.role.specialist")).y0);
+    assert!(
+        !labels(&d.ctx, Role::Button)
+            .iter()
+            .any(|s| s == "共享专员资料")
+    );
+    save(&d.r, "saved-team-sidebar");
+    d.click(Role::Button, "界面评审团队");
+    assert!(
+        matches!(&d.app.0.product.workflows.page, Some(Page::Template(Some(id))) if id == "wf-team")
+    );
+
+    d.click(Role::Button, assets::t("team.hub"));
+    d.frame();
+    assert!(all_text(&d.ctx).contains(assets::t("sidebar.archived")));
 }
 
 #[test]
@@ -2122,6 +2180,184 @@ fn mention_history(native: &str, parent: &str, status: &str) -> serde_json::Valu
 }
 
 #[test]
+fn sidebar_categories_and_recent_steps_share_the_available_space() {
+    use crate::test_driver::Driver;
+    use arco_proto::rpc::{WorkflowRunStatus, WorkflowStepStatus};
+    struct Sidebar(Conversation);
+    impl cpui::App for Sidebar {
+        fn ui(&mut self, ui: &mut cpui::Ui<'_>) {
+            assets::set_current(&self.0.product.prefs, ui.theme().is_dark());
+            self.0.sidebar(ui, false);
+        }
+    }
+    for (theme, zoom, width, height, scene) in [
+        ("light", 1., 300., 940., "sidebar-directory-light"),
+        ("dark", 1.25, 340., 1180., "sidebar-directory-dark"),
+        ("light", 1., 226., 760., "sidebar-directory-short"),
+    ] {
+        let mut app = with_team(theme);
+        app.0.product.prefs["uiZoom"] = json!(zoom);
+        let saved = &mut app.0.product.workflows.templates[0];
+        saved.name = "方案设计团队".into();
+        let team = saved.team.as_mut().unwrap();
+        team.specialists[0].title = "方案设计师".into();
+        team.specialists[0].agent_id = Some("claude".into());
+        team.specialists[1].title = "测试专员".into();
+        team.specialists[1].agent_id = Some("antigravity".into());
+        team.specialist_types = Some(
+            [
+                ("tests".into(), "开发小弟".into()),
+                ("ledger".into(), "开发小弟".into()),
+            ]
+            .into(),
+        );
+        let mut run = super::workflows::three_reviews();
+        run.status = WorkflowRunStatus::Done;
+        for step in &mut run.steps {
+            step.status = WorkflowStepStatus::Done;
+        }
+        app.0.workflow_updated(run);
+        let prefs = &app.0.product.prefs;
+        let mut d = Driver {
+            r: cpui::Offscreen::with_fonts(width, height, 1.5, &assets::fonts(prefs)).unwrap(),
+            ctx: cpui::Context::new(assets::theme(prefs, theme == "dark")),
+            app: Sidebar(app.0),
+        };
+        d.ctx.set_zoom(zoom);
+        let settle = |d: &mut Driver<Sidebar>| {
+            for _ in 0..4 {
+                d.frame();
+            }
+        };
+        settle(&mut d);
+        d.click(Role::Button, assets::t("team.role.specialist"));
+        settle(&mut d);
+        d.click(Role::Button, assets::t("team.uncategorized"));
+        settle(&mut d);
+        d.click(
+            Role::Button,
+            &assets::t("workflow.groupRecent").replace("{n}", "1"),
+        );
+        settle(&mut d);
+        d.click(Role::Button, assets::t("sidebar.showChildren"));
+        d.ctx.input.pointer = None;
+        settle(&mut d);
+        save(&d.r, scene);
+        let category = bounds(&d.ctx, "开发小弟");
+        let member = bounds(&d.ctx, "方案设计师");
+        let last = bounds(&d.ctx, "人工验收");
+        assert!(category.y1 <= member.y0 && member.y1 < last.y0);
+        let projects = bounds(&d.ctx, assets::t("sidebar.addProject"));
+        assert!(last.y1 <= projects.y0, "{theme} {last:?} {projects:?}");
+        assert!(last.x1 <= f64::from(width / zoom) - 7.);
+        let step = d.node(Role::Button, "代码评审");
+        assert!(
+            step.description()
+                .is_some_and(|label| label.contains(assets::t("workflow.status.done")))
+        );
+        d.click(Role::Button, "开发小弟");
+        settle(&mut d);
+        assert!(
+            !labels(&d.ctx, Role::Button)
+                .iter()
+                .any(|name| name == "方案设计师")
+        );
+        d.node(Role::Button, "人工验收");
+        d.click(Role::Button, "代码评审");
+        settle(&mut d);
+        assert!(matches!(&d.app.0.product.workflows.page, Some(Page::Run(id)) if id == "run-1"));
+    }
+}
+
+#[test]
+fn sidebar_can_create_a_category_before_its_first_specialist() {
+    let mut app = with_magpie_team();
+    app.0.product.workflows.templates.clear();
+    let (backend, mut commands) = crate::backend::Backend::recording();
+    app.0.backend = Some(backend);
+    let mut d = crate::test_driver::Driver::with_size(app, 1250., 980.);
+    let settle = |d: &mut crate::test_driver::Driver<Fixture>| {
+        for _ in 0..4 {
+            d.frame();
+        }
+    };
+    settle(&mut d);
+    d.click(Role::Button, assets::t("team.role.specialist"));
+    settle(&mut d);
+    let create = assets::t("team.addCategory");
+    d.click(Role::Button, create);
+    settle(&mut d);
+    d.type_text("  开发小弟  ");
+    settle(&mut d);
+    save(&d.r, "sidebar-create-category");
+    assert!(
+        !d.nodes()
+            .iter()
+            .any(|(_, node)| node.role() == Role::Dialog)
+    );
+    let field = d.node(Role::TextInput, assets::t("team.categoryName"));
+    let input = field.bounds().unwrap();
+    assert!(input.x1 < 300. && input.y0 > bounds(&d.ctx, assets::t("team.role.specialist")).y0);
+    d.click(Role::Button, assets::t("workflow.sidebar"));
+    settle(&mut d);
+    assert!(matches!(d.app.0.product.workflows.page, Some(Page::List)));
+    d.click(Role::TextInput, assets::t("team.categoryName"));
+    d.key(cpui::Key::Enter);
+    settle(&mut d);
+    assert_eq!(
+        d.app.0.product.prefs["specialistCategories"],
+        json!(["开发小弟"])
+    );
+    assert!(
+        std::iter::from_fn(|| commands.try_recv().ok()).any(|command| {
+            matches!(command, crate::backend::Command::Rpc(_, "prefs.set", params)
+            if params["prefs"]["specialistCategories"] == json!(["开发小弟"]))
+        })
+    );
+    d.click(Role::Button, create);
+    settle(&mut d);
+    assert_eq!(
+        d.node(Role::TextInput, assets::t("team.categoryName"))
+            .value()
+            .unwrap_or(""),
+        ""
+    );
+    d.type_text("开发小弟");
+    settle(&mut d);
+    assert!(
+        d.node(Role::Button, assets::t("composer.add"))
+            .is_disabled()
+    );
+    d.key(cpui::Key::Escape);
+    settle(&mut d);
+    let add = format!("{} · 开发小弟", assets::t("team.addSpecialist"));
+    d.click(Role::Button, &add);
+    settle(&mut d);
+    assert_eq!(
+        d.node(Role::ComboBox, assets::t("team.specialistType"))
+            .value(),
+        Some("开发小弟")
+    );
+    d.click(Role::ComboBox, assets::t("team.specialistType"));
+    d.type_text("放弃创建");
+    d.key(cpui::Key::Escape);
+    settle(&mut d);
+    assert_eq!(
+        d.node(Role::ComboBox, assets::t("team.specialistType"))
+            .value(),
+        Some("开发小弟")
+    );
+    d.click(Role::Button, assets::t("team.removeCategory"));
+    settle(&mut d);
+    assert_eq!(d.app.0.product.prefs["specialistCategories"], json!([]));
+    assert_eq!(
+        d.node(Role::ComboBox, assets::t("team.specialistType"))
+            .value(),
+        Some("开发小弟")
+    );
+}
+
+#[test]
 fn create_standalone_specialist_and_edit_directory_categories() {
     let mut app = with_magpie_team();
     app.0.product.workflows.templates.clear();
@@ -2158,17 +2394,17 @@ fn create_standalone_specialist_and_edit_directory_categories() {
         let label = assets::t("team.specialistType");
         d.click(Role::ComboBox, label);
         settle(&mut d);
-        d.click(Role::ListBoxOption, assets::t(key));
-        settle(&mut d);
         let kind = if i == 1 {
-            d.click(Role::TextInput, assets::t(key));
-            d.type_text("存储架构");
+            d.type_text("  存储架构  ");
             settle(&mut d);
             save(&d.r, "specialist-edit-category");
+            d.key(cpui::Key::Enter);
             "存储架构"
         } else {
+            d.click(Role::ListBoxOption, assets::t(key));
             assets::t(key)
         };
+        settle(&mut d);
         d.click(Role::Button, assets::t("common.save"));
         let (id, mut saved) = next();
         let roster = &saved["template"]["team"];

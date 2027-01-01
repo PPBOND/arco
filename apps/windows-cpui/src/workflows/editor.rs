@@ -100,7 +100,6 @@ pub(crate) struct Editor {
     isolate: bool,
     /// Analysis by default; the user chooses implementation for each run.
     profile: Option<String>,
-    editing_types: std::collections::HashMap<String, String>,
     specialist: Option<String>,
     team_mode: arco_proto::rpc::WorkflowTeamMode,
     strategy: policy::Strategy,
@@ -238,7 +237,6 @@ impl Editor {
             supplements: BTreeMap::new(),
             isolate: false,
             profile: None,
-            editing_types: Default::default(),
             specialist: None,
             team_mode: arco_proto::rpc::WorkflowTeamMode::Analysis,
             strategy: Default::default(),
@@ -363,9 +361,6 @@ impl Editor {
             }
         }
         self.template.updated_at = template.updated_at;
-        if unchanged {
-            self.editing_types.clear();
-        }
         unchanged
     }
 
@@ -1157,6 +1152,7 @@ impl Conversation {
                                             &id,
                                             &agents,
                                             &self.product.workflows.templates,
+                                            super::conversation::categories(&self.product.prefs),
                                         );
                                     });
                             });
@@ -1258,8 +1254,13 @@ impl Conversation {
                                 }
                             }
                         });
-                    prepare_menu =
-                        team::page(&self.product.workflows.templates, ui, &mut editor, &agents);
+                    prepare_menu = team::page(
+                        &self.product.workflows.templates,
+                        ui,
+                        &mut editor,
+                        &agents,
+                        super::conversation::categories(&self.product.prefs),
+                    );
                     return;
                 }
                 if !editor.start_open {

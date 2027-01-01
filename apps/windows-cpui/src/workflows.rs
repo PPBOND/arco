@@ -169,10 +169,11 @@ pub(crate) struct State {
     pub(crate) runs: BTreeMap<String, RunSnapshot>,
     sidebar: Option<[Vec<(String, usize)>; 3]>,
     expanded: Option<String>,
-    team_groups: Option<Vec<(String, Vec<(String, usize)>)>>,
+    team_groups: Option<Vec<conversation::TeamGroup>>,
     specialist_groups: Option<conversation::SpecialistGroups>,
     specialists_open: bool,
-    folded_types: std::collections::BTreeSet<String>,
+    folded_types: std::collections::BTreeSet<Option<String>>,
+    category_draft: Option<String>,
     folded_teams: std::collections::BTreeSet<String>,
     by_origin: BTreeMap<String, std::collections::BTreeSet<String>>,
     origins: Origins,
@@ -257,7 +258,9 @@ enum Act {
     SetLimit(String, String, u32, Option<i64>),
     /// A new template that starts as a team.
     NewTeam,
-    NewSpecialist,
+    NewSpecialist(Option<String>),
+    AddCategory(String),
+    RemoveEmptyCategory(String),
     EditSpecialist(String, Option<String>),
     LaunchTeam(String),
 }
@@ -938,6 +941,7 @@ impl Conversation {
                     serde_json::from_value::<arco_proto::rpc::WorkflowTemplatesResult>(value)
                 {
                     state.templates = reply.templates;
+                    state.team_groups = None;
                     state.specialist_groups = None;
                     self.product.completions.workflow_choices_changed();
                     state.templates_load = Load::Ready;
@@ -1035,6 +1039,7 @@ impl Conversation {
                 state.profile_drafts.remove(&id);
                 state.unconfirmed.retain(|entry| entry.template != id);
                 state.templates.retain(|t| t.id != id);
+                state.team_groups = None;
                 state.specialist_groups = None;
                 self.product.completions.workflow_choices_changed();
             }
@@ -1088,14 +1093,15 @@ impl Conversation {
                     && id == template.id
                     && let Some(team) = &template.team
                 {
-                    let group = team
+                    let category = team
                         .specialist_types
                         .as_ref()
                         .and_then(|m| m.get(role))
-                        .map_or(assets::t("team.uncategorized"), String::as_str);
-                    state.folded_types.remove(group);
+                        .cloned();
+                    state.folded_types.remove(&category);
                 }
                 state.templates.insert(0, template);
+                state.team_groups = None;
                 state.specialist_groups = None;
                 self.product.completions.workflow_choices_changed();
                 if unchanged
@@ -1162,11 +1168,12 @@ impl Conversation {
         }
         // The visible sidebar is now a consumer of both saved roles and recent runs.
         // A failed read waits for user action instead of retrying on every frame.
-        if self.product.connected && self.snapshot_ready {
-            if self.product.workflows.runs_load == Load::Idle {
-                self.fetch_runs(None);
-            }
-            self.load_workflow_choices();
+        self.load_workflow_choices();
+        if self.product.connected
+            && self.snapshot_ready
+            && self.product.workflows.runs_load == Load::Idle
+        {
+            self.fetch_runs(None);
         }
         let active = self.workflows_open();
         let state = &mut self.product.workflows;
@@ -1207,14 +1214,17 @@ impl Conversation {
             Some(Page::Run(id)) if self.product.settings_page.is_none() => Some(id.as_str()),
             _ => None,
         };
+        let open_team = match &state.page {
+            Some(Page::Template(Some(id))) if active && !specialists => Some(id.as_str()),
+            _ => None,
+        };
+        let open_step = state.step_view.as_ref().and(state.selected.as_deref());
         let show_recent = state.show_recent;
         let mut acts = Vec::new();
         let theme = ui.theme();
-        // All three lists share a ceiling. The outer scroll is only needed when
-        // even the entry rows and one usable row per open list no longer fit.
+        // Share the available height. A short section leaves room for expanded steps.
         let budget = sidebar_room(ui.window_size().1);
-        let lists = 1 + usize::from(was_open) + usize::from(groups.iter().any(|g| !g.is_empty()));
-        let room = ((budget - 112.) / lists as f32).clamp(56., 310.);
+        let categories = conversation::categories(&self.product.prefs);
         ui.scroll().w_fill().max_h(budget).children(|ui| {
             ui.column()
                 .w_fill()
@@ -1237,6 +1247,7 @@ impl Conversation {
                             ui.row()
                                 .w_fill()
                                 .h(34)
+                                .mt(if team_page { 0. } else { 4. })
                                 .items_center()
                                 .gap(2)
                                 .children(|ui| {
@@ -1289,22 +1300,24 @@ impl Conversation {
                         if team_page {
                             conversation::team_tree(
                                 ui,
-                                room,
                                 runs,
                                 &state.templates,
                                 &mut state.team_groups,
                                 &mut state.folded_teams,
                                 open_run,
+                                open_team,
+                                open_step,
                                 state.expanded.as_deref(),
                                 hover,
                                 &mut acts,
                             );
                             conversation::specialists(
                                 ui,
-                                room,
+                                categories,
                                 &state.templates,
                                 &mut state.specialist_groups,
                                 &mut state.specialists_open,
+                                &mut state.category_draft,
                                 &mut state.folded_types,
                                 profile,
                                 hover,
@@ -1315,7 +1328,7 @@ impl Conversation {
                     if groups.iter().all(Vec::is_empty) {
                         return;
                     }
-                    ui.scroll().w_fill().max_h(room).gap(1).children(|ui| {
+                    ui.column().w_fill().gap(0).children(|ui| {
                         for (index, title) in
                             [(0, "workflow.groupAttention"), (1, "workflow.groupRunning")]
                         {
@@ -1323,8 +1336,11 @@ impl Conversation {
                             if group_runs.is_empty() {
                                 continue;
                             }
-                            ui.row().px(8).children(|ui| {
-                                ui.text(assets::t(title)).text_size(11.).muted();
+                            ui.row().px(12).h(30).items_center().children(|ui| {
+                                ui.text(assets::t(title))
+                                    .text_size(13.)
+                                    .font_medium()
+                                    .muted();
                             });
                             for (id, done) in group_runs {
                                 let run = &runs[id];
@@ -1333,7 +1349,7 @@ impl Conversation {
                                     run,
                                     open_run == Some(run.id.as_str()),
                                     hover,
-                                    Some((*done, state.expanded.as_ref() == Some(id))),
+                                    Some((*done, state.expanded.as_ref() == Some(id), open_step)),
                                     &mut acts,
                                 );
                             }
@@ -1341,32 +1357,14 @@ impl Conversation {
                         if !groups[2].is_empty() {
                             let label = assets::t("workflow.groupRecent")
                                 .replace("{n}", &groups[2].len().to_string());
-                            if ui
-                                .action_row(&label, None, |ui, _| {
-                                    ui.row()
-                                        .w_fill()
-                                        .h(25)
-                                        .px(9)
-                                        .items_center()
-                                        .gap(6)
-                                        .children(|ui| {
-                                            ui.text(&label).text_size(11.5).muted().font_medium();
-                                            let mark = assets::icon_color_at(
-                                                ui,
-                                                if show_recent {
-                                                    "chevron-down"
-                                                } else {
-                                                    "chevron-right"
-                                                },
-                                                false,
-                                                theme.muted_foreground,
-                                                12.,
-                                            );
-                                            ui.image(&mark).size(12, 12);
-                                        });
-                                })
-                                .clicked()
-                            {
+                            if group_toggle(
+                                ui,
+                                &label,
+                                assets::t("workflow.recentTitle"),
+                                groups[2].len(),
+                                show_recent,
+                                hover,
+                            ) {
                                 state.show_recent = !show_recent;
                             }
                             if show_recent {
@@ -1377,7 +1375,11 @@ impl Conversation {
                                         run,
                                         open_run == Some(run.id.as_str()),
                                         hover,
-                                        Some((*done, state.expanded.as_ref() == Some(id))),
+                                        Some((
+                                            *done,
+                                            state.expanded.as_ref() == Some(id),
+                                            open_step,
+                                        )),
                                         &mut acts,
                                     );
                                 }
@@ -1387,9 +1389,12 @@ impl Conversation {
                 });
         });
         if !was_open
-            && state.specialists_open
+            && self.product.workflows.specialists_open
             && self.product.connected
-            && matches!(state.templates_load, Load::Idle | Load::Failed)
+            && matches!(
+                self.product.workflows.templates_load,
+                Load::Idle | Load::Failed
+            )
         {
             self.fetch_templates();
         }
@@ -1836,12 +1841,33 @@ impl Conversation {
                         editor.apply_team(agent.as_deref());
                     }
                 }
-                Act::NewSpecialist => {
+                Act::AddCategory(name) => {
+                    let mut names = conversation::categories(&self.product.prefs).to_vec();
+                    names.push(Value::String(name.clone()));
+                    self.product.workflows.folded_types.remove(&Some(name));
+                    self.pref(conversation::CATEGORIES, Value::Array(names));
+                }
+                Act::RemoveEmptyCategory(name) => {
+                    let names: Vec<_> = conversation::categories(&self.product.prefs)
+                        .iter()
+                        .filter(|value| value.as_str() != Some(&name))
+                        .cloned()
+                        .collect();
+                    self.pref(conversation::CATEGORIES, Value::Array(names));
+                }
+                Act::NewSpecialist(category) => {
                     self.open_workflow_page(Page::Template(None), true);
                     let drafts = &mut self.product.workflows.profile_drafts;
                     if let Some(key) = drafts
                         .values()
-                        .find(|t| t.profile_only() && t.updated_at == 0)
+                        .filter(|t| t.profile_only() && t.updated_at == 0)
+                        .find(|t| {
+                            let assigned = t.team.as_ref().and_then(|team| {
+                                let id = &team.specialists.first()?.id;
+                                team.specialist_types.as_ref()?.get(id)
+                            });
+                            category.is_none() || assigned == category.as_ref()
+                        })
                         .map(|t| t.id.clone())
                         && let Some(draft) = drafts.remove(&key)
                         && let Some(role) = draft
@@ -1864,6 +1890,14 @@ impl Conversation {
                             team.specialists.clear();
                         }
                         editor.new_specialist();
+                        if let Some(kind) = category
+                            && let Some(team) = editor.template.team.as_mut()
+                            && let Some(role) = team.specialists.first()
+                        {
+                            team.specialist_types
+                                .get_or_insert_default()
+                                .insert(role.id.clone(), kind);
+                        }
                         editor.show_profile();
                     }
                 }
@@ -1891,7 +1925,7 @@ impl Conversation {
 
 fn sidebar_room(height: f32) -> f32 {
     // Header, search, Usage, settings, device controls and room for projects.
-    (height - 352.).min(height * 0.48).clamp(36., 610.)
+    (height - 352.).min(height * 0.58).clamp(36., 610.)
 }
 
 fn placeholder(title: &str) -> Option<&'static str> {
@@ -2001,16 +2035,125 @@ fn step_state<'a>(
         .or_else(|| run.steps.iter().find(|s| s.step_id == step.id))
 }
 
+fn group_count(ui: &mut Ui<'_>, count: usize) {
+    let theme = ui.theme();
+    ui.row()
+        .min_w(21)
+        .h(19)
+        .px(5)
+        .center()
+        .rounded(7)
+        .bg(theme.foreground.alpha(0.055))
+        .children(|ui| {
+            ui.text(count).tabular_nums(true).muted().text_size(11.5);
+        });
+}
+
+fn group_toggle(
+    ui: &mut Ui<'_>,
+    label: &str,
+    title: &str,
+    count: usize,
+    open: bool,
+    hover: cpui::Color,
+) -> bool {
+    let theme = ui.theme();
+    let toggle = ui.action_row(label, None, |ui, r| {
+        let icon = if open {
+            "chevron-down"
+        } else {
+            "chevron-right"
+        };
+        ui.row()
+            .w_fill()
+            .h(32)
+            .pl(12)
+            .pr(8)
+            .gap(7)
+            .items_center()
+            .rounded(crate::sidebar::ROUND)
+            .bg(if r.hovered() { hover } else { hover.alpha(0.) })
+            .children(|ui| {
+                ui.image(&assets::icon_color_at(
+                    ui,
+                    icon,
+                    false,
+                    theme.muted_foreground,
+                    14.,
+                ))
+                .size(14, 14);
+                ui.text(title)
+                    .text_size(14.)
+                    .font_medium()
+                    .truncate()
+                    .w_fill();
+                group_count(ui, count);
+            });
+    });
+    if toggle.hovered() || toggle.focused() {
+        ui.tooltip(&toggle, label);
+    }
+    toggle.clicked()
+}
+
+fn child_row(
+    ui: &mut Ui<'_>,
+    step: &WorkflowStep,
+    selected: bool,
+    last: bool,
+    hover: cpui::Color,
+    end: impl FnOnce(&mut Ui<'_>),
+) -> cpui::Response {
+    let theme = ui.theme();
+    ui.action_row(&step.title, Some(selected), |ui, response| {
+        let row = ui
+            .row()
+            .w_fill()
+            .h(32)
+            .pl(4)
+            .pr(10)
+            .gap(8)
+            .items_center()
+            .rounded(crate::sidebar::ROUND);
+        let row = if selected {
+            crate::sidebar::open_row(row, &theme)
+        } else {
+            row.bg(if response.hovered() {
+                hover
+            } else {
+                hover.alpha(0.)
+            })
+        };
+        row.children(|ui| {
+            let ink = theme.foreground.alpha(0.17);
+            ui.canvas(26., 32.).pointer_events_none().paint(|p| {
+                p.rect(
+                    cpui::Rect::new(15., 0., 1., if last { 17. } else { 32. }),
+                    ink,
+                );
+                p.rect(cpui::Rect::new(16., 16., 10., 1.), ink);
+            });
+            canvas::sized_mark(
+                ui,
+                step.agent_id.as_deref().map(arco_proto::harness_of),
+                19.,
+            );
+            ui.text(&step.title).text_size(13.5).truncate().w_fill();
+            end(ui);
+        });
+    })
+}
+
 fn run_row(
     ui: &mut Ui<'_>,
     run: &WorkflowRun,
     open: bool,
     hover: cpui::Color,
-    tree: Option<(usize, bool)>,
+    tree: Option<(usize, bool, Option<&str>)>,
     acts: &mut Vec<Act>,
 ) {
     let theme = ui.theme();
-    let (done, expanded) = tree.unwrap_or_else(|| (completed(run), false));
+    let (done, mut expanded, step_id) = tree.unwrap_or_else(|| (completed(run), false, None));
     let grouped = tree.is_some() && run.team.is_some();
     let title = if grouped {
         run.task
@@ -2026,38 +2169,55 @@ fn run_row(
         WorkflowRunStatus::Done => theme.success,
         WorkflowRunStatus::Stopped => theme.muted_foreground,
     };
-    ui.row().w_fill().gap(0).items_center().children(|ui| {
-        if tree.is_some()
-            && assets::button(
-                ui,
-                if expanded {
-                    "chevron-down"
+    let mut reveal = false;
+    ui.row()
+        .w_fill()
+        .pl(if tree.is_some() { 5 } else { 0 })
+        .gap(0)
+        .items_center()
+        .children(|ui| {
+            if tree.is_some() {
+                let (glyph, label) = if expanded {
+                    ("chevron-down", "sidebar.hideChildren")
                 } else {
-                    "chevron-right"
-                },
-                assets::t(if expanded {
-                    "sidebar.hideChildren"
+                    ("chevron-right", "sidebar.showChildren")
+                };
+                let icon = assets::icon_color_at(ui, glyph, false, theme.muted_foreground, 14.);
+                if ui
+                    .button(assets::t(label))
+                    .icon(&icon)
+                    .icon_only()
+                    .icon_size(14.)
+                    .small()
+                    .ghost()
+                    .tooltip(assets::t(label))
+                    .clicked()
+                {
+                    expanded = !expanded;
+                    reveal = expanded;
+                    acts.push(Act::Expand(expanded.then(|| run.id.clone())));
+                }
+            }
+            let response = ui.action_row(title, Some(open), |ui, response| {
+                let row = ui
+                    .row()
+                    .w_fill()
+                    .h(if tree.is_some() { 50. } else { 36. })
+                    .pl(7)
+                    .pr(8)
+                    .gap(8)
+                    .items_center()
+                    .rounded(crate::sidebar::ROUND);
+                let row = if open {
+                    crate::sidebar::open_row(row, &theme)
                 } else {
-                    "sidebar.showChildren"
-                }),
-            )
-        {
-            acts.push(Act::Expand((!expanded).then(|| run.id.clone())));
-        }
-        let response = ui.action_row(title, Some(open), |ui, response| {
-            ui.row()
-                .w_fill()
-                .h(if tree.is_some() { 46. } else { 36. })
-                .px(8)
-                .gap(8)
-                .items_center()
-                .rounded(6)
-                .bg(if open || response.hovered() {
-                    hover
-                } else {
-                    hover.alpha(0.)
-                })
-                .children(|ui| {
+                    row.bg(if response.hovered() {
+                        hover
+                    } else {
+                        hover.alpha(0.)
+                    })
+                };
+                row.children(|ui| {
                     let glyph = match run.status {
                         WorkflowRunStatus::Done => "circle-check",
                         WorkflowRunStatus::Running => "history",
@@ -2066,9 +2226,9 @@ fn run_row(
                     };
                     ui.image(&assets::icon_color_at(ui, glyph, false, dot, 16.))
                         .size(16, 16);
-                    ui.column().w_fill().gap(1).children(|ui| {
+                    ui.column().w_fill().gap(3).children(|ui| {
                         ui.text(title)
-                            .text_size(13.)
+                            .text_size(13.5)
                             .font_medium()
                             .w_fill()
                             .truncate();
@@ -2087,7 +2247,7 @@ fn run_row(
                                 .and_then(|s| s.lines().next())
                                 .unwrap_or(folder);
                             ui.text(if grouped { folder } else { detail })
-                                .text_size(11.5)
+                                .text_size(12.)
                                 .muted()
                                 .w_fill()
                                 .truncate();
@@ -2105,58 +2265,65 @@ fn run_row(
                                 .tabular_nums(true);
                         });
                 });
-        });
-        if grouped {
-            ui.tooltip(&response, title);
-            ui.context_menu(&response).children(|ui| {
-                if ui.menu_item(assets::t("workflow.archive")).clicked() {
-                    acts.push(Act::Rpc(
-                        "workflows.archive",
-                        json!({"runId":run.id,"archived":true}),
-                    ));
-                }
             });
-        }
-        if response.clicked() && !open {
-            acts.push(Act::Open(Page::Run(run.id.clone())));
-        }
-    });
+            if grouped {
+                ui.tooltip(&response, title);
+                ui.context_menu(&response).children(|ui| {
+                    if ui.menu_item(assets::t("workflow.archive")).clicked() {
+                        acts.push(Act::Rpc(
+                            "workflows.archive",
+                            json!({"runId":run.id,"archived":true}),
+                        ));
+                    }
+                });
+            }
+            if response.clicked() && !open {
+                acts.push(Act::Open(Page::Run(run.id.clone())));
+            }
+        });
     if !expanded {
         return;
     }
+    let visible = ((sidebar_room(ui.window_size().1) - 50.) / 32.).max(1.) as usize;
     for (i, step) in run.template.steps.iter().enumerate() {
         let status = step_state(run, i, step).map_or(WorkflowStepStatus::Pending, |s| s.status);
-        if ui
-            .action_row(&step.title, None, |ui, _| {
-                ui.row()
-                    .w_fill()
-                    .h(24)
-                    .pl(28)
-                    .pr(8)
-                    .gap(6)
-                    .items_center()
-                    .children(|ui| {
-                        let icon = step.agent_id.as_deref().unwrap_or("hand");
-                        let image = assets::icon_color_at(
-                            ui,
-                            icon,
-                            step.agent_id.is_some(),
-                            theme.muted_foreground,
-                            14.,
-                        );
-                        ui.image(&image).size(14, 14);
-                        ui.text(&step.title)
-                            .text_size(12.)
-                            .muted()
-                            .truncate()
-                            .w_fill();
-                        ui.text(assets::t(canvas::status_key(status)))
-                            .text_size(11.)
-                            .text_color(canvas::status_color(&theme, status));
-                    });
-            })
-            .clicked()
-        {
+        let selected = open && step_id == Some(step.id.as_str());
+        let response = child_row(
+            ui,
+            step,
+            selected,
+            i + 1 == run.template.steps.len(),
+            hover,
+            |ui| {
+                let ink = canvas::status_color(&theme, status);
+                if status == WorkflowStepStatus::Done {
+                    ui.image(&assets::icon_color_at(ui, "check", false, ink, 15.))
+                        .size(15, 15);
+                } else {
+                    ui.row()
+                        .max_w(90)
+                        .px(6)
+                        .py(2)
+                        .rounded(6)
+                        .bg(ink.alpha(0.09))
+                        .children(|ui| {
+                            ui.text(assets::t(canvas::status_key(status)))
+                                .text_size(11.5)
+                                .font_medium()
+                                .truncate()
+                                .text_color(ink.mix(theme.foreground, 0.28));
+                        });
+                }
+            },
+        );
+        if reveal && i + 1 == visible.min(run.template.steps.len()) {
+            ui.scroll_into_view(&response);
+        }
+        ui.tooltip(
+            &response,
+            format_args!("{} · {}", step.title, assets::t(canvas::status_key(status))),
+        );
+        if response.clicked() {
             if !open {
                 acts.push(Act::Open(Page::Run(run.id.clone())));
             }
@@ -3049,7 +3216,7 @@ mod tests {
             author.next = vec![team.acceptance.id.clone()];
             editor.template.steps = vec![author, team.acceptance.clone()];
             let draft = editor.template.clone();
-            app.apply_workflow_acts(vec![Act::NewSpecialist]);
+            app.apply_workflow_acts(vec![Act::NewSpecialist(None)]);
             let profile = app.product.workflows.editor.as_mut().unwrap();
             assert!(profile.profile().is_some());
             profile.template.name = "New profile".into();

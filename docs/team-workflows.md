@@ -4,7 +4,7 @@ Design for the native desktop, paired browser and host. The unit a user saves is
 
 ## User contract
 
-Create a team from the workflow starters. Pick each role's agent, account, advertised settings and standing brief once. Give the team a name, inspect the generated route and save. A named team appears with the saved workflows. Launch it in any supported project with one new description. The chat launcher shows a default-on switch for up to six exchanges of conversation text (64 KiB). The team page launches without a source chat. Exclude attachments, tool output, reasoning and unsubmitted drafts.
+Create a team from the workflow starters. Pick each role's agent, account, advertised settings and standing brief once. Give the team a name, inspect the generated route and save. On the desktop, a saved team appears under Teams even before its first run. The Teams page includes archived runs in its history. Launch a team in any supported project with one new description. The chat launcher shows a default-on switch for up to six exchanges of conversation text (64 KiB). The team page launches without a source chat. Exclude attachments, tool output, reasoning and unsubmitted drafts.
 
 Choose analysis (default), implementation or a saved custom graph for this run. Show the destination, effective agents, permission choices, original task, routing rules and retry limit before Run. A role's model may be overridden for this launch from that agent's supported choices. Never infer an account, copy a permission across providers or fall back to another model. Reopening a run uses its snapshot. Editing a team affects future launches.
 
