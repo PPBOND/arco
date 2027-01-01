@@ -50,7 +50,7 @@ impl Conversation {
             self.child.directory.refresh_calls(&self.timeline);
         }
         ui.column().fill().gap(0).children(|ui| {
-            if !self.workflows_open() {
+            if !self.workflows_open() && !self.previewing_task() {
                 self.drawer_header(ui, &mut action);
                 ui.separator();
             }

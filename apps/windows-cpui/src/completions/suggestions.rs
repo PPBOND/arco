@@ -4,6 +4,9 @@ use crate::application::SuggestionsRequest;
 mod choices;
 #[path = "suggestions/popup.rs"]
 pub(super) mod popup;
+#[path = "suggestions/teams.rs"]
+mod teams;
+pub(super) use teams::Teams;
 struct Suggestions<'a> {
     input: &'a Response,
     owner: &'a Owner,
@@ -42,14 +45,9 @@ impl Conversation {
             state.dirty = true;
         }
         // Pasted text and code can have an @ that calls nobody.
-        let calls = if !trigger.command
-            && !state.pasted
-            && state.context.outside_code(&text[..trigger.start])
-        {
-            self.calls()
-        } else {
-            Calls::Never
-        };
+        let mention =
+            !trigger.command && !state.pasted && state.context.outside_code(&text[..trigger.start]);
+        let calls = if mention { self.calls() } else { Calls::Never };
         if state.calls != calls {
             state.calls = calls;
             state.dirty = true;
@@ -59,7 +57,21 @@ impl Conversation {
             self.product.completions = state;
             return;
         }
-        if (trigger.command || !trigger.query.is_empty()) && self.workflow_entry_available() {
+        let existing = !self.selected.is_empty() && !self.product.new_thread_open;
+        let workflows = !state.pasted
+            && (trigger.command || mention && (existing || !trigger.query.is_empty()))
+            && self.workflow_entry_available();
+        if workflows != state.workflows {
+            state.workflows = workflows;
+            state.dirty = true;
+        }
+        if state.tab == 1 && calls == Calls::Never
+            || state.tab == TEAM_TAB && !(workflows && existing)
+        {
+            state.tab = 0;
+            state.dirty = true;
+        }
+        if workflows && matches!(state.tab, 0 | 4 | TEAM_TAB) {
             self.load_workflow_choices();
         }
         let (can_target, use_native) = self.fetch_completions(ui, &mut state, &owner, &trigger);
@@ -94,14 +106,15 @@ impl Conversation {
             state.dismissed = Some(trigger.clone());
         }
         if let Some(at) = shown.picked {
-            if let Some(Choice {
-                kind: Entry::Workflow(id),
-                ..
-            }) = state.choices.get(at)
+            if let Some(choice) = state.choices.get(at)
+                && let Some((id, specialist)) = choice.kind.launch()
             {
-                if self.choose_workflow(id) {
+                if self.choose_team_role(id, specialist) {
+                    if matches!(choice.kind, Entry::Team(..)) {
+                        state.teams.remember(&choice.kind);
+                    }
                     // The composer disappears on the next frame, so a deferred
-                    // editor replacement would leave the slash in its draft.
+                    // editor replacement would leave the trigger in its draft.
                     text.replace_range(trigger.start..trigger.end, "");
                     self.mark_draft(&owner.thread);
                     state.trigger = None;
@@ -186,7 +199,9 @@ impl Conversation {
                 }),
             );
         }
-        self.fetch_file_matches(ui, state, owner, trigger);
+        if state.tab != TEAM_TAB {
+            self.fetch_file_matches(ui, state, owner, trigger);
+        }
         (can_target, use_native)
     }
     fn fetch_file_matches(
@@ -284,6 +299,7 @@ impl Conversation {
 
 impl State {
     pub(crate) fn workflow_choices_changed(&mut self) {
+        self.teams.invalidate();
         if self.trigger.is_some() {
             self.dirty = true;
         }
@@ -311,6 +327,9 @@ impl State {
             self.targets_loaded = false;
         }
         if self.trigger != next {
+            if self.trigger.as_ref().map(|t| t.start) != next.as_ref().map(|t| t.start) {
+                self.teams.invalidate();
+            }
             if next.is_none() {
                 self.context = MentionContext::default();
             }

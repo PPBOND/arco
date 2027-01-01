@@ -110,7 +110,7 @@ impl Conversation {
         if let Pending::Workflow(crate::workflows::Request::Interrupted { thread, .. }) = &pending {
             self.product.pending_sends.remove(thread);
         }
-        if self.product.workflows.step_view.is_some() {
+        if self.product.workflows.step_view.is_some() || self.previewing_task() {
             match &pending {
                 Pending::Sent { thread, .. }
                 | Pending::Workflow(crate::workflows::Request::Interrupted { thread, .. })
@@ -130,8 +130,10 @@ impl Conversation {
             self.team_preview_failed(*generation, &message);
             return;
         }
-        if let Pending::Workflow(request) = &pending {
-            self.workflow_failed(request);
+        if let Pending::Workflow(request) = &pending
+            && self.workflow_failed(request, &code)
+        {
+            return;
         }
         match pending {
             Pending::Data(key, generation, revision) => {

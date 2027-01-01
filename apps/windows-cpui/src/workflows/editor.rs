@@ -19,9 +19,6 @@ use super::{
 };
 use crate::{Conversation, application::Pending, assets};
 
-/// Google does not allow orchestrators to dispatch tasks to Antigravity under consumer sign-in.
-const POLICY_AGENT: &str = "antigravity";
-
 mod inspector;
 mod policy;
 use inspector::{branch, inspector};
@@ -34,7 +31,7 @@ mod team;
 pub(crate) enum TeamCheck {
     #[default]
     Idle,
-    Checking,
+    Checking(Option<std::sync::Arc<arco_proto::rpc::WorkflowTeamPreview>>),
     Ready(std::sync::Arc<arco_proto::rpc::WorkflowTeamPreview>),
     /// The reason, and whether the host is too old for teams.
     Failed(String, bool),
@@ -53,6 +50,7 @@ fn new_id(prefix: &str) -> String {
 
 struct Removed {
     step: WorkflowStep,
+    link: Option<String>,
     index: usize,
     start: Vec<String>,
     edges: Vec<(Vec<String>, Vec<String>)>,
@@ -80,7 +78,7 @@ pub(crate) struct Editor {
     gesture: canvas::Gesture,
     panel: bool,
     link_error: bool,
-    template: WorkflowTemplate,
+    pub(super) template: WorkflowTemplate,
     selected: Option<String>,
     wide_prompt: bool,
     focus_prompt: bool,
@@ -95,10 +93,15 @@ pub(crate) struct Editor {
     start_open: bool,
     cwd: String,
     task: String,
+    include_context: bool,
+    launch_settings: bool,
     scope: Option<String>,
     supplements: BTreeMap<String, String>,
     isolate: bool,
     /// Analysis by default; the user chooses implementation for each run.
+    profile: Option<String>,
+    editing_types: std::collections::HashMap<String, String>,
+    specialist: Option<String>,
     team_mode: arco_proto::rpc::WorkflowTeamMode,
     strategy: policy::Strategy,
     shared_team: Option<String>,
@@ -106,6 +109,9 @@ pub(crate) struct Editor {
     team_role: Option<String>,
     /// The chosen role's card is scrolled to and focused once, as after a click on the route.
     team_reveal: bool,
+    /// Offsets for the route, member list and combined narrow layout, respectively.
+    team_offsets: [f32; 3],
+    pub(super) restore_team_scroll: bool,
     /// The height a launch card may take on its page, measured; zero where it is not on one.
     launch_space: f32,
     /// The launch card's height without its roster, as last drawn.
@@ -135,7 +141,6 @@ pub(crate) struct Editor {
 }
 
 enum Act {
-    PrepareMenu(String),
     Save {
         then_start: bool,
     },
@@ -151,6 +156,47 @@ enum Act {
 impl Editor {
     pub(super) fn is_team(&self) -> bool {
         self.template.team.is_some()
+    }
+
+    /// Reopen the saved custom cards while keeping quick launches on their original default.
+    pub(super) fn show_saved_team(&mut self) {
+        if self.template.team.as_ref().and_then(|t| t.custom) == Some(true)
+            && !self.template.steps.is_empty()
+        {
+            self.team_mode = WorkflowTeamMode::Custom;
+            self.selected = self
+                .template
+                .steps
+                .iter()
+                .rev()
+                .find(|s| s.next.is_empty())
+                .map(|s| s.id.clone());
+            self.team_role = self.selected.clone();
+        }
+    }
+
+    pub(super) fn show_profile(&mut self) {
+        self.profile = self.team_role.clone();
+    }
+    pub(super) fn specialist_id(&self) -> Option<&str> {
+        self.specialist.as_deref()
+    }
+    pub(super) fn profile(&self) -> Option<(&str, &str)> {
+        Some((&self.template.id, self.profile.as_deref()?))
+    }
+
+    pub(super) fn reveal_specialist(&mut self, id: String) {
+        if let Some(team) = &self.template.team {
+            self.team_mode = team
+                .specialist_modes
+                .as_ref()
+                .and_then(|m| m.get(&id))
+                .copied()
+                .unwrap_or(WorkflowTeamMode::Analysis);
+            self.team_open.insert(id.clone());
+            self.team_role = Some(id);
+            self.team_reveal = true;
+        }
     }
 
     pub(super) fn start_team_preview(&mut self) {
@@ -186,15 +232,22 @@ impl Editor {
             start_open: false,
             cwd: String::new(),
             task: String::new(),
+            include_context: true,
+            launch_settings: false,
             scope: None,
             supplements: BTreeMap::new(),
             isolate: false,
+            profile: None,
+            editing_types: Default::default(),
+            specialist: None,
             team_mode: arco_proto::rpc::WorkflowTeamMode::Analysis,
             strategy: Default::default(),
             shared_team: None,
             share_error: false,
             team_role: None,
             team_reveal: false,
+            team_offsets: [0.; 3],
+            restore_team_scroll: false,
             launch_space: 0.,
             launch_rest: 0.,
             launch_bottom: 0.,
@@ -219,7 +272,7 @@ impl Editor {
         generation: u64,
         reply: Result<arco_proto::rpc::WorkflowTeamPreview, (String, bool)>,
     ) {
-        let TeamCheck::Checking = &self.team_check else {
+        let TeamCheck::Checking(_) = &self.team_check else {
             return;
         };
         if generation == 0 || generation != self.team_generation {
@@ -287,7 +340,32 @@ impl Editor {
             return false;
         }
         let unchanged = self.unchanged(draft);
+        if let (Some(links), Some(sent), Some(saved)) = (
+            self.template
+                .team
+                .as_mut()
+                .and_then(|t| t.specialist_links.as_mut()),
+            draft
+                .team
+                .as_ref()
+                .and_then(|t| t.specialist_links.as_ref()),
+            template
+                .team
+                .as_ref()
+                .and_then(|t| t.specialist_links.as_ref()),
+        ) {
+            for (id, key) in links {
+                if sent.get(id) == Some(key)
+                    && let Some(new) = saved.get(id)
+                {
+                    key.clone_from(new);
+                }
+            }
+        }
         self.template.updated_at = template.updated_at;
+        if unchanged {
+            self.editing_types.clear();
+        }
         unchanged
     }
 
@@ -598,6 +676,11 @@ impl Editor {
                 .retain(|s| earlier.contains(s));
         }
         self.removed = Some(Box::new(Removed {
+            link: self
+                .template
+                .team
+                .as_mut()
+                .and_then(|t| t.specialist_links.as_mut()?.remove(id)),
             step: gone,
             index,
             edges,
@@ -618,6 +701,13 @@ impl Editor {
             step.send_back = back;
         }
         self.template.start = removed.start;
+        if let Some(key) = removed.link
+            && let Some(t) = &mut self.template.team
+        {
+            t.specialist_links
+                .get_or_insert_default()
+                .insert(removed.step.id.clone(), key);
+        }
         self.selected = Some(removed.step.id.clone());
         self.template.steps.insert(removed.index, removed.step);
         self.gesture = Default::default();
@@ -967,13 +1057,10 @@ impl Conversation {
         let agents: Vec<(String, String)> = self
             .product
             .usable_agents()
-            .filter(|a| arco_proto::harness_of(&a.id) != POLICY_AGENT)
             .map(|a| (a.id.clone(), a.name.clone()))
             .collect();
-        // Antigravity is left out of the list; explain why only to people who have it.
-        let policy_agent =
-            (self.product.usable_agents()).any(|a| arco_proto::harness_of(&a.id) == POLICY_AGENT);
         let can_save = self.can_save_template(&editor.template.id);
+        let mut remove_profile = false;
         // A team runs only as saved: its preview is bound to that revision.
         let saved = self.product.workflows.templates.contains(&editor.template);
         let isolates = self.full_access();
@@ -986,6 +1073,96 @@ impl Conversation {
             .gap(0)
             .children(|ui| {
                 if editor.template.team.is_some() {
+                    if let Some(id) = editor.profile.clone() {
+                        if let Some(team) = editor
+                            .template
+                            .team
+                            .as_ref()
+                            .filter(|t| t.profile_only == Some(true))
+                            && let Some(s) = team.specialists.first()
+                        {
+                            editor.template.name.clone_from(&s.title);
+                        }
+                        let standalone = editor.template.profile_only();
+                        let incomplete = standalone
+                            && editor
+                                .template
+                                .team
+                                .as_ref()
+                                .and_then(|t| t.specialists.first())
+                                .is_none_or(|s| {
+                                    s.title.trim().is_empty()
+                                        || s.prompt.trim().is_empty()
+                                        || s.agent_id.is_none()
+                                });
+                        super::toolbar(ui, |ui| {
+                            if assets::button(ui, "arrow-left", assets::t("team.hub")) {
+                                acts.push(Act::Back);
+                            }
+                            ui.text(assets::t("team.role.specialist")).font_semibold();
+                            ui.text(&editor.template.name).muted().truncate().w_fill();
+                            if standalone && editor.template.updated_at != 0 && can_save {
+                                let icon = assets::icon_color_at(
+                                    ui,
+                                    "trash-2",
+                                    false,
+                                    theme.muted_foreground,
+                                    15.,
+                                );
+                                let trigger = ui
+                                    .button(assets::t("team.removeSpecialist"))
+                                    .small()
+                                    .icon(&icon)
+                                    .icon_only()
+                                    .ghost()
+                                    .tooltip(assets::t("team.removeSpecialist"))
+                                    .response();
+                                ui.dropdown_menu(&trigger).children(|ui| {
+                                    ui.column().w(260).p(9).children(|ui| {
+                                        ui.text(assets::t("team.profileRemove"))
+                                            .w_fill()
+                                            .text_size(12.);
+                                    });
+                                    remove_profile =
+                                        ui.menu_item(assets::t("team.removeSpecialist")).clicked();
+                                    ui.menu_item(assets::t("common.cancel"));
+                                });
+                            }
+                            if ui
+                                .button(assets::t("common.save"))
+                                .small()
+                                .primary()
+                                .disabled(saved || !can_save || incomplete)
+                                .clicked()
+                            {
+                                acts.push(Act::Save { then_start: false });
+                            }
+                        });
+                        ui.key(("profile", &id, editor.template.id.clone()), |ui| {
+                            ui.scroll().fill().children(|ui| {
+                                ui.column()
+                                    .w_fill()
+                                    .items_center()
+                                    .px(16)
+                                    .pb(28)
+                                    .children(|ui| {
+                                        if incomplete {
+                                            ui.text(assets::t("team.profileRequired"))
+                                                .muted()
+                                                .text_size(12.);
+                                        }
+                                        prepare_menu = team::profile(
+                                            ui,
+                                            &mut editor,
+                                            &id,
+                                            &agents,
+                                            &self.product.workflows.templates,
+                                        );
+                                    });
+                            });
+                        });
+                        return;
+                    }
                     if editor.start_open {
                         // The window's caption buttons keep their strip. The card scrolls below
                         // it, so neither its Cancel nor its Run is ever under them or cut off.
@@ -1004,8 +1181,13 @@ impl Conversation {
                                         .items_center()
                                         .children(|ui| {
                                             ui.column().w_fill().max_w(720).children(|ui| {
-                                                if self.launch_card(ui, &mut editor, can_save, true)
-                                                {
+                                                let ready = self.workflow_launch_ready(
+                                                    ui,
+                                                    &editor.template.id,
+                                                    None,
+                                                    can_save,
+                                                );
+                                                if self.launch_card(ui, &mut editor, ready, true) {
                                                     editor.start_open = false;
                                                     acts.push(Act::Start(editor.run_params(false)));
                                                 }
@@ -1021,31 +1203,66 @@ impl Conversation {
                     }
                     let empty = editor.team_mode == WorkflowTeamMode::Custom
                         && editor.template.steps.is_empty();
-                    team_header(ui, &mut editor, can_save && !empty, saved, &mut acts);
+                    team_header(ui, &mut editor, can_save, saved, empty, &mut acts);
                     ui.row()
                         .w_fill()
                         .px(16)
                         .pb(8)
                         .items_center()
-                        .gap(8)
+                        .flex_wrap()
+                        .gap(12)
                         .children(|ui| {
                             if team::mode_switch(ui, &mut editor.team_mode) {
+                                if editor.team_mode == WorkflowTeamMode::Custom
+                                    && let Some(team) = editor.template.team.as_mut()
+                                    && team.custom != Some(true)
+                                {
+                                    team.custom_coordination.get_or_insert(true);
+                                }
                                 editor.team_models.clear();
                                 editor.strategy = Default::default();
                                 editor.team_check = TeamCheck::Idle;
                                 editor.team_ack = None;
+                                editor.shared_team = None;
+                                editor.team_role = if editor.team_mode == WorkflowTeamMode::Custom {
+                                    editor.selected.clone()
+                                } else {
+                                    None
+                                };
+                                editor.team_reveal = false;
                                 editor.gesture = Default::default();
                             }
-                            if editor.team_mode == WorkflowTeamMode::Custom {
-                                graph_tools(ui, &mut editor, &agents);
+                            if let Some(team) = editor.template.team.as_mut() {
+                                let custom = editor.team_mode == WorkflowTeamMode::Custom;
+                                let mut enabled = team.coordinates_custom();
+                                if custom
+                                    && ui
+                                        .checkbox(
+                                            &mut enabled,
+                                            assets::t("team.customCoordination"),
+                                        )
+                                        .changed()
+                                {
+                                    team.custom_coordination = Some(enabled);
+                                    editor.shared_team = None;
+                                    editor.team_role = editor.selected.clone();
+                                    editor.team_reveal = false;
+                                }
+                                if !custom || enabled {
+                                    let mut on = team.consensus == Some(true);
+                                    ui.checkbox(&mut on, assets::t("team.consensus"));
+                                    if on != (team.consensus == Some(true)) {
+                                        team.consensus = Some(on);
+                                        editor.shared_team = None;
+                                    }
+                                }
                             }
                         });
-                    if editor.team_mode != WorkflowTeamMode::Custom {
-                        prepare_menu = team::page(ui, &mut editor, &agents);
-                        return;
-                    }
+                    prepare_menu =
+                        team::page(&self.product.workflows.templates, ui, &mut editor, &agents);
+                    return;
                 }
-                if !editor.is_team() && !editor.start_open {
+                if !editor.start_open {
                     header(ui, &mut editor, &agents, can_save, &mut acts);
                 }
                 if !editor.start_open && !editor.template.steps.is_empty() {
@@ -1082,7 +1299,9 @@ impl Conversation {
                 if editor.start_open {
                     ui.column().fill().center().px(16).children(|ui| {
                         ui.column().w_fill().max_w(720).children(|ui| {
-                            if self.launch_card(ui, &mut editor, can_save, true) {
+                            let ready =
+                                self.workflow_launch_ready(ui, &editor.template.id, None, can_save);
+                            if self.launch_card(ui, &mut editor, ready, true) {
                                 editor.start_open = false;
                                 acts.push(Act::Save { then_start: true });
                             }
@@ -1212,13 +1431,7 @@ impl Conversation {
                                             controls.font_size = 13.;
                                             controls.control_height = 30.;
                                             ui.with_theme(controls, |ui| {
-                                                inspector(
-                                                    ui,
-                                                    &mut editor,
-                                                    &agents,
-                                                    policy_agent,
-                                                    &mut acts,
-                                                )
+                                                inspector(ui, &mut editor, &agents, &mut acts)
                                             });
                                         });
                                     });
@@ -1234,10 +1447,18 @@ impl Conversation {
                 team.custom = Some(false);
             }
         }
+        if remove_profile {
+            self.rpc(
+                "workflows.deleteTemplate",
+                json!({"templateId":editor.template.id}),
+                Pending::Workflow(Request::Deleted(editor.template.id.clone())),
+            );
+            self.open_workflows(Page::Teams);
+            return;
+        }
         let mut back = false;
         for act in acts {
             match act {
-                Act::PrepareMenu(key) => prepare_menu = Some(key),
                 Act::Save { then_start } => {
                     self.product.workflows.revision += 1;
                     let revision = self.product.workflows.revision;
@@ -1392,6 +1613,7 @@ fn team_header(
     editor: &mut Editor,
     can_save: bool,
     saved: bool,
+    empty: bool,
     acts: &mut Vec<Act>,
 ) {
     super::toolbar(ui, |ui| {
@@ -1429,7 +1651,12 @@ fn team_header(
         if ui
             .button(assets::t("common.save"))
             .small()
-            .disabled(!can_save || saved)
+            .disabled(
+                !can_save
+                    || saved
+                    || (empty
+                        && editor.template.team.as_ref().and_then(|t| t.custom) != Some(false)),
+            )
             .clicked()
         {
             acts.push(Act::Save { then_start: false });
@@ -1438,7 +1665,7 @@ fn team_header(
             .button(assets::t("workflow.run"))
             .primary()
             .small()
-            .disabled(!can_save)
+            .disabled(!can_save || empty)
             .clicked()
         {
             if !saved {
@@ -1459,7 +1686,7 @@ impl Conversation {
         if editor
             .preview_due
             .is_some_and(|due| std::time::Instant::now() >= due)
-            && matches!(editor.team_check, TeamCheck::Checking)
+            && matches!(editor.team_check, TeamCheck::Checking(_))
             && !self
                 .product
                 .pending
@@ -1490,11 +1717,34 @@ impl Conversation {
             return;
         };
         let custom = editor.team_mode == WorkflowTeamMode::Custom;
-        let mut agents: Vec<String> = if custom {
+        // Launch previews already carry the saved settings. Only opening an override
+        // needs the agent's menu, which can itself start an ACP session.
+        let mut agents: Vec<String> = if let Some(id) = &editor.profile {
+            team.specialists
+                .iter()
+                .filter(|s| s.id == *id)
+                .filter_map(|s| s.agent_id.clone())
+                .collect()
+        } else if editor.start_open {
+            match &editor.team_check {
+                TeamCheck::Ready(preview) => preview
+                    .members
+                    .iter()
+                    .filter(|m| editor.team_notes.contains(&m.role_id))
+                    .filter_map(|m| m.agent_id.clone())
+                    .collect(),
+                _ => Vec::new(),
+            }
+        } else if custom {
             editor
                 .template
                 .steps
                 .iter()
+                .chain(
+                    std::iter::once(&team.coordinator)
+                        .chain(&team.specialists)
+                        .filter(|_| team.coordinates_custom()),
+                )
                 .filter_map(|s| s.agent_id.clone())
                 .collect()
         } else {
@@ -1512,7 +1762,13 @@ impl Conversation {
                 .agents
                 .iter()
                 .find(|a| a.id == agent)
-                .and_then(|a| a.auth.account.clone());
+                .and_then(|a| {
+                    if arco_proto::harness_of(&a.id) == "antigravity" {
+                        a.auth.email.clone()
+                    } else {
+                        a.auth.account.clone()
+                    }
+                });
             editor.scope_account(&agent, account);
             let prepare = prepare_menu == Some(&agent);
             if (prepare || !editor.options.contains_key(&agent))
@@ -1548,16 +1804,19 @@ impl Conversation {
         let Some(team) = &editor.template.team else {
             return;
         };
-        for step in std::iter::once(&team.coordinator)
+        let fixed = std::iter::once(&team.coordinator)
             .chain(&team.specialists)
-            .chain([&team.author, &team.verifier, &team.reviewer])
-            .chain(&editor.template.steps)
+            .chain([&team.author, &team.verifier, &team.reviewer]);
+        for step in fixed
+            .filter(|s| {
+                !custom
+                    || team.coordinates_custom()
+                        && (s.id == team.coordinator.id
+                            || team.specialists.iter().any(|r| r.id == s.id))
+            })
+            .chain(editor.template.steps.iter().filter(|_| custom))
         {
-            let open = if custom {
-                editor.panel && editor.selected.as_ref() == Some(&step.id)
-            } else {
-                editor.team_open.contains(&step.id)
-            };
+            let open = editor.team_open.contains(&step.id);
             if !open || editor.start_open {
                 continue;
             }

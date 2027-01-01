@@ -39,9 +39,10 @@ impl Suggestions<'_> {
         state.accept = false;
         let width = width(ui, input);
         let max_height = (ui.window_size().1 - 190.).clamp(92., 276.);
-        let loading = state.targets_pending
-            || state.fetching_commands
-            || (!trigger.command && (state.files_pending || state.file_due.is_some()));
+        let loading = state.tab != TEAM_TAB
+            && (state.targets_pending
+                || state.fetching_commands
+                || (!trigger.command && (state.files_pending || state.file_due.is_some())));
         let open = popup(ui, input, width, assets::t("composer.commands"), |ui| {
             ui.column().w_fill().p(6).gap(5).children(|ui| {
                 self.tabs(ui, state, loading);
@@ -70,6 +71,7 @@ impl Suggestions<'_> {
         } = *self;
         let tr = |cn: &'static str, en: &'static str| if zh { cn } else { en };
         let muted = ui.theme().muted_foreground;
+        let show_team_label = ui.available_width() >= 380. * ui.theme().text_scale;
         let tabs: &[(usize, &str)] = if trigger.command {
             &[
                 (0, tr("全部", "All")),
@@ -79,48 +81,67 @@ impl Suggestions<'_> {
         } else {
             &[
                 (0, tr("全部", "All")),
+                (TEAM_TAB, assets::t("team.hub")),
                 (1, assets::t("settings.agents")),
                 (2, tr("文件", "Files")),
                 (3, tr("技能", "Skills")),
             ]
         };
-        ui.row().w_fill().gap(2).items_center().children(|ui| {
-            for &(tab, label) in tabs {
-                if tab == 1 && state.calls == Calls::Never {
-                    continue;
+        ui.row()
+            .w_fill()
+            .gap(2)
+            .flex_wrap()
+            .items_center()
+            .children(|ui| {
+                for &(tab, label) in tabs {
+                    if tab == 1 && state.calls == Calls::Never
+                        || tab == TEAM_TAB
+                            && state.tab != TEAM_TAB
+                            && (!state.workflows || !state.teams.available())
+                    {
+                        continue;
+                    }
+                    let button = if tab == TEAM_TAB && !show_team_label {
+                        let icon = assets::icon_color_at(ui, "layers", false, muted, 14.);
+                        ui.button(label)
+                            .small()
+                            .icon(&icon)
+                            .icon_only()
+                            .tooltip(label)
+                    } else {
+                        ui.button(label).small()
+                    };
+                    let clicked = if state.tab == tab {
+                        button.clicked()
+                    } else {
+                        button.ghost().clicked()
+                    };
+                    if clicked {
+                        state.tab = tab;
+                        state.active = 0;
+                        state.dirty = true;
+                        state.reveal = true;
+                        ui.focus(input);
+                    }
                 }
-                let button = ui.button(label).small();
-                let clicked = if state.tab == tab {
-                    button.clicked()
-                } else {
-                    button.ghost().clicked()
-                };
-                if clicked {
-                    state.tab = tab;
-                    state.active = 0;
-                    state.dirty = true;
-                    state.reveal = true;
-                    ui.focus(input);
+                ui.spacer();
+                if loading {
+                    crate::activity::loading(ui, 12.);
                 }
-            }
-            ui.spacer();
-            if loading {
-                crate::activity::loading(ui, 12.);
-            }
-            let icon = assets::icon_color_at(ui, "x", false, muted, 13.);
-            let close = tr("关闭候选", "Close suggestions");
-            if ui
-                .button(close)
-                .small()
-                .ghost()
-                .icon(&icon)
-                .icon_only()
-                .tooltip(close)
-                .clicked()
-            {
-                ui.close_popover();
-            }
-        });
+                let icon = assets::icon_color_at(ui, "x", false, muted, 13.);
+                let close = tr("关闭候选", "Close suggestions");
+                if ui
+                    .button(close)
+                    .small()
+                    .ghost()
+                    .icon(&icon)
+                    .icon_only()
+                    .tooltip(close)
+                    .clicked()
+                {
+                    ui.close_popover();
+                }
+            });
     }
 
     fn list(&self, ui: &mut Ui<'_>, state: &mut State, max_height: f32) -> Option<usize> {
@@ -128,22 +149,61 @@ impl Suggestions<'_> {
         let ink = ui.theme().foreground;
         let muted = ui.theme().muted_foreground;
         let accent = assets::color(&assets::current_palette()["primary"]);
-        let list = ui
-            .list(state.choices.len())
-            .row_height(46)
-            .h((state.choices.len() as f32 * 46.).min(max_height))
+        let grouped = state.headings != 0;
+        let height = state.choices.len() as f32 * 46. + state.headings as f32 * 20.;
+        let list = ui.list(state.choices.len()).h(height.min(max_height));
+        let list = if grouped {
+            list.estimated_row_height(46)
+        } else {
+            list.row_height(46)
+        };
+        let list = list
+            .row_key(|i| {
+                let entry = &state.choices[i].kind;
+                (i, matches!(entry, Entry::Team(..)).then_some(entry))
+            })
             .show(|ui, i| {
                 let choice = &state.choices[i];
-                let response = self.choice(ui, choice, i == state.active, (ink, muted, accent));
-                if !choice.detail.is_empty() {
-                    ui.tooltip(&response, &choice.detail);
-                }
-                if response.clicked() {
-                    picked = Some(i);
-                }
+                // Headings belong to the first row. They never take a keyboard index.
+                ui.column().w_fill().gap(0).children(|ui| {
+                    if grouped && (i == 0 || state.choices[i - 1].kind.tab() != choice.kind.tab()) {
+                        let key = match choice.kind {
+                            Entry::Team(..) => "team.hub",
+                            Entry::Agent(_) => "settings.agents",
+                            Entry::Skill => "composer.skills",
+                            Entry::File(_) => "composer.files",
+                            Entry::Workflow(_) | Entry::Command => "workflow.templates",
+                        };
+                        ui.row()
+                            .w_fill()
+                            .h(20)
+                            .px(10)
+                            .items_center()
+                            .children(|ui| {
+                                ui.text(assets::t(key))
+                                    .text_size(11.)
+                                    .font_medium()
+                                    .muted()
+                                    .w_fill()
+                                    .truncate();
+                            });
+                    }
+                    let response = self.choice(ui, choice, i == state.active, (ink, muted, accent));
+                    if !choice.detail.is_empty() {
+                        ui.tooltip(&response, &choice.detail);
+                        ui.aria_description(&response, &choice.detail);
+                    }
+                    if response.clicked() {
+                        picked = Some(i);
+                    }
+                });
             });
         if state.reveal {
-            ui.set_top_row(&list, state.active.saturating_sub(2), 0.);
+            if grouped && state.active != 0 {
+                ui.scroll_to_row(&list, state.active);
+            } else {
+                ui.set_top_row(&list, state.active.saturating_sub(2), 0.);
+            }
             state.reveal = false;
         }
         picked
@@ -187,6 +247,8 @@ impl Suggestions<'_> {
         match &choice.kind {
             Entry::Agent(id) => (id.as_str(), true, assets::t("composer.agent")),
             Entry::Skill => ("sparkles", false, tr("技能", "Skill")),
+            Entry::Team(_, Some(_)) => ("bot", false, assets::t("team.role.specialist")),
+            Entry::Team(_, None) => ("layers", false, assets::t("team.starter")),
             Entry::Workflow(_) => ("git-fork", false, assets::t("workflow.templates")),
             Entry::Command => ("square-terminal", false, tr("命令", "Command")),
             Entry::File(_) => (
@@ -264,7 +326,9 @@ impl Suggestions<'_> {
         let error = [&state.error_commands, &state.error, &state.file_error]
             .into_iter()
             .find(|error| !error.is_empty());
-        if let Some(error) = error {
+        if state.tab != TEAM_TAB
+            && let Some(error) = error
+        {
             ui.text(error).text_size(11.).muted().truncate().w_fill();
         }
         ui.separator();

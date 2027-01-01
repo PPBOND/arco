@@ -1,6 +1,73 @@
 use super::*;
 
 impl Conversation {
+    /// A pane has one child history worker. Suspend its drawer without closing the
+    /// subscription or letting a late page from the drawer enter the dialog.
+    pub(crate) fn suspend_task_drawer(&mut self) {
+        if !self.child.visible() {
+            return;
+        }
+        self.history.cancel(crate::history_load::Lane::Child);
+        let mut drawer = Box::new(std::mem::take(&mut self.child));
+        self.child.epoch = drawer.epoch + 1;
+        if !drawer.id.is_empty() {
+            // Events can change rows outside the newest page while the drawer is covered.
+            drawer.invalidate_prefix();
+        }
+        self.split.covered_drawer = Some(drawer);
+    }
+
+    /// Keep just the reading anchors across switches and reopenings, independently
+    /// of a main pane that may also be showing this thread.
+    fn leave_task_child(&mut self) {
+        if !self.child.id.is_empty() {
+            self.product.sidebar.dirty = true;
+            let places = &mut self.split.preview_places;
+            places.retain(|(id, _)| id != &self.child.id);
+            if let Some(place) = self.child.restore.or(self.child.bookmark) {
+                places.push_front((self.child.id.clone(), place));
+                places.truncate(64);
+            }
+        }
+        self.reset_child();
+    }
+
+    pub(crate) fn switch_task_child(&mut self, thread: Option<&str>) {
+        self.leave_task_child();
+        if let Some(id) = thread {
+            self.recent
+                .mark_dirty(id, crate::hot_sessions::DirtyReason::Resync);
+            self.child.id = id.to_owned();
+            self.child.restore = self
+                .split
+                .preview_places
+                .iter()
+                .find(|(key, _)| key == id)
+                .map(|(_, place)| *place);
+            self.reload_child();
+        } else {
+            self.sync_subscriptions();
+        }
+    }
+
+    pub(crate) fn resume_task_drawer(&mut self) {
+        self.leave_task_child();
+        if let Some(mut drawer) = self.split.covered_drawer.take() {
+            // Keep generations monotonic, even after A -> B -> A in the dialog.
+            drawer.epoch = self.child.epoch;
+            self.child = *drawer;
+            if self.child.list.is_some() {
+                if std::mem::take(&mut self.child.loading) && self.product.connected {
+                    self.child_directory_page();
+                }
+            } else if self.product.connected {
+                self.reload_child();
+                return;
+            }
+        }
+        self.sync_subscriptions();
+    }
+
     pub(crate) fn close_child(&mut self) {
         if !self.child.id.is_empty() {
             self.product.sidebar.dirty = true;
@@ -535,4 +602,41 @@ impl Conversation {
     pub(crate) fn poll_child_final(&mut self, waker: &cpui::Waker) -> bool {
         self.child.timeline.poll_final_messages(waker)
     }
+}
+
+#[test]
+fn task_switches_restore_independent_reading_places_and_reject_late_pages() {
+    let mut app = crate::render_tests::conversation_fixture();
+    app.product.connected = true;
+    let (backend, _wire) = crate::backend::Backend::recording();
+    app.backend = Some(backend);
+    let drawer = Place::item(5, 0, 7.);
+    let first = Place::item(12, 1, -4.);
+    let second = Place::item(33, 0, 1.);
+    app.open_child("codex:drawer".into(), None);
+    app.child.bookmark = Some(drawer);
+    let original = app.child.epoch;
+    app.suspend_task_drawer();
+    app.switch_task_child(Some("codex:one"));
+    let old = app.child.epoch;
+    app.child.bookmark = Some(first);
+    app.switch_task_child(Some("codex:two"));
+    assert_eq!(app.child.restore, None);
+    app.child.bookmark = Some(second);
+    app.switch_task_child(Some("codex:one"));
+    assert_eq!(app.child.restore, Some(first));
+    app.child_rejected(old, Read::Open, "late", "first open".into());
+    assert!(app.child.opening && app.child.error.is_empty());
+    let last = app.child.epoch;
+    app.resume_task_drawer();
+    assert_eq!(app.child.id, "codex:drawer");
+    assert_eq!(app.child.restore, Some(drawer));
+    assert!(app.child.epoch > last);
+    for stale in [original, last] {
+        app.child_rejected(stale, Read::Open, "late", "old reply".into());
+    }
+    assert!(app.child.opening && app.child.error.is_empty());
+    app.suspend_task_drawer();
+    app.switch_task_child(Some("codex:two"));
+    assert_eq!(app.child.restore, Some(second));
 }

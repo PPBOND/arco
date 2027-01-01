@@ -485,6 +485,80 @@ fn team_magpie_switch_prepares_only_the_selected_model_and_retries_with_its_scop
 }
 
 #[test]
+fn existing_chat_inherits_access_and_keeps_launch_settings_collapsed() {
+    use crate::{
+        backend::{Backend, Command},
+        test_driver::Driver,
+    };
+    let mut app = with_magpie_team();
+    super::files::gallery_settings(&mut app.0);
+    app.0.snapshot_ready = true;
+    let cwd = "C:/demo/Atlas/isolated-worktree";
+    app.0.product.thread.as_mut().unwrap().cwd = Some(cwd.into());
+    let (backend, mut wire) = Backend::recording();
+    app.0.backend = Some(backend);
+    assert!(app.0.choose_workflow("wf-team"));
+    let mut d = Driver::with_size(app, 1440., 1100.);
+    let settle = |d: &mut Driver<Fixture>| {
+        for _ in 0..4 {
+            d.frame();
+        }
+    };
+    settle(&mut d);
+    let (id, p) = std::iter::from_fn(|| wire.try_recv().ok())
+        .find_map(|c| match c {
+            Command::Rpc(id, "workflows.previewTeam", p) => Some((id, p)),
+            _ => None,
+        })
+        .expect("team preview");
+    assert_eq!(p["cwd"], cwd);
+    assert_eq!(p["policy"]["access"]["inherit"], d.app.0.selected);
+    d.app.0.receive_reply(id,json!({
+        "templateId":"wf-team","templateUpdatedAt":7,"cwd":cwd,"mode":"analysis","models":{},"policy":p["policy"],
+        "effortPending":["coordinator"],"members":[{"roleId":"coordinator","role":"coordinator",
+        "title":"方案设计专家","agentId":"magpie","options":{"model":"fable","thinking_level":"high","mode":"full-access"},
+        "magpieFullAccess":true,"access":"writable","planNote":false,"needsConfirmation":false,"conditional":false}],
+        "sendBackLimit":3,"acceptanceLimit":2,"token":"saved"
+    }));
+    settle(&mut d);
+    assert!(!labels(&d.ctx, Role::ComboBox).contains(&assets::t("workflow.project").into()));
+    assert!(!labels(&d.ctx, Role::Button).contains(&assets::t("composer.callLoad").into()));
+    d.click(Role::MultilineTextInput, assets::t("team.task"));
+    d.type_text("分析当前方案");
+    settle(&mut d);
+    let run = assets::t("workflow.run");
+    assert!(
+        !labels(&d.ctx, Role::CheckBox).contains(&assets::t("team.confirm").replace("{n}", "1"))
+    );
+    assert!(!labels(&d.ctx, Role::ComboBox).contains(&assets::t("team.collab").to_string()));
+    save(&d.r, "team-existing-chat-ready");
+    d.click(Role::Button, assets::t("team.launchSettings"));
+    settle(&mut d);
+    d.node(Role::ComboBox, assets::t("team.collab"));
+    save(&d.r, "team-existing-chat-settings");
+    assert!(!d.node(Role::Button, run).is_disabled());
+    d.click(Role::Button, run);
+    let mut starts = 0;
+    while let Ok(cmd) = wire.try_recv() {
+        match cmd {
+            Command::Rpc(_, "workflows.start", p) => {
+                starts += 1;
+                assert_eq!(p["task"]["team"]["originThreadId"], d.app.0.selected);
+                assert_eq!(p["task"]["team"]["includeOriginContext"], true);
+                assert_eq!(p["cwd"], cwd);
+                assert_eq!(p["task"]["team"]["acknowledged"], json!([]));
+                assert_eq!(p["task"]["team"]["preview"], "saved");
+            }
+            Command::Rpc(_, "agents.options", _) => {
+                panic!("launching a saved team must not fetch an option menu")
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(starts, 1);
+}
+
+#[test]
 fn launch_prepares_the_pending_model_on_demand_and_rechecks_before_start() {
     use crate::{
         backend::{Backend, Command},
@@ -538,11 +612,17 @@ fn launch_prepares_the_pending_model_on_demand_and_rechecks_before_start() {
         });
         d.app.0.receive_reply(id, preview.clone());
         settle(&mut d);
-        assert_eq!(
-            d.node(Role::Button, assets::t("workflow.run"))
-                .is_disabled(),
-            saved
+        assert!(
+            !d.node(Role::Button, assets::t("workflow.run"))
+                .is_disabled()
         );
+        if saved {
+            save(&d.r, "team-saved-effort-ready");
+            d.click(Role::Button, assets::t("workflow.run"));
+            let (_, start) = next("workflows.start");
+            assert_eq!(start["task"]["team"]["preview"], "before");
+            continue;
+        }
         assert!(labelled(&d.ctx, assets::t("team.noEffort")).is_empty());
         d.click(Role::Button, assets::t("composer.callLoad"));
         let (id, prepare) = next("agents.options");
@@ -610,11 +690,26 @@ fn custom_team_adds_steps_and_launches_the_saved_graph_from_the_same_team() {
         d.node(Role::Button, assets::t("workflow.run"))
             .is_disabled()
     );
+    save(&d.r, "team-custom-empty");
+    let empty = all_text(&d.ctx);
+    for label in ["team.route", "team.rolesTitle", "team.emptyCustom"] {
+        assert!(empty.contains(assets::t(label)), "{label}");
+    }
+    assert!(!empty.contains(assets::t("workflow.starters")));
     d.click(Role::Button, assets::t("workflow.addAgentStep"));
     settle(&mut d);
     d.click(Role::Button, assets::t("workflow.addHumanStep"));
     settle(&mut d);
     save(&d.r, "team-custom-graph");
+    let first = format!("{} 1", assets::t("workflow.agentStep"));
+    d.click(Role::Button, &first);
+    settle(&mut d);
+    let opened = all_text(&d.ctx);
+    for key in ["team.agent", "workflow.routing", "team.rolesTitle"] {
+        assert!(opened.contains(assets::t(key)), "{key}");
+    }
+    assert!(!opened.contains(assets::t("workflow.graphHint")));
+    save(&d.r, "team-custom-role");
     d.click(Role::RadioButton, assets::t("team.analysis"));
     settle(&mut d);
     d.node(Role::Button, "协调者");
@@ -633,6 +728,7 @@ fn custom_team_adds_steps_and_launches_the_saved_graph_from_the_same_team() {
     let template = &mut saved["template"];
     assert_eq!(template["id"], "wf-team");
     assert_eq!(template["team"]["custom"], true);
+    assert_eq!(template["team"]["customCoordination"], true);
     assert_eq!(template["team"]["coordinator"]["title"], "协调者");
     let steps = template["steps"].as_array().unwrap();
     assert_eq!(steps.len(), 2);
@@ -801,6 +897,74 @@ fn team_launch_confirms_the_host_preview_before_it_runs() {
     // At the app's own 125% the card scrolls below the caption buttons and Run stays in view.
     launch_at(Some(1.25), "-zoom125");
     launch_at(Some(1.25), "-fixed14");
+}
+
+#[test]
+fn consultation_picker_keeps_all_four_routes_and_requires_two_analysis_specialists() {
+    use crate::test_driver::Driver;
+    for eligible in [0, 1, 2] {
+        let mut app = with_team("light");
+        let team = app.0.product.workflows.templates[0].team.as_mut().unwrap();
+        team.specialist_modes = Some(
+            team.specialists
+                .iter()
+                .skip(eligible)
+                .map(|s| {
+                    (
+                        s.id.clone(),
+                        arco_proto::rpc::WorkflowTeamMode::Implementation,
+                    )
+                })
+                .collect(),
+        );
+        app.0.open_workflows(Page::Template(Some("wf-team".into())));
+        app.0
+            .product
+            .workflows
+            .editor
+            .as_mut()
+            .unwrap()
+            .team_for_test(false, true, "Review this");
+        let mut d = Driver::with_size(app, 1280., 960.);
+        for _ in 0..4 {
+            d.frame();
+        }
+        d.click(Role::ComboBox, assets::t("team.collab"));
+        for _ in 0..5 {
+            d.frame();
+        }
+        save(&d.r, &format!("team-consult-{eligible}"));
+        assert!(
+            !d.node(Role::ListBoxOption, assets::t("team.adaptive"))
+                .is_disabled()
+        );
+        for id in ["team.delegate", "team.parallel_review"] {
+            assert_eq!(
+                d.node(Role::ListBoxOption, assets::t(id)).is_disabled(),
+                eligible == 0
+            );
+        }
+        let key = if eligible < 2 {
+            "team.consultMinimum"
+        } else {
+            "team.consult"
+        };
+        let label = assets::t(key);
+        assert_eq!(
+            d.node(Role::ListBoxOption, label).is_disabled(),
+            eligible < 2
+        );
+        if eligible == 2 {
+            d.click(Role::ListBoxOption, label);
+            for _ in 0..4 {
+                d.frame();
+            }
+            assert_eq!(
+                d.node(Role::ComboBox, assets::t("team.collab")).value(),
+                Some(label)
+            );
+        }
+    }
 }
 
 #[test]
@@ -1334,6 +1498,141 @@ fn the_list_offers_a_team_and_a_fixed_workflow_and_a_run_says_who_works_now() {
 }
 
 #[test]
+fn sharing_a_specialist_is_explicit_and_antigravity_is_available() {
+    use crate::test_driver::Driver;
+    let mut app = with_team("light");
+    app.0.product.agents.push(serde_json::from_value(json!({
+        "id":"antigravity","name":"Antigravity","kind":"acp","installed":true,"auth":{"state":"ok","methods":[]},
+        "capabilities":{"imageInput":true,"midTurnInput":true,"resume":true,"listSessions":true}
+    })).unwrap());
+    let mut source = team();
+    source.id = "other".into();
+    source.name = "调查团队".into();
+    source.team.as_mut().unwrap().specialists[0].title = "链路专员".into();
+    app.0.product.workflows.templates.push(source);
+    app.0.open_workflows(Page::Template(Some("wf-team".into())));
+    let mut d = Driver::with_size(app, 1550., 1480.);
+    let settle = |d: &mut Driver<Fixture>| {
+        for _ in 0..4 {
+            d.frame();
+        }
+    };
+    settle(&mut d);
+    d.click(Role::RadioButton, assets::t("team.custom"));
+    settle(&mut d);
+    d.click(Role::CheckBox, assets::t("team.customCoordination"));
+    settle(&mut d);
+    d.click(Role::ComboBox, assets::t("team.reuse"));
+    settle(&mut d);
+    d.click(Role::ListBoxOption, "调查团队 · 链路专员");
+    settle(&mut d);
+    assert!(all_text(&d.ctx).contains(assets::t("team.unlink")));
+    d.click(Role::Button, "链路专员");
+    settle(&mut d);
+    d.click(Role::ComboBox, assets::t("team.agent"));
+    settle(&mut d);
+    d.click(Role::ListBoxOption, "Antigravity");
+    settle(&mut d);
+    save(&d.r, "team-custom-shared-agy");
+    assert_eq!(
+        d.node(Role::ComboBox, assets::t("team.agent")).value(),
+        Some("Antigravity")
+    );
+    d.click(Role::Button, assets::t("team.unlink"));
+    settle(&mut d);
+    assert!(!all_text(&d.ctx).contains(assets::t("team.unlink")));
+    d.click(Role::RadioButton, assets::t("team.analysis"));
+    settle(&mut d);
+    assert!(!labels(&d.ctx, Role::ComboBox).contains(&assets::t("team.participation").to_owned()));
+    d.click(Role::Button, "交易与幂等性排查专员（支付网关）");
+    settle(&mut d);
+    save(&d.r, "team-specialist-modes");
+    assert!(labels(&d.ctx, Role::ComboBox).contains(&assets::t("team.participation").to_owned()));
+}
+
+#[test]
+fn reopening_custom_teams_keeps_parallel_roles_and_returns_in_the_team_editor() {
+    for (width, theme, name) in [
+        (1520., "light", "team-custom-reopened"),
+        (650., "dark", "team-custom-narrow"),
+    ] {
+        let mut app = with_team(theme);
+        let mut saved = team();
+        saved.team.as_mut().unwrap().custom = Some(true);
+        let mut definitions = vec![
+            role("start", "问题定位", Some("codex"), Some("gpt-6.3-astra")),
+            role("gate", "人工验收", None, None),
+            role("audit", "代码审查", Some("claude"), Some("opus")),
+            role("check", "测试验证", Some("codex"), Some("gpt-6.3-astra")),
+        ];
+        definitions[0]["next"] = json!(["audit", "check"]);
+        definitions[1]["sendBack"] = json!(["start"]);
+        definitions[2]["next"] = json!(["gate"]);
+        definitions[3]["next"] = json!(["gate"]);
+        saved.steps = serde_json::from_value(json!(definitions)).unwrap();
+        app.0.product.workflows.templates = vec![saved.clone()];
+        app.0.open_workflows(Page::Template(Some(saved.id.clone())));
+        let (state, target) = render(&mut app, width, 1050.);
+        save(&target, name);
+        let text = all_text(&state);
+        for key in [
+            "team.route",
+            "team.rolesTitle",
+            "workflow.parallel",
+            "workflow.addAgentStep",
+            "workflow.addHumanStep",
+        ] {
+            assert!(text.contains(assets::t(key)), "{name}: {key}");
+        }
+        assert!(!text.contains(assets::t("workflow.graphHint")));
+        assert!(bounds(&state, "问题定位").y0 < bounds(&state, "代码审查").y0);
+        assert!(bounds(&state, "测试验证").y0 < bounds(&state, "人工验收").y0);
+        if width > 1000. {
+            assert!(
+                bounds(&state, "问题定位").x1
+                    < bounds(&state, assets::t("workflow.addAgentStep")).x0
+            );
+        }
+    }
+}
+
+#[test]
+fn custom_team_run_uses_the_team_dashboard_and_its_own_route() {
+    let mut app = with_team("light");
+    let mut run = accepting_run();
+    let team = run.team.as_mut().unwrap();
+    team.mode = arco_proto::rpc::WorkflowTeamMode::Custom;
+    team.selection = Some(vec![]);
+    team.send_back_notes.clear();
+    run.template.team.as_mut().unwrap().custom = Some(true);
+    run.template.steps = vec![run.template.steps[2].clone(), run.template.steps[5].clone()];
+    run.steps = vec![run.steps[2].clone(), run.steps[5].clone()];
+    run.template.steps[0].id = "draft".into();
+    run.template.steps[0].title = "整理证据".into();
+    run.template.steps[0].next = vec!["gate".into()];
+    run.template.steps[1].id = "gate".into();
+    run.template.steps[1].title = "确认调查结论".into();
+    run.template.steps[1].send_back = vec!["draft".into()];
+    run.steps[0].step_id = "draft".into();
+    run.steps[1].step_id = "gate".into();
+    app.0.workflow_updated(run);
+    app.0.open_workflows(Page::Run("run-team".into()));
+    let (state, target) = render(&mut app, 1440., 940.);
+    save(&target, "team-custom-run");
+    let text = all_text(&state);
+    for label in [
+        assets::t("team.custom"),
+        assets::t("team.routeMap"),
+        "整理证据",
+        "确认调查结论",
+        assets::t("workflow.approve"),
+    ] {
+        assert!(text.contains(label), "{label}: {text}");
+    }
+    assert!(!text.contains("测试专员") && !text.contains("独立评审"));
+}
+
+#[test]
 fn a_team_run_shows_its_route_and_accepts_beside_all_three_reports() {
     for (theme, name) in [("light", "team-run-route"), ("dark", "team-run-route-dark")] {
         let mut app = with_team(theme);
@@ -1377,4 +1676,1459 @@ fn a_team_run_shows_its_route_and_accepts_beside_all_three_reports() {
             "{name}: {buttons:?}"
         );
     }
+}
+
+#[test]
+fn specialist_directory_and_team_tree_keep_runs_separate() {
+    let mut app = with_team("light");
+    let team = app.0.product.workflows.templates[0].team.as_mut().unwrap();
+    team.specialist_types = Some(
+        [
+            ("ledger".into(), "支付问题查找专员".into()),
+            ("tests".into(), "测试专员".into()),
+        ]
+        .into(),
+    );
+    team.specialist_aliases = Some([("ledger".into(), "侦探".into())].into());
+    team.required_specialists = Some(vec!["ledger".into()]);
+    app.0.workflow_updated(accepting_run());
+    app.0.open_workflows(Page::Teams);
+    let (backend, mut wire) = crate::backend::Backend::recording();
+    app.0.backend = Some(backend);
+    let mut d = crate::test_driver::Driver::with_size(app, 1450., 1080.);
+    for _ in 0..4 {
+        d.frame();
+    }
+    d.click(Role::Button, assets::t("team.role.specialist"));
+    for _ in 0..4 {
+        d.frame();
+    }
+    assert!(matches!(d.app.0.product.workflows.page, Some(Page::Teams)));
+    save(&d.r, "team-specialist-types");
+    let text = all_text(&d.ctx);
+    assert!(
+        text.contains("支付问题查找专员")
+            && text.contains("交易与幂等性排查专员")
+            && text.contains(assets::t("team.uncategorized")),
+        "{text}"
+    );
+    d.click(Role::Button, "交易与幂等性排查专员（支付网关）");
+    for _ in 0..4 {
+        d.frame();
+    }
+    assert!(matches!(
+        d.app.0.product.workflows.page,
+        Some(Page::Template(_))
+    ));
+    let options_id = std::iter::from_fn(|| wire.try_recv().ok())
+        .find_map(|c| match c {
+            crate::backend::Command::Rpc(id, "agents.options", p) if p["agentId"] == "codex" => {
+                Some(id)
+            }
+            _ => None,
+        })
+        .expect("specialist model menu");
+    d.app.0.receive_reply(options_id,json!({"options":[
+        {"id":"model","name":"Model","category":"model","currentValue":"gpt-6.3-astra","choices":[{"name":"GPT-6.3-Astra","value":"gpt-6.3-astra"}]},
+        {"id":"effort","name":"Effort","category":"thought_level","currentValue":"medium","choices":[{"name":"Medium","value":"medium"},{"name":"Xhigh","value":"xhigh"}]},
+        {"id":"permissions","name":"Sandbox","category":"mode","currentValue":":read-only","choices":[{"name":"Read only","value":":read-only"}]},
+        {"id":"approvalPolicy","name":"Approval","category":"mode","currentValue":"never","choices":[{"name":"Never","value":"never"}]}
+    ]}));
+    for _ in 0..4 {
+        d.frame();
+    }
+    d.node(Role::MultilineTextInput, assets::t("team.brief"));
+    save(&d.r, "team-specialist-profile");
+    d.node(Role::ComboBox, assets::t("workflow.model"));
+    d.node(Role::ComboBox, assets::t("workflow.effort"));
+    d.click(Role::MultilineTextInput, assets::t("team.brief"));
+    d.type_text("检查服务日志");
+    d.frame();
+    d.click(Role::Button, "客服与退款历史");
+    for _ in 0..3 {
+        d.frame();
+    }
+    d.click(Role::Button, "交易与幂等性排查专员（支付网关）");
+    for _ in 0..3 {
+        d.frame();
+    }
+    d.click(Role::Button, assets::t("common.save"));
+    let saved = std::iter::from_fn(|| wire.try_recv().ok())
+        .find_map(|c| match c {
+            crate::backend::Command::Rpc(_, "workflows.saveTemplate", p) => Some(p),
+            _ => None,
+        })
+        .expect("profile save");
+    let roster = &saved["template"]["team"];
+    assert!(
+        roster["specialists"][0]["prompt"]
+            .as_str()
+            .unwrap()
+            .contains("检查服务日志")
+    );
+    assert_eq!(roster["specialistAliases"]["ledger"], "侦探");
+    assert_eq!(roster["requiredSpecialists"], json!(["ledger"]));
+    let mut app = d.app;
+    app.0.open_workflows(Page::Template(Some("wf-team".into())));
+    app.0
+        .product
+        .workflows
+        .editor
+        .as_mut()
+        .unwrap()
+        .open_role_for_test("ledger");
+    let (ctx, r) = render(&mut app, 1440., 1100.);
+    save(&r, "team-specialist-pin");
+    assert!(all_text(&ctx).contains(assets::t("team.mustJoin")));
+}
+
+#[test]
+fn team_card_returns_to_its_original_chat_without_touching_the_draft() {
+    use crate::{
+        backend::{Backend, Command},
+        test_driver::Driver,
+    };
+    let mut app = with_team("light");
+    super::files::gallery_settings(&mut app.0);
+    app.0.snapshot_ready = true;
+    let origin = app.0.selected.clone();
+    assert!(!origin.is_empty());
+    app.0.drafts.insert(origin.clone(), "Unsent notes".into());
+    let mut run = accepting_run();
+    run.status = arco_proto::rpc::WorkflowRunStatus::Done;
+    run.steps.last_mut().unwrap().status = arco_proto::rpc::WorkflowStepStatus::Done;
+    run.team.as_mut().unwrap().origin_thread_id = Some(origin.clone());
+    run.team.as_mut().unwrap().context_messages = Some(8);
+    run.steps[2].result = Some("已修复重复扣款并补充回归测试。\n\n[说明](docs/payment.md)".into());
+    let mut other = run.clone();
+    other.id = "different".into();
+    other.task = Some("复核支付接口的异常路径".into());
+    other.team.as_mut().unwrap().origin_thread_id = Some("other".into());
+    app.0.workflow_updated(other);
+    app.0.workflow_updated(run.clone());
+    let (backend, mut wire) = Backend::recording();
+    app.0.backend = Some(backend);
+    let mut d = Driver::with_size(app, 1440., 960.);
+    for _ in 0..4 {
+        d.frame();
+    }
+    save(&d.r, "team-origin-card");
+    d.node(Role::Button, "payment.md");
+    let label = assets::t("team.sendResult");
+    assert!(!labels(&d.ctx, Role::Button).contains(&label.to_string()));
+    let card = d
+        .nodes()
+        .into_iter()
+        .find(|(_, n)| {
+            n.label() == Some(run.template.name.as_str())
+                && n.role() == Role::Button
+                && n.bounds().is_some_and(|r| r.x0 > 300.)
+        })
+        .unwrap()
+        .1;
+    d.click_node(&card);
+    for _ in 0..6 {
+        d.frame();
+    }
+    let req = std::iter::from_fn(|| wire.try_recv().ok())
+        .find_map(|c| match c {
+            Command::Rpc(id, "threads.open", p) if p["threadId"] == "codex:author" => Some(id),
+            _ => None,
+        })
+        .expect("the result session opens inside the team dialog");
+    d.app
+        .0
+        .receive_reply(req, mention_history("author", &origin, "idle"));
+    d.app.0.finish_history_for_test();
+    assert!(d.app.0.child.ready_to_send());
+    for _ in 0..8 {
+        d.frame();
+    }
+    d.click(Role::MultilineTextInput, assets::t("composer.send"));
+    d.type_text("请补充回归测试结果");
+    d.frame();
+    assert_eq!(d.app.0.drafts["codex:author"], "请补充回归测试结果");
+    let input = d
+        .node(Role::MultilineTextInput, assets::t("composer.send"))
+        .bounds()
+        .unwrap();
+    assert!(input.width() > 720. && input.height() > 34., "{input:?}");
+    save(&d.r, "team-card-preview");
+    d.app.0.product.prefs["theme"] = json!("dark");
+    d.r = cpui::Offscreen::new(680., 740., 1.25).unwrap();
+    for _ in 0..6 {
+        d.frame();
+    }
+    save(&d.r, "team-preview-dark-narrow");
+    d.node(Role::ComboBox, assets::t("team.rolesTitle"));
+    d.node(Role::Button, assets::t("team.openRun"));
+    d.app.0.product.prefs["theme"] = json!("light");
+    d.r = cpui::Offscreen::new(1440., 960., 1.).unwrap();
+    for _ in 0..6 {
+        d.frame();
+    }
+    d.click(Role::Button, "验证");
+    for _ in 0..4 {
+        d.frame();
+    }
+    assert_eq!(d.app.0.child.id, "codex:verify");
+    assert!(d.app.0.product.workflows.page.is_none());
+    assert_eq!(d.app.0.drafts["codex:author"], "请补充回归测试结果");
+    assert!(!d.app.0.drafts.contains_key("codex:verify"));
+    let req = std::iter::from_fn(|| wire.try_recv().ok())
+        .find_map(|c| match c {
+            Command::Rpc(id, "threads.open", p) if p["threadId"] == "codex:verify" => Some(id),
+            _ => None,
+        })
+        .unwrap();
+    d.app
+        .0
+        .receive_reply(req, mention_history("verify", &origin, "idle"));
+    d.app.0.finish_history_for_test();
+    for _ in 0..4 {
+        d.frame();
+    }
+    d.click(Role::MultilineTextInput, assets::t("composer.send"));
+    d.type_text("再查一下异常路径");
+    d.frame();
+    d.key(cpui::Key::Enter);
+    d.frame();
+    let (sent, params) = std::iter::from_fn(|| wire.try_recv().ok())
+        .find_map(|c| match c {
+            Command::Rpc(id, "threads.send", p) => Some((id, p)),
+            _ => None,
+        })
+        .expect("reply to selected member");
+    assert_eq!(params["threadId"], "codex:verify");
+    assert_eq!(params["content"][0]["text"], "再查一下异常路径");
+    assert!(params["clientMessageId"].is_string());
+    d.app.0.receive_reply(sent, json!({}));
+    for _ in 0..3 {
+        d.frame();
+    }
+    assert_eq!(d.app.0.drafts["codex:author"], "请补充回归测试结果");
+    assert_eq!(d.app.0.drafts[&origin], "Unsent notes");
+    d.click(Role::Button, assets::t("common.close"));
+    for _ in 0..6 {
+        d.frame();
+    }
+    assert_eq!(d.app.0.selected, origin);
+    d.click_node(&card);
+    for _ in 0..6 {
+        d.frame();
+    }
+    d.click(Role::Button, assets::t("team.openRun"));
+    for _ in 0..4 {
+        d.frame();
+    }
+    assert!(
+        matches!(d.app.0.product.workflows.page.as_ref(),Some(Page::Run(id)) if id=="run-team")
+    );
+    save(&d.r, "team-result-send");
+    assert_eq!(
+        labels(&d.ctx, Role::Button)
+            .iter()
+            .filter(|s| s.as_str() == label)
+            .count(),
+        1
+    );
+    d.click(Role::Button, label);
+    let (id, p) = std::iter::from_fn(|| wire.try_recv().ok())
+        .find_map(|c| match c {
+            Command::Rpc(id, "workflows.sendResult", p) => Some((id, p)),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(p, json!({"runId":"run-team"}));
+    run.team.as_mut().unwrap().result_sent = Some(true);
+    run.updated_at += 1;
+    d.app.0.receive_reply(id, json!({"run":run}));
+    for _ in 0..3 {
+        d.frame();
+    }
+    assert!(!labels(&d.ctx, Role::Button).contains(&label.to_string()));
+    assert_eq!(d.app.0.drafts[&origin], "Unsent notes");
+}
+
+#[test]
+fn mention_by_nickname_or_canonical_name_targets_the_same_child() {
+    use crate::{
+        backend::{Backend, Command},
+        test_driver::Driver,
+        workflows::Request,
+    };
+    for mention in ["@Scout", "@测试专员"] {
+        let mut app = with_team("light");
+        super::files::gallery_settings(&mut app.0);
+        if mention != "@Scout" {
+            app.0.product.prefs["theme"] = json!("dark");
+        }
+        app.0.snapshot_ready = true;
+        let mut saved = team();
+        saved.team.as_mut().unwrap().specialist_aliases =
+            Some([("tests".into(), "Scout".into())].into());
+        app.0
+            .workflow_reply(Request::Templates, json!({"templates":[saved]}));
+        let parent = app.0.selected.clone();
+        let (backend, mut wire) = Backend::recording();
+        app.0.backend = Some(backend);
+        let mut d = Driver::with_size(app, 1330., 980.);
+        let settle = |d: &mut Driver<Fixture>| {
+            for _ in 0..4 {
+                d.frame();
+            }
+        };
+        settle(&mut d);
+        d.click(Role::MultilineTextInput, assets::t("native.messageLabel"));
+        d.type_text(&format!("保留草稿 {mention}"));
+        settle(&mut d);
+        if mention == "@Scout" {
+            save(&d.r, "team-alias-mention");
+        }
+        d.key(cpui::Key::Enter);
+        settle(&mut d);
+        let mut next = |name| {
+            std::iter::from_fn(|| wire.try_recv().ok())
+                .find_map(|c| match c {
+                    Command::Rpc(id, method, p) if method == name => Some((id, p)),
+                    _ => None,
+                })
+                .expect("specialist request")
+        };
+        let (id, p) = next("workflows.previewTeam");
+        assert_eq!(p["specialistId"], "tests");
+        assert_eq!(p["mode"], "custom");
+        d.app.0.receive_reply(id,json!({
+            "templateId":"wf-team","templateUpdatedAt":7,"cwd":p["cwd"],"mode":"custom","models":{},"policy":p["policy"],
+            "members":[{"roleId":"solo","role":"custom","title":"测试专员","agentId":"codex","options":{},
+            "access":"read","planNote":false,"needsConfirmation":false,"conditional":false}],
+            "sendBackLimit":0,"acceptanceLimit":0,"token":"checked"
+        }));
+        settle(&mut d);
+        d.click(Role::MultilineTextInput, assets::t("team.specialistTask"));
+        d.type_text("检查边界条件");
+        settle(&mut d);
+        save(&d.r, "team-specialist-launch");
+        d.click(Role::Button, assets::t("workflow.run"));
+        let (started, params) = next("workflows.startSpecialist");
+        assert_eq!(params["task"]["team"]["specialistId"], "tests");
+        assert_eq!(params["task"]["team"]["originThreadId"], parent);
+        assert_eq!(params["task"]["team"]["task"], "检查边界条件");
+        d.app.0.receive_reply(started,json!({"thread":{
+            "id":"codex:child","nativeId":"child","agentId":"codex","title":"测试专员","preview":"检查边界条件",
+            "cwd":p["cwd"],"source":"arco","status":"running","updatedAt":3,"live":true,"resumable":true,
+            "childCount":0,"archived":false,"parent":{"threadId":parent,"confidence":"exact","delegated":true}
+        }}));
+        settle(&mut d);
+        save(&d.r, "team-specialist-child");
+        d.click(
+            Role::Button,
+            &format!("测试专员 · {}", assets::t("team.openSession")),
+        );
+        settle(&mut d);
+        let (request, opened) = next("threads.open");
+        assert_eq!(opened["threadId"], "codex:child");
+        d.app
+            .0
+            .receive_reply(request, mention_history("child", &parent, "running"));
+        d.app.0.finish_history_for_test();
+        assert!(d.app.0.child.ready_to_send());
+        for _ in 0..8 {
+            d.frame();
+        }
+        save(
+            &d.r,
+            if mention == "@Scout" {
+                "team-specialist-preview"
+            } else {
+                "team-specialist-preview-dark"
+            },
+        );
+        assert_eq!(d.app.0.selected, parent);
+        assert_eq!(d.app.0.drafts[&parent], "保留草稿 ");
+        d.click(Role::MultilineTextInput, assets::t("composer.send"));
+        d.type_text("验证超时重试");
+        settle(&mut d);
+        let button =
+            if labels(&d.ctx, Role::Button).contains(&assets::t("composer.steer").to_owned()) {
+                assets::t("composer.steer")
+            } else {
+                assets::t("composer.queue")
+            };
+        d.click(Role::Button, button);
+        let (sent, message) = next("threads.send");
+        assert_eq!(message["threadId"], "codex:child");
+        assert_eq!(message["content"][0]["text"], "验证超时重试");
+        d.app.0.receive_reply(sent, json!({}));
+        settle(&mut d);
+        assert_eq!(d.app.0.drafts[&parent], "保留草稿 ");
+        d.click(Role::Button, assets::t("workflow.openFull"));
+        settle(&mut d);
+        assert_eq!(d.app.0.selected, "codex:child");
+    }
+}
+
+#[test]
+fn consensus_switch_and_individual_return_limit_are_saved() {
+    use crate::{
+        backend::{Backend, Command},
+        test_driver::Driver,
+    };
+    let mut app = with_team("light");
+    app.0.open_workflows(Page::Template(Some("wf-team".into())));
+    let (backend, mut wire) = Backend::recording();
+    app.0.backend = Some(backend);
+    let mut d = Driver::with_size(app, 1550., 1320.);
+    for _ in 0..4 {
+        d.frame();
+    }
+    d.click(Role::CheckBox, assets::t("team.consensus"));
+    for _ in 0..4 {
+        d.frame();
+    }
+    d.click(
+        Role::Button,
+        &format!("{} − 1 · 测试专员", assets::t("workflow.sendBackLimit")),
+    );
+    for _ in 0..4 {
+        d.frame();
+    }
+    save(&d.r, "team-consensus");
+    d.click(Role::Button, assets::t("common.save"));
+    let p = std::iter::from_fn(|| wire.try_recv().ok())
+        .find_map(|c| match c {
+            Command::Rpc(_, "workflows.saveTemplate", p) => Some(p),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(p["template"]["team"]["consensus"], true);
+    assert_eq!(p["template"]["team"]["specialists"][1]["sendBackLimit"], 2);
+    assert_eq!(p["template"]["team"]["specialists"][0]["sendBackLimit"], 3);
+}
+
+fn mention_history(native: &str, parent: &str, status: &str) -> serde_json::Value {
+    json!({
+        "thread":{"id":format!("codex:{native}"),"nativeId":native,"agentId":"codex",
+            "title":if native=="child"{"测试专员"}else{"作者"},"cwd":"C:/demo/payments","source":"arco","status":status,"updatedAt":3,
+            "live":true,"resumable":true,"childCount":0,"archived":false,
+            "parent":{"threadId":parent,"confidence":"exact","delegated":true}},
+        "items":[
+            {"id":"task","ordinal":1,"turnId":"one","type":"user_message","content":[{"type":"text","text":"检查支付网关超时重试时的边界条件，给出修复方案和验证结果。"}]},
+            {"id":"tool","ordinal":2,"turnId":"one","type":"tool_call","callId":"inspect","title":"cargo test -p payments","kind":"execute","status":"completed","content":[],"locations":[],"childThreadIds":[]},
+            {"id":"reply","ordinal":3,"turnId":"one","type":"agent_message","text":"## 检查结论\n\n重复扣款发生在网关已成功扣款，但客户端未收到响应时。重试请求需要复用首次请求的幂等键。\n\n### 已验证的边界条件\n\n- 请求超时后立即重试，订单只扣款一次。\n- 多个并发请求使用同一个幂等键，返回一致结果。\n- 不同订单使用独立的幂等键。\n\n完整说明见 [支付重试方案](docs/payment.md)。","streaming":false}
+        ],
+        "seq":3,"hasMore":false,"options":[{"id":"model","name":"Model","category":"model","currentValue":"astra","choices":[{"name":"GPT-6.3-Astra","value":"astra"}]}],"commands":[],"queue":[],"usage":arco_proto::ThreadUsage::default()
+    })
+}
+
+#[test]
+fn create_standalone_specialist_and_edit_directory_categories() {
+    let mut app = with_magpie_team();
+    app.0.product.workflows.templates.clear();
+    app.0.open_workflows(Page::Teams);
+    let (backend, mut wire) = crate::backend::Backend::recording();
+    app.0.backend = Some(backend);
+    let mut d = crate::test_driver::Driver::with_size(app, 1450., 1080.);
+    let settle = |d: &mut crate::test_driver::Driver<Fixture>| {
+        for _ in 0..4 {
+            d.frame();
+        }
+    };
+    settle(&mut d);
+    d.click(Role::Button, assets::t("team.addSpecialist"));
+    settle(&mut d);
+    d.click(Role::TextInput, assets::t("workflow.stepTitle"));
+    d.type_text("存储设计专员");
+    settle(&mut d);
+    d.click(Role::MultilineTextInput, assets::t("team.brief"));
+    d.type_text("评审存储方案，指出容量和可靠性风险。");
+    settle(&mut d);
+    let mut next = || {
+        std::iter::from_fn(|| wire.try_recv().ok())
+            .find_map(|c| match c {
+                crate::backend::Command::Rpc(id, "workflows.saveTemplate", p) => Some((id, p)),
+                _ => None,
+            })
+            .expect("profile save")
+    };
+    for (i, key) in ["team.kindDesign", "team.newType", "team.uncategorized"]
+        .into_iter()
+        .enumerate()
+    {
+        let label = assets::t("team.specialistType");
+        d.click(Role::ComboBox, label);
+        settle(&mut d);
+        d.click(Role::ListBoxOption, assets::t(key));
+        settle(&mut d);
+        let kind = if i == 1 {
+            d.click(Role::TextInput, assets::t(key));
+            d.type_text("存储架构");
+            settle(&mut d);
+            save(&d.r, "specialist-edit-category");
+            "存储架构"
+        } else {
+            assets::t(key)
+        };
+        d.click(Role::Button, assets::t("common.save"));
+        let (id, mut saved) = next();
+        let roster = &saved["template"]["team"];
+        assert_eq!(roster["profileOnly"], true);
+        let role = &roster["specialists"][0];
+        let name = role["title"].as_str().unwrap().to_owned();
+        let kind_value = &roster["specialistTypes"][role["id"].as_str().unwrap()];
+        if i == 2 {
+            assert!(kind_value.is_null());
+        } else {
+            assert_eq!(kind_value, kind);
+        }
+        saved["template"]["updatedAt"] = json!(i + 1);
+        d.app.0.receive_reply(id, saved);
+        settle(&mut d);
+        d.node(Role::Button, kind);
+        assert_eq!(d.node(Role::ComboBox, label).value(), Some(kind));
+        d.app.0.open_workflows(Page::Teams);
+        settle(&mut d);
+        d.click(Role::Button, &name);
+        settle(&mut d);
+        assert_eq!(d.node(Role::ComboBox, label).value(), Some(kind));
+        if i == 1 {
+            save(&d.r, "specialist-saved-category");
+        }
+    }
+}
+
+#[test]
+fn custom_coordination_can_be_disabled_without_losing_delivery() {
+    let mut app = with_team("light");
+    app.0.open_workflows(Page::Template(Some("wf-team".into())));
+    let mut d = crate::test_driver::Driver::with_size(app, 1580., 1240.);
+    let settle = |d: &mut crate::test_driver::Driver<Fixture>| {
+        for _ in 0..4 {
+            d.frame();
+        }
+    };
+    settle(&mut d);
+    d.click(Role::RadioButton, assets::t("team.custom"));
+    settle(&mut d);
+    d.node(Role::Button, "协调者");
+    d.click(Role::CheckBox, assets::t("team.consensus"));
+    settle(&mut d);
+    d.click(Role::Button, assets::t("team.addDelivery"));
+    settle(&mut d);
+    d.click(Role::MenuItem, "作者");
+    settle(&mut d);
+    d.node(Role::Button, "作者");
+    save(&d.r, "custom-coordination-discussion");
+    d.click(Role::CheckBox, assets::t("team.customCoordination"));
+    settle(&mut d);
+    assert!(!labels(&d.ctx, Role::Button).contains(&"协调者".to_string()));
+    d.node(Role::Button, "作者");
+}
+
+#[test]
+fn quick_team_exchange_can_change_without_opening_settings() {
+    use crate::backend::{Backend, Command};
+    let mut app = with_magpie_team();
+    super::files::gallery_settings(&mut app.0);
+    app.0.snapshot_ready = true;
+    let cwd = "C:/demo/Atlas/isolated-worktree";
+    app.0.product.thread.as_mut().unwrap().cwd = Some(cwd.into());
+    let (backend, mut wire) = Backend::recording();
+    app.0.backend = Some(backend);
+    assert!(app.0.choose_workflow("wf-team"));
+    let mut d = crate::test_driver::Driver::with_size(app, 1440., 1100.);
+    for on in [false, true] {
+        for _ in 0..4 {
+            d.frame();
+        }
+        let (id, p) = std::iter::from_fn(|| wire.try_recv().ok())
+            .find_map(|c| match c {
+                Command::Rpc(id, "workflows.previewTeam", p) => Some((id, p)),
+                _ => None,
+            })
+            .expect("preview after toggling discussion");
+        assert_eq!(p["policy"]["access"]["inherit"], d.app.0.selected);
+        assert_eq!(p["policy"]["consensus"].as_bool(), on.then_some(true));
+        d.app.0.receive_reply(id,json!({
+            "templateId":"wf-team","templateUpdatedAt":7,"cwd":cwd,"mode":"analysis","models":{},"policy":p["policy"],
+            "members":[{"roleId":"coordinator","role":"coordinator","title":"协调者","agentId":"magpie","options":{},
+            "access":"read","planNote":false,"needsConfirmation":false,"conditional":false}],
+            "sendBackLimit":3,"acceptanceLimit":2,"token":if on{"fresh"}else{"saved"}
+        }));
+        for _ in 0..4 {
+            d.frame();
+        }
+        if !on {
+            d.click(Role::CheckBox, assets::t("team.consensus"));
+        }
+    }
+    d.click(Role::MultilineTextInput, assets::t("team.task"));
+    d.type_text("讨论方案");
+    for _ in 0..4 {
+        d.frame();
+    }
+    save(&d.r, "team-quick-exchange");
+    d.click(Role::Button, assets::t("workflow.run"));
+    let p = std::iter::from_fn(|| wire.try_recv().ok())
+        .find_map(|c| match c {
+            Command::Rpc(_, "workflows.start", p) => Some(p),
+            _ => None,
+        })
+        .expect("start");
+    assert_eq!(p["task"]["team"]["preview"], "fresh");
+    assert_eq!(p["task"]["team"]["policy"]["consensus"], true);
+    assert_eq!(
+        d.app.0.product.workflows.templates[0]
+            .team
+            .as_ref()
+            .unwrap()
+            .consensus,
+        None
+    );
+}
+
+#[test]
+fn chat_launch_shows_the_preview_specialists_before_settings_and_keeps_run_visible() {
+    use crate::{
+        backend::{Backend, Command},
+        test_driver::Driver,
+    };
+    for (width, height, zoom, count, name) in [
+        (1500., 1020., 1., 2, "team-chat-roster"),
+        (1180., 900., 1.25, 6, "team-chat-roster-zoom"),
+        (710., 820., 1., 2, "team-chat-roster-narrow"),
+    ] {
+        let mut app = with_magpie_team();
+        super::files::gallery_settings(&mut app.0);
+        app.0.snapshot_ready = true;
+        app.0.product.prefs["uiZoom"] = json!(zoom);
+        let cwd = "C:/demo/Atlas/isolated-worktree";
+        app.0.product.thread.as_mut().unwrap().cwd = Some(cwd.into());
+        let mut template = team();
+        template.name = "方案设计团队".into();
+        let roster = template.team.as_mut().unwrap();
+        roster.required_specialists = Some(vec!["ledger".into()]);
+        let mut members = vec![
+            json!({"roleId":"coordinator","title":"协调者","role":"coordinator","agentId":"magpie","options":{},"access":"read","needsConfirmation":false,"conditional":false,"planNote":false}),
+        ];
+        roster.specialists.clear();
+        for (i, title) in [
+            "GPT 方案设计师",
+            "Claude 方案设计师",
+            "测试专员",
+            "性能分析专员",
+            "架构师",
+            "独立验证专员",
+        ]
+        .into_iter()
+        .take(count)
+        .enumerate()
+        {
+            let id = if i == 0 {
+                "ledger".to_owned()
+            } else {
+                format!("expert-{i}")
+            };
+            let (agent, model) = if i % 2 == 0 {
+                ("codex", "gpt-6.3-astra")
+            } else {
+                ("magpie", "claude/opus")
+            };
+            roster
+                .specialists
+                .push(serde_json::from_value(role(&id, title, Some(agent), Some(model))).unwrap());
+            members.push(json!({"roleId":id,"title":title,"role":"specialist","agentId":agent,"options":{"model":model,"effort":"high"},"access":"read","needsConfirmation":false,"conditional":i!=0,"planNote":false}));
+        }
+        if count == 2 {
+            roster.specialists.push(
+                serde_json::from_value(role("unused", "仅实现时参与", Some("codex"), None))
+                    .unwrap(),
+            );
+            roster.specialist_modes = Some(
+                [(
+                    "unused".into(),
+                    arco_proto::rpc::WorkflowTeamMode::Implementation,
+                )]
+                .into(),
+            );
+        }
+        app.0.product.workflows.templates = vec![template];
+        let (backend, mut wire) = Backend::recording();
+        app.0.backend = Some(backend);
+        assert!(app.0.choose_workflow("wf-team"));
+        let mut d = Driver::with_size(app, width, height);
+        let settle = |d: &mut Driver<Fixture>| {
+            for _ in 0..6 {
+                d.frame();
+            }
+        };
+        settle(&mut d);
+        let (id, p) = std::iter::from_fn(|| wire.try_recv().ok())
+            .find_map(|c| match c {
+                Command::Rpc(id, "workflows.previewTeam", p) => Some((id, p)),
+                _ => None,
+            })
+            .unwrap();
+        d.app.0.receive_reply(id,json!({"templateId":"wf-team","templateUpdatedAt":7,"cwd":cwd,"mode":"analysis","models":{},"policy":p["policy"],"members":members,"sendBackLimit":3,"acceptanceLimit":2,"token":"eligible"}));
+        settle(&mut d);
+        d.click(Role::MultilineTextInput, assets::t("team.task"));
+        d.type_text("检查当前实现与方案的差异，讨论后给出改进建议。");
+        settle(&mut d);
+        save(&d.r, name);
+        let text = all_text(&d.ctx);
+        d.node(
+            Role::Button,
+            &format!("{} · GPT 方案设计师", assets::t("team.unpinOnce")),
+        );
+        d.node(
+            Role::Button,
+            &format!("{} · Claude 方案设计师", assets::t("team.pinOnce")),
+        );
+        for label in ["GPT 方案设计师", "Claude 方案设计师"] {
+            assert!(text.contains(label), "{name}: {label}");
+        }
+        assert!(!text.contains("仅实现时参与"));
+        assert!(!labels(&d.ctx, Role::ComboBox).contains(&assets::t("team.collab").into()));
+        if width > 1400. {
+            for route in [
+                "team.adaptive",
+                "team.delegate",
+                "team.consult",
+                "team.parallel_review",
+            ] {
+                assert!(!d.node(Role::RadioButton, assets::t(route)).is_disabled());
+            }
+            assert!(text.contains(assets::t("team.hintAdaptive")));
+            assert!(text.contains(assets::t("team.byNeed")));
+            assert!(text.contains(assets::t("team.role.coordinator")));
+        } else if width < 800. {
+            d.node(Role::Button, assets::t("team.collab"));
+        }
+        let run = bounds(&d.ctx, assets::t("workflow.run"));
+        let field = d
+            .node(Role::MultilineTextInput, assets::t("team.task"))
+            .bounds()
+            .unwrap();
+        let settings = format!("{} · GPT 方案设计师", assets::t("team.memberSettings"));
+        let first = bounds(&d.ctx, &settings);
+        assert!(
+            field.y1 < first.y0 && first.y1 < run.y0 && run.y1 <= f64::from(height) / zoom - 12.,
+            "{name}: {field:?} {first:?} {run:?}"
+        );
+        if width > 1400. {
+            assert!(field.width() > 900. && field.height() > 70., "{field:?}");
+            d.click(Role::Button, &settings);
+            settle(&mut d);
+            d.node(
+                Role::MultilineTextInput,
+                &format!("{} · GPT 方案设计师", assets::t("team.supplement")),
+            );
+        } else {
+            d.key(cpui::Key::Enter);
+            settle(&mut d);
+            let starts: Vec<_> = std::iter::from_fn(|| wire.try_recv().ok())
+                .filter_map(|c| match c {
+                    Command::Rpc(_, "workflows.start", p) => Some(p),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(starts.len(), 1, "{name}");
+            assert_eq!(starts[0]["task"]["team"]["preview"], "eligible");
+        }
+    }
+}
+
+#[test]
+fn quick_launch_keeps_an_empty_drafts_scope_and_discloses_hidden_confirmations() {
+    use crate::backend::{Backend, Command};
+    let mut app = with_magpie_team();
+    super::files::gallery_settings(&mut app.0);
+    app.0.snapshot_ready = true;
+    let cwd = "C:/demo/Atlas/isolated-worktree";
+    app.0.product.thread.as_mut().unwrap().cwd = Some(cwd.into());
+    let (backend, mut wire) = Backend::recording();
+    app.0.backend = Some(backend);
+    let mut last = accepting_run();
+    last.cwd = cwd.into();
+    let run_team = last.team.as_mut().unwrap();
+    run_team.mode = arco_proto::rpc::WorkflowTeamMode::Analysis;
+    run_team.origin_thread_id = Some(app.0.selected.clone());
+    run_team.context_messages = Some(8);
+    app.0.workflow_updated(last);
+    assert!(app.0.choose_workflow("wf-team"));
+    let mut d = crate::test_driver::Driver::with_size(app, 1180., 900.);
+    let settle = |d: &mut crate::test_driver::Driver<Fixture>| {
+        for _ in 0..5 {
+            d.frame();
+        }
+    };
+    let mut next = |method| {
+        std::iter::from_fn(|| wire.try_recv().ok())
+            .find_map(|c| match c {
+                Command::Rpc(id, m, p) if m == method => Some((id, p)),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing {method}"))
+    };
+    settle(&mut d);
+    let (id, p) = next("workflows.previewTeam");
+    let payload = |p: &serde_json::Value| {
+        json!({"templateId":"wf-team","templateUpdatedAt":7,"cwd":cwd,"mode":"analysis","models":{},"policy":p["policy"],
+    "members":[{"roleId":"coordinator","role":"coordinator","title":"方案协调者","agentId":"magpie","options":{"model":"claude/fable","mode":"auto"},"access":"asks","planNote":true,"needsConfirmation":true,"conditional":false},{"roleId":"ledger","role":"specialist","title":"方案设计师","agentId":"codex","options":{"model":"gpt-6.3-astra"},"access":"read","planNote":false,"needsConfirmation":false,"conditional":true}],
+    "sendBackLimit":3,"acceptanceLimit":2,"token":"scoped"})
+    };
+    d.app.0.receive_reply(id, payload(&p));
+    settle(&mut d);
+    d.click(Role::CheckBox, assets::t("team.includeContext"));
+    d.click(Role::ComboBox, assets::t("access.title"));
+    settle(&mut d);
+    d.click(Role::ListBoxOption, assets::t("team.access.read"));
+    settle(&mut d);
+    d.click(Role::Button, assets::t("common.cancel"));
+    settle(&mut d);
+    assert!(d.app.0.choose_workflow("wf-team"));
+    settle(&mut d);
+    let (id, p) = next("workflows.previewTeam");
+    assert_eq!(p["policy"]["access"], "read");
+    d.app.0.receive_reply(id, payload(&p));
+    settle(&mut d);
+    d.node(
+        Role::Button,
+        &format!("{} · 方案协调者", assets::t("team.memberSettings")),
+    );
+    d.node(
+        Role::Button,
+        &format!("{} · 方案设计师", assets::t("team.memberSettings")),
+    );
+    d.click(Role::MultilineTextInput, assets::t("team.task"));
+    d.type_text("仅使用本次任务");
+    settle(&mut d);
+    assert!(
+        d.node(Role::Button, assets::t("workflow.run"))
+            .is_disabled()
+    );
+    d.key(cpui::Key::Enter);
+    settle(&mut d);
+    assert!(
+        d.node(Role::Button, assets::t("workflow.run"))
+            .is_disabled()
+    );
+    assert!(all_text(&d.ctx).contains(assets::t("team.needConfirmation")));
+    save(&d.r, "team-chat-roster-confirm");
+    d.click(
+        Role::CheckBox,
+        &assets::t("team.confirm").replace("{n}", "1"),
+    );
+    settle(&mut d);
+    d.click(Role::Button, assets::t("workflow.run"));
+    let (_, start) = next("workflows.start");
+    assert_eq!(start["task"]["team"]["includeOriginContext"], false);
+    assert_eq!(
+        start["task"]["team"]["acknowledged"],
+        json!(["coordinator"])
+    );
+    assert_eq!(start["task"]["team"]["policy"]["access"], "read");
+}
+
+#[test]
+fn empty_mention_loads_recent_project_teams_and_clicks_only_open_the_preview() {
+    use crate::backend::{Backend, Command};
+    for specialist in [false, true] {
+        let mut app = with_team("light");
+        super::files::gallery_settings(&mut app.0);
+        app.0.product.workflows.hide_entry = true;
+        app.0.product.workflows.templates.clear();
+        app.0.snapshot_ready = true;
+        let parent = app.0.selected.clone();
+        let mut recent = accepting_run();
+        recent.cwd = "C:/demo/Atlas".into();
+        recent.team.as_mut().unwrap().selection = Some(vec!["tests".into()]);
+        let mut elsewhere = recent.clone();
+        elsewhere.id = "elsewhere".into();
+        elsewhere.template.id = "other".into();
+        elsewhere.cwd = "C:/demo/Orchid".into();
+        elsewhere.updated_at += 100;
+        app.0.workflow_updated(recent);
+        app.0.workflow_updated(elsewhere);
+        let (backend, mut wire) = Backend::recording();
+        app.0.backend = Some(backend);
+        let mut d = crate::test_driver::Driver::with_size(app, 1330., 980.);
+        let settle = |d: &mut crate::test_driver::Driver<Fixture>| {
+            for _ in 0..4 {
+                d.frame();
+            }
+        };
+        settle(&mut d);
+        d.click(Role::MultilineTextInput, assets::t("native.messageLabel"));
+        d.type_text("保留草稿 @");
+        settle(&mut d);
+        let loads: Vec<_> = std::iter::from_fn(|| wire.try_recv().ok())
+            .filter_map(|c| match c {
+                Command::Rpc(id, "workflows.templates", _) => Some(id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(loads.len(), 1);
+        let mut other = team();
+        other.id = "other".into();
+        other.name = "另一个团队".into();
+        let other_roles = &mut other.team.as_mut().unwrap().specialists;
+        other_roles.truncate(1);
+        other_roles[0].title = "对账专员".into();
+        let mut saved = team();
+        saved.name = "支付排查".into();
+        d.app
+            .0
+            .receive_reply(loads[0], json!({"templates":[other, saved]}));
+        settle(&mut d);
+        assert!(bounds(&d.ctx, "@支付排查").y0 < bounds(&d.ctx, "@测试专员").y0);
+        assert!(bounds(&d.ctx, "@测试专员").y0 < bounds(&d.ctx, "@另一个团队").y0);
+        if !specialist {
+            save(&d.r, "team-empty-mention");
+            // The composer also has a Teams button below this popup.
+            let (_, tab) = d
+                .nodes()
+                .into_iter()
+                .filter(|(_, n)| {
+                    n.role() == Role::Button && n.label() == Some(assets::t("team.hub"))
+                })
+                .min_by(|(_, a), (_, b)| {
+                    crate::test_driver::center(a)
+                        .1
+                        .total_cmp(&crate::test_driver::center(b).1)
+                })
+                .expect("full directory tab");
+            d.click_node(&tab);
+            settle(&mut d);
+            d.node(Role::Button, "@对账专员");
+        }
+        d.click(
+            Role::Button,
+            if specialist {
+                "@测试专员"
+            } else {
+                "@支付排查"
+            },
+        );
+        settle(&mut d);
+        assert_eq!(d.app.0.selected, parent);
+        assert_eq!(d.app.0.drafts[&parent], "保留草稿 ");
+        let mut previews = 0;
+        while let Ok(command) = wire.try_recv() {
+            if let Command::Rpc(_, method, params) = command {
+                assert!(!matches!(
+                    method,
+                    "workflows.start"
+                        | "workflows.startSpecialist"
+                        | "threads.send"
+                        | "threads.setOption"
+                ));
+                if method == "workflows.previewTeam" {
+                    previews += 1;
+                    assert_eq!(params["templateId"], "wf-team");
+                    assert_eq!(
+                        params["specialistId"].as_str(),
+                        specialist.then_some("tests")
+                    );
+                    assert_eq!(params["policy"]["access"]["inherit"], parent);
+                }
+            }
+        }
+        assert_eq!(previews, 1);
+        if specialist {
+            d.click(Role::Button, assets::t("common.cancel"));
+            settle(&mut d);
+            d.click(Role::MultilineTextInput, assets::t("native.messageLabel"));
+            d.key(cpui::Key::End);
+            d.type_text("@");
+            settle(&mut d);
+            assert!(bounds(&d.ctx, "@测试专员").y0 < bounds(&d.ctx, "@支付排查").y0);
+        }
+    }
+}
+
+#[test]
+fn mention_category_keeps_distinct_namesakes_and_only_one_shared_specialist() {
+    use crate::{
+        backend::{Backend, Command},
+        workflows::Request,
+    };
+    let mut app = with_team("dark");
+    super::files::gallery_settings(&mut app.0);
+    app.0.snapshot_ready = true;
+    let mut first = team();
+    first.name = "支付审查".into();
+    let roster = first.team.as_mut().unwrap();
+    roster.specialists.retain(|role| role.id == "tests");
+    roster.specialist_types = Some([("tests".into(), "Quality".into())].into());
+    roster.specialist_aliases = Some([("tests".into(), "Scout".into())].into());
+    let mut other = first.clone();
+    other.id = "other".into();
+    other.name = "退款审查".into();
+    other.team.as_mut().unwrap().specialists[0]
+        .options
+        .insert("model".into(), "opus".into());
+    let mut profile = first.clone();
+    profile.id = "profile".into();
+    profile.name = "独立资料".into();
+    profile.team.as_mut().unwrap().profile_only = Some(true);
+    let shared = profile
+        .team
+        .as_ref()
+        .unwrap()
+        .specialist_key(&profile, "tests");
+    first.team.as_mut().unwrap().specialist_links = Some([("tests".into(), shared)].into());
+    app.0.workflow_reply(
+        Request::Templates,
+        json!({"templates":[first, other, profile]}),
+    );
+    let (backend, mut wire) = Backend::recording();
+    app.0.backend = Some(backend);
+    let mut d = crate::test_driver::Driver::with_size(app, 1330., 980.);
+    let settle = |d: &mut crate::test_driver::Driver<Fixture>| {
+        for _ in 0..4 {
+            d.frame();
+        }
+    };
+    settle(&mut d);
+    d.click(Role::MultilineTextInput, assets::t("native.messageLabel"));
+    d.type_text("@qUaLiTy");
+    settle(&mut d);
+    let buttons = labels(&d.ctx, Role::Button);
+    assert_eq!(
+        buttons.iter().filter(|s| s.as_str() == "@测试专员").count(),
+        2
+    );
+    assert!(!buttons.iter().any(|s| s == "@独立资料"));
+    assert!(buttons.iter().any(|s| s == "@支付审查"));
+    assert!(buttons.iter().any(|s| s == "@退款审查"));
+    let nodes = d.nodes();
+    let text = nodes
+        .iter()
+        .filter(|(_, n)| n.label() == Some("@测试专员"))
+        .filter_map(|(_, n)| n.description())
+        .collect::<Vec<_>>()
+        .join("\n");
+    for part in ["Scout", "独立资料", "退款审查", "Claude Opus", "Quality"] {
+        assert!(text.contains(part), "missing {part}");
+    }
+    d.key(cpui::Key::Down);
+    d.key(cpui::Key::Tab);
+    settle(&mut d);
+    let params = std::iter::from_fn(|| wire.try_recv().ok())
+        .find_map(|c| match c {
+            Command::Rpc(_, "workflows.previewTeam", params) => Some(params),
+            _ => None,
+        })
+        .expect("keyboard selection opens the second namesake");
+    assert_eq!(params["templateId"], "other");
+    assert_eq!(params["specialistId"], "tests");
+}
+
+#[test]
+fn mention_directory_stays_out_of_paste_and_code_and_keeps_the_draft_on_escape() {
+    struct Page(Conversation);
+    impl App for Page {
+        fn ui(&mut self, ui: &mut cpui::Ui<'_>) {
+            // Keep even the image-paste check off the system clipboard.
+            ui.copy_text("");
+            self.0.render(ui);
+        }
+    }
+    let mut app = with_team("light");
+    super::files::gallery_settings(&mut app.0);
+    app.0.snapshot_ready = true;
+    app.0.workflow_reply(
+        crate::workflows::Request::Templates,
+        json!({"templates":[team()]}),
+    );
+    let (backend, _wire) = crate::backend::Backend::recording();
+    app.0.backend = Some(backend);
+    let parent = app.0.selected.clone();
+    let mut d = crate::test_driver::Driver::with_size(Page(app.0), 1250., 930.);
+    let settle = |d: &mut crate::test_driver::Driver<Page>| {
+        for _ in 0..4 {
+            d.frame();
+        }
+    };
+    let visible = |d: &crate::test_driver::Driver<Page>| {
+        labels(&d.ctx, Role::Button)
+            .iter()
+            .any(|s| s == "@测试专员")
+    };
+    settle(&mut d);
+    d.click(Role::MultilineTextInput, assets::t("native.messageLabel"));
+    d.ctx.input.shortcuts.push(cpui::Shortcut::command('v'));
+    d.type_text("保留 @测试专员");
+    settle(&mut d);
+    assert!(!visible(&d));
+    d.type_text(" `示例 @测试专员");
+    settle(&mut d);
+    assert!(!visible(&d));
+    d.type_text("` @测试专员");
+    settle(&mut d);
+    assert!(visible(&d));
+    d.key(cpui::Key::Escape);
+    settle(&mut d);
+    assert!(!visible(&d));
+    assert_eq!(
+        d.app.0.drafts[&parent],
+        "保留 @测试专员 `示例 @测试专员` @测试专员"
+    );
+}
+
+#[test]
+fn per_launch_pins_replace_the_roster_only_after_the_updated_preview() {
+    use crate::{
+        backend::{Backend, Command},
+        test_driver::Driver,
+    };
+    let mut app = with_magpie_team();
+    super::files::gallery_settings(&mut app.0);
+    app.0.snapshot_ready = true;
+    let cwd = "C:/demo/Atlas/isolated-worktree";
+    app.0.product.thread.as_mut().unwrap().cwd = Some(cwd.into());
+    let (backend, mut wire) = Backend::recording();
+    app.0.backend = Some(backend);
+    let mut template = team();
+    template.name = "方案设计团队".into();
+    let tm = template.team.as_mut().unwrap();
+    tm.consensus = Some(true);
+    tm.required_specialists = Some(vec!["ledger".into()]);
+    tm.specialists.truncate(2);
+    tm.specialists[0].title = "GPT 方案设计师".into();
+    tm.specialists[1].title = "Claude 方案设计师".into();
+    app.0.product.workflows.templates = vec![template.clone()];
+    assert!(app.0.choose_workflow("wf-team"));
+    let mut d = Driver::with_size(app, 1560., 1060.);
+    let settle = |d: &mut Driver<Fixture>| {
+        for _ in 0..5 {
+            d.frame();
+        }
+    };
+    let mut next = |method| {
+        std::iter::from_fn(|| wire.try_recv().ok())
+            .find_map(|c| match c {
+                Command::Rpc(id, m, p) if m == method => Some((id, p)),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing {method}"))
+    };
+    let payload = |p: &serde_json::Value, token: &str| {
+        json!({"templateId":"wf-team","templateUpdatedAt":7,"cwd":cwd,"mode":"analysis","models":{},"policy":p["policy"],
+    "members":[{"roleId":"coordinator","role":"coordinator","title":"技术负责人","agentId":"magpie","options":{"model":"fable"},"access":"read","planNote":false,"needsConfirmation":false,"conditional":false},
+        {"roleId":"ledger","role":"specialist","title":"GPT 方案设计师","agentId":"codex","options":{"model":"gpt-6.3-astra","effort":"xhigh"},"access":"read","planNote":false,"needsConfirmation":false,"conditional":false},
+        {"roleId":"tests","role":"specialist","title":"Claude 方案设计师","agentId":"magpie","options":{"model":"claude/opus","effort":"max"},"access":"read","planNote":false,"needsConfirmation":false,"conditional":token=="first"}],
+    "sendBackLimit":3,"acceptanceLimit":2,"token":token})
+    };
+    settle(&mut d);
+    let (id, p) = next("workflows.previewTeam");
+    d.app.0.receive_reply(id, payload(&p, "first"));
+    settle(&mut d);
+    d.click(Role::MultilineTextInput, assets::t("team.task"));
+    d.type_text("对照实现和方案，分别列出证据，再核对分歧。");
+    settle(&mut d);
+    d.click(
+        Role::Button,
+        &format!("{} · Claude 方案设计师", assets::t("team.pinOnce")),
+    );
+    settle(&mut d);
+    assert!(
+        d.node(Role::Button, assets::t("workflow.run"))
+            .is_disabled()
+    );
+    std::thread::sleep(std::time::Duration::from_millis(245));
+    settle(&mut d);
+    let (id, p) = next("workflows.previewTeam");
+    assert_eq!(
+        p["policy"]["requiredSpecialists"],
+        json!(["ledger", "tests"])
+    );
+    d.app.0.receive_reply(id, payload(&p, "pinned"));
+    settle(&mut d);
+    d.node(
+        Role::Button,
+        &format!("{} · Claude 方案设计师", assets::t("team.unpinOnce")),
+    );
+    let label = format!(
+        "{} · Claude 方案设计师",
+        assets::t("workflow.sendBackLimit")
+    );
+    d.click(Role::SpinButton, &label);
+    d.key(cpui::Key::Down);
+    settle(&mut d);
+    std::thread::sleep(std::time::Duration::from_millis(245));
+    settle(&mut d);
+    let (id, p) = next("workflows.previewTeam");
+    assert_eq!(p["policy"]["specialistLimits"], json!({"tests":2}));
+    d.app.0.receive_reply(id, payload(&p, "limited"));
+    settle(&mut d);
+    assert_eq!(d.node(Role::SpinButton, &label).numeric_value(), Some(2.));
+    d.click(Role::MultilineTextInput, assets::t("team.task"));
+    d.ctx.input.pointer = None;
+    settle(&mut d);
+    save(&d.r, "team-temporary-roster");
+    d.click(Role::Button, assets::t("workflow.run"));
+    let (_, p) = next("workflows.start");
+    assert_eq!(
+        p["task"]["team"]["policy"]["requiredSpecialists"],
+        json!(["ledger", "tests"])
+    );
+    assert_eq!(p["task"]["team"]["preview"], "limited");
+    assert_eq!(
+        p["task"]["team"]["policy"]["specialistLimits"],
+        json!({"tests":2})
+    );
+    assert_eq!(d.app.0.product.workflows.templates[0], template);
+}
+
+#[test]
+fn compare_reports_uses_the_specialists_limits_and_links_to_each_session() {
+    let mut app = with_team("light");
+    let mut run = accepting_run();
+    let saved = run.template.team.as_mut().unwrap();
+    saved.consensus = Some(true);
+    saved.specialists[0].title = "架构专员".into();
+    let mut a = saved.specialists[0].clone();
+    a.next = vec!["synthesis".into()];
+    a.title = "架构专员".into();
+    let mut b = saved.specialists[1].clone();
+    b.next = a.next.clone();
+    let mut join = saved.synthesis.clone();
+    join.send_back = vec!["ledger".into(), "tests".into()];
+    join.send_back_limit = 100;
+    run.template.steps = vec![a, b, join];
+    let t = run.team.as_mut().unwrap();
+    t.mode = arco_proto::rpc::WorkflowTeamMode::Analysis;
+    t.selection = Some(vec!["ledger".into(), "tests".into()]);
+    t.send_back_notes.clear();
+    run.status = arco_proto::rpc::WorkflowRunStatus::NeedsAttention;
+    run.steps.truncate(3);
+    for (i, (id, body)) in [
+        ("ledger", "同一请求重试时应沿用原 ID。"),
+        ("tests", "需要先验证重启后能否找回原 ID。"),
+        (
+            "synthesis",
+            "分歧集中在持久化时点，请补充重启后的恢复依据。",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        run.steps[i].step_id = id.into();
+        run.steps[i].result = Some(body.into());
+    }
+    run.steps[1].sent_back = 3;
+    run.steps[2].status = arco_proto::rpc::WorkflowStepStatus::NeedsAttention;
+    run.steps[2].rounds = 4;
+    run.steps[2].send_back_used = 3;
+    run.attention=vec![arco_proto::rpc::WorkflowAttention{step_id:"synthesis".into(),remedy:arco_proto::rpc::WorkflowRemedy::Decide,reason:"测试专员已退回 3/3 次。重启后能否复用原 ID 仍缺少验证，请决定是否保留这条分歧交付，或请相关专员继续核对。".into()}];
+    let (backend, mut wire) = crate::backend::Backend::recording();
+    app.0.backend = Some(backend);
+    app.0.workflow_updated(run);
+    app.0.product.workflows.page = Some(Page::Run("run-team".into()));
+    let mut d = crate::test_driver::Driver::with_size(app, 1550., 1100.);
+    for _ in 0..5 {
+        d.frame();
+    }
+    save(&d.r, "team-comparison");
+    let text = all_text(&d.ctx);
+    assert!(
+        text.contains("同一请求重试时应沿用原 ID。")
+            && text.contains("需要先验证重启后能否找回原 ID。")
+    );
+    assert!(text.contains("3/3"));
+    d.click(Role::TextInput, assets::t("team.sendBackReason"));
+    d.type_text("请核对恢复时点");
+    d.frame();
+    assert!(
+        d.node(Role::Button, assets::t("workflow.sendBack"))
+            .is_disabled()
+    );
+    d.click(Role::ComboBox, assets::t("workflow.sendBackTargets"));
+    d.frame();
+    d.click(Role::ListBoxOption, "测试专员");
+    d.frame();
+    d.click(Role::Button, assets::t("workflow.sendBack"));
+    let req = std::iter::from_fn(|| wire.try_recv().ok())
+        .find_map(|cmd| match cmd {
+            crate::backend::Command::Rpc(_, "workflows.decide", p) => Some(p),
+            _ => None,
+        })
+        .expect("manual return");
+    assert_eq!(req["decision"]["send_back_to"]["target"], "tests");
+    assert_eq!(req["note"], "请核对恢复时点");
+}
+
+#[test]
+fn quick_routes_explain_the_result_and_wait_for_the_same_preview() {
+    use crate::{
+        backend::{Backend, Command},
+        test_driver::Driver,
+    };
+    let mut app = with_magpie_team();
+    super::files::gallery_settings(&mut app.0);
+    app.0.snapshot_ready = true;
+    let cwd = "C:/demo/Atlas/isolated-worktree";
+    app.0.product.thread.as_mut().unwrap().cwd = Some(cwd.into());
+    let (backend, mut wire) = Backend::recording();
+    app.0.backend = Some(backend);
+    assert!(app.0.choose_workflow("wf-team"));
+    let mut d = Driver::with_size(app, 1500., 1020.);
+    let settle = |d: &mut Driver<Fixture>| {
+        for _ in 0..5 {
+            d.frame();
+        }
+    };
+    let mut next = || {
+        std::iter::from_fn(|| wire.try_recv().ok())
+            .find_map(|c| match c {
+                Command::Rpc(id, "workflows.previewTeam", p) => Some((id, p)),
+                Command::Rpc(_, "workflows.start", _) => {
+                    panic!("a strategy choice must not dispatch")
+                }
+                _ => None,
+            })
+            .expect("preview")
+    };
+    let mut members = vec![
+        json!({"roleId":"ledger","role":"specialist","title":"交易专员","agentId":"codex","options":{"model":"gpt-6.3-astra"},"access":"read","planNote":false,"needsConfirmation":false,"conditional":false}),
+        json!({"roleId":"tests","role":"specialist","title":"测试专员","agentId":"codex","options":{"model":"gpt-6.3-astra"},"access":"read","planNote":false,"needsConfirmation":false,"conditional":false}),
+        json!({"roleId":"synthesis","role":"synthesis","title":"汇总结论","agentId":"magpie","options":{"model":"opus"},"access":"read","planNote":false,"needsConfirmation":false,"conditional":false}),
+    ];
+    let payload = |p: &serde_json::Value, members: &[serde_json::Value]| json!({"templateId":"wf-team","templateUpdatedAt":7,"cwd":cwd,"mode":"analysis","models":{},"policy":p["policy"],"members":members,"sendBackLimit":3,"acceptanceLimit":2,"token":p["policy"]["route"]});
+    members.push(json!({"roleId":"coordinator","role":"coordinator","title":"技术负责人","agentId":"magpie","options":{"model":"fable"},"access":"read","planNote":false,"needsConfirmation":false,"conditional":false}));
+    settle(&mut d);
+    let (id, p) = next();
+    d.app.0.receive_reply(id, payload(&p, &members));
+    settle(&mut d);
+    assert!(all_text(&d.ctx).contains(assets::t("team.needTask")));
+    assert!(!labels(&d.ctx, Role::Slider).contains(&assets::t("settings.chatWidth").to_string()));
+    d.click(Role::MultilineTextInput, assets::t("team.task"));
+    d.type_text("核对退款与重试路径");
+    settle(&mut d);
+    for (key, value, hint, all) in [
+        ("team.delegate", "delegate", "team.hintDelegate", false),
+        ("team.consult", "consult", "team.hintConsult", true),
+        (
+            "team.parallel_review",
+            "parallel_review",
+            "team.hintParallel",
+            true,
+        ),
+        ("team.adaptive", "adaptive", "team.hintAdaptive", false),
+    ] {
+        let option = d.node(Role::RadioButton, assets::t(key));
+        assert!(!option.is_disabled(), "{key} should accept a selection");
+        d.click_node(&option);
+        settle(&mut d);
+        if !d
+            .node(Role::Button, assets::t("workflow.run"))
+            .is_disabled()
+        {
+            save(&d.r, "route-unexpected");
+            panic!(
+                "route {key}, before {:?}, after {:?}: {}",
+                option.bounds(),
+                d.node(Role::RadioButton, assets::t(key)).bounds(),
+                all_text(&d.ctx)
+            );
+        }
+        std::thread::sleep(std::time::Duration::from_millis(245));
+        settle(&mut d);
+        let (id, p) = next();
+        assert_eq!(p["policy"]["route"], value);
+        assert_eq!(p["policy"]["access"]["inherit"], d.app.0.selected);
+        d.app
+            .0
+            .receive_reply(id, payload(&p, &members[..if all { 3 } else { 4 }]));
+        settle(&mut d);
+        let text = all_text(&d.ctx);
+        assert!(text.contains(assets::t(hint)), "{key}: {text}");
+        assert_eq!(text.contains(assets::t("team.allParticipate")), all);
+        assert_eq!(text.contains("技术负责人"), !all);
+        assert!(
+            !d.node(Role::Button, assets::t("workflow.run"))
+                .is_disabled()
+        );
+        if all && value == "consult" {
+            save(&d.r, "team-chat-direct-consult");
+        }
+    }
+}
+
+#[test]
+fn delivery_is_scoped_to_one_revision_and_never_sends_on_read_or_retry() {
+    use crate::{
+        backend::{Backend, Command},
+        test_driver::Driver,
+    };
+    let mut app = with_team("light");
+    let mut run = accepting_run();
+    run.status = arco_proto::rpc::WorkflowRunStatus::Done;
+    run.steps.last_mut().unwrap().status = arco_proto::rpc::WorkflowStepStatus::Done;
+    run.team.as_mut().unwrap().origin_thread_id = Some("source".into());
+    app.0.workflow_updated(run.clone());
+    app.0.product.workflows.page = Some(Page::Run(run.id.clone()));
+    let (backend, mut wire) = Backend::recording();
+    app.0.backend = Some(backend);
+    let mut d = Driver::with_size(app, 1440., 990.);
+    let settle = |d: &mut Driver<Fixture>| {
+        for _ in 0..5 {
+            d.frame();
+        }
+    };
+    let mut calls = || {
+        std::iter::from_fn(|| wire.try_recv().ok())
+            .filter_map(|c| match c {
+                Command::Rpc(id, "workflows.delivery", p) => Some((id, p)),
+                Command::Rpc(_, "workflows.sendResult", _) => {
+                    panic!("opening reports must not send")
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    settle(&mut d);
+    let first = calls();
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].1["runVersion"], run.updated_at);
+    run.updated_at += 1;
+    d.app.0.workflow_updated(run.clone());
+    settle(&mut d);
+    let second = calls();
+    assert_eq!(second.len(), 1);
+    d.app.0.receive_reply(
+        first[0].0,
+        json!({"runId":run.id,"runVersion":run.updated_at-1,"reports":[]}),
+    );
+    d.app
+        .0
+        .reject_reply(second[0].0, "busy".into(), "busy".into());
+    settle(&mut d);
+    assert!(calls().is_empty());
+    d.click(Role::Button, assets::t("common.retry"));
+    settle(&mut d);
+    let retry = calls();
+    assert_eq!(retry.len(), 1);
+    let href = "docs/payment-retry.md";
+    d.app.0.receive_reply(retry[0].0,json!({"runId":run.id,"runVersion":run.updated_at,"reports":[
+        {"stepId":"author","title":"作者","terminal":true,"truncated":false,"body":"重复请求已复用同一幂等键。\n\n## 异常恢复\n\n恢复后先核对原订单状态，再发起后续操作。","links":[href]},
+        {"stepId":"verify","title":"验证","terminal":false,"truncated":false,"body":"已核对恢复路径。","links":[]}
+    ]}));
+    settle(&mut d);
+    d.node(Role::Button, href);
+    assert!(all_text(&d.ctx).contains(assets::t("team.hostNotRun")));
+    save(&d.r, "delivery-summary");
+    d.click(
+        Role::Button,
+        &format!("{} · 作者", assets::t("team.deliveryBody")),
+    );
+    settle(&mut d);
+    d.node(
+        Role::Button,
+        &format!("{} · 作者", assets::t("item.showLess")),
+    );
+    save(&d.r, "delivery-report-open");
+    assert!(calls().is_empty());
 }

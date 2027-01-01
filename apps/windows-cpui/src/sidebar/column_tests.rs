@@ -210,3 +210,63 @@ fn keyboard_reopens_the_selected_thread_over_usage() {
         assert_eq!(d.app.0.selected, "claude:2");
     }
 }
+
+#[test]
+fn a_quota_card_renames_the_agent_and_shows_the_confirmed_name() {
+    use crate::backend::{Backend, Command};
+
+    let id = "codex-0123456789abcdef";
+    let original = "Codex · account@example.test";
+    let mut app = render_tests::unscaled(render_tests::conversation_fixture());
+    app.product.agents = serde_json::from_value(json!([{
+        "id":id, "name":original, "kind":"codex", "installed":true,
+        "auth":{"state":"ok", "methods":[], "email":"account@example.test"},
+        "capabilities":{"imageInput":true, "midTurnInput":true, "resume":true, "listSessions":true},
+        "rateLimits":[{"label":"7d", "usedPercent":50}]
+    }]))
+    .unwrap();
+    app.product.settings["agents"][id] = json!({"enabled": true});
+    app.product.connected = true;
+    let (backend, mut sent) = Backend::recording();
+    app.backend = Some(backend);
+    let mut d = Driver::with_size(Shown(app), 1100., 720.);
+    d.click(Role::Button, "套餐限额");
+    d.frame();
+    let title = d.node(Role::Button, original);
+    d.ctx.input.pointer = Some(crate::test_driver::center(&title));
+    d.ctx.input.secondary = true;
+    d.frame();
+    d.ctx.input.secondary = false;
+    d.frame();
+    d.click(Role::MenuItem, "重命名");
+    d.frame();
+
+    assert_eq!(d.node(Role::TextInput, "重命名").value(), Some(original));
+    d.click(Role::TextInput, "重命名");
+    d.key(cpui::Key::SelectAll);
+    d.type_text("个人号");
+    d.click(Role::Button, "保存");
+    let request = std::iter::from_fn(|| sent.try_recv().ok()).find_map(|command| match command {
+        Command::Rpc(_, "settings.update", params) => Some(params),
+        _ => None,
+    });
+    assert_eq!(
+        request,
+        Some(json!({"patch":{"agents":{(id):{"name":"个人号"}}}}))
+    );
+
+    let mut agents = d.app.0.product.agents.clone();
+    agents[0].name = "个人号".into();
+    d.app
+        .0
+        .server_event(arco_proto::rpc::ServerEvent::AgentsUpdated { agents });
+    d.frame();
+    d.click(Role::Button, "套餐限额");
+    d.frame();
+    d.node(Role::Button, "个人号");
+    assert!(
+        !d.nodes()
+            .iter()
+            .any(|(_, node)| node.label() == Some(original))
+    );
+}

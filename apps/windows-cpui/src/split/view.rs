@@ -56,8 +56,8 @@ impl Conversation {
             return true;
         }
         self.side_open()
-            || self.child.visible() && ui.window_size().0 >= 768.
-            || self.workspace.open && !self.child.visible() && !self.workspace_sheet_needed(ui)
+            || self.child_panel_open() && ui.window_size().0 >= 768.
+            || self.workspace_panel_open(ui)
     }
 
     /// Whether the conversation has so little height that its messages need what the composer can
@@ -105,7 +105,7 @@ impl Conversation {
         } else if self.side_open() {
             let wide = self.beside(ui);
             self.with_card(ui, 0.36, |view, ui| view.side_ui(ui, wide));
-        } else if self.child.visible() {
+        } else if self.child_panel_open() {
             self.with_card(ui, 0.4, Self::child_ui);
         } else {
             self.with_card(ui, 0.42, Self::workspace_ui);

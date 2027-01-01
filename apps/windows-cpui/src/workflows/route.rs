@@ -84,6 +84,189 @@ pub(super) fn format_elapsed(ms: u64) -> String {
     }
 }
 
+/// Group by forward dependencies, preserving the saved order inside each stage.
+/// Send-backs are annotations, never prerequisites for the first pass.
+pub(super) fn custom_stages(steps: &[WorkflowStep]) -> Vec<Vec<usize>> {
+    let index: BTreeMap<_, _> = steps
+        .iter()
+        .enumerate()
+        .map(|(i, s)| (s.id.as_str(), i))
+        .collect();
+    let mut incoming = vec![0usize; steps.len()];
+    for target in steps.iter().flat_map(|s| &s.next) {
+        if let Some(&i) = index.get(target.as_str()) {
+            incoming[i] += 1;
+        }
+    }
+    let mut stages = Vec::new();
+    let mut group: Vec<_> = (0..steps.len()).filter(|&i| incoming[i] == 0).collect();
+    while !group.is_empty() {
+        let mut next = Vec::new();
+        for &i in &group {
+            for id in &steps[i].next {
+                if let Some(&j) = index.get(id.as_str()) {
+                    incoming[j] -= 1;
+                    if incoming[j] == 0 {
+                        next.push(j);
+                    }
+                }
+            }
+        }
+        stages.push(group);
+        // Match the saved order even when different parents release siblings.
+        next.sort_unstable();
+        group = next;
+    }
+    // Keep every card accessible even in a malformed draft.
+    let rest: Vec<_> = (0..steps.len()).filter(|&i| incoming[i] > 0).collect();
+    if !rest.is_empty() {
+        stages.push(rest);
+    }
+    stages
+}
+
+pub(super) fn custom_route(
+    ui: &mut Ui<'_>,
+    steps: &[WorkflowStep],
+    run: Option<&WorkflowRun>,
+    selected: Option<&str>,
+    coordinated: bool,
+) -> Option<String> {
+    let stages = custom_stages(steps);
+    let mut clicked = None;
+    let theme = ui.theme();
+    ui.column().w_fill().gap(8).children(|ui| {
+        if !coordinated {
+            header_strip(ui, run, stages.len());
+        } else {
+            ui.text(assets::t("team.delivery"))
+                .font_semibold()
+                .text_size(13.);
+        }
+        if steps.is_empty() {
+            ui.column()
+                .w_fill()
+                .py(22)
+                .gap(8)
+                .items_center()
+                .children(|ui| {
+                    let mark =
+                        assets::icon_color_at(ui, "layers", false, theme.muted_foreground, 22.);
+                    ui.image(&mark).size(22, 22);
+                    ui.text(assets::t("team.emptyCustom"))
+                        .text_size(12.)
+                        .muted()
+                        .w_fill();
+                });
+            return;
+        }
+        let names = |ids: &[String]| {
+            ids.iter()
+                .filter_map(|id| steps.iter().find(|s| s.id == *id))
+                .map(|s| s.title.as_str())
+                .collect::<Vec<_>>()
+                .join(" · ")
+        };
+        for (at, group) in stages.iter().enumerate() {
+            let state = |i: usize| run.and_then(|r| super::step_state(r, i, &steps[i]));
+            let statuses: Vec<_> = group.iter().map(|&i| state(i).map(|s| s.status)).collect();
+            let tone = if run.is_some() {
+                stage_tone(&statuses, false)
+            } else {
+                StageTone::Preview
+            };
+            let title = assets::t("team.stage")
+                .replace("{n}", &(at + 1).to_string())
+                .replace("{total}", &stages.len().to_string());
+            let parallel = group.len() > 1;
+            draw_stage(
+                ui,
+                tone,
+                &title,
+                if parallel {
+                    assets::t("workflow.parallel")
+                } else {
+                    ""
+                },
+                None,
+                at + 1 < stages.len(),
+                |ui| {
+                    for &i in group {
+                        let step = &steps[i];
+                        let current = state(i);
+                        let options =
+                            run.and_then(|r| super::team_run::effective_options(r, &step.id));
+                        let node = Node {
+                            step,
+                            agent: step.agent_id.as_deref(),
+                            model_effort: if step.kind == WorkflowStepKind::Human {
+                                assets::t("team.you").into()
+                            } else {
+                                model_effort_label(step, options, None)
+                            },
+                            status: current.map(|s| s.status),
+                            rounds: current.map_or(0, |s| s.rounds),
+                            elapsed_ms: current
+                                .and_then(|s| s.metrics.as_ref())
+                                .map_or(0, |m| m.elapsed_ms),
+                            cwd: current.and_then(|s| s.cwd.as_deref()),
+                            skipped: false,
+                            optional: false,
+                            result: false,
+                            inert: false,
+                            tag: (!step.send_back.is_empty()).then(|| {
+                                (
+                                    format!(
+                                        "{}/{}",
+                                        current.map_or(0, |s| s.send_back_used),
+                                        step.send_back_limit
+                                    ),
+                                    theme.muted_foreground,
+                                )
+                            }),
+                        };
+                        if ui.key(&step.id, |ui| draw_role_row(ui, &node, selected, parallel)) {
+                            clicked = Some(step.id.clone());
+                        }
+                        if !step.next.is_empty()
+                            && (parallel
+                                || step.next.len() > 1
+                                || stages.get(at + 1).is_some_and(|next| {
+                                    next.len() != 1 || steps[next[0]].id != step.next[0]
+                                }))
+                        {
+                            branch_note(
+                                ui,
+                                "corner-down-right",
+                                &format!(
+                                    "{} → {}",
+                                    assets::t("workflow.onComplete"),
+                                    names(&step.next)
+                                ),
+                                theme.muted_foreground,
+                            );
+                        }
+                        if !step.send_back.is_empty() {
+                            branch_note(
+                                ui,
+                                "undo-2",
+                                &format!(
+                                    "{} → {}",
+                                    assets::t("workflow.back"),
+                                    names(&step.send_back)
+                                ),
+                                theme.danger,
+                            );
+                        }
+                    }
+                },
+            );
+        }
+        footer_hint(ui, run);
+    });
+    clicked
+}
+
 /// Draws the route and returns the role the user clicked.
 pub(super) fn route(
     ui: &mut Ui<'_>,
@@ -96,9 +279,13 @@ pub(super) fn route(
     let selection = rt.and_then(|t| t.selection.as_ref());
     let policy = rt.and_then(|t| t.policy.as_ref());
     let writers = policy.is_some_and(|p| p.writers.is_some());
-    let direct_no_writers = !writers && policy.is_some_and(|p| p.route == TeamRoute::Direct);
+    let direct_no_writers = !writers
+        && selection.is_some_and(Vec::is_empty)
+        && policy.is_some_and(|p| p.route == TeamRoute::Direct);
     let has_coordinator = rt.is_none_or(|t| {
-        t.members.is_empty() || t.members.iter().any(|m| m.role_id == TEAM_COORDINATOR)
+        t.members.iter().any(|m| m.role_id == TEAM_COORDINATOR)
+            || (t.members.is_empty()
+                && run.is_some_and(|r| r.steps.iter().any(|s| s.step_id == TEAM_COORDINATOR)))
     });
     let none_chosen = selection.is_some_and(Vec::is_empty);
 
@@ -151,6 +338,15 @@ pub(super) fn route(
 
     // Collect parallel steps for Stage 1 (either parallel writers or team specialists).
     let dispatched = selection.is_some() && policy.is_some_and(|p| p.route == TeamRoute::Delegate);
+    let required = |id: &str| {
+        // Delegated job ids are local to this run. The required flag belongs
+        // to the original specialist that owns the assignment.
+        let selected = selection.and_then(|ids| ids.iter().position(|s| s == id));
+        let source = selected
+            .and_then(|i| rt?.assignments.get(i))
+            .map_or(id, |a| a.role.as_str());
+        team.participates(source, mode) && team.required(source)
+    };
     let parallel_steps: Vec<&WorkflowStep> = if direct_no_writers {
         Vec::new()
     } else if let Some(run) = run.filter(|_| writers) {
@@ -158,22 +354,40 @@ pub(super) fn route(
             .steps
             .iter()
             .zip(&run.steps)
-            .filter(|(_, s)| s.cwd.is_some())
+            .filter(|(d, s)| s.cwd.is_some() || required(&d.id))
             .map(|(d, _)| d)
             .collect()
     } else {
         team.specialists
             .iter()
+            .filter(|s| team.participates(&s.id, mode))
             .filter(|s| !dispatched || selection.is_some_and(|ids| ids.contains(&s.id)))
             .collect()
     };
 
+    let pinned = parallel_steps.iter().filter(|s| required(&s.id)).count();
+    let has_pins = pinned > 0;
     let show_orchestrate = has_coordinator || !parallel_steps.is_empty();
 
     ui.column().w_fill().gap(8).children(|ui| {
-        // Compact header distinguishing preview blueprint vs live execution.
-        header_strip(ui, run, mode);
-
+        let exchange = team.consensus == Some(true)
+            && (run.is_none_or(|r| {
+                r.template
+                    .steps
+                    .iter()
+                    .any(|s| s.id == team.synthesis.id && !s.send_back.is_empty())
+            }));
+        if mode != WorkflowTeamMode::Custom {
+            header_strip(
+                ui,
+                run,
+                if mode == WorkflowTeamMode::Analysis {
+                    2
+                } else {
+                    3 + usize::from(exchange)
+                },
+            );
+        }
         // Stage 1: Orchestrate (coordinator + parallel specialists/writers).
         if show_orchestrate {
             let mut stage1_statuses: Vec<Option<S>> = Vec::new();
@@ -212,14 +426,20 @@ pub(super) fn route(
             } else {
                 assets::t("route.stageOrchestrate")
             };
-            let subtitle = if run.is_none() {
-                assets::t("route.optionalCount").replace("{n}", &team.specialists.len().to_string())
+            let subtitle = if run.is_none() && has_pins {
+                format!(
+                    "{} · {pinned}/{}",
+                    assets::t("team.mustJoin"),
+                    parallel_steps.len()
+                )
+            } else if run.is_none() {
+                assets::t("route.optionalCount").replace("{n}", &parallel_steps.len().to_string())
             } else if none_chosen && !writers {
                 assets::t("team.noneSelected").to_owned()
             } else if writers || selection.is_some() {
                 assets::t("route.parallelCount").replace("{n}", &selected_count.to_string())
             } else {
-                assets::t("team.choosing").replace("{n}", &team.specialists.len().to_string())
+                assets::t("team.choosing").replace("{n}", &parallel_steps.len().to_string())
             };
             let right = stage_right(run, tone, stage1_ms);
 
@@ -247,7 +467,10 @@ pub(super) fn route(
                         clicked = Some(team.coordinator.id.clone());
                     }
                     // Direct-answer branch hint in Analysis mode.
-                    if mode == WorkflowTeamMode::Analysis && (selection.is_none() || none_chosen) {
+                    if !has_pins
+                        && mode == WorkflowTeamMode::Analysis
+                        && (selection.is_none() || none_chosen)
+                    {
                         let ink = if none_chosen {
                             theme.success.mix(theme.foreground, 0.22)
                         } else {
@@ -258,12 +481,20 @@ pub(super) fn route(
                 }
 
                 if !par_data.is_empty() {
-                    let group_label = assets::t(if writers {
+                    let group_label = assets::t(if has_pins {
+                        "team.role.specialist"
+                    } else if writers {
                         "team.parallelOptions"
                     } else {
                         "team.specialists"
                     });
-                    let group_state = if selection.is_none() && !writers {
+                    let group_state = if selection.is_none() && has_pins {
+                        format!(
+                            "{} {pinned}/{}",
+                            assets::t("team.mustJoin"),
+                            parallel_steps.len()
+                        )
+                    } else if selection.is_none() && !writers {
                         assets::t("team.ifSelected").to_owned()
                     } else if none_chosen && !writers {
                         assets::t("team.noneSelected").to_owned()
@@ -304,9 +535,12 @@ pub(super) fn route(
                                     elapsed_ms: *elapsed_ms,
                                     cwd: cwd.as_deref(),
                                     skipped: *skipped,
-                                    optional: selection.is_none() && !writers,
+                                    optional: selection.is_none()
+                                        && !writers
+                                        && !required(&step.id),
                                     result: false,
-                                    tag: None,
+                                    tag: required(&step.id)
+                                        .then(|| (assets::t("team.mustJoin").into(), theme.accent)),
                                     inert: *inert,
                                 };
                                 if ui.key(&step.id, |ui| draw_role_row(ui, &n, selected, true)) {
@@ -340,8 +574,10 @@ pub(super) fn route(
             });
         }
 
-        // Mode A: Analysis -> Stage 2: Synthesis.
-        if mode == WorkflowTeamMode::Analysis {
+        if mode == WorkflowTeamMode::Custom && !exchange {
+            return;
+        }
+        if mode == WorkflowTeamMode::Analysis || exchange {
             let (agent, model_effort, status, rounds, elapsed_ms, cwd, inert) =
                 make(&team.synthesis, &team.coordinator);
             let tone = if run.is_none() {
@@ -349,7 +585,9 @@ pub(super) fn route(
             } else {
                 stage_tone(&[status], none_chosen)
             };
-            let subtitle = if run.is_none() {
+            let subtitle = if run.is_none() && exchange && mode != WorkflowTeamMode::Analysis {
+                assets::t("team.optional")
+            } else if run.is_none() && !has_pins {
                 assets::t("team.joinIfAny")
             } else if none_chosen {
                 assets::t("team.skipped")
@@ -360,11 +598,21 @@ pub(super) fn route(
             draw_stage(
                 ui,
                 tone,
-                &team.synthesis.title,
+                if exchange && (mode != WorkflowTeamMode::Analysis || run.is_some()) {
+                    assets::t("team.exchange")
+                } else {
+                    &team.synthesis.title
+                },
                 subtitle,
                 right.as_deref(),
-                false,
+                mode == WorkflowTeamMode::Implementation,
                 |ui| {
+                    if exchange && run.is_none() {
+                        ui.text(assets::t("team.exchangeTrigger"))
+                            .text_size(11.5)
+                            .muted()
+                            .w_fill();
+                    }
                     let n = Node {
                         step: &team.synthesis,
                         agent: agent.as_deref(),
@@ -386,8 +634,12 @@ pub(super) fn route(
                     }
                 },
             );
-            footer_hint(ui, run);
-            return;
+            if mode != WorkflowTeamMode::Implementation {
+                if mode != WorkflowTeamMode::Custom {
+                    footer_hint(ui, run);
+                }
+                return;
+            }
         }
 
         // Mode B: Implementation -> Stage 2 (Implement & Review loop) + Stage 3 (Delivery).
@@ -422,26 +674,21 @@ pub(super) fn route(
         };
         let refine_right = stage_right(run, refine_tone, refine_ms);
 
-        let verify_tag = rt.and_then(|t| t.evidence.as_ref()).and_then(|e| {
-            if e.failure.is_some() {
-                Some((assets::t("team.verdictFail").to_owned(), theme.danger))
-            } else if let Some(code) = e.exit_code {
-                let ink = if code == 0 {
-                    theme.success
-                } else {
-                    theme.danger
-                };
-                Some((format!("exit {code}"), ink))
-            } else {
-                None
-            }
-        });
+        let verify_tag = rt
+            .filter(|team| {
+                verify_data.2 == Some(S::Done)
+                    || team.evidence.as_ref().is_some_and(|e| e.failure.is_some())
+            })
+            .map(|team| {
+                let (key, ink) = super::team_run::check_label(team, &theme);
+                (assets::t(key).to_owned(), ink)
+            });
         let review_tag = Some((
             format!(
                 "{} {review_used}/{review_limit}",
                 assets::t("workflow.back")
             ),
-            if review_used > 0 {
+            if review_used > 0 && refine_tone != StageTone::Done {
                 theme.danger
             } else {
                 theme.muted_foreground
@@ -482,7 +729,9 @@ pub(super) fn route(
                     }
                 }
                 // Compact send-back loop feedback strip (never overflows right edge).
-                let loop_ink = if review_used > 0 || review_data.2 == Some(S::AwaitingFix) {
+                let loop_ink = if (review_used > 0 && refine_tone != StageTone::Done)
+                    || review_data.2 == Some(S::AwaitingFix)
+                {
                     theme.danger
                 } else {
                     theme.muted_foreground
@@ -567,7 +816,7 @@ pub(super) fn route(
     clicked
 }
 
-fn header_strip(ui: &mut Ui<'_>, run: Option<&WorkflowRun>, mode: WorkflowTeamMode) {
+fn header_strip(ui: &mut Ui<'_>, run: Option<&WorkflowRun>, count: usize) {
     let theme = ui.theme();
     let (badge_text, badge_ink) = match run {
         None => (assets::t("route.preview"), theme.muted_foreground),
@@ -616,14 +865,8 @@ fn header_strip(ui: &mut Ui<'_>, run: Option<&WorkflowRun>, mode: WorkflowTeamMo
                     .tabular_nums(true)
                     .muted();
             } else {
-                let stages_label = assets::t("route.stageCount").replace(
-                    "{total}",
-                    if mode == WorkflowTeamMode::Analysis {
-                        "2"
-                    } else {
-                        "3"
-                    },
-                );
+                let stages_label =
+                    assets::t("route.stageCount").replace("{total}", &count.to_string());
                 ui.text(stages_label).text_size(11.5).muted().truncate();
             }
             ui.spacer();
@@ -873,6 +1116,7 @@ fn branch_note(ui: &mut Ui<'_>, icon_name: &str, text: &str, ink: Color) {
             ui.image(&icon).size(12, 12);
             ui.column().w_fill().min_w(0).children(|ui| {
                 ui.text(text)
+                    .tooltip(text)
                     .text_size(11.5)
                     .text_color(ink)
                     .truncate()

@@ -546,7 +546,7 @@ impl Conversation {
         }
     }
 
-    pub(super) fn begin_rename(&mut self, ui: &mut Ui<'_>, kind: &str, id: &str, name: &str) {
+    pub(crate) fn begin_rename(&mut self, ui: &mut Ui<'_>, kind: &str, id: &str, name: &str) {
         for (key, value) in [
             ("rename:kind", kind),
             ("rename:id", id),
@@ -595,19 +595,28 @@ impl Conversation {
                         .get("rename:id")
                         .cloned()
                         .unwrap_or_default();
-                    if self
+                    match self
                         .product
                         .dialogs
                         .fields
                         .get("rename:kind")
-                        .is_some_and(|kind| kind == "project")
+                        .map(String::as_str)
                     {
-                        self.action("projects.update", json!({"path":id,"name":value.trim()}));
-                    } else {
-                        self.action(
+                        Some("project") => {
+                            self.action("projects.update", json!({"path":id,"name":value.trim()}))
+                        }
+                        Some("agent") => {
+                            if self.product.connected
+                                && !self.settings_read_only()
+                                && self.product.agents.iter().any(|agent| agent.id == id)
+                            {
+                                self.save_agent_config(&id, json!({"name":value.trim()}));
+                            }
+                        }
+                        _ => self.action(
                             "threads.update",
                             json!({"threadId":id,"title":value.trim()}),
-                        );
+                        ),
                     }
                     ui.close_dialog("rename");
                 }

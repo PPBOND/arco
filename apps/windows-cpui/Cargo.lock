@@ -344,6 +344,7 @@ dependencies = [
  "mime_guess",
  "notify",
  "open",
+ "pulldown-cmark",
  "regex",
  "reqwest",
  "rusqlite",

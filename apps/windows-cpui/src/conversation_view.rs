@@ -98,7 +98,9 @@ impl Conversation {
             ui.scoped_key(("primary-conversation", drawn), |ui| {
                 self.show_again(ui);
                 self.conversation_inner(ui, width, right);
-                if !self.selected.is_empty() || self.product.new_thread_open {
+                if (!self.selected.is_empty() || self.product.new_thread_open)
+                    && !self.wide_team_launch()
+                {
                     self.column_grips(ui, width);
                 }
             });

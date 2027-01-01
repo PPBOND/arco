@@ -116,10 +116,10 @@ impl Pane {
     }
 
     /// Whether something stands beside this conversation.
-    fn panel(&self) -> bool {
+    fn panel(&self, preview: Option<u64>) -> bool {
         self.panel_picker
             || self.workspace.open
-            || self.child.visible()
+            || (self.child.visible() && preview != Some(self.view))
             || self.product.side_chat.open()
     }
 }
@@ -144,6 +144,10 @@ pub(crate) struct Split {
     earlier: Vec<u64>,
     /// The pane that has something beside it. The window has room for one side panel.
     holder: Option<u64>,
+    /// A task dialog borrows its pane's child timeline, never the window's side panel.
+    /// Keep the displaced drawer subscribed until it can resume in that same view.
+    pub(crate) covered_drawer: Option<Box<crate::child::State>>,
+    pub(crate) preview_places: std::collections::VecDeque<(String, crate::reading::Place)>,
     parked: Vec<(u64, Box<Pane>)>,
     /// The ID last given to a pane.
     given: u64,
@@ -209,6 +213,7 @@ impl Split {
     pub(crate) fn threads(&self) -> impl Iterator<Item = &String> {
         self.others()
             .flat_map(|pane| [&pane.selected, &pane.child.id])
+            .chain(self.covered_drawer.iter().map(|drawer| &drawer.id))
     }
 
     fn ids(&self) -> impl ExactSizeIterator<Item = u64> + use<> {
@@ -486,6 +491,9 @@ impl Conversation {
     }
 
     fn leave_pane(&mut self) {
+        if self.previewing_task() {
+            self.split.covered_drawer = None;
+        }
         self.retain_current_session();
         self.cancel_main_history();
         self.close_find();
@@ -505,7 +513,8 @@ impl Conversation {
 
     /// Closes what stands beside the other conversations. The window has room for one side panel.
     pub(crate) fn close_beside_others(&mut self) {
-        if self.split.others().any(Pane::panel) {
+        let preview = self.task_preview_owner();
+        if self.split.others().any(|pane| pane.panel(preview)) {
             self.each_other_pane(|view| {
                 if view.beside_open() {
                     view.close_beside();
@@ -515,10 +524,14 @@ impl Conversation {
         }
     }
 
+    pub(crate) fn child_panel_open(&self) -> bool {
+        self.child.visible() && !self.previewing_task()
+    }
+
     fn beside_open(&self) -> bool {
         self.panel_picker
             || self.workspace.open
-            || self.child.visible()
+            || self.child_panel_open()
             || self.product.side_questions.shown()
     }
 
@@ -530,7 +543,8 @@ impl Conversation {
             return;
         }
         let split = &self.split;
-        let waiting = split.parked.iter().filter(|(_, pane)| pane.panel());
+        let preview = self.task_preview_owner();
+        let waiting = split.parked.iter().filter(|(_, pane)| pane.panel(preview));
         let own = self.beside_open().then_some(split.current);
         let mut open = own.into_iter().chain(waiting.map(|(id, _)| *id));
         let first = open.next();
@@ -654,6 +668,20 @@ impl Conversation {
 
     /// Closes the panes whose conversation is gone, except the last one.
     pub(crate) fn close_removed(&mut self, removed: &std::collections::HashSet<String>) {
+        self.split
+            .preview_places
+            .retain(|(id, _)| !removed.contains(id));
+        if self
+            .split
+            .covered_drawer
+            .take_if(|drawer| {
+                removed.contains(&drawer.id)
+                    || drawer.list.as_ref().is_some_and(|id| removed.contains(id))
+            })
+            .is_some()
+        {
+            self.sync_subscriptions();
+        }
         self.remove_from_returning(removed);
         while let Some(pane) = (self.split.parked.iter())
             .find(|(_, pane)| removed.contains(&pane.selected))

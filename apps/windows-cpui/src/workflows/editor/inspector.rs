@@ -388,6 +388,10 @@ fn identity(ui: &mut Ui<'_>, step: &mut WorkflowStep, agents: &[(String, String)
             ui.select_text(&field, 0..step.title.len());
         }
     });
+    kind_picker(ui, step, agents);
+}
+
+pub(super) fn kind_picker(ui: &mut Ui<'_>, step: &mut WorkflowStep, agents: &[(String, String)]) {
     let theme = ui.theme();
     let agent_icon = assets::icon_color_at(
         ui,
@@ -459,7 +463,6 @@ fn model_fields(
     agents: &[(String, String)],
     options: &std::collections::HashMap<String, super::StepOptions>,
     pending: &std::collections::HashMap<String, super::PendingMenu>,
-    policy_agent: bool,
     acts: &mut Vec<Act>,
 ) {
     if step.kind == WorkflowStepKind::Agent {
@@ -482,20 +485,64 @@ fn model_fields(
             agents,
             options.map_or(&[], |o| o.choices.as_slice()),
         );
-        if policy_agent {
-            ui.text(assets::t("workflow.antigravityNote"))
-                .text_size(11.)
-                .muted()
-                .w_fill();
-        }
     }
+}
+
+pub(super) fn routing(
+    ui: &mut Ui<'_>,
+    step: &mut WorkflowStep,
+    later: &[(&str, &str)],
+    targets: &[(&str, &str)],
+) -> Option<(String, bool)> {
+    let mut link = None;
+    caption(ui, "workflow.routing");
+    group(ui, |ui| {
+        links(ui, false, later, &step.next, &mut link);
+        ui.separator();
+        links(ui, true, targets, &step.send_back, &mut link);
+        if !step.send_back.is_empty() {
+            ui.separator();
+            ui.row()
+                .w_fill()
+                .h(38)
+                .gap(6)
+                .items_center()
+                .children(|ui| {
+                    ui.text(assets::t("workflow.sendBackLimit"))
+                        .text_size(12.)
+                        .w_fill();
+                    ui.number_input(
+                        &mut step.send_back_limit,
+                        0..=arco_proto::rpc::MAX_SEND_BACK_LIMIT,
+                    )
+                    .small()
+                    .w(80)
+                    .aria_label(assets::t("workflow.sendBackLimit"));
+                });
+            if step.kind == WorkflowStepKind::Agent {
+                ui.separator();
+                ui.row().h(36).items_center().children(|ui| {
+                    ui.switch(
+                        &mut step.carry_feedback,
+                        assets::t("workflow.carryFeedback"),
+                    );
+                });
+            }
+        }
+    });
+    if step.kind == WorkflowStepKind::Agent && !step.send_back.is_empty() {
+        ui.text(assets::t("workflow.sendBackHint"))
+            .text_size(11.)
+            .muted()
+            .w_fill();
+    }
+    link
 }
 
 pub(super) fn inspector(
     ui: &mut Ui<'_>,
     editor: &mut Editor,
     agents: &[(String, String)],
-    policy_agent: bool,
     acts: &mut Vec<Act>,
 ) {
     let Some(id) = editor.selected.as_deref() else {
@@ -609,69 +656,15 @@ pub(super) fn inspector(
                     }
                 });
             });
-        if editor.template.team.is_some() && step.kind == WorkflowStepKind::Agent {
-            if let Some(key) = super::team::agent_fields(
-                ui,
-                step,
-                agents,
-                &editor.options,
-                &editor.options_pending,
-                false,
-            ) {
-                acts.push(Act::PrepareMenu(key));
-            }
-        } else {
-            model_fields(
-                ui,
-                step,
-                agents,
-                &editor.options,
-                &editor.options_pending,
-                policy_agent,
-                acts,
-            );
-        }
-        caption(ui, "workflow.routing");
-        group(ui, |ui| {
-            links(ui, false, &later, &step.next, &mut link);
-            ui.separator();
-            links(ui, true, &targets, &step.send_back, &mut link);
-            if !step.send_back.is_empty() {
-                ui.separator();
-                ui.row()
-                    .w_fill()
-                    .h(38)
-                    .gap(6)
-                    .items_center()
-                    .children(|ui| {
-                        ui.text(assets::t("workflow.sendBackLimit"))
-                            .text_size(12.)
-                            .w_fill();
-                        ui.number_input(
-                            &mut step.send_back_limit,
-                            0..=arco_proto::rpc::MAX_SEND_BACK_LIMIT,
-                        )
-                        .small()
-                        .w(80)
-                        .aria_label(assets::t("workflow.sendBackLimit"));
-                    });
-                if step.kind == WorkflowStepKind::Agent {
-                    ui.separator();
-                    ui.row().h(36).items_center().children(|ui| {
-                        ui.switch(
-                            &mut step.carry_feedback,
-                            assets::t("workflow.carryFeedback"),
-                        );
-                    });
-                }
-            }
-        });
-        if step.kind == WorkflowStepKind::Agent && !step.send_back.is_empty() {
-            ui.text(assets::t("workflow.sendBackHint"))
-                .text_size(11.)
-                .muted()
-                .w_fill();
-        }
+        model_fields(
+            ui,
+            step,
+            agents,
+            &editor.options,
+            &editor.options_pending,
+            acts,
+        );
+        link = routing(ui, step, &later, &targets);
         ui.row().w_fill().justify_end().children(|ui| {
             let icon =
                 assets::icon_color_at(ui, "trash-2", false, ui.theme().muted_foreground, 14.);

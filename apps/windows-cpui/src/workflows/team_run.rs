@@ -5,7 +5,8 @@
 
 use arco_proto::rpc::{
     TEAM_ACCEPTANCE, TEAM_AUTHOR, TEAM_COORDINATOR, TEAM_REVIEWER, TEAM_SYNTHESIS, TEAM_VERIFIER,
-    TeamRoute, WorkflowSendBackNote, WorkflowStepKind, WorkflowTeamMode,
+    TeamRoute, WorkflowDelivery, WorkflowDeliveryReport, WorkflowSendBackNote, WorkflowStepKind,
+    WorkflowTeamMode,
 };
 use cpui::Color;
 
@@ -60,6 +61,15 @@ fn elapsed_of(run: &WorkflowRun, id: &str) -> u64 {
 }
 
 fn title_of(run: &WorkflowRun, id: &str) -> String {
+    if id == TEAM_SYNTHESIS
+        && run
+            .template
+            .steps
+            .iter()
+            .any(|s| s.id == id && !s.send_back.is_empty())
+    {
+        return assets::t("team.exchange").into();
+    }
     let saved = run.template.team.as_ref();
     run.template
         .steps
@@ -82,12 +92,22 @@ fn title_of(run: &WorkflowRun, id: &str) -> String {
         .unwrap_or_else(|| id.to_owned())
 }
 
+pub(super) fn is_reviewer(run: &WorkflowRun, id: &str) -> bool {
+    run.team.as_ref().is_some_and(|team| {
+        team.mode == WorkflowTeamMode::Implementation
+            && (id == TEAM_REVIEWER
+                || team.members.iter().any(|m| {
+                    m.role_id == id && m.role == arco_proto::rpc::WorkflowTeamRole::Reviewer
+                }))
+    })
+}
+
 pub(super) fn review_used(run: &WorkflowRun) -> u32 {
     run.template
         .steps
         .iter()
         .zip(&run.steps)
-        .filter(|(d, _)| d.kind == WorkflowStepKind::Agent && !d.send_back.is_empty())
+        .filter(|(d, _)| is_reviewer(run, &d.id))
         .map(|(_, s)| s.send_back_used)
         .sum()
 }
@@ -97,11 +117,7 @@ pub(super) fn current_review(run: &WorkflowRun) -> Option<&arco_proto::rpc::Work
         .steps
         .iter()
         .zip(&run.steps)
-        .find(|(def, s)| {
-            def.kind == WorkflowStepKind::Agent
-                && !def.send_back.is_empty()
-                && (waiting(s.status) || active(s.status))
-        })
+        .find(|(def, s)| is_reviewer(run, &def.id) && (waiting(s.status) || active(s.status)))
         .map(|(def, _)| def)
 }
 
@@ -145,42 +161,72 @@ fn stages(run: &WorkflowRun) -> Vec<StageInfo> {
     let Some(team) = &run.team else {
         return Vec::new();
     };
+    if team.mode == WorkflowTeamMode::Custom {
+        return route::custom_stages(&run.template.steps)
+            .into_iter()
+            .map(|group| {
+                // The checked snapshot keeps definitions and states in matching
+                // order. Use the same fallback as the canvas for legacy snapshots.
+                let mut title = String::new();
+                let mut statuses = Vec::with_capacity(group.len());
+                let mut elapsed_ms = 0u64;
+                for &index in &group {
+                    let step = &run.template.steps[index];
+                    if !title.is_empty() {
+                        title.push_str(" · ");
+                    }
+                    title.push_str(if step.id == TEAM_SYNTHESIS && !step.send_back.is_empty() {
+                        assets::t("team.exchange")
+                    } else {
+                        &step.title
+                    });
+                    let state = super::step_state(run, index, step);
+                    statuses.push(state.map(|s| s.status));
+                    if let Some(metrics) = state.and_then(|s| s.metrics.as_ref()) {
+                        elapsed_ms = elapsed_ms.saturating_add(metrics.elapsed_ms);
+                    }
+                }
+                StageInfo {
+                    title,
+                    state: classify_stage(&statuses, false),
+                    detail: if group.len() > 1 {
+                        assets::t("workflow.parallel").into()
+                    } else {
+                        model_effort_for_run(run, &run.template.steps[group[0]].id)
+                    },
+                    elapsed_ms,
+                }
+            })
+            .collect();
+    }
     let policy = team.policy.as_ref();
     let writers = policy.is_some_and(|p| p.writers.is_some());
-    let direct_no_writers = !writers && policy.is_some_and(|p| p.route == TeamRoute::Direct);
-    let has_coordinator = run.steps.iter().any(|s| s.step_id == TEAM_COORDINATOR);
-
-    let selection: Option<Vec<String>> = if writers {
-        Some(
-            run.steps
-                .iter()
-                .filter(|s| s.cwd.is_some())
-                .map(|s| s.step_id.clone())
-                .collect(),
-        )
-    } else {
-        team.selection.clone()
-    };
-    let none = selection.as_ref().is_some_and(Vec::is_empty);
-
+    let none = team.selection.as_ref().is_some_and(Vec::is_empty);
     let mut out = Vec::new();
 
-    // Stage 1: Orchestrate (coordinator + selected specialists or parallel writers).
-    if !direct_no_writers {
-        let mut ids: Vec<String> = Vec::new();
-        if has_coordinator {
-            ids.push(TEAM_COORDINATOR.to_owned());
+    // Include required specialists even on the direct implementation route.
+    let mut statuses = Vec::new();
+    let mut ms = 0u64;
+    let mut has_coordinator = false;
+    let mut par_count = 0;
+    for state in &run.steps {
+        if state.step_id == TEAM_COORDINATOR {
+            has_coordinator = true;
+        } else if (writers && state.cwd.is_some())
+            || team
+                .selection
+                .as_ref()
+                .is_some_and(|ids| ids.contains(&state.step_id))
+        {
+            par_count += 1;
+        } else {
+            continue;
         }
-        if let Some(chosen) = &selection {
-            ids.extend(chosen.iter().cloned());
-        }
-        let statuses: Vec<_> = ids.iter().map(|id| status_of(run, id)).collect();
-        let stage_state = classify_stage(&statuses, ids.is_empty());
-        let ms: u64 = ids
-            .iter()
-            .map(|id| elapsed_of(run, id))
-            .fold(0, u64::saturating_add);
-        let par_count = selection.as_ref().map_or(0, Vec::len);
+        statuses.push(Some(state.status));
+        ms = ms.saturating_add(state.metrics.as_ref().map_or(0, |m| m.elapsed_ms));
+    }
+    if !statuses.is_empty() {
+        let stage_state = classify_stage(&statuses, false);
         let title = if !has_coordinator && writers {
             assets::t("team.parallelOptions").to_owned()
         } else if !has_coordinator {
@@ -207,7 +253,7 @@ fn stages(run: &WorkflowRun) -> Vec<StageInfo> {
         }
     }
 
-    if team.mode == WorkflowTeamMode::Analysis {
+    if team.mode == WorkflowTeamMode::Analysis || status_of(run, TEAM_SYNTHESIS).is_some() {
         if !none {
             let st = status_of(run, TEAM_SYNTHESIS);
             let state = classify_stage(&[st], false);
@@ -222,7 +268,9 @@ fn stages(run: &WorkflowRun) -> Vec<StageInfo> {
                 elapsed_ms: elapsed_of(run, TEAM_SYNTHESIS),
             });
         }
-        return out;
+        if team.mode == WorkflowTeamMode::Analysis {
+            return out;
+        }
     }
 
     // Implementation Stage 2: Implement, Verify & Review loop.
@@ -295,31 +343,39 @@ fn stages(run: &WorkflowRun) -> Vec<StageInfo> {
 
 /// The settings a step runs with now: those its session confirmed after an explicit change,
 /// else those confirmed at launch.
-pub(super) fn effective_options(run: &WorkflowRun, id: &str) -> Option<BTreeMap<String, String>> {
+pub(super) fn effective_options<'a>(
+    run: &'a WorkflowRun,
+    id: &str,
+) -> Option<&'a BTreeMap<String, String>> {
     let team = run.team.as_ref()?;
-    team.settings.get(id).cloned().or_else(|| {
+    team.settings.get(id).or_else(|| {
         team.members
             .iter()
             .find(|m| m.role_id == id)
-            .map(|m| m.options.clone())
+            .map(|m| &m.options)
     })
 }
 
-fn model_effort_for_run(run: &WorkflowRun, id: &str) -> String {
+pub(super) fn model_effort_for_run(run: &WorkflowRun, id: &str) -> String {
     let Some(def) = run.template.steps.iter().find(|s| s.id == id) else {
         return String::new();
     };
     if def.kind == WorkflowStepKind::Human {
         return assets::t("team.you").to_owned();
     }
-    let opts = effective_options(run, id);
-    let agent = run
+    let member = run
         .team
         .as_ref()
-        .and_then(|t| t.members.iter().find(|m| m.role_id == id))
+        .and_then(|t| t.members.iter().find(|m| m.role_id == id));
+    let opts = run
+        .team
+        .as_ref()
+        .and_then(|t| t.settings.get(id))
+        .or_else(|| member.map(|m| &m.options));
+    let agent = member
         .and_then(|m| m.agent_id.as_deref())
         .or(def.agent_id.as_deref());
-    super::route::model_effort_label(def, opts.as_ref(), agent)
+    super::route::model_effort_label(def, opts, agent)
 }
 
 /// The whole team run below its header.
@@ -332,11 +388,20 @@ pub(super) fn page(
     connected: bool,
     map: &mut Option<bool>,
     history: &mut History,
+    delivery: Option<&WorkflowDelivery>,
+    delivery_failed: bool,
+    math: &mut crate::Math,
+    images: &mut crate::inline_images::Images,
 ) {
     let width = ui.available_width();
-    let wide = width >= 1020.;
-    let open = map.get_or_insert(wide);
-    let inner = (width.min(1220.) - 24.).max(0.);
+    let done = run.status == WorkflowRunStatus::Done;
+    let key = ("team-run-details", &run.id);
+    let mut details = ui.local(key, || false);
+    let primary = done && !details;
+    let two_columns = width >= 1020. * ui.theme().text_scale.clamp(1., 1.2);
+    let wide = two_columns && !primary;
+    let open = map.get_or_insert(two_columns);
+    let inner = (width.min(if primary { 930. } else { 1220. }) - 24.).max(0.);
     let side = (inner * 0.43).clamp(350., 468.);
     let main = if wide {
         (inner - side - 16.).max(0.)
@@ -354,7 +419,44 @@ pub(super) fn page(
                 .items_start()
                 .children(|ui| {
                     ui.column().w(main).gap(12).children(|ui| {
+                        if done {
+                            delivery_summary(
+                                ui,
+                                run,
+                                acts,
+                                history,
+                                delivery,
+                                delivery_failed,
+                                connected,
+                                math,
+                                images,
+                            );
+                            let label = assets::t(if details {
+                                "item.showLess"
+                            } else {
+                                "team.runDetails"
+                            });
+                            let arrow = assets::icon_color_at(
+                                ui,
+                                if details {
+                                    "chevron-up"
+                                } else {
+                                    "chevron-down"
+                                },
+                                false,
+                                ui.theme().muted_foreground,
+                                14.,
+                            );
+                            if ui.button(label).small().ghost().icon(&arrow).clicked() {
+                                details = !details;
+                                ui.request_repaint();
+                            }
+                            if primary {
+                                return;
+                            }
+                        }
                         status(ui, run, acts, notes, connected);
+                        exchange_panel(ui, run, acts);
                         add_task(ui, run, acts, notes, connected);
                         process(ui, run, acts);
                         review_history(ui, run, history);
@@ -371,6 +473,9 @@ pub(super) fn page(
                 });
         });
     });
+    if done {
+        ui.local_mut(key, || false, |v| *v = details);
+    }
 }
 
 fn card_frame(ui: &mut Ui<'_>, padding: (f32, f32), body: impl FnOnce(&mut Ui<'_>)) {
@@ -392,6 +497,73 @@ pub(super) struct History {
     revision: Option<(i64, &'static str)>,
     lines: Vec<String>,
     extra: usize,
+    report: Option<OpenReport>,
+    delivery_index: Option<DeliveryIndex>,
+}
+
+struct ReportRow {
+    report: usize,
+    state: usize,
+    links: Vec<usize>,
+}
+
+struct DeliveryIndex {
+    run_id: String,
+    revision: i64,
+    rows: Vec<ReportRow>,
+}
+
+impl DeliveryIndex {
+    fn new(run: &WorkflowRun, delivery: &WorkflowDelivery) -> Self {
+        let states: std::collections::HashMap<_, _> = run
+            .steps
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.status == WorkflowStepStatus::Done)
+            .map(|(i, s)| (s.step_id.as_str(), i))
+            .collect();
+        let mut linked = std::collections::HashSet::new();
+        let mut rows = Vec::with_capacity(delivery.reports.len());
+        for (index, report) in delivery.reports.iter().enumerate() {
+            let Some(&state) = states.get(report.step_id.as_str()) else {
+                continue;
+            };
+            let cwd = report_cwd(run, &run.steps[state]);
+            let links = report
+                .links
+                .iter()
+                .enumerate()
+                .filter_map(|(i, href)| {
+                    (supported_link(href) && linked.insert((cwd, href.as_str()))).then_some(i)
+                })
+                .collect();
+            rows.push(ReportRow {
+                report: index,
+                state,
+                links,
+            });
+        }
+        Self {
+            run_id: run.id.clone(),
+            revision: run.updated_at,
+            rows,
+        }
+    }
+}
+
+fn report_cwd<'a>(run: &'a WorkflowRun, state: &'a WorkflowStepState) -> &'a str {
+    state
+        .cwd
+        .as_deref()
+        .filter(|p| !p.trim().is_empty())
+        .unwrap_or(&run.cwd)
+}
+
+struct OpenReport {
+    run_id: String,
+    step_id: String,
+    revision: i64,
+    markdown: crate::document::DeferredMarkdown,
 }
 
 fn review_history(ui: &mut Ui<'_>, run: &WorkflowRun, history: &mut History) {
@@ -530,7 +702,8 @@ fn status(
     let stages = stages(run);
     let here = stages
         .iter()
-        .position(|s| matches!(s.state, Stage::Attention | Stage::Waiting | Stage::Active))
+        .position(|s| matches!(s.state, Stage::Attention | Stage::Waiting))
+        .or_else(|| stages.iter().position(|s| s.state == Stage::Active))
         .or_else(|| (run.status == WorkflowRunStatus::Done).then(|| stages.len().saturating_sub(1)))
         .or_else(|| stages.iter().position(|s| s.state == Stage::Pending));
     let ended = matches!(
@@ -560,14 +733,18 @@ fn status(
                 .bg(ink.alpha(0.12))
                 .items_center()
                 .children(|ui| {
-                    let glyph = if implementation {
+                    let glyph = if team.mode == WorkflowTeamMode::Custom {
+                        "git-branch"
+                    } else if implementation {
                         "circle-check"
                     } else {
                         "search"
                     };
                     ui.image(&assets::icon_color_at(ui, glyph, false, ink, 12.))
                         .size(12, 12);
-                    ui.text(assets::t(if implementation {
+                    ui.text(assets::t(if team.mode == WorkflowTeamMode::Custom {
+                        "team.custom"
+                    } else if implementation {
                         "team.implementation"
                     } else {
                         "team.analysis"
@@ -577,7 +754,9 @@ fn status(
                     .text_color(ink.mix(theme.foreground, 0.2));
                 });
 
-            if let Some(key) = team.policy.as_ref().and_then(|p| route_policy_key(p.route)) {
+            if team.mode != WorkflowTeamMode::Custom
+                && let Some(key) = team.policy.as_ref().and_then(|p| route_policy_key(p.route))
+            {
                 ui.row()
                     .h(22)
                     .px(7)
@@ -621,10 +800,11 @@ fn status(
                 .muted();
             }
 
-            if let Some(result) = team
-                .result_step
-                .as_ref()
-                .filter(|id| status_of(run, id) == Some(WorkflowStepStatus::Done))
+            if !ended
+                && let Some(result) = team
+                    .result_step
+                    .as_ref()
+                    .filter(|id| status_of(run, id) == Some(WorkflowStepStatus::Done))
             {
                 let icon =
                     assets::icon_color_at(ui, "file-text", false, theme.accent_foreground, 12.);
@@ -641,16 +821,38 @@ fn status(
         });
 
         if let Some(task) = &run.task {
-            ui.text(task)
+            // Keep even a very long launch brief above the decision without pushing
+            // its controls below the fold. The full task stays one click away.
+            let key = ("full-task", &run.id);
+            let full = ui.local(key, || false);
+            let long = task.len() > 160 || task.lines().count() > 2;
+            let display = if full || !long {
+                task.as_str()
+            } else {
+                &task[..task.floor_char_boundary(task.len().min(512))]
+            };
+            let task_label = ui
+                .text(display)
                 .text_size(14.5)
                 .font_semibold()
                 .line_height(21.)
                 .w_fill()
                 .selectable();
+            if long && !full {
+                task_label.line_clamp(2);
+            } else {
+                task_label.response();
+            }
+            if long
+                && ui
+                    .button(assets::t(if full { "item.showLess" } else { "files.more" }))
+                    .small()
+                    .ghost()
+                    .clicked()
+            {
+                ui.local_mut(key, || false, |v| *v = !full);
+            }
         }
-
-        // Cospan-style Stage Trace Profile: real duration share bar (or honest status bar) + stage rows.
-        stage_trace(ui, &stages, here);
 
         // What waits for the user: decisions, session input, or paused attention items.
         let attention: Vec<&WorkflowStep> = if run.status == WorkflowRunStatus::Done {
@@ -698,8 +900,29 @@ fn status(
                     for def in &attention {
                         ui.key(&def.id, |ui| {
                             ui.column().w_fill().gap(6).children(|ui| {
-                                ui.text(&def.title).text_size(12.5).font_medium().w_fill();
-                                if def.kind == WorkflowStepKind::Human && !ended {
+                                let decision = def.id == TEAM_SYNTHESIS
+                                    && !def.send_back.is_empty()
+                                    && run.attention.iter().any(|a| {
+                                        a.step_id == def.id && a.remedy == WorkflowRemedy::Decide
+                                    });
+                                ui.text(if decision {
+                                    assets::t("team.disputeDecision")
+                                } else {
+                                    &def.title
+                                })
+                                .text_size(13.)
+                                .font_semibold()
+                                .w_fill();
+                                if def.kind == WorkflowStepKind::Human
+                                    && team.mode == WorkflowTeamMode::Custom
+                                    && !def.prompt.trim().is_empty()
+                                {
+                                    ui.text(&def.prompt).text_size(12.).w_fill().selectable();
+                                }
+                                if def.kind == WorkflowStepKind::Human
+                                    && !ended
+                                    && team.mode != WorkflowTeamMode::Custom
+                                {
                                     if ui
                                         .button(assets::t("team.reports"))
                                         .primary()
@@ -721,13 +944,23 @@ fn status(
                 });
         }
 
+        // During a dispute the report comparison immediately follows the decision.
+        // Do not interpose another chart or a redundant "nothing running" row.
+        let mediating = run.steps.iter().any(|step| {
+            step.step_id == TEAM_SYNTHESIS
+                && (waiting(step.status) || step.status == WorkflowStepStatus::AwaitingFix)
+        });
+        if !mediating && (team.mode != WorkflowTeamMode::Custom || stages.len() <= 6) {
+            stage_trace(ui, &stages, here);
+        }
+
         // Who works right now.
         let working: Vec<_> = if ended {
             Vec::new()
         } else {
             run.steps.iter().filter(|s| active(s.status)).collect()
         };
-        if !working.is_empty() || (attention.is_empty() && !ended) {
+        if !working.is_empty() || (attention.is_empty() && !ended && !mediating) {
             ui.column().w_fill().gap(6).children(|ui| {
                 ui.text(assets::t("team.now"))
                     .text_size(11.5)
@@ -744,8 +977,14 @@ fn status(
             });
         }
 
-        latest_feedback(ui, run);
-        delivery_summary(ui, run, acts);
+        if run.status != WorkflowRunStatus::Done
+            && team
+                .send_back_notes
+                .last()
+                .is_none_or(|n| n.from_step != TEAM_SYNTHESIS)
+        {
+            latest_feedback(ui, run);
+        }
     });
 }
 
@@ -767,8 +1006,7 @@ pub(super) fn refine_elapsed(run: &WorkflowRun) -> u64 {
         .iter()
         .zip(&run.steps)
         .filter(|(d, _)| {
-            matches!(d.id.as_str(), TEAM_AUTHOR | TEAM_VERIFIER)
-                || (d.kind == WorkflowStepKind::Agent && !d.send_back.is_empty())
+            matches!(d.id.as_str(), TEAM_AUTHOR | TEAM_VERIFIER) || is_reviewer(run, &d.id)
         })
         .filter_map(|(_, s)| s.metrics.as_ref().map(|m| m.elapsed_ms))
         .fold(0, u64::saturating_add)
@@ -1050,6 +1288,235 @@ pub(super) fn note_source(run: &WorkflowRun, note: &WorkflowSendBackNote) -> Str
     }
 }
 
+/// Attribute delegated tasks to the original role, which owns the shared return limit.
+fn exchange_panel(ui: &mut Ui<'_>, run: &WorkflowRun, acts: &mut Vec<Act>) {
+    let Some(team) = run.team.as_ref() else {
+        return;
+    };
+    let Some(saved) = run
+        .template
+        .team
+        .as_ref()
+        .filter(|t| t.consensus == Some(true))
+    else {
+        return;
+    };
+    if (team.mode == WorkflowTeamMode::Custom && !saved.coordinates_custom())
+        || team
+            .policy
+            .as_ref()
+            .is_some_and(|p| p.route == TeamRoute::Direct)
+    {
+        return;
+    }
+    let Some(ids) = &team.selection else {
+        return;
+    };
+    if ids.len() < 2 {
+        if run.status != WorkflowRunStatus::Done {
+            ui.text(assets::t("team.noDiscussion"))
+                .muted()
+                .text_size(12.)
+                .w_fill();
+        }
+        return;
+    }
+    let Some(join) = run.steps.iter().find(|s| s.step_id == TEAM_SYNTHESIS) else {
+        return;
+    };
+    let last = team
+        .send_back_notes
+        .iter()
+        .rev()
+        .find(|n| n.from_step == TEAM_SYNTHESIS);
+    // A first-pass agreement needs no comparison. A pending decision can
+    // precede the first actual return, including when a role has a zero limit.
+    let deciding = join.status == WorkflowStepStatus::NeedsAttention
+        && run
+            .attention
+            .iter()
+            .find(|a| a.step_id == TEAM_SYNTHESIS)
+            .map_or(join.result.is_some(), |a| {
+                a.remedy == WorkflowRemedy::Decide
+            });
+    let revising = join.status == WorkflowStepStatus::AwaitingFix;
+    if !deciding && !revising && last.is_none() {
+        return;
+    }
+    let theme = ui.theme();
+    let expanded = (deciding || revising)
+        && !matches!(
+            run.status,
+            WorkflowRunStatus::Done | WorkflowRunStatus::Stopped
+        );
+    let key = ("compare-reports", &run.id, join.rounds, expanded);
+    let mut show = ui.local(key, || expanded);
+    let wide = ui.available_width() >= 545. * theme.text_scale.clamp(1., 1.25);
+    card_frame(ui, (12., 10.), |ui| {
+        ui.row().w_fill().gap(8).items_center().children(|ui| {
+            ui.text(assets::t("team.exchange"))
+                .font_semibold()
+                .text_size(13.);
+            ui.text(assets::t("workflow.round").replace("{n}", &join.rounds.to_string()))
+                .muted()
+                .text_size(12.)
+                .truncate()
+                .w_fill();
+            if ui
+                .button(assets::t(if show {
+                    "item.showLess"
+                } else {
+                    "team.compareEvidence"
+                }))
+                .small()
+                .ghost()
+                .clicked()
+            {
+                show = !show;
+            }
+        });
+        if !show {
+            return;
+        }
+        // Only read the report rows when the user needs the comparison. The
+        // engine places each delegated assignment at the same selection index.
+        let owner = |index: usize| {
+            team.assignments
+                .get(index)
+                .map_or(ids[index].as_str(), |a| a.role.as_str())
+        };
+        let mut used = BTreeMap::new();
+        let mut feedback = BTreeMap::new();
+        if let Some(last) = last.filter(|_| !deciding) {
+            for note in team
+                .send_back_notes
+                .iter()
+                .rev()
+                .filter(|n| n.from_step == TEAM_SYNTHESIS)
+                .take_while(|n| n.round == last.round)
+            {
+                feedback.entry(note.to_step.as_str()).or_insert(note);
+            }
+        }
+        let rows = ids
+            .iter()
+            .enumerate()
+            .filter_map(|(i, id)| {
+                let state = run.steps.iter().find(|s| s.step_id == *id)?;
+                let step = run.template.steps.iter().find(|s| s.id == *id)?;
+                *used.entry(owner(i)).or_insert(0u32) += state.sent_back;
+                let note = feedback.get(id.as_str()).copied();
+                Some((i, step, state, note))
+            })
+            .collect::<Vec<_>>();
+        if let Some(summary) = join.result.as_deref().filter(|s| !s.trim().is_empty()) {
+            ui.text(summary)
+                .text_size(13.)
+                .line_height(19.)
+                .line_clamp(4)
+                .w_fill()
+                .selectable();
+            if join.thread_id.is_some()
+                && ui
+                    .button(assets::t("team.openResult"))
+                    .small()
+                    .ghost()
+                    .clicked()
+            {
+                acts.push(Act::OpenStep(join.step_id.clone()));
+            }
+        }
+        for pair in rows.chunks(if wide { 2 } else { 1 }) {
+            ui.row().w_fill().items_start().gap(8).children(|ui| {
+                for &(i, step, state, note) in pair {
+                    ui.key(&step.id, |ui| {
+                        ui.column()
+                            .w_fill()
+                            .gap(6)
+                            .p(10)
+                            .rounded(10)
+                            .bg(theme.muted)
+                            .children(|ui| {
+                                let spent = used[owner(i)];
+                                let available = step.send_back_limit.saturating_sub(spent);
+                                let budget = assets::t("team.automatic")
+                                    .replace("{used}", &spent.to_string())
+                                    .replace("{limit}", &step.send_back_limit.to_string());
+                                let ink = if available == 0 && expanded {
+                                    theme.warning.mix(theme.foreground, 0.3)
+                                } else {
+                                    theme.muted_foreground
+                                };
+                                ui.row().w_fill().gap(8).items_center().children(|ui| {
+                                    canvas::sized_mark(
+                                        ui,
+                                        step.agent_id.as_deref().map(arco_proto::harness_of),
+                                        20.,
+                                    );
+                                    ui.text(&step.title)
+                                        .font_semibold()
+                                        .text_size(12.5)
+                                        .truncate()
+                                        .w_fill()
+                                        .tooltip(&step.title);
+                                    ui.text(assets::t(canvas::status_key(state.status)))
+                                        .muted()
+                                        .text_size(11.);
+                                });
+                                ui.text(format!(
+                                    "{} · {}",
+                                    budget,
+                                    assets::t("team.returnsLeft")
+                                        .replace("{n}", &available.to_string())
+                                ))
+                                .text_color(ink)
+                                .text_size(11.5)
+                                .w_fill();
+                                if let Some(note) = note {
+                                    for comment in &note.comments {
+                                        ui.text(comment)
+                                            .line_clamp(3)
+                                            .tooltip(comment)
+                                            .text_color(theme.warning.mix(theme.foreground, 0.45))
+                                            .text_size(12.)
+                                            .w_fill()
+                                            .selectable();
+                                    }
+                                }
+                                if let Some(raw) =
+                                    state.result.as_deref().filter(|s| !s.trim().is_empty())
+                                {
+                                    let line = summary_text(raw);
+                                    ui.text(&line)
+                                        .w_fill()
+                                        .text_size(12.5)
+                                        .line_height(18.)
+                                        .line_clamp(4)
+                                        .tooltip(&line);
+                                }
+                                if state.thread_id.is_some()
+                                    && ui
+                                        .button(assets::t("team.openSession"))
+                                        .aria_label(format!(
+                                            "{} · {}",
+                                            assets::t("team.openSession"),
+                                            step.title
+                                        ))
+                                        .small()
+                                        .outline()
+                                        .clicked()
+                                {
+                                    acts.push(Act::OpenStep(step.id.clone()));
+                                }
+                            });
+                    });
+                }
+            });
+        }
+    });
+    ui.local_mut(key, || expanded, |v| *v = show);
+}
+
 /// The last send-back with its reason, source and round. The run keeps it after its step took it.
 fn latest_feedback(ui: &mut Ui<'_>, run: &WorkflowRun) {
     let Some(note) = run.team.as_ref().and_then(|t| t.send_back_notes.last()) else {
@@ -1097,88 +1564,415 @@ fn latest_feedback(ui: &mut Ui<'_>, run: &WorkflowRun) {
         });
 }
 
-/// Final deliverable summary once the run finishes or produces its result step.
-fn delivery_summary(ui: &mut Ui<'_>, run: &WorkflowRun, acts: &mut Vec<Act>) {
-    let Some(team) = &run.team else { return };
-    let result_id = team.result_step.as_deref().or_else(|| {
-        (run.status == WorkflowRunStatus::Done && team.mode == WorkflowTeamMode::Implementation)
-            .then_some(TEAM_AUTHOR)
-    });
-    let Some(id) = result_id else { return };
-    let Some(state) = run
-        .steps
-        .iter()
-        .find(|s| s.step_id == id && s.status == WorkflowStepStatus::Done)
-    else {
-        return;
-    };
-    let Some(raw) = state.result.as_deref().filter(|r| !r.trim().is_empty()) else {
-        return;
-    };
-    let readable = super::session::readable(raw, false);
-    let preview: Vec<&str> = readable
+/// Keep the frame's summary small. The report reader below owns the full Markdown.
+fn summary_text(raw: &str) -> &str {
+    let text = raw[..raw.floor_char_boundary(raw.len().min(1024))].trim();
+    let summary = text
         .lines()
         .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .take(2)
-        .collect();
-    if preview.is_empty() {
-        return;
+        .find(|line| {
+            !line.is_empty()
+                && !line.starts_with('#')
+                && !line.starts_with("```")
+                && !(line.starts_with('[') && line.contains("]("))
+        })
+        .or_else(|| text.lines().next())
+        .unwrap_or_default();
+    summary.trim_start_matches('#').trim().trim_matches('*')
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HostCheck {
+    None,
+    Passed,
+    Failed,
+    Unknown,
+}
+
+fn host_check(requested: bool, evidence: Option<&arco_proto::rpc::TeamEvidence>) -> HostCheck {
+    match evidence {
+        Some(e) if requested && e.failure.is_some() => HostCheck::Failed,
+        Some(e) if e.exit_code.is_some_and(|n| n != 0) => HostCheck::Failed,
+        Some(e) if requested && e.failure.is_none() && e.exit_code == Some(0) => HostCheck::Passed,
+        _ if requested => HostCheck::Unknown,
+        _ => HostCheck::None,
     }
+}
+
+pub(super) fn check_label(
+    team: &arco_proto::rpc::WorkflowRunTeam,
+    theme: &cpui::Theme,
+) -> (&'static str, Color) {
+    let requested = team.policy.as_ref().is_some_and(|p| p.check.is_some());
+    match host_check(requested, team.evidence.as_ref()) {
+        HostCheck::Passed => ("team.hostPassed", theme.success),
+        HostCheck::Failed => ("team.hostFailed", theme.danger),
+        HostCheck::Unknown => ("team.hostUnknown", theme.warning),
+        HostCheck::None => ("team.hostNotRun", theme.muted_foreground),
+    }
+}
+
+fn delivery_summary(
+    ui: &mut Ui<'_>,
+    run: &WorkflowRun,
+    acts: &mut Vec<Act>,
+    history: &mut History,
+    delivery: Option<&WorkflowDelivery>,
+    failed: bool,
+    connected: bool,
+    math: &mut crate::Math,
+    images: &mut crate::inline_images::Images,
+) {
+    let Some(team) = &run.team else {
+        return;
+    };
     let theme = ui.theme();
-    let truncated = team.truncated.iter().any(|s| s == id);
-    ui.column()
-        .w_fill()
-        .px(10)
-        .py(8)
-        .gap(5)
-        .rounded(10)
-        .bg(theme.surface.mix(theme.success, 0.05))
-        .border(1, theme.success.alpha(0.28))
-        .children(|ui| {
-            ui.row().w_fill().gap(6).items_center().children(|ui| {
+    let delivery = delivery.filter(|d| d.run_id == run.id && d.run_version == run.updated_at);
+    if history
+        .report
+        .as_ref()
+        .is_some_and(|r| r.run_id != run.id || r.revision != run.updated_at)
+    {
+        history.report = None;
+    }
+    let (check, ink) = check_label(team, &theme);
+    card_frame(ui, (16., 15.), |ui| {
+        ui.row()
+            .w_fill()
+            .gap(8)
+            .items_center()
+            .flex_wrap()
+            .children(|ui| {
                 ui.image(&assets::icon_color_at(
                     ui,
                     "circle-check",
                     false,
                     theme.success,
-                    13.,
+                    16.,
                 ))
-                .size(13, 13);
-                ui.text(format!(
-                    "{} · {}",
-                    assets::t("route.deliverable"),
-                    title_of(run, id)
-                ))
-                .text_size(11.5)
-                .font_semibold()
-                .text_color(theme.success.mix(theme.foreground, 0.25))
-                .truncate()
-                .w_fill();
-                if state.thread_id.is_some()
-                    && ui
-                        .button(assets::t("team.openResult"))
-                        .small()
-                        .ghost()
-                        .clicked()
-                {
-                    acts.push(Act::OpenStep(id.to_owned()));
+                .size(16, 16);
+                ui.text(assets::t("route.deliverable"))
+                    .font_semibold()
+                    .text_size(15.);
+                ui.row()
+                    .px(8)
+                    .py(2)
+                    .rounded_full()
+                    .bg(ink.alpha(0.09))
+                    .children(|ui| {
+                        ui.text(assets::t(check))
+                            .text_size(11.5)
+                            .text_color(ink.mix(theme.foreground, 0.35));
+                    });
+                if team.origin_thread_id.is_some() {
+                    ui.text(assets::t(match team.result_sent {
+                        Some(true) => "team.sent",
+                        Some(false) => "team.checkOrigin",
+                        None => "team.notSent",
+                    }))
+                    .muted()
+                    .text_size(12.);
                 }
             });
-            for line in preview {
-                ui.text(line.trim_matches('*'))
-                    .text_size(12.5)
-                    .line_height(18.)
-                    .w_fill()
-                    .truncate();
+        if let Some(task) = &run.task {
+            ui.text(task)
+                .w_fill()
+                .text_size(12.)
+                .line_clamp(2)
+                .muted()
+                .selectable();
+        }
+        if run.template.team.as_ref().is_some_and(|t| {
+            t.consensus == Some(true)
+                && (team.mode != WorkflowTeamMode::Custom || t.coordinates_custom())
+        }) && team
+            .policy
+            .as_ref()
+            .is_none_or(|p| p.route != TeamRoute::Direct)
+            && team.selection.as_ref().is_some_and(|ids| ids.len() < 2)
+        {
+            ui.text(assets::t("team.noDiscussion"))
+                .text_size(12.)
+                .muted()
+                .w_fill();
+        }
+        let Some(delivery) = delivery else {
+            history.delivery_index = None;
+            history.report = None;
+            // Older cores and unavailable snapshots must still lead to the original sessions.
+            for def in run.delivery_steps() {
+                if let Some(state) = run
+                    .steps
+                    .iter()
+                    .find(|s| s.step_id == def.id && s.status == WorkflowStepStatus::Done)
+                {
+                    ui.key(&def.id, |ui| {
+                        ui.separator();
+                        ui.row().w_fill().items_center().gap(6).children(|ui| {
+                            ui.text(&def.title)
+                                .font_semibold()
+                                .text_size(13.)
+                                .truncate()
+                                .w_fill();
+                            if state.thread_id.is_some()
+                                && ui
+                                    .button(assets::t("team.openResult"))
+                                    .small()
+                                    .outline()
+                                    .clicked()
+                            {
+                                acts.push(Act::OpenStep(def.id.clone()));
+                            }
+                        });
+                        if let Some(result) = &state.result {
+                            ui.text(summary_text(result))
+                                .w_fill()
+                                .text_size(13.)
+                                .line_clamp(4)
+                                .selectable();
+                        }
+                    });
+                }
             }
-            if truncated {
-                ui.text(assets::t("team.truncated"))
-                    .text_size(11.)
-                    .muted()
-                    .w_fill();
+            if !run.steps.iter().any(|s| s.result.is_some()) {
+                ui.text(assets::t("team.noReport")).muted().w_fill();
+            } else if failed || !connected {
+                ui.row().w_fill().gap(8).items_center().children(|ui| {
+                    ui.text(assets::t("team.reportUnavailable"))
+                        .text_size(12.)
+                        .text_color(theme.warning.mix(theme.foreground, 0.3))
+                        .w_fill();
+                    if ui
+                        .button(assets::t("common.retry"))
+                        .small()
+                        .outline()
+                        .disabled(!connected)
+                        .clicked()
+                    {
+                        acts.push(Act::RetryDelivery);
+                    }
+                });
+            } else {
+                ui.row().gap(6).items_center().children(|ui| {
+                    crate::activity::loading(ui, 14.);
+                    ui.text(assets::t("common.loading")).text_size(12.).muted();
+                });
+            }
+            return;
+        };
+        if history
+            .delivery_index
+            .as_ref()
+            .is_none_or(|d| d.run_id != run.id || d.revision != run.updated_at)
+        {
+            history.delivery_index = Some(DeliveryIndex::new(run, delivery));
+        }
+        // Reuse only indices. A frame borrows report bodies from the RPC snapshot;
+        // no cached pointer survives replacement or a navigation to another run.
+        let index = history
+            .delivery_index
+            .as_ref()
+            .expect("index for this delivery");
+        if index.rows.is_empty() {
+            ui.text(assets::t("team.noReport")).muted();
+        }
+        for row in &index.rows {
+            let (Some(report), Some(state)) =
+                (delivery.reports.get(row.report), run.steps.get(row.state))
+            else {
+                continue;
+            };
+            if report.step_id != state.step_id {
+                continue;
+            }
+            let cwd = report_cwd(run, state);
+            ui.key(("delivery", &report.step_id), |ui| {
+                ui.separator();
+                let title = report.title.as_str();
+                let open = history
+                    .report
+                    .as_ref()
+                    .is_some_and(|r| r.step_id == report.step_id);
+                ui.row().w_fill().items_center().gap(7).children(|ui| {
+                    ui.text(title)
+                        .font_semibold()
+                        .text_size(if report.terminal { 14. } else { 12.5 })
+                        .tooltip(title)
+                        .truncate()
+                        .w_fill();
+                    if state.thread_id.is_some()
+                        && assets::button(
+                            ui,
+                            "arrow-up-right",
+                            format!("{} · {title}", assets::t("team.openSession")),
+                        )
+                    {
+                        acts.push(Act::OpenStep(report.step_id.clone()));
+                    }
+                    let label = assets::t(if open {
+                        "item.showLess"
+                    } else {
+                        "team.deliveryBody"
+                    });
+                    if ui
+                        .button(label)
+                        .aria_label(format!("{label} · {title}"))
+                        .small()
+                        .outline()
+                        .clicked()
+                    {
+                        history.report = (!open).then(|| OpenReport {
+                            run_id: run.id.clone(),
+                            step_id: report.step_id.clone(),
+                            revision: run.updated_at,
+                            markdown: Default::default(),
+                        });
+                        ui.request_repaint();
+                    }
+                });
+                if report.terminal && !open {
+                    ui.text(summary_text(&report.body))
+                        .text_size(14.)
+                        .line_height(21.)
+                        .w_fill()
+                        .line_clamp(4)
+                        .selectable();
+                }
+                if report.truncated {
+                    ui.text(assets::t("team.reportClipped"))
+                        .w_fill()
+                        .muted()
+                        .text_size(11.5);
+                }
+                for &i in &row.links {
+                    let Some(href) = report.links.get(i) else {
+                        continue;
+                    };
+                    if ui.key(href, |ui| {
+                        ui.action_row(href, None, |ui, r| {
+                            ui.row()
+                                .w_fill()
+                                .items_center()
+                                .gap(7)
+                                .px(8)
+                                .py(6)
+                                .rounded(7)
+                                .bg(theme.accent.alpha(if r.hovered() { 0.1 } else { 0.045 }))
+                                .children(|ui| {
+                                    ui.image(&assets::icon_color_at(
+                                        ui,
+                                        "file-text",
+                                        false,
+                                        theme.accent,
+                                        14.,
+                                    ))
+                                    .size(14, 14);
+                                    ui.text(href)
+                                        .text_color(theme.accent)
+                                        .text_size(12.5)
+                                        .truncate()
+                                        .w_fill()
+                                        .tooltip(href);
+                                });
+                        })
+                        .clicked()
+                    }) {
+                        acts.push(Act::OpenDelivery(href.clone(), cwd.to_owned()));
+                    }
+                }
+                if let Some(current) = history
+                    .report
+                    .as_mut()
+                    .filter(|r| r.step_id == report.step_id)
+                {
+                    ui.key(("body", run.updated_at), |ui| {
+                        report_body(ui, report, cwd, &mut current.markdown, math, images, acts)
+                    });
+                }
+            });
+        }
+        if team.origin_thread_id.is_some() {
+            ui.text(assets::t("team.deliveryHint"))
+                .muted()
+                .text_size(12.)
+                .w_fill();
+        }
+    });
+}
+
+fn supported_link(href: &str) -> bool {
+    if href.chars().any(char::is_control) || href.len() > 2048 {
+        return false;
+    }
+    if href.starts_with("https://") || href.starts_with("http://") {
+        return reqwest::Url::parse(href).is_ok_and(|url| {
+            url.has_host() && url.username().is_empty() && url.password().is_none()
+        });
+    }
+    crate::document::local_file(href).is_some_and(|(path, _)| {
+        !path.chars().any(char::is_control)
+            && !matches!(path.as_bytes(), [b'/' | b'\\', b'/' | b'\\', ..])
+    })
+}
+
+/// Parse just the selected report in the history pool. The virtualized list
+/// avoids measuring offscreen blocks on every frame of a long result.
+fn report_body(
+    ui: &mut Ui<'_>,
+    report: &WorkflowDeliveryReport,
+    cwd: &str,
+    markdown: &mut crate::document::DeferredMarkdown,
+    math: &mut crate::Math,
+    images: &mut crate::inline_images::Images,
+    acts: &mut Vec<Act>,
+) {
+    ui.row().w_fill().justify_end().children(|ui| {
+        crate::painting::copy_code(ui, &report.body);
+    });
+    let Some(blocks) = markdown.blocks(ui, &report.body) else {
+        crate::activity::loading(ui, 14.);
+        return;
+    };
+    let key = ("delivery-body", &report.step_id);
+    let mut paint = |ui: &mut Ui<'_>, index: usize| {
+        let block = &blocks[index];
+        let gap = if index == 0 || block.markup().is_some_and(|m| m.before.is_some()) {
+            0.
+        } else {
+            crate::document::block_gap(&blocks[index - 1], block)
+        };
+        ui.selection_block(key, [0, index as u64, 0], |ui| {
+            ui.column().w_fill().pt(gap).pr(10).children(|ui| {
+                // No report may initiate image loads when opened. Navigation
+                // only happens on an explicit click, with this step's cwd.
+                if let crate::document::Block::InlineImage { alt, .. } = block.content() {
+                    ui.text(alt).muted().selectable().w_fill();
+                } else if let Some(crate::PaintAction::Link(url)) =
+                    crate::paint_block(ui, block, math, images, cwd)
+                    && supported_link(&url)
+                {
+                    acts.push(Act::OpenDelivery(url, cwd.to_owned()));
+                }
+            });
+        });
+    };
+    if blocks.len() <= 8 && report.body.len() <= 1200 {
+        ui.column().w_fill().gap(0).children(|ui| {
+            for i in 0..blocks.len() {
+                paint(ui, i);
             }
         });
+    } else {
+        let height = (ui.window_size().1 * 0.38).clamp(128., 380.);
+        ui.list(blocks.len())
+            .estimated_row_height(32)
+            .h(height)
+            .scrollbar(cpui::Scrollbar::Auto)
+            .show(paint);
+    }
+    if let Some(range) = ui.take_selection_copy(key) {
+        ui.copy_text(crate::Timeline::selected_blocks(blocks, range));
+    }
 }
 
 pub(super) fn evidence_label(run: &WorkflowRun) -> String {
@@ -1186,7 +1980,12 @@ pub(super) fn evidence_label(run: &WorkflowRun) -> String {
         return String::new();
     };
     let Some(e) = &team.evidence else {
-        return assets::t("team.reportOnly").to_owned();
+        return assets::t(if team.policy.as_ref().is_some_and(|p| p.check.is_some()) {
+            "team.hostUnknown"
+        } else {
+            "team.reportOnly"
+        })
+        .to_owned();
     };
     let result = match (&e.failure, e.exit_code) {
         (Some(error), _) => error.clone(),
@@ -1198,6 +1997,9 @@ pub(super) fn evidence_label(run: &WorkflowRun) -> String {
                 .unwrap_or_default(),
             e.elapsed_ms
         ),
+        _ if team.policy.as_ref().is_some_and(|p| p.check.is_some()) => {
+            assets::t("team.hostUnknown").to_owned()
+        }
         _ => assets::t("team.reportOnly").to_owned(),
     };
     format!(
@@ -1241,7 +2043,10 @@ fn add_task(
         .map(|m| (m.role_id.as_str(), m.title.as_str()))
         .collect();
     let Some(first) = roles.first() else { return };
-    let join = if team.mode == WorkflowTeamMode::Analysis {
+    if team.mode == WorkflowTeamMode::Custom && status_of(run, TEAM_SYNTHESIS).is_none() {
+        return;
+    }
+    let join = if status_of(run, TEAM_SYNTHESIS).is_some() {
         TEAM_SYNTHESIS
     } else {
         TEAM_AUTHOR
@@ -1315,10 +2120,16 @@ fn process(ui: &mut Ui<'_>, run: &WorkflowRun, acts: &mut Vec<Act>) {
             }
         });
 
-        if let Some(evidence) = run.team.as_ref().and_then(|t| t.evidence.as_ref()) {
+        if let Some(team) = &run.team
+            && let Some(evidence) = &team.evidence
+        {
             let failed =
                 evidence.failure.is_some() || evidence.exit_code.is_some_and(|code| code != 0);
-            let ink = if failed { theme.danger } else { theme.success };
+            let ink = if failed {
+                theme.danger
+            } else {
+                check_label(team, &theme).1
+            };
             ui.row()
                 .w_fill()
                 .px(9)
@@ -1354,6 +2165,9 @@ fn process(ui: &mut Ui<'_>, run: &WorkflowRun, acts: &mut Vec<Act>) {
             }
         });
 
+        if !uses_team_route(run) {
+            return;
+        }
         // Who the coordinator left out, folded into one line.
         let skipped: Vec<&str> = match (
             run.team.as_ref().and_then(|t| t.selection.as_ref()),
@@ -1574,11 +2388,89 @@ fn route_map(
         {
             *open = !*open;
         }
-        if *open
-            && let Some(id) = super::route::route(ui, saved, team.mode, Some(run), selected)
+        if !*open {
+            return;
+        }
+        let clicked = if team.mode == WorkflowTeamMode::Custom {
+            super::route::custom_route(ui, &run.template.steps, Some(run), selected, false)
+        } else {
+            super::route::route(ui, saved, team.mode, Some(run), selected)
+        };
+        if let Some(id) = clicked
             && run.steps.iter().any(|s| s.step_id == id)
         {
             acts.push(Act::OpenStep(id));
         }
     });
+}
+
+#[cfg(test)]
+mod delivery_tests {
+    use super::*;
+
+    #[test]
+    fn host_check_requires_both_a_command_and_clean_success() {
+        let mut evidence = arco_proto::rpc::TeamEvidence::default();
+        assert_eq!(host_check(false, None), HostCheck::None);
+        assert_eq!(host_check(false, Some(&evidence)), HostCheck::None);
+        assert_eq!(host_check(true, None), HostCheck::Unknown);
+        assert_eq!(host_check(true, Some(&evidence)), HostCheck::Unknown);
+        evidence.exit_code = Some(0);
+        assert_eq!(host_check(false, Some(&evidence)), HostCheck::None);
+        assert_eq!(host_check(true, Some(&evidence)), HostCheck::Passed);
+        evidence.failure = Some("The workspace changed".to_owned());
+        assert_eq!(host_check(true, Some(&evidence)), HostCheck::Failed);
+        evidence.failure = None;
+        evidence.exit_code = Some(1);
+        assert_eq!(host_check(true, Some(&evidence)), HostCheck::Failed);
+    }
+
+    #[test]
+    fn a_report_summary_prefers_first_prose_and_stays_utf8_bounded() {
+        assert_eq!(
+            summary_text("# Plan\n\n[Notes](notes.md)\n**Use a stable id.**\nFollow up"),
+            "Use a stable id."
+        );
+        assert_eq!(summary_text(&"界".repeat(500)).len(), 1023);
+    }
+
+    #[test]
+    fn the_same_document_is_distinct_in_each_worktree() {
+        let mut run = super::super::tests::team_run_fixture("r", "origin");
+        for (id, cwd) in [
+            ("first", None),
+            ("duplicate", Some("")),
+            ("branch", Some("other")),
+        ] {
+            run.steps.push(serde_json::from_value(json!({
+                "stepId":id, "status":"done", "cwd":cwd,"rounds":1,"sentBack":0,"sendBackUsed":0,"feedback":[]
+            })).unwrap());
+        }
+        let delivery = WorkflowDelivery {
+            run_id: run.id.clone(),
+            run_version: run.updated_at,
+            reports: ["branch", "first", "duplicate", "unknown"]
+                .into_iter()
+                .map(|id| WorkflowDeliveryReport {
+                    step_id: id.into(),
+                    title: id.into(),
+                    body: "Text".into(),
+                    truncated: false,
+                    terminal: true,
+                    links: vec![
+                        "docs/result.md".into(),
+                        "javascript:alert(1)".into(),
+                        "//network/path".into(),
+                        "https://example.org/report".into(),
+                    ],
+                })
+                .collect(),
+        };
+        let index = DeliveryIndex::new(&run, &delivery);
+        assert_eq!(index.rows.len(), 3);
+        assert_eq!(index.rows[0].state, 2);
+        assert_eq!(index.rows[0].links, [0, 3]);
+        assert_eq!(index.rows[1].links, [0, 3]);
+        assert!(index.rows[2].links.is_empty());
+    }
 }

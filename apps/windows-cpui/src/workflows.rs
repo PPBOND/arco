@@ -3,7 +3,9 @@
 //! A run switches between its graph and a single inline step timeline.
 
 mod canvas;
+mod conversation;
 mod editor;
+mod preview;
 mod route;
 mod session;
 mod team_run;
@@ -53,6 +55,79 @@ enum Load {
     Failed,
 }
 
+// Several panes can request their first page in the same frame. Keep in-flight
+// reads until they settle and prefer evicting an origin no longer on screen.
+const ORIGIN_CAPACITY: usize = 24;
+
+#[derive(Default)]
+struct Origins {
+    clock: u64,
+    entries: BTreeMap<String, OriginPage>,
+}
+
+struct OriginPage {
+    touched: u64,
+    generation: u64,
+    load: Load,
+}
+
+impl Origins {
+    fn begin(&mut self, origin: &str, retry: bool) -> Option<u64> {
+        self.clock += 1;
+        let generation = self.clock;
+        if let Some(page) = self.entries.get_mut(origin) {
+            page.touched = generation;
+            if !retry || page.load != Load::Failed {
+                return None;
+            }
+            page.generation = generation;
+            page.load = Load::Loading;
+        } else {
+            if self.entries.len() >= ORIGIN_CAPACITY {
+                let oldest = self
+                    .entries
+                    .iter()
+                    .filter(|(_, page)| page.load != Load::Loading)
+                    .min_by_key(|(_, page)| page.touched)?
+                    .0
+                    .clone();
+                self.entries.remove(&oldest);
+            }
+            self.entries.insert(
+                origin.to_owned(),
+                OriginPage {
+                    touched: generation,
+                    generation,
+                    load: Load::Loading,
+                },
+            );
+        }
+        Some(generation)
+    }
+
+    fn finish(&mut self, origin: &str, generation: u64, load: Load) -> bool {
+        let Some(page) = self.entries.get_mut(origin) else {
+            return false;
+        };
+        if page.generation != generation || page.load != Load::Loading {
+            return false;
+        }
+        page.load = load;
+        true
+    }
+}
+
+struct UnconfirmedStart {
+    template: String,
+    specialist: Option<String>,
+    origin: String,
+    check: Load,
+    generation: u64,
+    // IDs only. The current snapshots supply the labels while the launch card
+    // covers the normal task list. Similar tasks are never treated as receipts.
+    recent: Vec<String>,
+}
+
 #[derive(Default)]
 struct DecisionDraft {
     note: String,
@@ -74,14 +149,36 @@ impl std::ops::Deref for RunSnapshot {
     }
 }
 
+/// Only the displayed completed run owns an expanded set of reports. The list
+/// and original chat cards continue to use the small previews in run events.
+struct DeliveryRead {
+    run_id: String,
+    version: i64,
+    generation: u64,
+    failed: bool,
+    result: Option<arco_proto::rpc::WorkflowDelivery>,
+}
+
 #[derive(Default)]
 pub(crate) struct State {
+    delivery: Option<DeliveryRead>,
+    delivery_generation: u64,
     #[cfg(test)]
     pub(crate) hide_entry: bool,
     pub(crate) page: Option<Page>,
     pub(crate) runs: BTreeMap<String, RunSnapshot>,
     sidebar: Option<[Vec<(String, usize)>; 3]>,
     expanded: Option<String>,
+    team_groups: Option<Vec<(String, Vec<(String, usize)>)>>,
+    specialist_groups: Option<conversation::SpecialistGroups>,
+    specialists_open: bool,
+    folded_types: std::collections::BTreeSet<String>,
+    folded_teams: std::collections::BTreeSet<String>,
+    by_origin: BTreeMap<String, std::collections::BTreeSet<String>>,
+    origins: Origins,
+    unconfirmed: Vec<UnconfirmedStart>,
+    check_generation: u64,
+    start_checked_at: Option<std::time::Duration>,
     before: Option<String>,
     revision: u64,
     notes: BTreeMap<String, DecisionDraft>,
@@ -92,8 +189,11 @@ pub(crate) struct State {
     reveal_step: bool,
     show_recent: bool,
     pub(crate) editor: Option<Editor>,
+    return_team: Option<(u64, Box<Editor>)>,
+    profile_drafts: BTreeMap<String, WorkflowTemplate>,
     quick: Option<(u64, Box<Editor>)>,
     quick_drafts: std::collections::VecDeque<editor::LaunchDraft>,
+    task_preview: Option<preview::Preview>,
     pub(crate) step_view: Option<Box<session::StepView>>,
     /// Generations of `workflows.previewTeam` requests, so a late answer changes nothing.
     team_generation: u64,
@@ -109,7 +209,11 @@ pub enum Request {
     Limit(String, String),
     Decision(String, String),
     Started(u64, Box<WorkflowTemplate>),
-    StartedFromChat(u64),
+    StartedFromChat(u64, String, Option<String>, String),
+    CheckStart(u64, u64),
+    Origin(String, u64),
+    Return(String),
+    Delivery(u64),
     Interrupted {
         thread: String,
         text: String,
@@ -126,6 +230,12 @@ pub enum Request {
 }
 
 impl Request {
+    fn owns_card(&self, state: &State) -> bool {
+        matches!(self, Self::StartedFromChat(view, id, role, _)
+            if state.quick.as_ref().is_some_and(|(owner, editor)|
+                owner == view && editor.template.id == *id && editor.specialist_id() == role.as_deref()))
+    }
+
     fn writing_template(pending: &Pending) -> Option<&str> {
         match pending {
             Pending::Workflow(Self::Saved { draft, .. }) => Some(&draft.id),
@@ -141,15 +251,23 @@ enum Act {
     Open(Page),
     More,
     OpenStep(String),
+    RetryDelivery,
+    OpenDelivery(String, String),
     Expand(Option<String>),
     SetLimit(String, String, u32, Option<i64>),
     /// A new template that starts as a team.
     NewTeam,
+    NewSpecialist,
+    EditSpecialist(String, Option<String>),
     LaunchTeam(String),
 }
 
 impl Conversation {
     pub(crate) fn open_workflows(&mut self, page: Page) {
+        self.open_workflow_page(page, false);
+    }
+
+    fn open_workflow_page(&mut self, mut page: Page, specialist: bool) {
         self.product.usage_board.open = false;
         self.panel_picker = false;
         #[cfg(windows)]
@@ -168,18 +286,63 @@ impl Conversation {
                 .pending
                 .retain(|_, p| !matches!(p, Pending::Workflow(Request::Options(_))));
         }
+        if let Some(mut editor) = state.editor.take() {
+            if editor.profile().is_some() {
+                if !state.templates.contains(&editor.template) {
+                    state
+                        .profile_drafts
+                        .insert(editor.template.id.clone(), editor.template);
+                }
+            } else if specialist
+                && editor.is_team()
+                && matches!(state.page, Some(Page::Template(_)))
+            {
+                // Keep the actual editor, including the selected branch, open roles and scroll
+                // offsets. Menu reads and launch confirmations cannot outlive this visit.
+                editor.reset_options();
+                editor.launch_refused();
+                state.return_team = Some((state.revision, Box::new(editor)));
+            }
+        }
         state.revision += 1;
-        state.editor = None;
+        state.delivery = None;
         state.quick = None;
         state.notes.clear();
         state.reviews = Default::default();
         state.selected = None;
         state.reveal_step = false;
-        if let Page::Template(id) = &page {
-            let template = id
-                .as_ref()
-                .and_then(|id| state.templates.iter().find(|t| &t.id == id).cloned());
-            state.editor = Some(Editor::new(template));
+        if !specialist
+            && state.return_team.as_ref().is_some_and(|(_, team)| {
+                page == Page::Teams
+                    || matches!(&page, Page::Template(Some(id)) if id == &team.template.id)
+            })
+        {
+            let (previous, mut team) = state.return_team.take().unwrap();
+            team.restore_team_scroll = true;
+            // A save can finish either side of Back. Never revive a deferred start.
+            for pending in self.product.pending.values_mut() {
+                if let Pending::Workflow(Request::Saved {
+                    revision, start, ..
+                }) = pending
+                    && *revision == previous
+                {
+                    *revision = state.revision;
+                    *start = None;
+                }
+            }
+            page =
+                Page::Template((team.template.updated_at != 0).then(|| team.template.id.clone()));
+            state.editor = Some(*team);
+        } else if let Page::Template(id) = &page {
+            let template = id.as_ref().and_then(|id| {
+                state
+                    .profile_drafts
+                    .remove(id)
+                    .or_else(|| state.templates.iter().find(|t| &t.id == id).cloned())
+            });
+            let mut editor = Editor::new(template);
+            editor.show_saved_team();
+            state.editor = Some(editor);
         }
         let first = if let Page::Run(id) = &page {
             state
@@ -255,12 +418,19 @@ impl Conversation {
             editor.reset_options();
             editor.launch_refused();
         }
+        for start in &mut state.unconfirmed {
+            start.check = Load::Idle;
+        }
         self.reload_workflows();
     }
 
     /// After a resync the core may have runs this client never saw.
     pub(crate) fn reload_workflows(&mut self) {
         let state = &mut self.product.workflows;
+        // Invalidate the pages, not the generation counter. A reply from before
+        // resync can still arrive after a new read of the same conversation.
+        state.origins.entries.clear();
+        state.delivery = None;
         if !self.product.connected || (state.runs_load == Load::Idle && state.page.is_none()) {
             return;
         }
@@ -370,7 +540,21 @@ impl Conversation {
                 };
             }
         }
+        let origin = snapshot
+            .team
+            .as_ref()
+            .and_then(|t| t.origin_thread_id.clone());
+        let id = snapshot.id.clone();
         runs.insert(snapshot.id.clone(), snapshot);
+        if let Some(origin) = origin {
+            self.product
+                .workflows
+                .by_origin
+                .entry(origin)
+                .or_default()
+                .insert(id);
+        }
+        self.product.workflows.team_groups = None;
         self.product.workflows.sidebar = None;
         if let Some(id) = next {
             self.open_step_session(id);
@@ -380,9 +564,212 @@ impl Conversation {
         }
     }
 
-    pub(crate) fn workflow_failed(&mut self, request: &Request) {
+    pub(super) fn load_origin(&mut self, retry: bool) {
+        if self.product.connected
+            && !self.selected.is_empty()
+            && let Some(generation) = self.product.workflows.origins.begin(&self.selected, retry)
+        {
+            self.rpc(
+                "workflows.list",
+                json!({"originThreadId":self.selected,"limit":20,"includeArchived":true}),
+                Pending::Workflow(Request::Origin(self.selected.clone(), generation)),
+            );
+        }
+    }
+
+    fn unconfirmed_start(&mut self, request: &Request) {
+        let state = &mut self.product.workflows;
+        let (id, role, origin) = match request {
+            Request::Started(_, draft) => (draft.id.clone(), None, String::new()),
+            Request::StartedFromChat(_, id, role, origin) => {
+                (id.clone(), role.clone(), origin.clone())
+            }
+            _ => return,
+        };
+        // A list can show a likely match, but it cannot prove which request created it.
+        // Keep the guard across cancel, re-opening the card and transport reconnects.
+        state.unconfirmed.retain(|entry| {
+            entry.template != id || entry.specialist != role || entry.origin != origin
+        });
+        let index = state.unconfirmed.len();
+        state.unconfirmed.push(UnconfirmedStart {
+            template: id,
+            specialist: role,
+            origin,
+            generation: 0,
+            check: Load::Idle,
+            recent: Vec::new(),
+        });
+        self.check_start(index);
+    }
+
+    fn check_start(&mut self, index: usize) {
+        let state = &mut self.product.workflows;
+        let entry = &mut state.unconfirmed[index];
+        if !self.product.connected || !matches!(entry.check, Load::Idle | Load::Failed) {
+            return;
+        }
+        state.check_generation += 1;
+        entry.generation = state.check_generation;
+        entry.check = Load::Loading;
+        let (method, params) = if entry.specialist.is_some() {
+            (
+                "threads.list",
+                json!({"parentId":entry.origin,"includeChildren":true,
+                "includeInternal":true,"includeArchived":true,"limit":200}),
+            )
+        } else {
+            let mut params = json!({"includeArchived":true,"limit":20});
+            if !entry.origin.is_empty()
+                && !state
+                    .templates
+                    .iter()
+                    .any(|t| t.id == entry.template && t.team.is_none())
+            {
+                params["originThreadId"] = json!(entry.origin);
+            }
+            ("workflows.list", params)
+        };
+        let request = Request::CheckStart(entry.generation, self.product.catalogue.clock);
+        self.rpc(method, params, Pending::Workflow(request));
+    }
+
+    fn workflow_launch_ready(
+        &mut self,
+        ui: &mut Ui<'_>,
+        template: &str,
+        role: Option<&str>,
+        ready: bool,
+    ) -> bool {
+        let state = &mut self.product.workflows;
+        // CPUI may lay out the same physical frame again after the guard disappears.
+        if state.start_checked_at == Some(ui.elapsed()) {
+            return false;
+        }
+        let origin = if state.page.is_none() {
+            self.selected.as_str()
+        } else {
+            ""
+        };
+        let Some(index) = state.unconfirmed.iter().position(|entry| {
+            entry.template == template
+                && entry.specialist.as_deref() == role
+                && entry.origin == origin
+        }) else {
+            return ready;
+        };
+        let entry = &state.unconfirmed[index];
+        let warning = ui.theme().warning;
+        ui.text(assets::t("workflow.startUnknown"))
+            .w_fill()
+            .text_color(warning);
+        match entry.check {
+            Load::Idle => self.check_start(index),
+            Load::Loading => {
+                ui.text(assets::t("common.loading")).muted();
+            }
+            Load::Failed => {
+                if ui
+                    .button(assets::t("common.retry"))
+                    .small()
+                    .disabled(!self.product.connected)
+                    .clicked()
+                {
+                    self.check_start(index);
+                }
+            }
+            Load::Ready => {
+                if !entry.recent.is_empty() {
+                    ui.text(
+                        assets::t("workflow.groupRecent")
+                            .replace("{n}", &entry.recent.len().to_string()),
+                    )
+                    .text_size(12.)
+                    .muted();
+                    for id in &entry.recent {
+                        let text = if entry.specialist.is_some() {
+                            self.product
+                                .catalogue
+                                .ids
+                                .get(id)
+                                .and_then(|at| self.catalog.get(*at))
+                                .map(|child| child.preview.as_deref().unwrap_or(&child.title))
+                        } else {
+                            state
+                                .runs
+                                .get(id)
+                                .map(|run| run.task.as_deref().unwrap_or(&run.template.name))
+                        };
+                        if let Some(text) = text {
+                            ui.text(text.lines().next().unwrap_or_default())
+                                .text_size(12.)
+                                .w_fill()
+                                .truncate();
+                        }
+                    }
+                }
+                if ui
+                    .button(assets::t("workflow.startChecked"))
+                    .small()
+                    .disabled(!self.product.connected)
+                    .clicked()
+                {
+                    state.start_checked_at = Some(ui.elapsed());
+                    state.unconfirmed.swap_remove(index);
+                    ui.request_repaint();
+                }
+            }
+        }
+        // Acknowledging and submitting must be separate gestures, including Enter.
+        false
+    }
+
+    /// True when the affected view owns the error and there is no global toast.
+    pub(crate) fn workflow_failed(&mut self, request: &Request, code: &str) -> bool {
         let state = &mut self.product.workflows;
         match request {
+            Request::Delivery(generation) => {
+                if let Some(read) = state
+                    .delivery
+                    .as_mut()
+                    .filter(|read| read.generation == *generation && read.result.is_none())
+                {
+                    read.failed = true;
+                }
+                return true;
+            }
+            Request::Origin(origin, generation) => {
+                state.origins.finish(origin, *generation, Load::Failed);
+                return true;
+            }
+            Request::CheckStart(generation, _) => {
+                if let Some(entry) = state
+                    .unconfirmed
+                    .iter_mut()
+                    .find(|entry| entry.generation == *generation && entry.check == Load::Loading)
+                {
+                    entry.check = Load::Failed;
+                }
+                return true;
+            }
+            Request::Started(..) | Request::StartedFromChat(..)
+                if !matches!(
+                    code,
+                    "not_sent"
+                        | "busy"
+                        | "bad_request"
+                        | "invalid_params"
+                        | "not_found"
+                        | "unauthorized"
+                        | "auth_required"
+                        | "agent_unavailable"
+                        | "not_resumable"
+                        | "rejected"
+                ) =>
+            {
+                self.unconfirmed_start(request);
+                return false;
+            }
             Request::Saved { .. } if self.product.connected => self.fetch_templates(),
             Request::Runs => state.runs_load = Load::Failed,
             Request::Templates => state.templates_load = Load::Failed,
@@ -393,9 +780,9 @@ impl Conversation {
                     editor.launch_refused();
                 }
             }
-            Request::StartedFromChat(view) => {
-                if let Some((owner, editor)) = state.quick.as_mut()
-                    && *owner == *view
+            Request::StartedFromChat(..) => {
+                if request.owns_card(state)
+                    && let Some((_, editor)) = state.quick.as_mut()
                 {
                     editor.launch_refused();
                 }
@@ -413,6 +800,7 @@ impl Conversation {
             }
             _ => {}
         }
+        false
     }
 
     pub(crate) fn workflow_reply(&mut self, request: Request, value: Value) {
@@ -424,6 +812,121 @@ impl Conversation {
         }
         let state = &mut self.product.workflows;
         match request {
+            Request::Delivery(generation) => {
+                let Some(read) = state
+                    .delivery
+                    .as_mut()
+                    .filter(|d| d.generation == generation && d.result.is_none() && !d.failed)
+                else {
+                    return;
+                };
+                if !matches!(&state.page,Some(Page::Run(id)) if *id==read.run_id) {
+                    return;
+                }
+                let Some(run) = state.runs.get(&read.run_id).filter(|r| {
+                    r.updated_at == read.version && r.status == WorkflowRunStatus::Done
+                }) else {
+                    return;
+                };
+                read.result = serde_json::from_value::<arco_proto::rpc::WorkflowDelivery>(value)
+                    .ok()
+                    .filter(|result| {
+                        result.run_id == read.run_id
+                            && result.run_version == read.version
+                            && !result.reports.is_empty()
+                            && result.reports.len() <= run.steps.len()
+                            && result
+                                .reports
+                                .iter()
+                                .all(|row| run.steps.iter().any(|s| s.step_id == row.step_id))
+                    });
+                read.failed = read.result.is_none();
+            }
+            Request::Origin(origin, generation) => {
+                let Ok(page) = serde_json::from_value::<arco_proto::rpc::WorkflowRunsResult>(value)
+                else {
+                    state.origins.finish(&origin, generation, Load::Failed);
+                    return;
+                };
+                if !state.origins.finish(&origin, generation, Load::Ready) {
+                    return;
+                }
+                for run in page.runs {
+                    if run
+                        .team
+                        .as_ref()
+                        .and_then(|t| t.origin_thread_id.as_deref())
+                        == Some(&origin)
+                    {
+                        self.workflow_updated(run);
+                    }
+                }
+            }
+            Request::CheckStart(generation, started) => {
+                let Some(entry) = state
+                    .unconfirmed
+                    .iter_mut()
+                    .find(|entry| entry.generation == generation && entry.check == Load::Loading)
+                else {
+                    return;
+                };
+                entry.check = Load::Failed;
+                if entry.specialist.is_some() {
+                    if let Ok(page) =
+                        serde_json::from_value::<arco_proto::rpc::ThreadsListResult>(value)
+                    {
+                        entry.recent = page
+                            .threads
+                            .iter()
+                            .filter(|child| {
+                                child.parent.as_ref().is_some_and(|p| {
+                                    p.thread_id == entry.origin
+                                        && p.delegated
+                                        && p.call_id.is_none()
+                                })
+                            })
+                            .take(3)
+                            .map(|child| child.id.clone())
+                            .collect();
+                        entry.check = Load::Ready;
+                        self.upsert_page(page.threads, started);
+                    }
+                } else if let Ok(page) =
+                    serde_json::from_value::<arco_proto::rpc::WorkflowRunsResult>(value)
+                {
+                    entry.recent = page
+                        .runs
+                        .iter()
+                        .filter(|run| run.template.id == entry.template)
+                        .take(3)
+                        .map(|run| run.id.clone())
+                        .collect();
+                    entry.check = Load::Ready;
+                    for run in page.runs {
+                        self.workflow_updated(run);
+                    }
+                }
+            }
+            Request::StartedFromChat(view, _, Some(_), _) => {
+                let Ok(reply) = serde_json::from_value::<arco_proto::rpc::ThreadResult>(value)
+                else {
+                    self.unconfirmed_start(&request);
+                    return;
+                };
+                let owns = request.owns_card(state);
+                if owns {
+                    state.quick = None;
+                }
+                self.upsert(vec![reply.thread]);
+                if owns
+                    && view == self.view
+                    && self.has_focus()
+                    && self.product.settings_page.is_none()
+                    && self.product.workflows.page.is_none()
+                {
+                    self.product.composer.request_focus = true;
+                }
+            }
             Request::Interrupted { thread, text } => {
                 self.product.pending_sends.remove(&thread);
                 if self.product.connected && self.drafts.get(&thread) == Some(&text) {
@@ -435,6 +938,7 @@ impl Conversation {
                     serde_json::from_value::<arco_proto::rpc::WorkflowTemplatesResult>(value)
                 {
                     state.templates = reply.templates;
+                    state.specialist_groups = None;
                     self.product.completions.workflow_choices_changed();
                     state.templates_load = Load::Ready;
                 } else {
@@ -472,15 +976,23 @@ impl Conversation {
                 }
             }
             Request::Run
+            | Request::Return(_)
             | Request::Started(..)
-            | Request::StartedFromChat(_)
+            | Request::StartedFromChat(..)
             | Request::Decision(..)
             | Request::Limit(..) => {
                 if let Ok(reply) =
                     serde_json::from_value::<arco_proto::rpc::WorkflowRunResult>(value)
                 {
                     let id = reply.run.id.clone();
+                    // A receipt always settles its own card. Focus and navigation belong
+                    // only to the still visible view, even if Settings covered it mid-start.
+                    let chat_start = request.owns_card(state);
+                    if chat_start {
+                        state.quick = None;
+                    }
                     let open = self.product.settings_page.is_none()
+                        && !self.product.usage_board.open
                         && match request {
                             Request::Started(revision, draft) => {
                                 revision == state.revision
@@ -490,24 +1002,42 @@ impl Conversation {
                                         .as_ref()
                                         .is_some_and(|e| e.launched(&reply.run.template, &draft))
                             }
-                            Request::StartedFromChat(view) => {
-                                view == self.view
+                            Request::StartedFromChat(view, _, _, ref origin) => {
+                                chat_start
+                                    && view == self.view
+                                    && *origin == self.selected
                                     && (self.product.new_thread_open || !self.selected.is_empty())
-                                    && state
-                                        .quick
-                                        .as_ref()
-                                        .is_some_and(|(owner, _)| *owner == view)
                                     && state.page.is_none()
+                                    && self.has_focus()
                             }
                             _ => false,
                         };
+                    let stay = open
+                        && chat_start
+                        && reply
+                            .run
+                            .team
+                            .as_ref()
+                            .and_then(|t| t.origin_thread_id.as_deref())
+                            == Some(self.selected.as_str());
+                    if stay {
+                        self.product.composer.request_focus = true;
+                    }
                     self.workflow_updated(reply.run);
-                    if open {
+                    if open && !stay {
                         self.open_workflows(Page::Run(id));
                     }
+                } else {
+                    self.unconfirmed_start(&request);
                 }
             }
-            Request::Deleted(id) => state.templates.retain(|t| t.id != id),
+            Request::Deleted(id) => {
+                state.profile_drafts.remove(&id);
+                state.unconfirmed.retain(|entry| entry.template != id);
+                state.templates.retain(|t| t.id != id);
+                state.specialist_groups = None;
+                self.product.completions.workflow_choices_changed();
+            }
             Request::Saved {
                 revision,
                 draft,
@@ -526,15 +1056,48 @@ impl Conversation {
                 {
                     return;
                 }
-                let unchanged = state.revision == revision
-                    && matches!(state.page, Some(Page::Template(_)))
-                    && state
-                        .editor
-                        .as_mut()
-                        .is_some_and(|editor| editor.saved(&draft, &template));
+                if let Some((owner, team)) = &mut state.return_team
+                    && *owner == revision
+                {
+                    team.saved(&draft, &template);
+                }
+                if let Some(parked) = state.profile_drafts.get_mut(&template.id)
+                    && parked.updated_at == draft.updated_at
+                {
+                    let mut edits = Editor::new(Some(parked.clone()));
+                    if edits.saved(&draft, &template) {
+                        state.profile_drafts.remove(&template.id);
+                    } else {
+                        *parked = edits.template;
+                    }
+                }
+                // A user may have switched profiles in this same team while saving.
+                // Carry the new revision forward but never launch a different view.
+                let same_view =
+                    state.revision == revision && matches!(state.page, Some(Page::Template(_)));
+                let unchanged = state.editor.as_mut().is_some_and(|editor| {
+                    (same_view || editor.profile().is_some()) && editor.saved(&draft, &template)
+                }) && same_view;
+                let refresh_links = template
+                    .team
+                    .as_ref()
+                    .is_some_and(|team| team.specialist_links.is_some());
                 let updated_at = template.updated_at;
                 state.templates.retain(|t| t.id != template.id);
+                if let Some((id, role)) = state.editor.as_ref().and_then(Editor::profile)
+                    && id == template.id
+                    && let Some(team) = &template.team
+                {
+                    let group = team
+                        .specialist_types
+                        .as_ref()
+                        .and_then(|m| m.get(role))
+                        .map_or(assets::t("team.uncategorized"), String::as_str);
+                    state.folded_types.remove(group);
+                }
                 state.templates.insert(0, template);
+                state.specialist_groups = None;
+                self.product.completions.workflow_choices_changed();
                 if unchanged
                     && self.product.connected
                     && let Some(mut params) = start
@@ -546,6 +1109,9 @@ impl Conversation {
                         params,
                         Pending::Workflow(Request::Started(revision, submitted)),
                     );
+                }
+                if refresh_links && self.product.connected {
+                    self.fetch_templates();
                 }
             }
             Request::Options(generation) => {
@@ -594,17 +1160,36 @@ impl Conversation {
         if self.product.workflows.hide_entry {
             return;
         }
+        // The visible sidebar is now a consumer of both saved roles and recent runs.
+        // A failed read waits for user action instead of retrying on every frame.
+        if self.product.connected && self.snapshot_ready {
+            if self.product.workflows.runs_load == Load::Idle {
+                self.fetch_runs(None);
+            }
+            self.load_workflow_choices();
+        }
         let active = self.workflows_open();
         let state = &mut self.product.workflows;
+        let was_open = state.specialists_open;
         let in_team = match state.page.as_ref() {
             Some(Page::Teams) => true,
             Some(Page::Template(_)) => state.editor.as_ref().is_some_and(Editor::is_team),
             Some(Page::Run(id)) => state.runs.get(id).is_some_and(|r| r.team.is_some()),
             _ => false,
         };
+        let profile = state
+            .editor
+            .as_ref()
+            .and_then(Editor::profile)
+            .filter(|_| active);
+        let specialists = profile.is_some() && active;
         let groups = state.sidebar.get_or_insert_with(|| {
             let mut groups: [Vec<(String, usize)>; 3] = Default::default();
-            for run in state.runs.values().filter(|r| !r.archived) {
+            for run in state
+                .runs
+                .values()
+                .filter(|r| !r.archived && r.team.is_none())
+            {
                 let index = match run.status {
                     WorkflowRunStatus::NeedsAttention => 0,
                     WorkflowRunStatus::Running => 1,
@@ -625,135 +1210,189 @@ impl Conversation {
         let show_recent = state.show_recent;
         let mut acts = Vec::new();
         let theme = ui.theme();
-        let column = ui.column().w_fill().px(grid::EDGE).pb(4).gap(1);
-        column.children(|ui| {
-            for (team_page, label, icon, create) in [
-                (true, assets::t("team.hub"), "layers", "team.newTeam"),
-                (
-                    false,
-                    assets::t("workflow.sidebar"),
-                    "git-fork",
-                    "workflow.newTemplate",
-                ),
-            ] {
-                let page = if team_page { Page::Teams } else { Page::List };
-                let selected = active && team_page == in_team;
-                ui.key(label, |ui| {
-                    ui.row()
-                        .w_fill()
-                        .h(34)
-                        .items_center()
-                        .gap(2)
-                        .children(|ui| {
-                            if ui
-                                .action_row(label, Some(selected), |ui, r| {
-                                    let share = if selected { 1. } else { 0.25 };
-                                    let icon_ink =
-                                        theme.muted_foreground.mix(theme.foreground, share);
-                                    let row = ui.row().w_fill().h(32).px(grid::PAD).gap(grid::PAD);
-                                    let row = row.items_center().rounded(crate::sidebar::ROUND);
-                                    let row = if selected {
-                                        crate::sidebar::open_row(row, &theme)
-                                    } else {
-                                        row.bg(if r.hovered() { hover } else { hover.alpha(0.) })
-                                    };
-                                    row.children(|ui| {
-                                        let icon =
-                                            assets::icon_color_at(ui, icon, false, icon_ink, 16.);
-                                        ui.image(&icon).size(16, 16);
-                                        ui.text(label).text_size(13.5).truncate().w_fill();
-                                    });
-                                })
-                                .clicked()
-                                && (!active || state.page.as_ref() != Some(&page))
-                            {
-                                acts.push(Act::Open(page));
-                            }
-                            if !matches!(state.page, Some(Page::Template(_)))
-                                && assets::button(ui, "plus", assets::t(create))
-                            {
-                                acts.push(if team_page {
-                                    Act::NewTeam
-                                } else {
-                                    Act::Open(Page::Template(None))
-                                });
-                            }
-                        });
-                });
-            }
-            if groups.iter().all(Vec::is_empty) {
-                return;
-            }
-            let room = (ui.window_size().1 * 0.32).min(310.);
-            ui.scroll().w_fill().max_h(room).gap(1).children(|ui| {
-                for (index, title) in [(0, "workflow.groupAttention"), (1, "workflow.groupRunning")]
-                {
-                    let group_runs = &groups[index];
-                    if group_runs.is_empty() {
-                        continue;
-                    }
-                    ui.row().px(8).children(|ui| {
-                        ui.text(assets::t(title)).text_size(11.).muted();
-                    });
-                    for (id, done) in group_runs {
-                        let run = &runs[id];
-                        run_row(
-                            ui,
-                            run,
-                            open_run == Some(run.id.as_str()),
-                            hover,
-                            Some((*done, state.expanded.as_ref() == Some(id))),
-                            &mut acts,
-                        );
-                    }
-                }
-                if !groups[2].is_empty() {
-                    let label = assets::t("workflow.groupRecent")
-                        .replace("{n}", &groups[2].len().to_string());
-                    if ui
-                        .action_row(&label, None, |ui, _| {
+        // All three lists share a ceiling. The outer scroll is only needed when
+        // even the entry rows and one usable row per open list no longer fit.
+        let budget = sidebar_room(ui.window_size().1);
+        let lists = 1 + usize::from(was_open) + usize::from(groups.iter().any(|g| !g.is_empty()));
+        let room = ((budget - 112.) / lists as f32).clamp(56., 310.);
+        ui.scroll().w_fill().max_h(budget).children(|ui| {
+            ui.column()
+                .w_fill()
+                .px(grid::EDGE)
+                .pb(4)
+                .gap(1)
+                .children(|ui| {
+                    for (team_page, label, icon, create) in [
+                        (true, assets::t("team.hub"), "layers", "team.newTeam"),
+                        (
+                            false,
+                            assets::t("workflow.sidebar"),
+                            "git-fork",
+                            "workflow.newTemplate",
+                        ),
+                    ] {
+                        let page = if team_page { Page::Teams } else { Page::List };
+                        let selected = active && !specialists && team_page == in_team;
+                        ui.key(label, |ui| {
                             ui.row()
                                 .w_fill()
-                                .h(25)
-                                .px(9)
+                                .h(34)
                                 .items_center()
-                                .gap(6)
+                                .gap(2)
                                 .children(|ui| {
-                                    ui.text(&label).text_size(11.5).muted().font_medium();
-                                    let mark = assets::icon_color_at(
-                                        ui,
-                                        if show_recent {
-                                            "chevron-down"
+                                    if ui
+                                        .action_row(label, Some(selected), |ui, r| {
+                                            let share = if selected { 1. } else { 0.25 };
+                                            let icon_ink =
+                                                theme.muted_foreground.mix(theme.foreground, share);
+                                            let row = ui
+                                                .row()
+                                                .w_fill()
+                                                .h(32)
+                                                .px(grid::PAD)
+                                                .gap(grid::PAD);
+                                            let row =
+                                                row.items_center().rounded(crate::sidebar::ROUND);
+                                            let row = if selected {
+                                                crate::sidebar::open_row(row, &theme)
+                                            } else {
+                                                row.bg(if r.hovered() {
+                                                    hover
+                                                } else {
+                                                    hover.alpha(0.)
+                                                })
+                                            };
+                                            row.children(|ui| {
+                                                let icon = assets::icon_color_at(
+                                                    ui, icon, false, icon_ink, 16.,
+                                                );
+                                                ui.image(&icon).size(16, 16);
+                                                ui.text(label).text_size(13.5).truncate().w_fill();
+                                            });
+                                        })
+                                        .clicked()
+                                        && (!active || state.page.as_ref() != Some(&page))
+                                    {
+                                        acts.push(Act::Open(page));
+                                    }
+                                    if !matches!(state.page, Some(Page::Template(_)))
+                                        && assets::button(ui, "plus", assets::t(create))
+                                    {
+                                        acts.push(if team_page {
+                                            Act::NewTeam
                                         } else {
-                                            "chevron-right"
-                                        },
-                                        false,
-                                        theme.muted_foreground,
-                                        12.,
-                                    );
-                                    ui.image(&mark).size(12, 12);
+                                            Act::Open(Page::Template(None))
+                                        });
+                                    }
                                 });
-                        })
-                        .clicked()
-                    {
-                        state.show_recent = !show_recent;
-                    }
-                    if show_recent {
-                        for (id, done) in groups[2].iter().take(5) {
-                            let run = &runs[id];
-                            run_row(
+                        });
+                        if team_page {
+                            conversation::team_tree(
                                 ui,
-                                run,
-                                open_run == Some(run.id.as_str()),
+                                room,
+                                runs,
+                                &state.templates,
+                                &mut state.team_groups,
+                                &mut state.folded_teams,
+                                open_run,
+                                state.expanded.as_deref(),
                                 hover,
-                                Some((*done, state.expanded.as_ref() == Some(id))),
+                                &mut acts,
+                            );
+                            conversation::specialists(
+                                ui,
+                                room,
+                                &state.templates,
+                                &mut state.specialist_groups,
+                                &mut state.specialists_open,
+                                &mut state.folded_types,
+                                profile,
+                                hover,
                                 &mut acts,
                             );
                         }
                     }
-                }
-            });
+                    if groups.iter().all(Vec::is_empty) {
+                        return;
+                    }
+                    ui.scroll().w_fill().max_h(room).gap(1).children(|ui| {
+                        for (index, title) in
+                            [(0, "workflow.groupAttention"), (1, "workflow.groupRunning")]
+                        {
+                            let group_runs = &groups[index];
+                            if group_runs.is_empty() {
+                                continue;
+                            }
+                            ui.row().px(8).children(|ui| {
+                                ui.text(assets::t(title)).text_size(11.).muted();
+                            });
+                            for (id, done) in group_runs {
+                                let run = &runs[id];
+                                run_row(
+                                    ui,
+                                    run,
+                                    open_run == Some(run.id.as_str()),
+                                    hover,
+                                    Some((*done, state.expanded.as_ref() == Some(id))),
+                                    &mut acts,
+                                );
+                            }
+                        }
+                        if !groups[2].is_empty() {
+                            let label = assets::t("workflow.groupRecent")
+                                .replace("{n}", &groups[2].len().to_string());
+                            if ui
+                                .action_row(&label, None, |ui, _| {
+                                    ui.row()
+                                        .w_fill()
+                                        .h(25)
+                                        .px(9)
+                                        .items_center()
+                                        .gap(6)
+                                        .children(|ui| {
+                                            ui.text(&label).text_size(11.5).muted().font_medium();
+                                            let mark = assets::icon_color_at(
+                                                ui,
+                                                if show_recent {
+                                                    "chevron-down"
+                                                } else {
+                                                    "chevron-right"
+                                                },
+                                                false,
+                                                theme.muted_foreground,
+                                                12.,
+                                            );
+                                            ui.image(&mark).size(12, 12);
+                                        });
+                                })
+                                .clicked()
+                            {
+                                state.show_recent = !show_recent;
+                            }
+                            if show_recent {
+                                for (id, done) in groups[2].iter().take(5) {
+                                    let run = &runs[id];
+                                    run_row(
+                                        ui,
+                                        run,
+                                        open_run == Some(run.id.as_str()),
+                                        hover,
+                                        Some((*done, state.expanded.as_ref() == Some(id))),
+                                        &mut acts,
+                                    );
+                                }
+                            }
+                        }
+                    });
+                });
         });
+        if !was_open
+            && state.specialists_open
+            && self.product.connected
+            && matches!(state.templates_load, Load::Idle | Load::Failed)
+        {
+            self.fetch_templates();
+        }
         self.apply_workflow_acts(acts);
     }
 
@@ -791,7 +1430,7 @@ impl Conversation {
         let templates: Vec<_> = state
             .templates
             .iter()
-            .filter(|t| t.team.is_some() == teams)
+            .filter(|t| !t.profile_only() && t.team.is_some() == teams)
             .collect();
         let runs = || {
             state
@@ -993,12 +1632,57 @@ impl Conversation {
         self.apply_workflow_acts(acts);
     }
 
-    fn run_page(&mut self, ui: &mut Ui<'_>, id: &str) {
+    fn load_delivery(&mut self, id: &str) {
         let state = &mut self.product.workflows;
-        if state.step_view.as_ref().is_some_and(|view| !view.peek) {
+        let Some(run) = state
+            .runs
+            .get(id)
+            .filter(|r| r.team.is_some() && r.status == WorkflowRunStatus::Done)
+        else {
+            state.delivery = None;
+            return;
+        };
+        let version = run.updated_at;
+        if state
+            .delivery
+            .as_ref()
+            .is_some_and(|d| d.run_id == id && d.version == version)
+        {
+            return;
+        }
+        state.delivery = None;
+        if !self.product.connected || !run.steps.iter().any(|s| s.result.is_some()) {
+            return;
+        }
+        state.delivery_generation += 1;
+        let generation = state.delivery_generation;
+        state.delivery = Some(DeliveryRead {
+            run_id: id.to_owned(),
+            version,
+            generation,
+            failed: false,
+            result: None,
+        });
+        self.rpc(
+            "workflows.delivery",
+            json!({"runId":id,"runVersion":version}),
+            Pending::Workflow(Request::Delivery(generation)),
+        );
+    }
+
+    fn run_page(&mut self, ui: &mut Ui<'_>, id: &str) {
+        if self
+            .product
+            .workflows
+            .step_view
+            .as_ref()
+            .is_some_and(|view| !view.peek)
+        {
             self.workflow_session_page(ui);
             return;
         }
+        self.load_delivery(id);
+        let state = &mut self.product.workflows;
         let Some(run) = state.runs.get(id) else {
             ui.column().p(32).children(|ui| {
                 ui.text(assets::t("workflow.missing")).muted();
@@ -1011,7 +1695,7 @@ impl Conversation {
         let board = canvas::board(&ui.theme());
         ui.column().fill().bg(board).gap(0).children(|ui| {
             run_header(ui, run, &mut acts, connected);
-            if uses_team_route(run) {
+            if run.team.is_some() {
                 ui.column().w_fill().h_fill().children(|ui| {
                     team_run::page(
                         ui,
@@ -1022,6 +1706,10 @@ impl Conversation {
                         connected,
                         &mut state.team_map,
                         &mut state.reviews,
+                        state.delivery.as_ref().and_then(|d| d.result.as_ref()),
+                        state.delivery.as_ref().is_some_and(|d| d.failed),
+                        &mut self.math,
+                        &mut self.inline_images,
                     )
                 });
             } else {
@@ -1080,8 +1768,28 @@ impl Conversation {
     fn apply_workflow_acts(&mut self, acts: Vec<Act>) {
         for act in acts {
             match act {
+                Act::OpenDelivery(href, cwd) => self.open_link_at(&href, cwd),
+                Act::RetryDelivery => {
+                    if let Some(d) = self.product.workflows.delivery.take() {
+                        self.load_delivery(&d.run_id);
+                    }
+                }
+                Act::Rpc(_, _) if !self.product.connected => continue,
                 Act::Rpc(method, params) => {
-                    let request = if method == "workflows.decide" {
+                    let request = if method == "workflows.sendResult" {
+                        let Some(id) = params["runId"].as_str() else {
+                            continue;
+                        };
+                        if self
+                            .product
+                            .pending
+                            .values()
+                            .any(|p| matches!(p,Pending::Workflow(Request::Return(run)) if run==id))
+                        {
+                            continue;
+                        }
+                        Request::Return(id.into())
+                    } else if method == "workflows.decide" {
                         let Some((run, step)) =
                             params["runId"].as_str().zip(params["stepId"].as_str())
                         else {
@@ -1123,13 +1831,51 @@ impl Conversation {
                 Act::Expand(id) => self.product.workflows.expanded = id,
                 Act::NewTeam => {
                     self.open_workflows(Page::Template(None));
-                    let agent = self
-                        .product
-                        .usable_agents()
-                        .find(|a| arco_proto::harness_of(&a.id) != "antigravity")
-                        .map(|a| a.id.clone());
+                    let agent = self.product.usable_agents().next().map(|a| a.id.clone());
                     if let Some(editor) = self.product.workflows.editor.as_mut() {
                         editor.apply_team(agent.as_deref());
+                    }
+                }
+                Act::NewSpecialist => {
+                    self.open_workflow_page(Page::Template(None), true);
+                    let drafts = &mut self.product.workflows.profile_drafts;
+                    if let Some(key) = drafts
+                        .values()
+                        .find(|t| t.profile_only() && t.updated_at == 0)
+                        .map(|t| t.id.clone())
+                        && let Some(draft) = drafts.remove(&key)
+                        && let Some(role) = draft
+                            .team
+                            .as_ref()
+                            .and_then(|t| t.specialists.first())
+                            .map(|s| s.id.clone())
+                    {
+                        let mut editor = Editor::new(Some(draft));
+                        editor.reveal_specialist(role);
+                        editor.show_profile();
+                        self.product.workflows.editor = Some(editor);
+                        continue;
+                    }
+                    let agent = self.product.usable_agents().next().map(|a| a.id.clone());
+                    if let Some(editor) = self.product.workflows.editor.as_mut() {
+                        editor.apply_team(agent.as_deref());
+                        if let Some(team) = &mut editor.template.team {
+                            team.profile_only = Some(true);
+                            team.specialists.clear();
+                        }
+                        editor.new_specialist();
+                        editor.show_profile();
+                    }
+                }
+                Act::EditSpecialist(id, role) => {
+                    self.open_workflow_page(Page::Template(Some(id)), true);
+                    if let Some(editor) = self.product.workflows.editor.as_mut() {
+                        if let Some(role) = role {
+                            editor.reveal_specialist(role);
+                        } else {
+                            editor.new_specialist();
+                        }
+                        editor.show_profile();
                     }
                 }
                 Act::LaunchTeam(id) => {
@@ -1141,6 +1887,11 @@ impl Conversation {
             }
         }
     }
+}
+
+fn sidebar_room(height: f32) -> f32 {
+    // Header, search, Usage, settings, device controls and room for projects.
+    (height - 352.).min(height * 0.48).clamp(36., 610.)
 }
 
 fn placeholder(title: &str) -> Option<&'static str> {
@@ -1260,6 +2011,15 @@ fn run_row(
 ) {
     let theme = ui.theme();
     let (done, expanded) = tree.unwrap_or_else(|| (completed(run), false));
+    let grouped = tree.is_some() && run.team.is_some();
+    let title = if grouped {
+        run.task
+            .as_deref()
+            .and_then(|s| s.lines().next())
+            .unwrap_or(&run.template.name)
+    } else {
+        &run.template.name
+    };
     let dot = match run.status {
         WorkflowRunStatus::NeedsAttention => theme.warning,
         WorkflowRunStatus::Running => theme.accent,
@@ -1284,67 +2044,80 @@ fn run_row(
         {
             acts.push(Act::Expand((!expanded).then(|| run.id.clone())));
         }
-        let clicked = ui
-            .action_row(&run.template.name, Some(open), |ui, response| {
-                ui.row()
-                    .w_fill()
-                    .h(if tree.is_some() { 46. } else { 36. })
-                    .px(8)
-                    .gap(8)
-                    .items_center()
-                    .rounded(6)
-                    .bg(if open || response.hovered() {
-                        hover
-                    } else {
-                        hover.alpha(0.)
-                    })
-                    .children(|ui| {
-                        let glyph = match run.status {
-                            WorkflowRunStatus::Done => "circle-check",
-                            WorkflowRunStatus::Running => "history",
-                            WorkflowRunStatus::Stopped => "ban",
-                            WorkflowRunStatus::NeedsAttention => "circle-alert",
-                        };
-                        ui.image(&assets::icon_color_at(ui, glyph, false, dot, 16.))
-                            .size(16, 16);
-                        ui.column().w_fill().gap(1).children(|ui| {
-                            ui.text(&run.template.name)
-                                .text_size(13.)
-                                .font_medium()
+        let response = ui.action_row(title, Some(open), |ui, response| {
+            ui.row()
+                .w_fill()
+                .h(if tree.is_some() { 46. } else { 36. })
+                .px(8)
+                .gap(8)
+                .items_center()
+                .rounded(6)
+                .bg(if open || response.hovered() {
+                    hover
+                } else {
+                    hover.alpha(0.)
+                })
+                .children(|ui| {
+                    let glyph = match run.status {
+                        WorkflowRunStatus::Done => "circle-check",
+                        WorkflowRunStatus::Running => "history",
+                        WorkflowRunStatus::Stopped => "ban",
+                        WorkflowRunStatus::NeedsAttention => "circle-alert",
+                    };
+                    ui.image(&assets::icon_color_at(ui, glyph, false, dot, 16.))
+                        .size(16, 16);
+                    ui.column().w_fill().gap(1).children(|ui| {
+                        ui.text(title)
+                            .text_size(13.)
+                            .font_medium()
+                            .w_fill()
+                            .truncate();
+                        if tree.is_some() {
+                            let folder = run
+                                .cwd
+                                .trim_end_matches(['/', '\\'])
+                                .rsplit(['/', '\\'])
+                                .next()
+                                .unwrap_or_default();
+                            let task = run.task.as_deref().or_else(|| {
+                                run.step_tasks.as_ref()?.values().next().map(String::as_str)
+                            });
+                            let detail = task
+                                .map(|s| &s[..s.floor_char_boundary(s.len().min(140))])
+                                .and_then(|s| s.lines().next())
+                                .unwrap_or(folder);
+                            ui.text(if grouped { folder } else { detail })
+                                .text_size(11.5)
+                                .muted()
                                 .w_fill()
                                 .truncate();
-                            if tree.is_some() {
-                                let folder = run
-                                    .cwd
-                                    .trim_end_matches(['/', '\\'])
-                                    .rsplit(['/', '\\'])
-                                    .next()
-                                    .unwrap_or_default();
-                                let task = run.task.as_deref().or_else(|| {
-                                    run.step_tasks.as_ref()?.values().next().map(String::as_str)
-                                });
-                                let detail = task
-                                    .map(|s| &s[..s.floor_char_boundary(s.len().min(140))])
-                                    .and_then(|s| s.lines().next())
-                                    .unwrap_or(folder);
-                                ui.text(detail).text_size(11.5).muted().w_fill().truncate();
-                            }
-                        });
-                        ui.row()
-                            .rounded(7)
-                            .px(6)
-                            .py(2)
-                            .bg(dot.alpha(0.09))
-                            .children(|ui| {
-                                ui.text(format_args!("{done}/{}", run.steps.len()))
-                                    .text_size(11.)
-                                    .text_color(dot.mix(theme.foreground, 0.22))
-                                    .tabular_nums(true);
-                            });
+                        }
                     });
-            })
-            .clicked();
-        if clicked && !open {
+                    ui.row()
+                        .rounded(7)
+                        .px(6)
+                        .py(2)
+                        .bg(dot.alpha(0.09))
+                        .children(|ui| {
+                            ui.text(format_args!("{done}/{}", run.steps.len()))
+                                .text_size(11.)
+                                .text_color(dot.mix(theme.foreground, 0.22))
+                                .tabular_nums(true);
+                        });
+                });
+        });
+        if grouped {
+            ui.tooltip(&response, title);
+            ui.context_menu(&response).children(|ui| {
+                if ui.menu_item(assets::t("workflow.archive")).clicked() {
+                    acts.push(Act::Rpc(
+                        "workflows.archive",
+                        json!({"runId":run.id,"archived":true}),
+                    ));
+                }
+            });
+        }
+        if response.clicked() && !open {
             acts.push(Act::Open(Page::Run(run.id.clone())));
         }
     });
@@ -1449,15 +2222,31 @@ fn run_header(ui: &mut Ui<'_>, run: &WorkflowRun, acts: &mut Vec<Act>, connected
             if let Some(task) = &run.task {
                 ui.text(task).text_size(12.).truncate().w_fill();
             }
+            let mut detail = run.cwd.clone();
+            if let Some(team) = &run.team
+                && let Some(n) = team.context_messages
+            {
+                let key = if team.context_truncated == Some(true) {
+                    "team.contextCut"
+                } else {
+                    "team.contextCount"
+                };
+                detail = format!(
+                    "{} · {}",
+                    assets::t(key).replace("{n}", &n.to_string()),
+                    run.cwd
+                );
+            }
             let context = ui
-                .text(&run.cwd)
+                .text(&detail)
                 .text_size(11.)
                 .muted()
                 .truncate()
                 .w_fill()
                 .response();
-            ui.tooltip(&context, &run.cwd);
+            ui.tooltip(&context, &detail);
         });
+        conversation::send_button(ui, run, connected, acts);
         let label = if run.archived {
             assets::t("workflow.unarchive")
         } else {
@@ -1680,9 +2469,9 @@ fn step_actions(
         .children(|ui| {
             if let Some(attention) = attention {
                 ui.text(&attention.reason)
-                    .text_size(11.)
+                    .text_size(12.)
                     .text_color(theme.danger)
-                    .truncate()
+                    .selectable()
                     .w_fill();
             }
             if deciding {
@@ -1783,7 +2572,7 @@ fn step_actions(
                             } else {
                                 assets::t("workflow.continue")
                             };
-                        let used = if uses_team_route(run) && def.kind == WorkflowStepKind::Agent {
+                        let used = if team_run::is_reviewer(run, step) {
                             team_run::review_used(run)
                         } else {
                             state.send_back_used
@@ -1827,7 +2616,7 @@ fn decision_controls(
 ) {
     let step = def.id.as_str();
     let team = run.team.is_some();
-    let used = if uses_team_route(run) && def.kind == WorkflowStepKind::Agent {
+    let used = if team_run::is_reviewer(run, step) {
         team_run::review_used(run)
     } else {
         run.steps
@@ -1838,6 +2627,11 @@ fn decision_controls(
     // A team sends back within its limit only; past it the work can still be approved.
     let left = !team || used < def.send_back_limit;
     let allow_return = !def.send_back.is_empty() && left;
+    // In a discussion a blank target must not dispatch the user's feedback
+    // to every participant. Keep an explicit All action alongside individuals.
+    let choose_recipient =
+        team && step == arco_proto::rpc::TEAM_SYNTHESIS && def.send_back.len() > 1;
+    const ALL: &str = "\0all";
     // A team decision names the run it was made on, so it cannot settle a later round.
     let version = team.then_some(run.updated_at);
     let integrate = team
@@ -1885,11 +2679,18 @@ fn decision_controls(
         quiet.radius = 9.;
         ui.with_theme(quiet, |ui| {
             if def.send_back.len() > 1 {
-                let mut choices = vec![("", assets::t("mcp.all"))];
+                let mut choices = if choose_recipient {
+                    vec![("", assets::t("team.pickRecipient"))]
+                } else {
+                    vec![("", assets::t("mcp.all"))]
+                };
                 for id in &def.send_back {
                     if let Some(target) = run.template.steps.iter().find(|s| &s.id == id) {
                         choices.push((id.as_str(), target.title.as_str()));
                     }
+                }
+                if choose_recipient {
+                    choices.push((ALL, assets::t("mcp.all")));
                 }
                 let label = assets::t("workflow.sendBackTargets");
                 ui.row().w_fill().items_center().gap(8).children(|ui| {
@@ -1918,12 +2719,14 @@ fn decision_controls(
         });
     }
     // A team needs a reason to send back.
-    let reason = !team || !draft.note.trim().is_empty();
+    let reason = !team
+        || (!draft.note.trim().is_empty()
+            && (!choose_recipient || draft.target == ALL || def.send_back.contains(&draft.target)));
     ui.row().w_fill().gap(7).justify_end().disabled(!connected).children(|ui|{
         if allow_return
             && ui.button(assets::t("workflow.sendBack")).small().outline().disabled(!reason).clicked()
         {
-            let decision=if draft.target.is_empty(){arco_proto::rpc::WorkflowDecision::SendBack}
+            let decision=if draft.target.is_empty()||draft.target==ALL{arco_proto::rpc::WorkflowDecision::SendBack}
                 else{arco_proto::rpc::WorkflowDecision::SendBackTo{target:draft.target.clone()}};
             let note = draft.note.trim();
             acts.push(Act::Rpc("workflows.decide",json!({
@@ -1931,7 +2734,7 @@ fn decision_controls(
                 "runVersion":version
             })));
         }
-        let (label,decision)=if integrate {("team.integrate","integrate")}else if report {("team.acceptReport","accept_report")}else{("workflow.approve","approve")};
+        let (label,decision)=if integrate {("team.integrate","integrate")}else if report {("team.acceptReport","accept_report")}else if choose_recipient {("team.acceptConclusion","approve")}else{("workflow.approve","approve")};
         if ui.button(assets::t(label)).primary().small().clicked(){
             acts.push(Act::Rpc("workflows.decide",json!({"runId":run.id,"stepId":step,"decision":decision,
                 "runVersion":version})));
@@ -2057,6 +2860,385 @@ fn run_bar(ui: &mut Ui<'_>, run: &WorkflowRun, acts: &mut Vec<Act>, connected: b
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    pub(super) fn team_run_fixture(id: &str, origin: &str) -> WorkflowRun {
+        serde_json::from_value(json!({
+            "id":id, "template":{"id":"team", "name":"Fixture team", "updatedAt":7, "steps":[]},
+            "cwd":"fixture", "task":"Check the result", "status":"done", "steps":[],
+            "team":{"mode":"custom", "members":[], "preview":"fixture", "originThreadId":origin},
+            "sendBacks":{}, "attention":[], "archived":false, "createdAt":1, "updatedAt":2
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn split_origins_load_once_and_accept_reversed_replies() {
+        let mut app = Conversation::default();
+        app.product.connected = true;
+        let first = app.product.next + 1;
+        for _ in 0..100 {
+            for origin in ["left", "right"] {
+                app.selected = origin.into();
+                app.load_origin(false);
+            }
+        }
+        assert_eq!(app.product.next, first + 1);
+        app.receive_reply(first + 1, json!({"runs":[team_run_fixture("b", "right")]}));
+        app.receive_reply(first, json!({"runs":[team_run_fixture("a", "left")]}));
+        let state = &app.product.workflows;
+        assert!(state.by_origin["left"].contains("a"));
+        assert!(state.by_origin["right"].contains("b"));
+        assert!(
+            state
+                .origins
+                .entries
+                .values()
+                .all(|p| p.load == Load::Ready)
+        );
+        assert_eq!(app.product.next, first + 1);
+    }
+
+    #[test]
+    fn origin_retry_is_explicit_and_rejects_a_pre_resync_page() {
+        let mut app = Conversation::default();
+        app.product.connected = true;
+        app.selected = "left".into();
+        app.load_origin(false);
+        let first = app.product.next;
+        app.reload_workflows();
+        app.load_origin(false);
+        let current = app.product.next;
+        app.receive_reply(first, json!({"runs":[team_run_fixture("old", "left")]}));
+        assert!(app.product.workflows.runs.is_empty());
+        app.reject_reply(current, "busy".into(), "busy".into());
+        app.selected = "right".into();
+        app.load_origin(false);
+        app.receive_reply(app.product.next, json!({"runs":[]}));
+        app.selected = "left".into();
+        let before = app.product.next;
+        for _ in 0..100 {
+            app.load_origin(false);
+        }
+        assert_eq!(app.product.next, before);
+        app.load_origin(true);
+        app.load_origin(true);
+        assert_eq!(app.product.next, before + 1);
+        app.receive_reply(before + 1, json!({"malformed":true}));
+        assert!(app.product.workflows.origins.entries["left"].load == Load::Failed);
+        app.load_origin(true);
+        app.receive_reply(
+            app.product.next,
+            json!({"runs":[team_run_fixture("new", "left")]}),
+        );
+        assert!(app.product.workflows.runs.contains_key("new"));
+        assert!(app.product.workflows.origins.entries["right"].load == Load::Ready);
+    }
+
+    #[test]
+    fn origin_cache_keeps_visible_and_in_flight_pages() {
+        let mut pages = Origins::default();
+        let pending = pages.begin("pending", false).unwrap();
+        let visible = pages.begin("visible", false).unwrap();
+        assert!(pages.finish("visible", visible, Load::Ready));
+        for index in 0..ORIGIN_CAPACITY * 2 {
+            let origin = index.to_string();
+            let read = pages.begin(&origin, false).unwrap();
+            assert!(pages.finish(&origin, read, Load::Ready));
+            assert!(pages.begin("visible", false).is_none());
+        }
+        assert_eq!(pages.entries.len(), ORIGIN_CAPACITY);
+        assert!(pages.finish("pending", pending, Load::Ready));
+        assert!(!pages.entries.contains_key("0"));
+    }
+
+    #[test]
+    fn successful_start_under_settings_settles_only_its_card() {
+        let mut app = Conversation::default();
+        app.selected = "left".into();
+        app.product.settings_page = Some("agents".into());
+        app.product.composer.request_focus = false;
+        let run = team_run_fixture("a", "left");
+        app.product.workflows.quick =
+            Some((app.view, Box::new(Editor::new(Some(run.template.clone())))));
+        let start = |view| Request::StartedFromChat(view, "team".into(), None, "left".into());
+        app.workflow_reply(start(app.view + 1), json!({"run":run}));
+        assert!(app.product.workflows.quick.is_some());
+        app.workflow_reply(start(app.view), json!({"run":run}));
+        assert!(app.product.workflows.quick.is_none());
+        assert!(app.product.workflows.by_origin["left"].contains("a"));
+        assert!(app.product.workflows.page.is_none());
+        assert_eq!(app.product.settings_page.as_deref(), Some("agents"));
+        assert!(!app.product.composer.request_focus);
+    }
+
+    #[test]
+    fn unconfirmed_specialist_start_only_reads_the_original_children() {
+        use crate::backend::{Backend, Command};
+        let mut app = Conversation::default();
+        app.product.connected = true;
+        app.selected = "other".into();
+        let (backend, mut wire) = Backend::recording();
+        app.backend = Some(backend);
+        let start =
+            Request::StartedFromChat(app.view, "team".into(), Some("tests".into()), "left".into());
+        app.product.pending.insert(99, Pending::Workflow(start));
+        app.reject_reply(99, "delivery_unknown".into(), "lost".into());
+        let Command::Rpc(read, "threads.list", params) = wire.try_recv().unwrap() else {
+            panic!("expected a child directory read");
+        };
+        assert_eq!(params["parentId"], "left");
+        app.reject_reply(read, "busy".into(), "busy".into());
+        assert!(app.product.workflows.unconfirmed[0].check == Load::Failed);
+        app.check_start(0);
+        let Command::Rpc(read, "threads.list", _) = wire.try_recv().unwrap() else {
+            panic!("expected a child directory retry");
+        };
+        app.receive_reply(read, json!({"threads":[]}));
+        assert!(app.product.workflows.unconfirmed[0].check == Load::Ready);
+        assert!(wire.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_malformed_receipt_is_not_a_rejection_and_reconnect_keeps_the_guard() {
+        let mut app = Conversation::default();
+        app.product.connected = true;
+        let launch = || Request::StartedFromChat(1, "team".into(), None, "left".into());
+        app.workflow_failed(&launch(), "bad_request");
+        assert!(app.product.workflows.unconfirmed.is_empty());
+        app.workflow_reply(launch(), json!({}));
+        let read = app.product.next;
+        app.workflows_connected();
+        app.check_start(0);
+        let current = app.product.next;
+        assert_ne!(read, current);
+        app.receive_reply(read, json!({"runs":[team_run_fixture("stale", "left")]}));
+        assert!(app.product.workflows.runs.is_empty());
+        app.receive_reply(
+            current,
+            json!({"runs":[team_run_fixture("accepted", "left")]}),
+        );
+        assert!(app.product.workflows.runs.contains_key("accepted"));
+        assert!(app.product.workflows.unconfirmed[0].check == Load::Ready);
+        assert_eq!(app.product.next, current);
+    }
+
+    #[test]
+    fn specialist_back_restores_new_and_saved_team_edits() {
+        for saved in [false, true] {
+            let mut app = Conversation::default();
+            app.apply_workflow_acts(vec![Act::NewTeam]);
+            if saved {
+                let mut template = app
+                    .product
+                    .workflows
+                    .editor
+                    .as_ref()
+                    .unwrap()
+                    .template
+                    .clone();
+                template.updated_at = 7;
+                let page = Page::Template(Some(template.id.clone()));
+                app.product.workflows.templates.push(template);
+                app.open_workflows(page);
+            }
+            let editor = app.product.workflows.editor.as_mut().unwrap();
+            editor.template.name = "Edited team".into();
+            let team = editor.template.team.as_mut().unwrap();
+            team.specialists[0].prompt = "Keep the local brief".into();
+            let mut author = team.author.clone();
+            author.next = vec![team.acceptance.id.clone()];
+            editor.template.steps = vec![author, team.acceptance.clone()];
+            let draft = editor.template.clone();
+            app.apply_workflow_acts(vec![Act::NewSpecialist]);
+            let profile = app.product.workflows.editor.as_mut().unwrap();
+            assert!(profile.profile().is_some());
+            profile.template.name = "New profile".into();
+            let id = profile.template.id.clone();
+            app.open_workflows(Page::Teams);
+            let state = &app.product.workflows;
+            assert!(state.page == Some(Page::Template(saved.then(|| draft.id.clone()))));
+            assert_eq!(state.editor.as_ref().unwrap().template, draft);
+            assert_eq!(state.profile_drafts[&id].name, "New profile");
+            assert!(state.return_team.is_none());
+        }
+    }
+
+    #[test]
+    fn check_acknowledgement_cannot_submit_on_the_same_frame() {
+        use cpui::accesskit::Role;
+        struct Guard(Conversation, bool);
+        impl cpui::App for Guard {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                self.1 = self.0.workflow_launch_ready(ui, "team", None, true);
+            }
+        }
+        let mut app = Conversation::default();
+        app.product.connected = true;
+        app.selected = "left".into();
+        app.unconfirmed_start(&Request::StartedFromChat(
+            1,
+            "team".into(),
+            None,
+            "left".into(),
+        ));
+        app.receive_reply(app.product.next, json!({"runs":[]}));
+        let last = app.product.next;
+        let mut d = crate::test_driver::Driver::with_size(Guard(app, true), 620., 280.);
+        assert!(!d.app.1);
+        d.click(Role::Button, assets::t("workflow.startChecked"));
+        assert!(!d.app.1);
+        assert!(d.app.0.product.workflows.unconfirmed.is_empty());
+        d.frame();
+        assert!(d.app.1);
+        assert_eq!(d.app.0.product.next, last);
+    }
+
+    #[test]
+    fn one_more_keeps_discussion_and_reviewer_limits_independent() {
+        use cpui::accesskit::Role;
+        struct Controls(WorkflowRun, usize, Vec<Act>);
+        impl cpui::App for Controls {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                step_actions(
+                    ui,
+                    &self.0,
+                    &self.0.template.steps[self.1],
+                    &self.0.steps[self.1],
+                    &mut self.2,
+                    &mut BTreeMap::new(),
+                    true,
+                );
+            }
+        }
+        let mut run = team_run_fixture("r", "left");
+        run.status = WorkflowRunStatus::NeedsAttention;
+        run.team.as_mut().unwrap().mode = arco_proto::rpc::WorkflowTeamMode::Implementation;
+        for (id, used) in [("discussion", 2), ("review", 1)] {
+            run.template.steps.push(
+                serde_json::from_value(json!({
+                    "id":id, "title":id, "kind":"agent", "prompt":"test",
+                    "sendBack":["author"], "sendBackLimit":used
+                }))
+                .unwrap(),
+            );
+            run.steps.push(
+                serde_json::from_value(json!({"stepId":id, "status":"needs_attention",
+                "rounds":1, "sentBack":0, "sendBackUsed":used, "feedback":[]}))
+                .unwrap(),
+            );
+            run.attention.push(arco_proto::rpc::WorkflowAttention {
+                step_id: id.into(),
+                reason: "limit".into(),
+                remedy: WorkflowRemedy::RaiseLimit,
+            });
+        }
+        for (index, expected) in [(0, 3), (1, 2)] {
+            let mut d = crate::test_driver::Driver::new(Controls(run.clone(), index, Vec::new()));
+            d.click(Role::Button, assets::t("workflow.oneMore"));
+            assert!(
+                matches!(d.app.2.as_slice(), [Act::SetLimit(_, id, limit, _)]
+                if *limit == expected && id == &run.steps[index].step_id)
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn short_pane_cards_leave_send_and_multiline_input_in_view() {
+        use cpui::accesskit::Role;
+        struct Pane(Conversation);
+        impl cpui::App for Pane {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                ui.column().fill().gap(0).children(|ui| {
+                    ui.row().w_fill().h(48).children(|_| {});
+                    ui.spacer();
+                    self.0.composer(ui, 12.);
+                });
+            }
+        }
+        for height in [260., 320., 460.] {
+            let mut app = crate::render_tests::conversation_fixture();
+            let origin = app.selected.clone();
+            app.split.room = Some(height);
+            app.product.connected = true;
+            let (backend, _wire) = crate::backend::Backend::recording();
+            app.backend = Some(backend);
+            app.drafts
+                .insert(origin.clone(), "one\ntwo\nthree\nfour".into());
+            app.product.composer.attachments.insert(
+                origin.clone(),
+                vec![arco_proto::ContentBlock::Image {
+                    mime_type: "image/png".into(),
+                    data: None,
+                    uri: None,
+                }],
+            );
+            for id in ["a", "b", "c"] {
+                app.workflow_updated(team_run_fixture(id, &origin));
+            }
+            let mut d = crate::test_driver::Driver::with_size(Pane(app), 600., height);
+            for _ in 0..4 {
+                d.frame();
+            }
+            for (role, key) in [
+                (Role::MultilineTextInput, "native.messageLabel"),
+                (Role::Button, "composer.send"),
+            ] {
+                let bounds = d.node(role, assets::t(key)).bounds().unwrap();
+                assert!(
+                    bounds.y0 >= 48. && bounds.y1 <= f64::from(height) && bounds.height() > 0.,
+                    "{key} at height {height}: {bounds:?}"
+                );
+            }
+            assert_eq!(d.app.0.drafts[&origin], "one\ntwo\nthree\nfour");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn long_workflow_lists_leave_room_for_project_navigation() {
+        struct Sidebar(Conversation, f32);
+        impl cpui::App for Sidebar {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                let hover = ui.theme().surface;
+                ui.column().fill().gap(0).children(|ui| {
+                    // Header, search, Usage and a footer with device controls.
+                    ui.row().w_fill().h(160).children(|_| {});
+                    self.0.workflow_sidebar(ui, hover);
+                    self.1 = ui.column().fill().children_with_response(|_| {}).1.rect().h;
+                    ui.row().w_fill().h(84).children(|_| {});
+                });
+            }
+        }
+        let mut app = Conversation::default();
+        app.apply_workflow_acts(vec![Act::NewTeam]);
+        let template = app.product.workflows.editor.take().unwrap().template;
+        app.product.workflows.page = None;
+        app.product.workflows.specialists_open = true;
+        for index in 0..20 {
+            let mut t = template.clone();
+            t.id = format!("team-{index}");
+            let mut team = team_run_fixture(&format!("run-{index}"), "origin");
+            team.template.id.clone_from(&t.id);
+            app.product.workflows.templates.push(t);
+            app.workflow_updated(team);
+            let mut plain = team_run_fixture(&format!("plain-{index}"), "origin");
+            plain.team = None;
+            plain.status = WorkflowRunStatus::Running;
+            app.workflow_updated(plain);
+        }
+        let mut d = crate::test_driver::Driver::with_size(Sidebar(app, 0.), 286., 460.);
+        for _ in 0..4 {
+            d.frame();
+        }
+        assert!(d.app.1 >= 90., "project list was only {} px high", d.app.1);
+        assert!(d.app.0.product.workflows.specialist_groups.is_some());
+        d.app
+            .0
+            .workflow_reply(Request::Deleted("team-0".into()), json!({}));
+        assert!(d.app.0.product.workflows.specialist_groups.is_none());
+        d.frame();
+    }
 
     #[test]
     fn template_failure_before_runs_success_retries_only_templates() {

@@ -256,7 +256,7 @@ impl Conversation {
         } else {
             &self.product.usage
         };
-        let limits = self.display_limits(usage);
+        let limits = self.display_limits();
         let context = Self::context_usage(usage);
         let show_limits = prefs["composerShowLimits"] != false && !limits.is_empty();
         let show_context = prefs["composerShowContext"] != false && context.is_some();
@@ -283,24 +283,20 @@ impl Conversation {
         }
     }
 
-    fn display_limits<'a>(
-        &'a self,
-        usage: &'a arco_proto::ThreadUsage,
-    ) -> &'a [arco_proto::RateLimit] {
-        let id = if self.selected.is_empty() {
-            self.product.agent.as_str()
+    pub(crate) fn display_limits(&self) -> &[arco_proto::RateLimit] {
+        let usage = &self.product.usage.rate_limits;
+        let (id, fallback) = if self.selected.is_empty() {
+            (self.product.agent.as_str(), &[][..])
+        } else if let Some(thread) = &self.product.thread {
+            (thread.agent_id.as_str(), usage.as_slice())
         } else {
-            self.product
-                .thread
-                .as_ref()
-                .map(|thread| thread.agent_id.as_str())
-                .unwrap_or(&self.product.agent)
+            return usage;
         };
         // The core already chose the newest reading across this agent's conversations and the
         // feed; the conversation's own one stands in only until the agent has any.
         match self.product.agents.iter().find(|agent| agent.id == id) {
-            Some(agent) if !agent.rate_limits.is_empty() => agent.rate_limits.as_slice(),
-            _ => usage.rate_limits.as_slice(),
+            Some(agent) if !agent.rate_limits.is_empty() => &agent.rate_limits,
+            _ => fallback,
         }
     }
     fn context_usage(usage: &arco_proto::ThreadUsage) -> Option<(u64, u64)> {

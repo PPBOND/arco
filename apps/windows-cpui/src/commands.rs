@@ -13,6 +13,13 @@ impl Conversation {
         ui.window_size().0 - sidebar >= side_questions::SPLIT_MIN
     }
 
+    pub(crate) fn workspace_panel_open(&self, ui: &Ui<'_>) -> bool {
+        self.workspace.open
+            && !self.child_panel_open()
+            && !self.workspace_sheet_needed(ui)
+            && (ui.window_size().0 >= 768. || !self.previewing_task())
+    }
+
     pub(crate) fn conversation_height(&self, ui: &Ui<'_>) -> f32 {
         if let Some(room) = self.split.room {
             return room;
@@ -37,11 +44,7 @@ impl Conversation {
             if !self.beside(ui) {
                 room *= side_questions::STACK_CHAT_SHARE;
             }
-        } else if self.workspace.open
-            && !self.child.visible()
-            && !self.workspace_sheet_needed(ui)
-            && !self.beside(ui)
-        {
+        } else if self.workspace_panel_open(ui) && !self.beside(ui) {
             room *= 0.58;
         }
         room.max(0.)
@@ -84,13 +87,13 @@ impl Conversation {
             }
         } else {
             let width = ui.available_width();
-            if self.child.visible() && ui.window_size().0 >= 768. {
+            if self.child_panel_open() && ui.window_size().0 >= 768. {
                 self.split_child(ui, width);
-            } else if self.child.visible() || self.workspace_sheet_needed(ui) {
+            } else if !self.workspace_panel_open(ui) {
                 self.conversation(ui);
-            } else if self.workspace.open && self.beside(ui) {
+            } else if self.beside(ui) {
                 self.split_workspace(ui, width);
-            } else if self.workspace.open {
+            } else {
                 let chat_height = self.conversation_height(ui);
                 ui.column().fill().gap(0).children(|ui| {
                     ui.column()
@@ -101,8 +104,6 @@ impl Conversation {
                     ui.separator();
                     self.workspace_ui(ui);
                 });
-            } else {
-                self.conversation(ui);
             }
         }
     }
@@ -217,7 +218,7 @@ impl Conversation {
                 && !self.browser_open()
                 && !self.side_open()
                 && !self.workspace.open
-                && !self.child.visible()
+                && !self.child_panel_open()
                 && self.product.settings_page.is_none()
                 && !self.workflows_open()
                 && !self.selected.is_empty()
@@ -561,10 +562,14 @@ impl Conversation {
         if self.web_comment.is_some() {
             self.web_comment_card(ui);
         }
-        self.with_panel(|view| {
-            view.child_sheet(ui);
-            view.workspace_sheet(ui);
-        });
+        // A task card belongs to the conversation that opened it. Another pane can
+        // keep its side panel, including when the window shrinks down to a sheet.
+        if !self.draw_task_preview(ui) {
+            self.with_panel(|view| {
+                view.child_sheet(ui);
+                view.workspace_sheet(ui);
+            });
+        }
         self.raw_dialog(ui);
         self.image_dialog(ui);
         // File actions can originate inside either inspector sheet.

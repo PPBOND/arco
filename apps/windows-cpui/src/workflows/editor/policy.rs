@@ -3,10 +3,40 @@ use crate::assets;
 use arco_proto::rpc::{TeamPolicy, TeamReview, TeamRoute, WorkflowTeamMode};
 use cpui::Ui;
 
+pub(super) const ANALYSIS_ROUTES: [(TeamRoute, &str); 4] = [
+    (TeamRoute::Adaptive, "team.adaptive"),
+    (TeamRoute::Delegate, "team.delegate"),
+    (TeamRoute::Consult, "team.consult"),
+    (TeamRoute::ParallelReview, "team.parallel_review"),
+];
+
+/// Keep the picker, shortcuts and preview aligned with the host's minimum roster.
+pub(super) fn unavailable(route: TeamRoute, eligible: usize) -> Option<&'static str> {
+    match route {
+        TeamRoute::Consult if eligible < 2 => Some("team.consultMinimum"),
+        TeamRoute::Delegate | TeamRoute::ParallelReview if eligible == 0 => Some("team.noEligible"),
+        _ => None,
+    }
+}
+
+pub(super) fn route_hint(route: TeamRoute) -> &'static str {
+    match route {
+        TeamRoute::Consult => "team.hintConsult",
+        TeamRoute::ParallelReview => "team.hintParallel",
+        TeamRoute::Delegate => "team.hintDelegate",
+        TeamRoute::Direct => "team.hintDirect",
+        TeamRoute::Adaptive => "team.hintAdaptive",
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Strategy {
     pub(super) efforts: std::collections::BTreeMap<String, String>,
     pub route: TeamRoute,
+    pub consensus: Option<bool>,
+    pub(super) pins: Option<Vec<String>>,
+    pub(super) limits: std::collections::BTreeMap<String, u32>,
+    pub(super) access: Option<arco_proto::rpc::TeamLaunchAccess>,
     pub(super) review: TeamReview,
     limit: Option<u32>,
     topics: String,
@@ -23,12 +53,25 @@ impl Strategy {
         self.briefs.clear();
         self.confirmed = None;
     }
+    pub fn reset_roster(&mut self) {
+        self.pins = None;
+        self.limits.clear();
+    }
+
     pub fn current(&self, mode: WorkflowTeamMode) -> Option<TeamPolicy> {
         let mut policy = TeamPolicy {
             efforts: (!self.efforts.is_empty()).then(|| self.efforts.clone()),
+            access: self.access.clone(),
             route: self.route,
+            consensus: self.consensus,
             ..Default::default()
         };
+        if self.route != TeamRoute::Direct {
+            policy.required_specialists = self.pins.clone();
+            if !self.limits.is_empty() {
+                policy.specialist_limits = Some(self.limits.clone());
+            }
+        }
         if mode == WorkflowTeamMode::Implementation {
             policy.review = self.review.clone();
             if !self.command.trim().is_empty() {
@@ -52,13 +95,10 @@ impl Strategy {
     }
 
     pub fn hint(&self, implementation: bool) -> &'static str {
-        match self.route {
-            TeamRoute::Consult => "team.hintConsult",
-            TeamRoute::ParallelReview => "team.hintParallel",
-            TeamRoute::Delegate => "team.hintDelegate",
-            TeamRoute::Direct => "team.hintDirect",
-            TeamRoute::Adaptive if implementation => "team.routeImplementation",
-            TeamRoute::Adaptive => "team.routeAnalysis",
+        if implementation && self.route == TeamRoute::Adaptive {
+            "team.routeImplementation"
+        } else {
+            route_hint(self.route)
         }
     }
 
@@ -66,22 +106,20 @@ impl Strategy {
         &mut self,
         ui: &mut Ui<'_>,
         implementation: bool,
+        eligible: usize,
         limit: u32,
         last: Option<&TeamPolicy>,
         pending: bool,
     ) {
-        let mut routes = vec![
-            (TeamRoute::Adaptive, "team.adaptive"),
-            (TeamRoute::Delegate, "team.delegate"),
-        ];
-        if implementation {
-            routes.push((TeamRoute::Direct, "team.direct"));
+        let routes: &[(TeamRoute, &str)] = if implementation {
+            &[
+                (TeamRoute::Adaptive, "team.adaptive"),
+                (TeamRoute::Delegate, "team.delegate"),
+                (TeamRoute::Direct, "team.direct"),
+            ]
         } else {
-            routes.extend([
-                (TeamRoute::Consult, "team.consult"),
-                (TeamRoute::ParallelReview, "team.parallel_review"),
-            ]);
-        }
+            &ANALYSIS_ROUTES
+        };
         if !routes.iter().any(|(r, _)| *r == self.route) {
             self.route = TeamRoute::Adaptive;
         }
@@ -91,10 +129,25 @@ impl Strategy {
             .items_center()
             .disabled(pending)
             .children(|ui| {
-                let choices: Vec<_> = routes.iter().map(|(_, k)| (*k, assets::t(k))).collect();
+                let choices: Vec<_> = routes
+                    .iter()
+                    .map(|(route, k)| {
+                        let label = if *route == TeamRoute::Consult && eligible < 2 {
+                            "team.consultMinimum"
+                        } else {
+                            k
+                        };
+                        (*k, assets::t(label))
+                    })
+                    .collect();
                 let mut chosen = routes.iter().find(|(r, _)| *r == self.route).unwrap().1;
+                let disabled: Vec<_> = routes
+                    .iter()
+                    .filter_map(|&(route, key)| unavailable(route, eligible).map(|_| key))
+                    .collect();
                 if ui
                     .select(&mut chosen, &choices)
+                    .disabled_options(&disabled)
                     .aria_label(assets::t("team.collab"))
                     .small()
                     .w_fill()
@@ -154,7 +207,7 @@ impl Strategy {
                         self.advanced = !self.advanced;
                     }
                 }
-                if let Some(previous) = last
+                if let Some(previous) = last.filter(|p| unavailable(p.route, eligible).is_none())
                     && ui
                         .button(assets::t("team.repeatPolicy"))
                         .small()

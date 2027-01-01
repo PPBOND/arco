@@ -1972,6 +1972,13 @@ fn workflow_mention_in_an_existing_chat_keeps_the_original_conversation() {
         d.frame();
     }
     save(&d.r, "existing-launch");
+    assert!(
+        !d.ctx
+            .accessibility()
+            .nodes
+            .iter()
+            .any(|(_, n)| n.label() == Some(assets::t("workflow.project")))
+    );
     d.node(Role::MultilineTextInput, assets::t("workflow.runTask"));
     assert_eq!(d.app.0.drafts[&owner], "保留草稿 ");
     assert_eq!(d.app.0.selected, owner);

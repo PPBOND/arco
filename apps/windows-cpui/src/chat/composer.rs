@@ -36,6 +36,17 @@ mod layout;
 const CORNER: f32 = 22.;
 const STOP_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 
+fn task_card_room(height: f32, scale: f32, attachments: bool, pending: bool) -> f32 {
+    // Leave room for the toolbar, footer, a multiline draft and a little history.
+    // With less space, keep a single line of tasks above the approval and input.
+    let reserved = 224. * scale.max(1.) + if attachments { 72. } else { 0. };
+    if pending || height - reserved < 84. {
+        32.
+    } else {
+        (height - reserved).min(132.)
+    }
+}
+
 impl Conversation {
     pub(crate) fn composer(&mut self, ui: &mut Ui<'_>, inset: f32) {
         if self.read_only_thread().is_some() {
@@ -91,6 +102,15 @@ impl Conversation {
 
     fn composer_inner(&mut self, ui: &mut Ui<'_>, inset: f32, height: f32) {
         let selected = self.draft_owner().to_owned();
+        // Use one bottom-anchored viewport. On a very short pane tasks can scroll
+        // out above the approvals, never pushing Send or Stop below the pane.
+        let room = task_card_room(
+            height,
+            ui.theme().text_scale,
+            self.product.composer.attachments.contains_key(&selected),
+            !self.timeline.requests.is_empty() || !self.product.queue.is_empty(),
+        );
+        let cards = ui.key("team-cards", |ui| self.team_cards(ui, inset, room));
         // The first message of a conversation waiting for its new worktree is sent as it was
         // when the user sent it, so the card stays as it is until then.
         let creating = self.creating_worktree();
@@ -137,7 +157,11 @@ impl Conversation {
                 }
             }
         }
-        let rows = layout::max_rows(ui, height, frame.attachments.len() > frame.sent_attachments);
+        let rows = layout::max_rows(
+            ui,
+            height - cards,
+            frame.attachments.len() > frame.sent_attachments,
+        );
         self.composer_tray(ui, inset, rows, &mut frame);
         self.commit_composer(ui, frame);
     }

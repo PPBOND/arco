@@ -26,7 +26,7 @@ pub(super) fn landing_step(run: &WorkflowRun) -> Option<&str> {
     {
         return Some(result);
     }
-    if super::uses_team_route(run) {
+    if run.team.is_some() {
         // A team opens on its progress, where the current stage and the reasons of send-backs
         // are. Only an acceptance that waits opens with its reports.
         return run
@@ -96,6 +96,11 @@ impl Conversation {
     }
 
     pub(crate) fn workflow_message_error(&mut self, message: &str) {
+        if self.previewing_task()
+            && let Some(task) = &mut self.product.workflows.task_preview
+        {
+            task.error = message.to_owned();
+        }
         if let Some(view) = self.product.workflows.step_view.as_mut() {
             view.error = message.to_owned();
         }
@@ -201,6 +206,7 @@ impl Conversation {
                     // A model chosen in the session during the run is the one shown.
                     let shown = WorkflowStep {
                         options: super::team_run::effective_options(&run, &def.id)
+                            .cloned()
                             .unwrap_or_else(|| def.options.clone()),
                         ..def.clone()
                     };
@@ -708,7 +714,7 @@ impl Conversation {
                         if let Some(label) = match a.remedy {
                             _ if ended || unknown => None,
                             R::RaiseLimit
-                                if (if super::uses_team_route(&run) {
+                                if (if super::team_run::is_reviewer(&run, &step.step_id) {
                                     super::team_run::review_used(&run)
                                 } else {
                                     step.send_back_used
@@ -958,7 +964,7 @@ impl Conversation {
                 });
             let mut params = json!({"runId":run.id,"stepId":step.step_id,"runVersion":run.team.as_ref().map(|_|run.updated_at)});
             if raise {
-                let used = if super::uses_team_route(&run) {
+                let used = if super::team_run::is_reviewer(&run, &step.step_id) {
                     super::team_run::review_used(&run)
                 } else {
                     step.send_back_used

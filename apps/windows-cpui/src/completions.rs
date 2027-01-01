@@ -104,12 +104,13 @@ struct Choice {
     insert: String,
     kind: Entry,
 }
-#[derive(Clone, PartialEq)]
+#[derive(Clone, PartialEq, Hash)]
 enum Entry {
     /// An agent that gets a task of its own, by its id.
     Agent(String),
     Skill,
     Workflow(String),
+    Team(String, Option<String>),
     Command,
     File(String),
 }
@@ -120,9 +121,19 @@ impl Entry {
             Self::File(_) => 2,
             Self::Skill => 3,
             Self::Workflow(_) | Self::Command => 4,
+            Self::Team(..) => TEAM_TAB,
+        }
+    }
+
+    fn launch(&self) -> Option<(&str, Option<&str>)> {
+        match self {
+            Self::Workflow(id) => Some((id, None)),
+            Self::Team(id, role) => Some((id, role.as_deref())),
+            _ => None,
         }
     }
 }
+const TEAM_TAB: usize = 5;
 #[derive(PartialEq)]
 struct Owner {
     generation: u64,
@@ -143,6 +154,9 @@ pub(crate) struct State {
     trigger: Option<Trigger>,
     dismissed: Option<Trigger>,
     pasted: bool,
+    workflows: bool,
+    teams: suggestions::Teams,
+    headings: usize,
     choices: Vec<Choice>,
     active: usize,
     accept: bool,

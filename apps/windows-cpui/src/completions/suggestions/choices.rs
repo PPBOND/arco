@@ -39,29 +39,31 @@ impl Conversation {
                 &mut slash_skills,
             );
         }
-        for target in &state.targets {
-            if target.insert.starts_with('/')
-                && (!trigger.command || !slash_skills.contains(target.name.as_str()))
-            {
-                continue;
-            }
-            if trigger.command && crate::side_questions::reserved(&target.name) {
-                continue;
-            }
-            if target.name.to_lowercase().contains(&trigger.query) {
-                let prefix = if trigger.command { "/" } else { "@" };
-                state.choices.push(Choice {
-                    label: format!("{prefix}{}", target.name),
-                    detail: target
-                        .description
-                        .clone()
-                        .unwrap_or_else(|| format!("{} · {}", agent_name, target.insert)),
-                    insert: format!("{} ", target.insert),
-                    kind: Entry::Skill,
-                });
+        if matches!(state.tab, 0 | 3) {
+            for target in &state.targets {
+                if target.insert.starts_with('/')
+                    && (!trigger.command || !slash_skills.contains(target.name.as_str()))
+                {
+                    continue;
+                }
+                if trigger.command && crate::side_questions::reserved(&target.name) {
+                    continue;
+                }
+                if target.name.to_lowercase().contains(&trigger.query) {
+                    let prefix = if trigger.command { "/" } else { "@" };
+                    state.choices.push(Choice {
+                        label: format!("{prefix}{}", target.name),
+                        detail: target
+                            .description
+                            .clone()
+                            .unwrap_or_else(|| format!("{} · {}", agent_name, target.insert)),
+                        insert: format!("{} ", target.insert),
+                        kind: Entry::Skill,
+                    });
+                }
             }
         }
-        if !trigger.command {
+        if !trigger.command && matches!(state.tab, 0 | 2) {
             for path in &state.files {
                 if matches(path, &trigger.query) {
                     let (detail, name) =
@@ -74,65 +76,72 @@ impl Conversation {
                     });
                 }
             }
-            if state.calls != Calls::Never {
-                let agents = self.agent_choices(&owner.agent, &trigger.query);
-                if state.calls == Calls::Allowed {
-                    state.choices.extend(agents);
-                } else {
-                    // Only for someone who looks for an agent.
-                    let sought = !trigger.query.is_empty() && !agents.is_empty();
-                    state.calls_off = state.tab == 1 || state.tab == 0 && sought;
-                }
-            } else if state.tab == 1 {
-                state.tab = 0;
+        }
+        if !trigger.command && matches!(state.tab, 0 | 1) && state.calls != Calls::Never {
+            let agents = self.agent_choices(&owner.agent, &trigger.query);
+            if state.calls == Calls::Allowed {
+                state.choices.extend(agents);
+            } else {
+                // Only for someone who looks for an agent.
+                let sought = !trigger.query.is_empty() && !agents.is_empty();
+                state.calls_off = state.tab == 1 || state.tab == 0 && sought;
             }
         }
-        if ((!self.selected.is_empty() && !self.guided_child())
-            || (self.product.new_thread_open && self.product.new_parent().is_none()))
-            && !state.pasted
-            && (trigger.command || !trigger.query.is_empty())
-        {
-            let all = "workflow".starts_with(&trigger.query)
-                || assets::t("workflow.templates")
-                    .to_lowercase()
-                    .contains(&trigger.query);
-            for template in &self.product.workflows.templates {
-                let team = template.team.as_ref();
-                let team_match = team.is_some()
-                    && ("team".starts_with(&trigger.query)
-                        || assets::t("team.hub")
-                            .to_lowercase()
-                            .contains(&trigger.query));
-                if all || team_match || template.name.to_lowercase().contains(&trigger.query) {
-                    state.choices.push(Choice {
-                        label: format!(
-                            "{}{}",
-                            if trigger.command { "/" } else { "@" },
-                            template.name
-                        ),
-                        detail: if let Some(team) = team {
-                            format!(
-                                "{} · {}",
-                                assets::t("team.hub"),
-                                assets::t("team.roles")
-                                    .replace("{n}", &team.specialists.len().to_string())
-                            )
-                        } else {
-                            template
-                                .steps
-                                .iter()
-                                .take(3)
-                                .map(|step| step.title.as_str())
-                                .collect::<Vec<_>>()
-                                .join(" · ")
-                        },
-                        insert: String::new(),
-                        kind: Entry::Workflow(template.id.clone()),
-                    });
-                }
+        if state.workflows && matches!(state.tab, 0 | 4 | TEAM_TAB) {
+            let directory =
+                !trigger.command && !self.selected.is_empty() && !self.product.new_thread_open;
+            if directory {
+                state.teams.suggest(
+                    &self.product.workflows,
+                    &owner.cwd,
+                    &trigger.query,
+                    state.tab == TEAM_TAB,
+                    &mut state.choices,
+                );
+            }
+            if state.tab != TEAM_TAB && (trigger.command || !trigger.query.is_empty()) {
+                self.template_choices(&mut state.choices, trigger, directory);
             }
         }
         order_choices(state, trigger, accepted);
+    }
+
+    fn template_choices(&self, choices: &mut Vec<Choice>, trigger: &Trigger, directory: bool) {
+        let query = trigger.query.as_str();
+        let all = teams::workflow_match(query);
+        let teams = !directory && teams::team_match(query);
+        for template in &self.product.workflows.templates {
+            if template.profile_only() || directory && template.team.is_some() {
+                continue;
+            }
+            if all
+                || teams && template.team.is_some()
+                || template.name.to_lowercase().contains(query)
+            {
+                let prefix = if trigger.command { '/' } else { '@' };
+                choices.push(Choice {
+                    label: format!("{prefix}{}", template.name),
+                    detail: if let Some(team) = &template.team {
+                        format!(
+                            "{} · {}",
+                            assets::t("team.hub"),
+                            assets::t("team.roles")
+                                .replace("{n}", &team.specialists.len().to_string())
+                        )
+                    } else {
+                        template
+                            .steps
+                            .iter()
+                            .take(3)
+                            .map(|step| step.title.as_str())
+                            .collect::<Vec<_>>()
+                            .join(" · ")
+                    },
+                    insert: String::new(),
+                    kind: Entry::Workflow(template.id.clone()),
+                });
+            }
+        }
     }
     fn command_choices(
         &self,
@@ -178,20 +187,39 @@ impl Conversation {
 }
 fn order_choices(state: &mut State, trigger: &Trigger, accepted: Option<Choice>) {
     let tab = state.tab;
-    state.choices.retain(|c| tab == 0 || c.kind.tab() == tab);
+    if tab != 0 {
+        state.choices.retain(|c| c.kind.tab() == tab);
+    }
     state.choices.sort_by_key(|c| {
         let exact = c
             .label
             .trim_start_matches(['@', '/'])
             .eq_ignore_ascii_case(&trigger.query);
         let group = match c.kind {
-            Entry::Agent(_) => 0,
-            Entry::Skill => 1,
-            Entry::Command => 2,
-            Entry::File(_) | Entry::Workflow(_) => 3,
+            Entry::Team(..) if trigger.query.is_empty() => 0,
+            Entry::Agent(_) => 1,
+            Entry::Skill => 2,
+            Entry::Command => 3,
+            Entry::Team(..) => 4,
+            Entry::File(_) | Entry::Workflow(_) => 5,
         };
         (!exact, group)
     });
+    state.headings = if tab == 0
+        && state.teams.available()
+        && state
+            .choices
+            .iter()
+            .any(|c| matches!(c.kind, Entry::Team(..)))
+    {
+        1 + state
+            .choices
+            .windows(2)
+            .filter(|pair| pair[0].kind.tab() != pair[1].kind.tab())
+            .count()
+    } else {
+        0
+    };
     state.active = state.active.min(state.choices.len().saturating_sub(1));
     if let Some(previous) = accepted {
         let same = |c: &Choice| c.kind == previous.kind && c.insert == previous.insert;
