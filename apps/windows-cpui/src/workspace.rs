@@ -539,7 +539,7 @@ mod markdown;
 use markdown::{is_absolute, markdown_headings, markdown_target};
 
 // Web `formatBytes`: whole bytes, one decimal below 10 KB and for MB, `.0` dropped.
-fn format_bytes(n: u64) -> String {
+pub(crate) fn format_bytes(n: u64) -> String {
     if n < 1024 {
         return format!("{n} B");
     }
@@ -551,7 +551,7 @@ fn format_bytes(n: u64) -> String {
     if !decimal {
         return format!("{} {unit}", (n * 2 + div) / (2 * div));
     }
-    let tenths = (n * 20 + div) / (2 * div);
+    let tenths = (u128::from(n) * 20 + u128::from(div)) / (2 * u128::from(div));
     if tenths.is_multiple_of(10) {
         format!("{} {unit}", tenths / 10)
     } else {

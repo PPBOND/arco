@@ -36,6 +36,14 @@ pub(crate) fn artifact_icon(path: &str) -> Option<&'static str> {
     }
 }
 
+pub(crate) fn reveal_label() -> &'static str {
+    if cfg!(windows) && assets::current_language() == "zh" {
+        "在资源管理器中显示"
+    } else {
+        assets::t("open.reveal")
+    }
+}
+
 impl Conversation {
     pub(crate) fn local_file_manager(&self) -> bool {
         self.product.host.app_info.is_some() && !self.remote_files()
@@ -160,12 +168,7 @@ impl Conversation {
             theme.radius_sm = 7.;
             ui.with_theme(theme, |ui| {
                 if local {
-                    let label = if cfg!(windows) && assets::language(&self.product.prefs) == "zh" {
-                        "在资源管理器中显示"
-                    } else {
-                        assets::t("open.reveal")
-                    };
-                    if assets::context_action(ui, "folder-open", label, true, false) {
+                    if assets::context_action(ui, "folder-open", reveal_label(), true, false) {
                         self.reveal_link(&menu.cwd, &menu.path);
                     }
                 } else if assets::context_action(

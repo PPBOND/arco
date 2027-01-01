@@ -490,7 +490,7 @@ impl Conversation {
     }
 
     fn connection_lost(&mut self, message: &str) {
-        self.download = None;
+        self.disconnect_download();
         self.product.connected = false;
         self.invalidate_model_lists();
         if self.generation == 0 {

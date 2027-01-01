@@ -185,3 +185,32 @@ use diff::*;
 mod external;
 pub(crate) use external::open_external;
 use external::*;
+
+/// Reveal the receiving computer's save-dialog selection. The remote host never sees this path.
+pub fn reveal_download(file: &Path) -> io::Result<()> {
+    if !file.is_absolute() || !fs::symlink_metadata(file)?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Expected a downloaded file",
+        ));
+    }
+    let dir = file.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    external::reveal_file(file, dir)
+}
+
+#[test]
+fn reveal_download_rejects_relative_paths_directories_and_missing_files() {
+    let dir = tempfile::tempdir().unwrap();
+    for path in [Path::new("output.zip"), dir.path()] {
+        assert_eq!(
+            reveal_download(path).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+    }
+    assert_eq!(
+        reveal_download(&dir.path().join("moved.zip"))
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::NotFound
+    );
+}

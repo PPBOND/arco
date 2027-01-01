@@ -211,6 +211,13 @@ impl Conversation {
                     .bg(theme.surface)
                     .shadow(11, 3, shade)
                     .children_with_response(|ui| self.composer_card(ui, frame, rows));
+                let rect = card.rect();
+                if self
+                    .composer_bounds
+                    .is_none_or(|r| rect.right() >= r.right())
+                {
+                    self.composer_bounds = Some(rect);
+                }
                 // Child controls handle their own hits. The card receives only the empty
                 // space around the editor, including padding below a single line.
                 if card.clicked()

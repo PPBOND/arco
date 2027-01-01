@@ -34,6 +34,11 @@ computer. The source must be a regular file on the host. Arco checks each chunk
 against the same file snapshot, discards partial downloads on cancellation or
 failure, and leaves existing files untouched.
 
+Keep working while the file downloads. The progress card's × hides it without
+interrupting the transfer. **Cancel** stops the download. When the file is saved,
+click the completion card to locate it in the receiving computer's file manager,
+or dismiss the card with ×.
+
 ## Mermaid diagrams
 
 A closed ```` ```mermaid ```` fence in a finished reply shows as a diagram under

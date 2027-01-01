@@ -330,6 +330,7 @@ impl Conversation {
         self.configure_frame(ui);
         self.release_mcp();
         let collapsed = self.with_panel(|view| view.sidebar_collapsed(ui));
+        self.composer_bounds = None;
         self.navigation_panels(ui, collapsed);
         // Whichever conversation just got the focus shows its dialogs in this frame. Some of them
         // are dropped when another one is in the view.

@@ -128,11 +128,11 @@ fn build_output_links_reveal_without_launching_and_have_a_file_menu() {
         }
         crate::render_tests::save(&d.r, &format!("remote-outputs-{mode}"));
         let download_button = center(&d.node(Role::MenuItem, "下载到本机"));
-        let (dialog, save) = d
+        let (dialog, picker) = d
             .click_at(download_button)
             .file_dialog
             .expect("save on this computer");
-        assert_eq!(save.file_name.as_deref(), Some("libarco.so"));
+        assert_eq!(picker.file_name.as_deref(), Some("libarco.so"));
         assert!(external().is_none());
         let dir = tempfile::tempdir().unwrap();
         let dest = dir.path().join("saved.so");
@@ -153,6 +153,30 @@ fn build_output_links_reveal_without_launching_and_have_a_file_menu() {
                     assert!(!params.to_string().contains("saved.so"));
                     if served > 0 {
                         assert_eq!(params["snapshot"], "fixture");
+                        d.frame();
+                        d.frame();
+                        assert!(
+                            !d.nodes()
+                                .iter()
+                                .any(|(_, node)| node.role() == Role::Dialog)
+                        );
+                        let field = assets::t("native.messageLabel");
+                        d.click(Role::MultilineTextInput, field);
+                        d.type_text("下载期间继续编辑");
+                        d.frame();
+                        assert_eq!(
+                            d.node(Role::MultilineTextInput, field).value(),
+                            Some("下载期间继续编辑")
+                        );
+                        let hide = d
+                            .node(Role::Button, assets::t("download.hide"))
+                            .bounds()
+                            .unwrap();
+                        assert!(
+                            hide.y1 < f64::from(d.app.0.composer_bounds.unwrap().y),
+                            "{hide:?}"
+                        );
+                        save(&d.r, &format!("download-progress-{mode}"));
                     }
                     d.app.0.receive_reply(
                         id,
@@ -166,7 +190,39 @@ fn build_output_links_reveal_without_launching_and_have_a_file_menu() {
             d.frame();
         }
         assert_eq!(served, 2);
-        assert_eq!(std::fs::read(dest).unwrap(), b"abcdef");
+        assert_eq!(std::fs::read(&dest).unwrap(), b"abcdef");
+        for _ in 0..3 {
+            d.frame();
+        }
+        save(&d.r, &format!("download-saved-{mode}"));
+        let action = format!("{} · saved.so", crate::file_links::reveal_label());
+        let card = d.node(Role::Button, &action).bounds().unwrap();
+        assert!(card.x0 > 440. && card.y0 > 380., "{card:?}");
+        assert!(
+            card.y1 < f64::from(d.app.0.composer_bounds.unwrap().y),
+            "{card:?}"
+        );
+        if dark {
+            // A moved file exercises local lookup without opening Explorer in a test.
+            std::fs::remove_file(&dest).unwrap();
+            d.click(Role::Button, &action);
+            let failed = format!("{} · {action}", assets::t("download.revealFailed"));
+            while !d.nodes().iter().any(|(_, n)| n.label() == Some(&failed)) {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "no local error on the card"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                d.frame();
+            }
+            assert!(
+                !std::iter::from_fn(|| requests.try_recv().ok())
+                    .any(|cmd| matches!(cmd, Command::Rpc(_, "workspace.openExternal", _)))
+            );
+        }
+        d.click(Role::Button, assets::t("download.dismiss"));
+        d.frame();
+        assert!(d.app.0.saved_download.is_none());
     }
 }
 

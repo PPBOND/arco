@@ -179,7 +179,10 @@ struct Conversation {
     panel_picker: bool,
     file_menu: Option<file_links::FileMenu>,
     download: Option<file_download::Download>,
-    saved_download: Option<String>,
+    saved_download: Option<file_download::Saved>,
+    composer_bounds: Option<cpui::Rect>,
+    #[cfg(windows)]
+    download_bounds: Option<cpui::Rect>,
     #[cfg(windows)]
     browser: Option<Box<browser::Browser>>,
     #[cfg(windows)]

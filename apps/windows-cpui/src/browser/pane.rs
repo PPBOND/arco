@@ -212,7 +212,8 @@ impl Conversation {
             .web_comment
             .as_ref()
             .and_then(|form| form.bounds)
-            .or(self.product.composer.reply_bounds);
+            .or(self.product.composer.reply_bounds)
+            .or(self.download_bounds);
         let Some(b) = self.browser.as_mut() else {
             return;
         };

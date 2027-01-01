@@ -271,6 +271,9 @@ impl App for Conversation {
         #[cfg(windows)]
         self.product.notices.focus(shell::focused());
         self.pump_backend();
+        if !self.product.host.visible {
+            self.advance_download();
+        }
         // A preview page's requests wake the app; they are read even while the pane is hidden.
         #[cfg(windows)]
         self.serve_previews();
