@@ -145,6 +145,10 @@ mod codex {
         );
         assert_eq!(counter.read(), 1);
         assert_eq!(counter.total(), [1, 2, 280, 150, 20, 8]);
+        let priced = counter.rows(&[MONDAY, MONDAY + DAY], true)[0]
+            .estimate
+            .unwrap();
+        assert_eq!((priced.tokens, priced.usd_nanos), (300, 1_900_000));
         assert_eq!(counter.read(), 0);
 
         counter.write(FILE, &[turn(20, "b", "gpt-6.3-astra"), count(21, 400, 100)]);

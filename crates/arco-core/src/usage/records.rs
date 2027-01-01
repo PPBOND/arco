@@ -12,11 +12,12 @@ use std::{
 };
 
 use arco_agent_api::{Result, blocking};
-use arco_proto::rpc::UsageTokens;
+use arco_proto::rpc::{UsageEstimate, UsageTokens};
 use memchr::memmem::Finder;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use super::pricing::{self, CacheWrites};
 use crate::internal;
 
 /// Counts are kept by the quarter of an hour, which every time zone's days start at.
@@ -95,7 +96,7 @@ pub(super) fn records(agent: &str, roots: &[PathBuf]) -> Result<Vec<Record>> {
             agent: agent.to_owned(),
             name,
             modified,
-            stamp: format!("{}:{}", since.as_nanos(), data.len()),
+            stamp: format!("{}{}:{}", pricing::STAMP, since.as_nanos(), data.len()),
             path,
         });
     }
@@ -145,6 +146,7 @@ pub(super) struct Position {
     last: Option<String>,
     /// Claude: what was counted of `last`, which has a row for each of its parts.
     counted: UsageTokens,
+    counted_writes: CacheWrites,
 }
 
 /// What one row adds.
@@ -155,6 +157,7 @@ pub(super) struct Count {
     /// A row that a copied session has as well.
     pub key: Option<Key>,
     pub tokens: UsageTokens,
+    pub estimate: UsageEstimate,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -309,6 +312,7 @@ fn codex(line: &[u8], at: &mut Position, counts: &mut Vec<Count>) {
                     reasoning: number("reasoning_output_tokens"),
                     ..Default::default()
                 },
+                CacheWrites::default(),
             ));
         }
         _ => {}
@@ -342,8 +346,22 @@ fn claude(line: &[u8], at: &mut Position, counts: &mut Vec<Count>) {
     let usage = &message["usage"];
     let number = |key: &str| usage[key].as_u64().unwrap_or_default();
     let cached = number("cache_read_input_tokens");
+    let creation = &usage["cache_creation"];
+    let long = creation["ephemeral_1h_input_tokens"]
+        .as_u64()
+        .unwrap_or_default();
+    let short = creation["ephemeral_5m_input_tokens"]
+        .as_u64()
+        .unwrap_or_default();
+    let written = number("cache_creation_input_tokens").max(short.saturating_add(long));
+    let writes = CacheWrites {
+        short: written - long,
+        long,
+    };
     let used = UsageTokens {
-        input: number("input_tokens") + number("cache_creation_input_tokens") + cached,
+        input: number("input_tokens")
+            .saturating_add(written)
+            .saturating_add(cached),
         cached_input: cached,
         output: number("output_tokens"),
         ..Default::default()
@@ -368,16 +386,34 @@ fn claude(line: &[u8], at: &mut Position, counts: &mut Vec<Count>) {
                 output: used.output.max(before.output),
                 ..Default::default()
             };
-            counts.extend(count_at(&row, at.model.clone(), Some(Key::More(key)), more));
+            let previous = at.counted_writes;
+            let writes = CacheWrites {
+                short: writes.short.saturating_sub(previous.short),
+                long: writes.long.saturating_sub(previous.long),
+            };
+            at.counted_writes = CacheWrites {
+                short: previous.short.saturating_add(writes.short),
+                long: previous.long.saturating_add(writes.long),
+            };
+            counts.extend(count_at(
+                &row,
+                at.model.clone(),
+                Some(Key::More(key)),
+                more,
+                writes,
+                Some(used.input),
+            ));
         }
     } else {
         at.last = Some(id);
         at.counted = used;
+        at.counted_writes = writes;
         counts.extend(request_at(
             &row,
             at.model.clone(),
             Some(Key::First(key)),
             used,
+            writes,
         ));
     }
 }
@@ -390,7 +426,14 @@ fn magpie(line: &[u8], at: &mut Position, counts: &mut Vec<Count>) {
         return;
     };
     at.cwd = text(&row, "cwd");
-    counts.extend(count_at(&row, text(&row, "model"), None, tokens));
+    counts.extend(count_at(
+        &row,
+        text(&row, "model"),
+        None,
+        tokens,
+        CacheWrites::default(),
+        (tokens.requests == 1).then_some(tokens.input),
+    ));
 }
 
 #[test]
@@ -401,6 +444,7 @@ fn magpie_usage_records_keep_the_model_and_cache_split() {
     assert_eq!(position.cwd.as_deref(), Some("C:/demo"));
     assert_eq!(counts[0].tokens.cached_input, 80);
     assert_eq!(counts[0].model.as_deref(), Some("claude/claude-opus-5-6"));
+    assert_eq!(counts[0].estimate.usd_nanos, 696_000);
 }
 
 fn pi(line: &[u8], at: &mut Position, counts: &mut Vec<Count>) {
@@ -425,9 +469,15 @@ fn pi(line: &[u8], at: &mut Position, counts: &mut Vec<Count>) {
             let usage = &message["usage"];
             let number = |key: &str| usage[key].as_u64().unwrap_or_default();
             let cached = number("cacheRead");
+            let writes = CacheWrites {
+                short: number("cacheWrite"),
+                long: 0,
+            };
             at.model = text(message, "model").or_else(|| at.model.take());
             let used = UsageTokens {
-                input: number("input") + number("cacheWrite") + cached,
+                input: number("input")
+                    .saturating_add(writes.short)
+                    .saturating_add(cached),
                 cached_input: cached,
                 output: number("output"),
                 reasoning: number("reasoning"),
@@ -435,7 +485,7 @@ fn pi(line: &[u8], at: &mut Position, counts: &mut Vec<Count>) {
             };
             // One that failed before the model answered.
             if used != UsageTokens::default() {
-                counts.extend(request_at(&row, at.model.clone(), key(), used));
+                counts.extend(request_at(&row, at.model.clone(), key(), used, writes));
             }
         }
         _ => {}
@@ -447,7 +497,7 @@ fn turn_at(row: &Value, model: Option<String>, key: Option<Key>) -> Option<Count
         turns: 1,
         ..Default::default()
     };
-    count_at(row, model, key, turn)
+    count_at(row, model, key, turn, CacheWrites::default(), None)
 }
 
 fn request_at(
@@ -455,6 +505,7 @@ fn request_at(
     model: Option<String>,
     key: Option<Key>,
     used: UsageTokens,
+    writes: CacheWrites,
 ) -> Option<Count> {
     count_at(
         row,
@@ -464,6 +515,8 @@ fn request_at(
             requests: 1,
             ..used
         },
+        writes,
+        Some(used.input),
     )
 }
 
@@ -472,12 +525,22 @@ fn count_at(
     model: Option<String>,
     key: Option<Key>,
     tokens: UsageTokens,
+    writes: CacheWrites,
+    request_input: Option<u64>,
 ) -> Option<Count> {
+    let slot = written_at(row)?.div_euclid(SLOT_MS);
+    let estimate = pricing::estimate(
+        model.as_deref().unwrap_or_default(),
+        &tokens,
+        writes,
+        request_input,
+    );
     Some(Count {
-        slot: written_at(row)?.div_euclid(SLOT_MS),
+        slot,
         model,
         key,
         tokens,
+        estimate,
     })
 }
 

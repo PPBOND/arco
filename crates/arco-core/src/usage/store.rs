@@ -7,10 +7,13 @@ use std::{
 };
 
 use arco_agent_api::Result;
-use arco_proto::rpc::{UsageRow, UsageSummaryParams, UsageTokens};
+use arco_proto::rpc::{UsageEstimate, UsageRow, UsageSummaryParams, UsageTokens};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
-use super::records::{Key, Position, Reading, Record, SLOT_MS};
+use super::{
+    pricing,
+    records::{Key, Position, Reading, Record, SLOT_MS},
+};
 use crate::internal;
 
 const FILE: &str = "usage-v1.db";
@@ -28,6 +31,13 @@ CREATE TABLE IF NOT EXISTS slots (
     PRIMARY KEY(slot, file, model)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS slots_file ON slots(file);
+-- Keep the original slots writable by older releases and retain counts for deleted source files.
+CREATE TABLE IF NOT EXISTS estimates (
+    slot INTEGER NOT NULL, file INTEGER NOT NULL, model TEXT NOT NULL,
+    tokens INTEGER NOT NULL, usd_nanos INTEGER NOT NULL,
+    PRIMARY KEY(slot, file, model)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS estimates_file ON estimates(file);
 -- Messages that a copied session has as well, by the file that counts them.
 CREATE TABLE IF NOT EXISTS messages (key INTEGER PRIMARY KEY, file INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS messages_file ON messages(file);
@@ -36,9 +46,12 @@ CREATE INDEX IF NOT EXISTS messages_file ON messages(file);
 /// The counts of a time and the files that they are from. `CROSS JOIN` keeps SQLite at the order in
 /// which they stand here: all files of the past would take longer than those of a day.
 const ROWS: &str = "
-SELECT slot, model, turns, requests, input, cached, output, reasoning, agent, cwd
+SELECT slots.slot, slots.model, turns, requests, input, cached, output, reasoning, agent, cwd,
+       COALESCE(estimates.tokens, 0), COALESCE(estimates.usd_nanos, 0)
 FROM slots CROSS JOIN files ON files.id = slots.file
-WHERE slot >= ?1 AND slot < ?2
+LEFT JOIN estimates ON ?3 AND estimates.slot = slots.slot AND estimates.file = slots.file
+                   AND estimates.model = slots.model AND instr(files.stamp, ?4) = 1
+WHERE slots.slot >= ?1 AND slots.slot < ?2
 ";
 
 pub(super) struct Store(Connection);
@@ -84,10 +97,14 @@ impl Store {
     pub fn position(&self, record: &Record) -> Result<Option<Position>> {
         let text: Option<String> = self
             .0
-            .prepare_cached("SELECT position FROM files WHERE agent=?1 AND name=?2")
+            .prepare_cached(
+                "SELECT position FROM files WHERE agent=?1 AND name=?2 AND instr(stamp,?3)=1",
+            )
             .and_then(|mut query| {
                 query
-                    .query_row([&record.agent, &record.name], |row| row.get(0))
+                    .query_row(params![record.agent, record.name, pricing::STAMP], |row| {
+                        row.get(0)
+                    })
                     .optional()
             })
             .map_err(internal)?;
@@ -114,22 +131,32 @@ impl Store {
                 )?;
             if !reading.continues {
                 tx.execute("DELETE FROM slots WHERE file=?1", [file])?;
+                tx.execute("DELETE FROM estimates WHERE file=?1", [file])?;
                 tx.execute("DELETE FROM messages WHERE file=?1", [file])?;
             }
-            let mut slots: BTreeMap<(i64, &str), UsageTokens> = BTreeMap::new();
+            let mut slots: BTreeMap<(i64, &str), Totals> = BTreeMap::new();
             for count in &reading.counts {
                 if !counts_here(tx, file, count.key)? {
                     continue;
                 }
                 let model = count.model.as_deref().unwrap_or_default();
-                add(slots.entry((count.slot, model)).or_default(), &count.tokens);
+                slots
+                    .entry((count.slot, model))
+                    .or_default()
+                    .add(&count.tokens, count.estimate);
             }
             let mut insert = tx.prepare_cached(
                 "INSERT INTO slots VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)
                  ON CONFLICT(slot,file,model) DO UPDATE SET turns=turns+?4, requests=requests+?5,
                  input=input+?6, cached=cached+?7, output=output+?8, reasoning=reasoning+?9",
             )?;
-            for ((slot, model), used) in slots {
+            let mut estimate = tx.prepare_cached(
+                "INSERT INTO estimates VALUES (?1,?2,?3,?4,?5)
+                 ON CONFLICT(slot,file,model) DO UPDATE SET tokens=tokens+?4,
+                 usd_nanos=MIN(9223372036854775807,usd_nanos+?5)",
+            )?;
+            for ((slot, model), total) in slots {
+                let used = total.tokens;
                 insert.execute(params![
                     slot,
                     file,
@@ -141,6 +168,15 @@ impl Store {
                     used.output,
                     used.reasoning
                 ])?;
+                if total.estimate.tokens > 0 {
+                    estimate.execute(params![
+                        slot,
+                        file,
+                        model,
+                        total.estimate.tokens,
+                        total.estimate.usd_nanos
+                    ])?;
+                }
             }
             Ok(())
         };
@@ -160,10 +196,12 @@ impl Store {
         };
         let agents: HashSet<&str> = agents.iter().map(String::as_str).collect();
         type Group<'a> = (usize, &'a str, Option<String>, Option<String>);
-        let mut groups: BTreeMap<Group<'_>, UsageTokens> = BTreeMap::new();
+        let mut groups: BTreeMap<Group<'_>, Totals> = BTreeMap::new();
         let mut query = self.0.prepare_cached(ROWS).map_err(internal)?;
         let slot = |ms: i64| ms.div_euclid(SLOT_MS) + i64::from(ms.rem_euclid(SLOT_MS) > 0);
-        let mut found = query.query([slot(*first), slot(*last)]).map_err(internal)?;
+        let mut found = query
+            .query(params![slot(*first), slot(*last), detail, pricing::STAMP])
+            .map_err(internal)?;
         while let Some(row) = found.next().map_err(internal)? {
             let agent = row.get_ref(8).map_err(internal)?;
             let Some(agent) = agents.get(agent.as_str().map_err(internal)?).copied() else {
@@ -188,16 +226,23 @@ impl Store {
                 reasoning: number(7)?,
             };
             let group = (period, agent, model, cwd);
-            add(groups.entry(group).or_default(), &used);
+            groups.entry(group).or_default().add(
+                &used,
+                UsageEstimate {
+                    tokens: number(10)?,
+                    usd_nanos: number(11)?,
+                },
+            );
         }
         Ok(groups
             .into_iter()
-            .map(|((period, agent, model, cwd), tokens)| UsageRow {
+            .map(|((period, agent, model, cwd), total)| UsageRow {
                 period: period as u32,
                 agent_id: agent.to_owned(),
                 model,
                 cwd,
-                tokens,
+                tokens: total.tokens,
+                estimate: (total.estimate.tokens > 0).then_some(total.estimate),
             })
             .collect())
     }
@@ -217,13 +262,27 @@ fn counts_here(tx: &Transaction<'_>, file: i64, key: Option<Key>) -> rusqlite::R
     }
 }
 
-fn add(total: &mut UsageTokens, more: &UsageTokens) {
-    total.turns += more.turns;
-    total.requests += more.requests;
-    total.input += more.input;
-    total.cached_input += more.cached_input;
-    total.output += more.output;
-    total.reasoning += more.reasoning;
+#[derive(Default)]
+struct Totals {
+    tokens: UsageTokens,
+    estimate: UsageEstimate,
+}
+
+impl Totals {
+    fn add(&mut self, more: &UsageTokens, estimate: UsageEstimate) {
+        self.tokens.turns += more.turns;
+        self.tokens.requests += more.requests;
+        self.tokens.input += more.input;
+        self.tokens.cached_input += more.cached_input;
+        self.tokens.output += more.output;
+        self.tokens.reasoning += more.reasoning;
+        self.estimate.tokens = self.estimate.tokens.saturating_add(estimate.tokens);
+        self.estimate.usd_nanos = self
+            .estimate
+            .usd_nanos
+            .saturating_add(estimate.usd_nanos)
+            .min(i64::MAX as u64);
+    }
 }
 
 #[cfg(test)]
@@ -288,6 +347,7 @@ mod tests {
             agent_id,
             model,
             cwd,
+            estimate: None,
             tokens: UsageTokens {
                 turns: n,
                 requests: n,
@@ -320,6 +380,74 @@ mod tests {
         }
     }
 
+    #[test]
+    fn repricing_keeps_legacy_counts_without_sources_and_ignores_old_writers() {
+        let mut store = filled(2);
+        let record = Record {
+            agent: "codex".into(),
+            name: "0".into(),
+            path: "fixture.jsonl".into(),
+            modified: std::time::UNIX_EPOCH,
+            stamp: format!("{}fixture", pricing::STAMP),
+        };
+        assert!(store.position(&record).unwrap().is_none());
+        let estimate = UsageEstimate {
+            tokens: 15,
+            usd_nanos: 3000,
+        };
+        store
+            .save(
+                &record,
+                &Reading {
+                    position: Position::default(),
+                    continues: false,
+                    counts: vec![super::super::records::Count {
+                        slot: 0,
+                        model: Some("gpt-6.3-astra".into()),
+                        key: None,
+                        tokens: UsageTokens {
+                            input: 12,
+                            output: 3,
+                            ..Default::default()
+                        },
+                        estimate,
+                    }],
+                },
+            )
+            .unwrap();
+        let params = UsageSummaryParams {
+            bounds: vec![0, 2 * DAY],
+            detail: Some(true),
+        };
+        let agents = ["codex".to_owned(), "claude".to_owned()];
+        let rows = store.rows(&params, &agents).unwrap();
+        assert_eq!(
+            rows.iter()
+                .filter(|r| r.agent_id == "claude")
+                .map(|r| r.tokens.input)
+                .sum::<u64>(),
+            5
+        );
+        assert_eq!(
+            rows.iter()
+                .find(|r| r.agent_id == "codex")
+                .unwrap()
+                .estimate,
+            Some(estimate)
+        );
+        store
+            .0
+            .execute("UPDATE files SET stamp='legacy' WHERE agent='codex'", [])
+            .unwrap();
+        assert!(
+            store
+                .rows(&params, &agents)
+                .unwrap()
+                .iter()
+                .all(|row| row.estimate.is_none())
+        );
+    }
+
     /// Ten times the history takes no more steps for a day that has the same counts.
     #[test]
     fn a_short_time_does_not_read_the_files_of_the_past() {
@@ -329,7 +457,14 @@ mod tests {
             let older = "DELETE FROM slots WHERE slot < ?1 AND file >= 400";
             store.0.execute(older, [DAY / SLOT_MS]).unwrap();
             let mut query = store.0.prepare(ROWS).unwrap();
-            let mut rows = query.query([first / SLOT_MS, last / SLOT_MS]).unwrap();
+            let mut rows = query
+                .query(params![
+                    first / SLOT_MS,
+                    last / SLOT_MS,
+                    true,
+                    pricing::STAMP
+                ])
+                .unwrap();
             let mut count = 0;
             while rows.next().unwrap().is_some() {
                 count += 1;

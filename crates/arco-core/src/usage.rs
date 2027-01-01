@@ -16,6 +16,7 @@ use tokio::{sync::watch, time};
 
 use crate::{Core, bad_request};
 
+mod pricing;
 mod records;
 mod store;
 #[cfg(test)]

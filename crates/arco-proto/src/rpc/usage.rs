@@ -56,6 +56,21 @@ pub struct UsageRow {
     pub cwd: Option<String>,
     #[serde(flatten)]
     pub tokens: UsageTokens,
+    /// With `detail`: the portion of the row with a public standard API price and enough data to apply it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub estimate: Option<UsageEstimate>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct UsageEstimate {
+    #[ts(type = "number")]
+    pub tokens: u64,
+    /// Billionths of a US dollar at public standard API rates.
+    #[ts(type = "number")]
+    pub usd_nanos: u64,
 }
 
 /// As in [`TokenUsage`], `input` includes `cached_input` and `output` includes `reasoning`.

@@ -80,27 +80,51 @@ struct Summary {
     today: u64,
     total: UsageTokens,
     days: Vec<u64>,
-    series: Vec<u64>,
+    series: Vec<TokenMix>,
+    peak: u64,
     groups: Vec<(String, u64)>,
     priced: u64,
     cost: f64,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+struct TokenMix {
+    uncached: u64,
+    cached: u64,
+    output: u64,
+}
+
+impl TokenMix {
+    fn of(tokens: &UsageTokens) -> Self {
+        let cached = tokens.cached_input.min(tokens.input);
+        Self {
+            uncached: tokens.input - cached,
+            cached,
+            output: tokens.output,
+        }
+    }
+
+    fn add(&mut self, more: Self) {
+        self.uncached += more.uncached;
+        self.cached += more.cached;
+        self.output += more.output;
+    }
+
+    fn bands(self) -> [u64; 3] {
+        [self.uncached, self.cached, self.output]
+    }
+
+    fn total(self) -> u64 {
+        self.uncached
+            .saturating_add(self.cached)
+            .saturating_add(self.output)
+    }
 }
 
 fn total(t: &UsageTokens) -> u64 {
     t.input.saturating_add(t.output)
 }
 
-// USD per million tokens, based on Magpie's published Claude model descriptors.
-// No estimate for unknown models. The ledger does not split cache writes from input.
-fn rates(model: &str) -> Option<(f64, f64, f64)> {
-    let id = model.rsplit('/').next()?;
-    match id.strip_suffix("-latest").unwrap_or(id) {
-        "claude-opus-5-6" | "claude-opus-5-5" => Some((4., 0.2, 20.)),
-        "claude-sonnet-5-6" => Some((2., 0.1, 10.)),
-        "claude-fable-5-2" => Some((8., 0.2, 40.)),
-        _ => None,
-    }
-}
 impl Board {
     pub fn received(&mut self, ticket: u64, result: Result<UsageSummary, String>) {
         if ticket != self.ticket {
@@ -129,7 +153,7 @@ impl Board {
         let start = TODAY + 1 - days;
         let mut result = Summary {
             days: vec![0; TODAY],
-            series: vec![0; if days == 1 { 24 } else { days }],
+            series: vec![TokenMix::default(); if days == 1 { 24 } else { days }],
             ..Default::default()
         };
         let mut groups = BTreeMap::<String, u64>::new();
@@ -152,33 +176,23 @@ impl Board {
             }
             let bucket = if days == 1 { at - TODAY } else { day - start };
             if bucket >= result.series.len() {
-                result.series.resize(bucket + 1, 0);
+                result.series.resize(bucket + 1, TokenMix::default());
             }
-            result.series[bucket] += n;
+            let mix = TokenMix::of(t);
+            result.series[bucket].add(mix);
             let sum = &mut result.total;
             sum.input += t.input;
-            sum.cached_input += t.cached_input;
+            sum.cached_input += mix.cached;
             sum.output += t.output;
             sum.requests += t.requests;
             sum.turns += t.turns;
             sum.reasoning += t.reasoning;
             let model = row.model.as_deref().unwrap_or("—");
-            if let Some((input, cache, output)) = rates(model) {
-                result.priced += n;
-                result.cost += (t.input.saturating_sub(t.cached_input) as f64 * input
-                    + t.cached_input as f64 * cache
-                    + t.output as f64 * output)
-                    / 1e6;
+            if let Some(estimate) = row.estimate {
+                result.priced += estimate.tokens.min(n);
+                result.cost += estimate.usd_nanos as f64 / 1e9;
             }
-            if self.group == 3 {
-                for (kind, value) in [
-                    ("Input", t.input.saturating_sub(t.cached_input)),
-                    ("Cache", t.cached_input),
-                    ("Output", t.output),
-                ] {
-                    *groups.entry(kind.into()).or_default() += value;
-                }
-            } else {
+            if self.group != 3 {
                 let key = match self.group {
                     1 => row.cwd.as_deref().unwrap_or("—"),
                     2 => &row.agent_id,
@@ -187,6 +201,21 @@ impl Board {
                 *groups.entry(key.to_owned()).or_default() += n;
             }
         }
+        if self.group == 3 {
+            groups.extend(
+                ["Input", "Cache", "Output"]
+                    .into_iter()
+                    .zip(TokenMix::of(&result.total).bands())
+                    .map(|(name, count)| (name.to_owned(), count)),
+            );
+        }
+        result.peak = result
+            .series
+            .iter()
+            .copied()
+            .map(TokenMix::total)
+            .max()
+            .unwrap_or(0);
         result.groups = groups.into_iter().filter(|(_, n)| *n > 0).collect();
         result.groups.sort_by_key(|(_, v)| std::cmp::Reverse(*v));
         self.summary = result;
@@ -250,9 +279,44 @@ fn card(ui: &mut Ui<'_>, draw: impl FnOnce(&mut Ui<'_>)) {
         .border(1, t.border)
         .children(draw);
 }
-fn bars(ui: &mut Ui<'_>, series: &[u64], height: impl Into<cpui::Sizing>, ink: Color) {
+
+fn token_colors(theme: &cpui::Theme) -> [Color; 3] {
+    [theme.accent, Color::hex(COLORS[2]), Color::hex(COLORS[1])]
+}
+
+fn token_label(name: &str, zh: bool) -> &str {
+    match (name, zh) {
+        ("Input", true) => "非缓存输入",
+        ("Cache", true) => "缓存读取",
+        ("Output", true) => "输出",
+        ("Input", false) => "Uncached input",
+        ("Cache", false) => "Cache reads",
+        _ => name,
+    }
+}
+
+fn swatch(ui: &mut Ui<'_>, ink: Color) {
+    ui.row().size(8, 8).rounded(3).bg(ink).children(|_| {});
+}
+
+fn share_bar(ui: &mut Ui<'_>, share: f64, ink: Color) {
     let track = ui.theme().foreground.alpha(0.08);
-    let max = series.iter().copied().max().unwrap_or(0).max(1) as f32;
+    ui.row().w_fill().h(4).rounded(2).bg(track).children(|ui| {
+        if share > 0. {
+            ui.row()
+                .w(cpui::Sizing::Percent(share.min(1.) as f32))
+                .h(4)
+                .rounded(2)
+                .bg(ink)
+                .children(|_| {});
+        }
+    });
+}
+
+fn bars(ui: &mut Ui<'_>, series: &[TokenMix], peak: u64, height: f32) {
+    let track = ui.theme().foreground.alpha(0.08);
+    let colors = token_colors(&ui.theme());
+    let max = peak.max(1) as f32;
     // The parent row still has the full viewport while its two cards are being
     // built. Resolve the plot's width against the card at layout time.
     ui.canvas(cpui::Sizing::Percent(1.), height)
@@ -264,17 +328,78 @@ fn bars(ui: &mut Ui<'_>, series: &[u64], height: impl Into<cpui::Sizing>, ink: C
                 p.line((0., y), (w, y), 1., track);
             }
             let stride = w / series.len().max(1) as f32;
-            for (index, n) in series.iter().enumerate() {
-                if *n == 0 {
-                    continue;
-                }
+            let width = (stride * 0.76).max(1.);
+            for (index, mix) in series.iter().enumerate() {
                 let x = index as f32 * stride;
-                let height = (*n as f32 / max * h).max(2.);
-                p.rounded(
-                    Rect::new(x, h - height, (stride * 0.78).max(1.), height),
-                    2f32.min(stride / 3.),
-                    ink,
-                );
+                let mut at = h;
+                for (n, ink) in mix.bands().into_iter().zip(colors) {
+                    if n > 0 {
+                        let segment = n as f32 / max * h;
+                        at -= segment;
+                        p.rounded(Rect::new(x, at, width, segment), 0., ink);
+                    }
+                }
+            }
+        });
+}
+
+fn today_card(ui: &mut Ui<'_>, summary: &Summary, zh: bool) {
+    let theme = ui.theme();
+    let ink = theme.accent;
+    ui.row()
+        .w_fill()
+        .p(16)
+        .gap(14)
+        .items_center()
+        .rounded(13)
+        .bg(theme.surface.mix(ink, 0.085))
+        .border(1, ink.alpha(0.20))
+        .children(|ui| {
+            ui.column().w_fill().gap(5).children(|ui| {
+                ui.text(if zh { "今日用量" } else { "Today" })
+                    .font_medium()
+                    .text_size(13.);
+                ui.row().w_fill().items_center().gap(7).children(|ui| {
+                    ui.text(short(summary.today, zh))
+                        .text_size(28.)
+                        .font_semibold()
+                        .tabular_nums(true);
+                    ui.text("tokens").muted().text_size(12.);
+                });
+                let recent = &summary.days[summary.days.len().saturating_sub(30)..];
+                ui.text(format!(
+                    "{}  {} tokens",
+                    if zh { "近 30 天" } else { "Last 30 days" },
+                    short(recent.iter().sum(), zh)
+                ))
+                .muted()
+                .text_size(11.5)
+                .truncate()
+                .w_fill();
+            });
+            if summary.days.len() >= 30 {
+                let recent = &summary.days[summary.days.len() - 30..];
+                let peak = recent.iter().copied().max().unwrap_or(0).max(1) as f32;
+                ui.canvas(cpui::Sizing::Percent(0.43), 64.)
+                    .pointer_events_none()
+                    .paint(|p| {
+                        let (w, h) = p.size();
+                        let step = (w - 8.).max(0.) / (recent.len() - 1) as f32;
+                        let mut path = Path::new();
+                        let y = |n: u64| h - 4. - n as f32 / peak * (h - 8.);
+                        path.move_to(4., y(recent[0]));
+                        for (i, &n) in recent.iter().enumerate().skip(1) {
+                            path.line_to(4. + i as f32 * step, y(n));
+                        }
+                        p.stroke_path(&path, StrokeStyle::new(2.).cap(LineCap::Round), ink);
+                        let end = (
+                            4. + (recent.len() - 1) as f32 * step,
+                            y(recent[recent.len() - 1]),
+                        );
+                        path.line_to(end.0, h).line_to(4., h).close();
+                        p.fill_path(&path, cpui::FillRule::NonZero, ink.alpha(0.16));
+                        p.rounded(Rect::new(end.0 - 2.5, end.1 - 2.5, 5., 5.), 2.5, ink);
+                    });
             }
         });
 }
@@ -282,6 +407,7 @@ fn bars(ui: &mut Ui<'_>, series: &[u64], height: impl Into<cpui::Sizing>, ink: C
 fn heatmap(ui: &mut Ui<'_>, days: &[u64]) {
     let max = days.iter().copied().max().unwrap_or(0).max(1) as f32;
     let blank = ui.theme().foreground.alpha(0.075);
+    let ink = ui.theme().accent;
     ui.canvas(cpui::Sizing::Percent(1.), 98.)
         .pointer_events_none()
         .paint(|p| {
@@ -291,7 +417,7 @@ fn heatmap(ui: &mut Ui<'_>, days: &[u64]) {
                 let c = if n == 0 {
                     blank
                 } else {
-                    Color::hex(0xe97e43).alpha(0.22 + 0.78 * (n as f32 / max).sqrt())
+                    ink.alpha(0.2 + 0.8 * (n as f32 / max).sqrt())
                 };
                 p.rounded(
                     Rect::new(
@@ -1141,56 +1267,6 @@ impl Conversation {
                     .gap(14)
                     .children(|ui| {
                         let row = if wide {
-                            ui.row().items_stretch()
-                        } else {
-                            ui.column()
-                        };
-                        row.w_fill().gap(12).children(|ui| {
-                            card(ui, |ui| {
-                                ui.text(tr("今日用量", "Today"))
-                                    .font_medium()
-                                    .text_size(13.);
-                                ui.row().w_fill().gap(10).items_center().children(|ui| {
-                                    ui.text(short(board.summary.today, zh))
-                                        .text_size(28.)
-                                        .font_semibold();
-                                    ui.text("tokens").muted().text_size(12.);
-                                });
-                                let s = &board.summary.days;
-                                if s.len() >= 30 {
-                                    ui.column().fill().min_h(38).children(|ui| {
-                                        bars(
-                                            ui,
-                                            &s[s.len() - 30..],
-                                            cpui::Sizing::Percent(1.),
-                                            Color::hex(COLORS[0]),
-                                        );
-                                    });
-                                    ui.text(format!(
-                                        "{}  {} tokens",
-                                        tr("近 30 天", "Last 30 days"),
-                                        short(s[s.len() - 30..].iter().sum(), zh)
-                                    ))
-                                    .muted()
-                                    .text_size(12.);
-                                }
-                            });
-                            card(ui, |ui| {
-                                window_head(ui, &mut board.remaining, zh);
-                                let height = (ui.window_size().1 * 0.4).max(176.);
-                                ui.scroll().w_fill().max_h(height).gap(8).children(|ui| {
-                                    dates = windows(
-                                        ui,
-                                        agents,
-                                        board.remaining,
-                                        zh,
-                                        saved,
-                                        board.first_account.as_deref(),
-                                    )
-                                });
-                            });
-                        });
-                        let row = if wide {
                             ui.row().items_center()
                         } else {
                             ui.column()
@@ -1269,7 +1345,32 @@ impl Conversation {
                                     .muted();
                             });
                         }
-                        board.metrics(ui, zh, wide);
+                        let row = if wide {
+                            ui.row().items_start()
+                        } else {
+                            ui.column()
+                        };
+                        row.w_fill().gap(12).children(|ui| {
+                            ui.column().w_fill().gap(10).children(|ui| {
+                                today_card(ui, &board.summary, zh);
+                                board.totals_cards(ui, zh);
+                            });
+                            card(ui, |ui| {
+                                window_head(ui, &mut board.remaining, zh);
+                                let height = (ui.window_size().1 * 0.4).max(176.);
+                                ui.scroll().w_fill().max_h(height).gap(8).children(|ui| {
+                                    dates = windows(
+                                        ui,
+                                        agents,
+                                        board.remaining,
+                                        zh,
+                                        saved,
+                                        board.first_account.as_deref(),
+                                    );
+                                });
+                            });
+                        });
+                        board.metrics(ui, zh, wide, agents);
                     });
             });
         });
@@ -1286,19 +1387,15 @@ impl Conversation {
     }
 }
 impl Board {
-    fn metrics(&mut self, ui: &mut Ui<'_>, zh: bool, wide: bool) {
+    fn totals_cards(&self, ui: &mut Ui<'_>, zh: bool) {
         let tr = |cn, en| if zh { cn } else { en };
         let summary = &self.summary;
         let tokens = &summary.total;
         let n = total(tokens);
-        let pct = if tokens.input == 0 {
-            "—".into()
-        } else {
-            format!(
-                "{:.1}%",
-                tokens.cached_input as f64 * 100. / tokens.input as f64
-            )
-        };
+        let theme = ui.theme();
+        let coverage = summary.priced.min(n) as f64 / n.max(1) as f64;
+        let cache = (tokens.input > 0).then(|| tokens.cached_input as f64 / tokens.input as f64);
+        let pct = cache.map_or_else(|| "—".into(), |share| format!("{:.1}%", share * 100.));
         let cost = if summary.priced == 0 {
             "—".into()
         } else {
@@ -1306,7 +1403,7 @@ impl Board {
         };
         let metrics = [
             (
-                "Token",
+                tr("总用量", "Tokens"),
                 short(n, zh),
                 format!(
                     "{} {}  ·  {} {}",
@@ -1315,20 +1412,30 @@ impl Board {
                     tr("输出", "Out"),
                     short(tokens.output, zh)
                 ),
+                Some("layers"),
+                theme.accent,
+                None,
             ),
             (
                 tr("请求数", "Requests"),
                 short(tokens.requests, zh),
                 format!("{} {}", short(tokens.turns, zh), tr("轮对话", "turns")),
+                Some("zap"),
+                Color::hex(COLORS[1]),
+                None,
             ),
             (
-                tr("参考费用", "Estimate"),
+                tr("API 参考费用", "API cost estimate"),
                 cost,
                 format!(
-                    "{} {} tokens",
-                    tr("已计价", "Priced"),
-                    short(summary.priced, zh)
+                    "{} {:.1}% · {} tokens",
+                    tr("估算覆盖", "Coverage"),
+                    coverage * 100.,
+                    short(summary.priced, zh),
                 ),
+                None,
+                Color::hex(COLORS[3]),
+                Some(coverage),
             ),
             (
                 tr("缓存读取占比", "Cache share"),
@@ -1338,28 +1445,74 @@ impl Board {
                     tr("读取", "Read"),
                     short(tokens.cached_input, zh)
                 ),
+                Some("database"),
+                Color::hex(COLORS[2]),
+                Some(cache.unwrap_or(0.)),
             ),
         ];
-        for pair in metrics.chunks(if wide { 4 } else { 2 }) {
-            ui.row().w_fill().gap(10).children(|ui| {
-                for (name, value, note) in pair {
-                    card(ui, |ui| {
-                        ui.text(*name).font_medium().text_size(13.).truncate();
-                        ui.text(value)
-                            .font_semibold()
-                            .text_size(22.)
-                            .tabular_nums(true)
-                            .truncate();
-                        ui.text(note)
-                            .text_size(11.)
-                            .muted()
-                            .w_fill()
-                            .truncate()
-                            .tooltip(note);
-                    });
+        for pair in metrics.chunks(2) {
+            ui.row().w_fill().gap(10).items_stretch().children(|ui| {
+                for (name, value, note, icon, ink, share) in pair {
+                    ui.column()
+                        .w_fill()
+                        .p(13)
+                        .gap(7)
+                        .rounded(13)
+                        .bg(theme.surface.mix(*ink, 0.046))
+                        .border(1, theme.border.mix(*ink, 0.22))
+                        .children(|ui| {
+                            ui.row().w_fill().items_center().gap(7).children(|ui| {
+                                ui.row()
+                                    .size(24, 24)
+                                    .center()
+                                    .rounded(7)
+                                    .bg(ink.alpha(0.13))
+                                    .children(|ui| {
+                                        let mark_ink = theme.foreground.mix(*ink, 0.72);
+                                        if let Some(icon) = icon {
+                                            ui.image(&assets::icon_color_at(
+                                                ui, icon, false, mark_ink, 14.,
+                                            ))
+                                            .size(14, 14);
+                                        } else {
+                                            ui.text("$")
+                                                .text_size(14.)
+                                                .font_semibold()
+                                                .text_color(mark_ink);
+                                        }
+                                    });
+                                ui.text(*name)
+                                    .font_medium()
+                                    .text_size(12.)
+                                    .muted()
+                                    .w_fill()
+                                    .truncate();
+                            });
+                            ui.text(value)
+                                .font_semibold()
+                                .text_size(24.)
+                                .tabular_nums(true)
+                                .text_color(theme.foreground.mix(*ink, 0.28))
+                                .w_fill()
+                                .truncate();
+                            ui.text(note)
+                                .text_size(11.)
+                                .muted()
+                                .w_fill()
+                                .truncate()
+                                .tooltip(note);
+                            if let Some(share) = share {
+                                share_bar(ui, *share, *ink);
+                            }
+                        });
                 }
             });
         }
+    }
+
+    fn metrics(&mut self, ui: &mut Ui<'_>, zh: bool, wide: bool, agents: &[arco_proto::AgentInfo]) {
+        let tr = |cn, en| if zh { cn } else { en };
+        let n = total(&self.summary.total);
         let row = if wide {
             ui.row().items_stretch()
         } else {
@@ -1367,24 +1520,33 @@ impl Board {
         };
         row.w_fill().gap(12).children(|ui| {
             card(ui, |ui| {
-                ui.text(if self.range == 0 {
-                    tr("每小时用量", "Hourly tokens")
-                } else {
-                    tr("每日用量", "Daily tokens")
-                })
-                .font_semibold();
-                let peak = self
-                    .summary
-                    .series
-                    .iter()
-                    .copied()
-                    .max()
-                    .unwrap_or_default();
-                ui.text(format!("{}  {}", tr("峰值", "Peak"), short(peak, zh)))
-                    .muted()
-                    .text_size(12.);
-                bars(ui, &self.summary.series, 156., Color::hex(0x7861c7));
-                ui.row().w_fill().children(|ui| {
+                let peak = self.summary.peak;
+                ui.row().w_fill().items_center().gap(8).children(|ui| {
+                    ui.text(if self.range == 0 {
+                        tr("每小时用量", "Hourly tokens")
+                    } else {
+                        tr("每日用量", "Daily tokens")
+                    })
+                    .font_semibold()
+                    .w_fill();
+                    ui.text(format!("{} {}", tr("峰值", "Peak"), short(peak, zh)))
+                        .muted()
+                        .text_size(11.5);
+                });
+                ui.row().w_fill().gap(7).children(|ui| {
+                    ui.column().w(39).h(156).justify_between().children(|ui| {
+                        for mark in [peak, peak / 2, 0] {
+                            ui.text(short(mark, zh))
+                                .muted()
+                                .text_size(10.5)
+                                .tabular_nums(true);
+                        }
+                    });
+                    ui.column()
+                        .w_fill()
+                        .children(|ui| bars(ui, &self.summary.series, peak, 156.));
+                });
+                ui.row().w_fill().pl(46).children(|ui| {
                     let today = self.range == 0;
                     ui.text(if today { "0h" } else { tr("起始", "Start") })
                         .muted()
@@ -1394,6 +1556,21 @@ impl Board {
                         .muted()
                         .text_size(11.);
                 });
+                let colors = token_colors(&ui.theme());
+                ui.row()
+                    .pl(46)
+                    .w_fill()
+                    .gap(12)
+                    .items_center()
+                    .flex_wrap()
+                    .children(|ui| {
+                        for (name, ink) in ["Input", "Cache", "Output"].into_iter().zip(colors) {
+                            ui.row().gap(5).items_center().children(|ui| {
+                                swatch(ui, ink);
+                                ui.text(token_label(name, zh)).muted().text_size(11.);
+                            });
+                        }
+                    });
                 if n == 0 && !self.busy {
                     ui.text(tr(
                         "当前范围没有用量记录",
@@ -1404,6 +1581,7 @@ impl Board {
                 }
             });
             card(ui, |ui| {
+                ui.text(tr("用量分布", "Usage breakdown")).font_semibold();
                 let mut mode = self.group;
                 let labels = if zh {
                     ["模型", "项目", "智能体", "类型"]
@@ -1418,56 +1596,106 @@ impl Board {
                     self.group = mode;
                     self.rebuild();
                 }
-                let slices: Vec<_> = self
-                    .summary
-                    .groups
-                    .iter()
-                    .enumerate()
-                    .take(6)
-                    .map(|(i, (_, v))| (*v as f64 / n.max(1) as f64, Color::hex(COLORS[i])))
-                    .collect();
-                ui.row().w_fill().items_center().gap(16).children(|ui| {
-                    ring(ui, 64., &slices);
-                    ui.column().w_fill().gap(3).children(|ui| {
-                        ui.text(format!("{} tokens", short(n, zh)))
-                            .font_semibold()
-                            .text_size(18.)
-                            .truncate();
-                        ui.text(format!(
-                            "{} {}",
-                            self.summary.groups.len(),
-                            labels[self.group]
-                        ))
-                        .muted()
-                        .text_size(12.);
-                    });
-                });
-                ui.scroll().w_fill().max_h(135.).gap(6).children(|ui| {
-                    for (i, (name, value)) in self.summary.groups.iter().enumerate() {
-                        let color = COLORS
+                let theme = ui.theme();
+                let kind_colors = token_colors(&theme);
+                let ink = |i: usize, key: &str| {
+                    if self.group == 3 {
+                        match key {
+                            "Input" => kind_colors[0],
+                            "Cache" => kind_colors[1],
+                            "Output" => kind_colors[2],
+                            _ => theme.muted_foreground,
+                        }
+                    } else {
+                        COLORS
                             .get(i)
                             .copied()
-                            .map(Color::hex)
-                            .unwrap_or(ui.theme().muted_foreground);
-                        let label = if self.group == 1 {
-                            name.rsplit(['/', '\\']).next().unwrap_or(name)
-                        } else {
-                            name.as_str()
-                        };
-                        ui.row().w_fill().items_center().gap(7).children(|ui| {
-                            ui.row().size(8, 8).rounded(3).bg(color).children(|_| {});
-                            ui.text(label)
-                                .text_size(12.)
-                                .w_fill()
-                                .truncate()
-                                .tooltip(name);
-                            ui.text(short(*value, zh)).text_size(12.).tabular_nums(true);
-                            ui.text(format!("{:.1}%", *value as f64 * 100. / n.max(1) as f64))
-                                .muted()
-                                .text_size(11.)
-                                .tabular_nums(true);
-                        });
+                            .map_or(theme.muted_foreground, Color::hex)
                     }
+                };
+                let groups = &self.summary.groups;
+                let mut slices = [(0., theme.muted_foreground); 7];
+                let denom = n.max(1) as f64;
+                let mut represented = 0;
+                for (i, (key, value)) in groups.iter().take(6).enumerate() {
+                    slices[i] = (*value as f64 / denom, ink(i, key));
+                    represented += *value;
+                }
+                slices[6].0 = n.saturating_sub(represented) as f64 / denom;
+                let layout = if wide {
+                    ui.row().items_center()
+                } else {
+                    ui.column()
+                };
+                layout.w_fill().gap(12).children(|ui| {
+                    let overview = if wide {
+                        ui.column().w(126).items_center()
+                    } else {
+                        ui.row().w_fill().items_center()
+                    };
+                    overview
+                        .p(8)
+                        .gap(8)
+                        .rounded(9)
+                        .bg(theme.foreground.alpha(0.035))
+                        .children(|ui| {
+                            ui.stack().size(68, 68).center().children(|ui| {
+                                ring(ui, 68., &slices);
+                                ui.text(groups.len().to_string())
+                                    .font_semibold()
+                                    .text_size(14.)
+                                    .tabular_nums(true);
+                            });
+                            let numbers = if wide {
+                                ui.column().items_center()
+                            } else {
+                                ui.column().w_fill()
+                            };
+                            numbers.gap(3).children(|ui| {
+                                ui.text(format!("{} tokens", short(n, zh)))
+                                    .font_semibold()
+                                    .text_size(if wide { 14. } else { 17. })
+                                    .truncate();
+                                ui.text(if zh {
+                                    format!("按{}分布", labels[self.group])
+                                } else {
+                                    format!("By {}", labels[self.group].to_lowercase())
+                                })
+                                .muted()
+                                .text_size(11.);
+                            });
+                        });
+                    ui.scroll().w_fill().max_h(153.).gap(8).children(|ui| {
+                        for (i, (name, value)) in groups.iter().enumerate() {
+                            let color = ink(i, name);
+                            let label = match self.group {
+                                1 => name.rsplit(['/', '\\']).next().unwrap_or(name),
+                                2 => agents
+                                    .iter()
+                                    .find(|agent| agent.id == *name)
+                                    .map_or(name, |agent| &agent.name),
+                                3 => token_label(name, zh),
+                                _ => name.as_str(),
+                            };
+                            let share = *value as f64 / denom;
+                            ui.column().w_fill().gap(3).children(|ui| {
+                                ui.row().w_fill().items_center().gap(7).children(|ui| {
+                                    swatch(ui, color);
+                                    ui.text(label)
+                                        .text_size(12.)
+                                        .w_fill()
+                                        .truncate()
+                                        .tooltip(label);
+                                    ui.text(short(*value, zh)).text_size(12.).tabular_nums(true);
+                                    ui.text(format!("{:.1}%", share * 100.))
+                                        .muted()
+                                        .text_size(11.)
+                                        .tabular_nums(true);
+                                });
+                                share_bar(ui, share, color);
+                            });
+                        }
+                    });
                 });
             });
         });
@@ -1486,55 +1714,92 @@ impl Board {
                         .text_size(12.);
                 });
                 heatmap(ui, days);
-                ui.text(format!(
-                    "{} {streak}   ·   {} {} tokens",
-                    tr("连续活跃天数", "Current streak"),
-                    tr("活跃日均", "Daily average"),
-                    short(days.iter().sum::<u64>() / active.max(1) as u64, zh)
-                ))
-                .muted()
-                .text_size(12.)
-                .w_fill();
+                ui.row()
+                    .w_fill()
+                    .gap(10)
+                    .items_center()
+                    .flex_wrap()
+                    .children(|ui| {
+                        ui.text(format!(
+                            "{} {streak}   ·   {} {} tokens",
+                            tr("连续活跃天数", "Current streak"),
+                            tr("活跃日均", "Daily average"),
+                            short(days.iter().sum::<u64>() / active.max(1) as u64, zh)
+                        ))
+                        .muted()
+                        .text_size(12.)
+                        .w_fill()
+                        .truncate();
+                        let ink = ui.theme().accent;
+                        let blank = ui.theme().foreground.alpha(0.075);
+                        ui.row().gap(4).items_center().children(|ui| {
+                            ui.text(tr("少", "Less")).muted().text_size(11.);
+                            for color in [
+                                blank,
+                                ink.alpha(0.30),
+                                ink.alpha(0.52),
+                                ink.alpha(0.76),
+                                ink,
+                            ] {
+                                swatch(ui, color);
+                            }
+                            ui.text(tr("多", "More")).muted().text_size(11.);
+                        });
+                    });
             });
         }
-        ui.text(tr("按本机记录统计。费用按已知 Claude 模型参考单价估算，未定价的模型不计入；缓存写入按输入估算。","Based on local records. Estimates cover priced Claude models only and count cache writes at the input rate.")).text_size(12.).muted().w_fill();
+        ui.text(tr(
+            "费用按当前公开 API 标准费率估算。覆盖率基于可计价的 token。缺少缓存写入明细的记录按普通输入计价。订阅费用以服务商账单为准。",
+            "Estimates use current public standard API rates. Coverage counts tokens with usable prices. Records without cache-write details count those tokens as regular input. See the provider for subscription billing.",
+        )).text_size(11.5).muted().w_fill();
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arco_proto::{RateLimit, rpc::UsageRow};
+    use arco_proto::{
+        RateLimit,
+        rpc::{UsageEstimate, UsageRow},
+    };
     fn fixture() -> Board {
         let mut b = Board::default();
+        let models = [
+            ("magpie", "claude/claude-opus-5-6"),
+            ("codex", "gpt-6.3-astra"),
+            ("codex", "gpt-6.2-sol"),
+            ("magpie", "claude/claude-sonnet-5-6"),
+            ("codex", "gpt-5.6-sol"),
+        ];
         let rows = (1..389)
-            .map(|i| UsageRow {
-                period: i,
-                agent_id: "magpie".into(),
-                model: Some(
-                    if i % 3 == 0 {
-                        "claude/claude-opus-5-6"
-                    } else {
-                        "claude/claude-sonnet-5-6"
-                    }
-                    .into(),
-                ),
-                cwd: Some("D:/workspace".into()),
-                tokens: UsageTokens {
-                    requests: 4,
-                    turns: 2,
-                    input: ((i as u64 * 17) % 41) * 10762,
-                    output: 9152,
-                    cached_input: 4500,
-                    reasoning: 0,
-                },
+            .map(|i| {
+                let input = ((i as u64 * 17) % 41) * 10762;
+                let (agent, model) = models[i as usize % models.len()];
+                UsageRow {
+                    period: i,
+                    agent_id: agent.into(),
+                    model: Some(model.into()),
+                    cwd: Some("D:/workspace".into()),
+                    estimate: (i % 3 == 0).then_some(UsageEstimate {
+                        tokens: input + 9152,
+                        usd_nanos: 1_850_000_000,
+                    }),
+                    tokens: UsageTokens {
+                        requests: 4,
+                        turns: 2,
+                        input,
+                        output: 9152,
+                        cached_input: input * (28 + (i as u64 * 19) % 44) / 100,
+                        reasoning: 0,
+                    },
+                }
             })
             .collect();
         b.received(
             0,
             Ok(UsageSummary {
                 rows,
-                agents: vec!["magpie".into()],
+                agents: vec!["codex".into(), "magpie".into()],
                 reading: None,
             }),
         );
@@ -1551,7 +1816,36 @@ mod tests {
             b.summary.groups.iter().map(|(_, n)| *n).sum::<u64>(),
             b.summary.today
         );
-        assert!(rates("unknown").is_none());
+        assert!(b.summary.priced > 0 && b.summary.priced < total(&b.summary.total));
+        assert_eq!(
+            b.summary
+                .series
+                .iter()
+                .copied()
+                .map(TokenMix::total)
+                .sum::<u64>(),
+            b.summary.today
+        );
+        b.group = 3;
+        b.rebuild();
+        assert_eq!(
+            b.summary
+                .groups
+                .iter()
+                .map(|(_, count)| *count)
+                .sum::<u64>(),
+            b.summary.today
+        );
+        assert_eq!(
+            TokenMix::of(&UsageTokens {
+                input: 40,
+                cached_input: 60,
+                output: 9,
+                ..Default::default()
+            })
+            .bands(),
+            [0, 40, 9]
+        );
         b.range = 1;
         b.rebuild();
         assert_eq!(b.summary.series.len(), 7);
@@ -1813,7 +2107,12 @@ mod tests {
             Some("codex")
         );
         crate::render_tests::save(&popup.r, "usage-board-narrow");
-        preview(1140., 920., true, 1., "plan-popup-dark", agents.clone());
+        let mut dark = preview(1140., 920., true, 1., "plan-popup-dark", agents.clone());
+        dark.click(cpui::accesskit::Role::Button, "在用量页打开");
+        for _ in 0..4 {
+            dark.frame();
+        }
+        crate::render_tests::save(&dark.r, "usage-board-dark");
         preview(420., 640., false, 1., "plan-popup-narrow", agents.clone());
         let mut d = preview(1140., 920., false, 1., "plan-popup", agents.clone());
         agents.push(agent(
@@ -1858,6 +2157,20 @@ mod tests {
         }
         assert!(d.app.0.product.usage_board.open);
         crate::render_tests::save(&d.r, "usage-board");
+        assert!(d.nodes().iter().any(|(_, node)| {
+            node.label()
+                .or(node.value())
+                .is_some_and(|text| text.starts_with("估算覆盖 "))
+        }));
+        let labels = d.nodes();
+        for label in ["非缓存输入", "缓存读取", "输出", "用量分布"] {
+            assert!(
+                labels
+                    .iter()
+                    .any(|(_, node)| node.label().or(node.value()) == Some(label)),
+                "missing {label}"
+            );
+        }
         use crate::backend::{Backend, Command};
         let (backend, mut sent) = Backend::recording();
         d.app.0.backend = Some(backend);
