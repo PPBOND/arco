@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use tokio::sync::{Notify, mpsc::UnboundedReceiver};
 
 pub(super) struct Job {
+    context: bool,
     cancelled: Arc<AtomicBool>,
     wake: Arc<Notify>,
     /// The write reservation of a team message: 3 while it may go out, 4 once the adapter wrote
@@ -23,6 +24,7 @@ impl Default for Job {
     fn default() -> Self {
         static DELIVERIES: AtomicU64 = AtomicU64::new(1);
         Self {
+            context: false,
             cancelled: Default::default(),
             wake: Default::default(),
             reservation: Arc::new(AtomicU8::new(3)),
@@ -169,7 +171,11 @@ pub(super) fn drift(
                         .get("mode")
                         .is_some_and(|v| v == "full-access");
                 let current = crate::access::magpie_full_access(live);
-                if current != agreed {
+                let ambiguous = live
+                    .iter()
+                    .any(|o| o.id == "mode" && o.current_value == "full-access")
+                    && crate::access::magpie_full_choice(live).is_none();
+                if ambiguous || current != agreed {
                     let label = |full| {
                         if full {
                             "Full Access"
@@ -224,9 +230,23 @@ pub(super) fn drift(
 /// What the session must still be before a team message is written to it. Adapters run this
 /// right before they write, after any reattachment, and tell a starting session the agreed
 /// values once more.
-fn team_rule(step: &str, guard: &Guard) -> arco_agent_api::AccessRule {
+fn team_rule(step: &str, guard: &Guard, core: std::sync::Weak<Core>) -> arco_agent_api::AccessRule {
     let (step, guard) = (step.to_owned(), guard.clone());
+    let antigravity = harness_of(&guard.agent) == "antigravity";
     Arc::new(move |live: &[arco_proto::ConfigOption]| {
+        // A sign-in can change while ACP starts or reattaches, even when there is no
+        // explicit model and therefore no WriteTarget. Never try to repair an identity.
+        if antigravity
+            && let Err(error) = core
+                .upgrade()
+                .ok_or_else(|| bad_request("The team is no longer available."))
+                .and_then(|core| core.check_identity(&guard, &guard.agent))
+        {
+            return Some(arco_agent_api::Excess {
+                what: error.message,
+                change: Vec::new(),
+            });
+        }
         let found = drift(&step, &guard, live, true);
         let what: Vec<String> = found
             .iter()
@@ -267,9 +287,16 @@ fn team_rule(step: &str, guard: &Guard) -> arco_agent_api::AccessRule {
 
 /// The checks a team message carries to the adapter: the agreed settings, the stop of its job
 /// and, where one was agreed, the model.
-fn team_trace(step: &str, guard: &Guard, job: &Job) -> Arc<arco_agent_api::SubmissionTrace> {
+fn team_trace(
+    core: &Arc<Core>,
+    step: &str,
+    guard: &Guard,
+    job: &Job,
+) -> Arc<arco_agent_api::SubmissionTrace> {
     let trace = Arc::new(arco_agent_api::SubmissionTrace::default());
-    let _ = trace.access.set(team_rule(step, guard));
+    let _ = trace
+        .access
+        .set(team_rule(step, guard, Arc::downgrade(core)));
     let _ = trace.reservation.set(job.reservation.clone());
     if let Some(model) = guard.settings.get("model") {
         let _ = trace.target.set(arco_agent_api::WriteTarget {
@@ -306,7 +333,22 @@ impl Core {
             Effect::Start { step, .. } | Effect::Send { step, .. } => step,
         };
         let key = (run.id.clone(), step.clone());
-        let job = Arc::new(Job::default());
+        let context = run
+            .team
+            .as_ref()
+            .and_then(|t| t.context_messages)
+            .is_some_and(|n| n > 0)
+            && (matches!(&effect, Effect::Start { .. })
+                || run.steps.iter().any(|s| {
+                    s.step_id == *step
+                        && s.rounds == 1
+                        && s.result.is_none()
+                        && s.pending_message.is_some()
+                }));
+        let job = Arc::new(Job {
+            context,
+            ..Default::default()
+        });
         let check = evidence::Check::for_step(run, step, book, job.cancelled.clone());
         book.deliveries.insert(key.clone(), job.delivery);
         book.jobs.insert(key.clone(), job.clone());
@@ -339,7 +381,7 @@ impl Core {
                 "The step's session belongs to another agent. Review the team again.",
             ));
         }
-        match self.target_account(agent) {
+        match self.team_target_account(agent) {
             Some(account) if account == guard.account => Ok(()),
             Some(_) => Err(bad_request(
                 "The agent is signed in to another account than the one confirmed for this run.",
@@ -357,6 +399,18 @@ impl Core {
         effect: Effect,
     ) -> std::result::Result<(Arc<Thread>, usize, Update, Receipt), Refusal> {
         let step = key.1.as_str();
+        let mut effect = effect;
+        if job.context {
+            let core = self.clone();
+            let id = key.0.clone();
+            effect = tokio::task::spawn_blocking(move || -> Result<Effect> {
+                let (Effect::Start { text, .. } | Effect::Send { text, .. }) = &mut effect;
+                reports::attach_context(&core.home, &id, text)?;
+                Ok(effect)
+            })
+            .await
+            .map_err(internal)??;
+        }
         match effect {
             Effect::Start {
                 agent,
@@ -396,7 +450,7 @@ impl Core {
                 // A team start goes out once and is never replayed after an auth refresh. The
                 // adapter checks the started session against the agreed settings before the task
                 // is written, and a stop that comes first keeps the task unwritten.
-                let trace = team_trace(step, &guard, job);
+                let trace = team_trace(self, step, &guard, job);
                 let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
                 let start = arco_agent_api::SUBMISSION_REPLY.scope(tx, start);
                 let start = arco_agent_api::SUBMISSION_TRACE.scope(trace, start);
@@ -449,7 +503,7 @@ impl Core {
                 // The adapter checks the agreed settings and model again after any reattachment,
                 // right before it writes. The message goes out once, with no retry after an auth
                 // refresh, and never into the session's queue.
-                let trace = team_trace(step, &guard, job);
+                let trace = team_trace(self, step, &guard, job);
                 let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
                 let written = Arc::new(Notify::new());
                 let send = actor.send_workflow(text, &job.cancelled, &job.wake);
@@ -675,6 +729,7 @@ impl Core {
                         .any(|s| s.step_id == key.1 && s.thread_id.is_none())
                 {
                     Machine::new(&mut run, core.interface_language())
+                        .with_reports(&core.home)
                         .started_late(&key.1, id, awaiting);
                     if let Err(e) = core.commit_run(&mut book, run.clone(), Vec::new()) {
                         // Without a file that names the session, only memory keeps Continue from
@@ -688,7 +743,8 @@ impl Core {
                 } else if late_send && let Ok(mut run) = core.read_run(&book, &key.0) {
                     // A message the agent confirmed after the step was stopped arrived: Continue
                     // goes on without it and without a confirmation of non-delivery.
-                    let mut m = Machine::new(&mut run, core.interface_language());
+                    let mut m =
+                        Machine::new(&mut run, core.interface_language()).with_reports(&core.home);
                     if m.sent_late(&key.1) {
                         let _ = core.commit_run(&mut book, run, Vec::new());
                     }
@@ -713,7 +769,7 @@ impl Core {
             let consumed = matches!(update, Update::Completed(..));
             // The session exists or took the message, but the agent has yet to confirm it.
             let awaiting = matches!(update, Update::Started(_, true) | Update::Sent(true));
-            let mut m = Machine::new(&mut run, core.interface_language());
+            let mut m = Machine::new(&mut run, core.interface_language()).with_reports(&core.home);
             let terminal = !matches!(
                 update,
                 Update::Started(..)
@@ -850,7 +906,8 @@ mod tests {
                 settings: BTreeMap::from([("mode".into(), "full-access".into())]),
                 magpie_full_access: full,
             };
-            let rule = team_rule("step", &guard);
+            let rule = team_rule("step", &guard, Default::default());
+            assert!(rule(&[option("mode", "full-access", "Unknown grant")]).is_some());
             for (name, live_full) in [("Workspace Access", false), ("Full Access", true)] {
                 let live = [option("mode", "full-access", name)];
                 let refusal = rule(&live);
@@ -871,7 +928,7 @@ mod tests {
             magpie_full_access: false,
         };
         let full = option("mode", "full-access", "Full Access");
-        assert!(team_rule("step", &guard)(&[full]).is_some());
+        assert!(team_rule("step", &guard, Default::default())(&[full]).is_some());
         guard.agent = "codex".into();
         guard
             .settings
@@ -880,17 +937,17 @@ mod tests {
             option("permissions", ":danger-full-access", "Full access"),
             option("approvalPolicy", "never", "Never"),
         ];
-        let refusal = team_rule("step", &guard)(&live).unwrap();
+        let refusal = team_rule("step", &guard, Default::default())(&live).unwrap();
         assert!(refusal.change.is_empty());
         guard
             .settings
             .insert("permissions".into(), ":read-only".into());
-        let refusal = team_rule("step", &guard)(&live).unwrap();
+        let refusal = team_rule("step", &guard, Default::default())(&live).unwrap();
         assert!(refusal.change.is_empty());
         guard
             .settings
             .insert("permissions".into(), ":danger-full-access".into());
-        assert!(team_rule("step", &guard)(&live).is_none());
+        assert!(team_rule("step", &guard, Default::default())(&live).is_none());
     }
 
     #[test]
@@ -905,9 +962,60 @@ mod tests {
                 settings: BTreeMap::from([(id.into(), value.into())]),
                 magpie_full_access: false,
             };
-            let rule = team_rule("step", &guard);
+            let rule = team_rule("step", &guard, Default::default());
             assert!(rule(&[option(other, alias, "Read only")]).is_none());
             assert!(rule(&[option("permissions", "read-only", "Custom")]).is_some());
         }
+    }
+}
+
+impl Core {
+    /// Reuse the saved brief and the guarded team launch, but give the session
+    /// to the conversation's child directory. No workflow run or step link is saved.
+    pub(crate) async fn start_specialist(
+        self: &Arc<Self>,
+        mut params: WorkflowStartParams,
+    ) -> Result<arco_proto::ThreadSummary> {
+        let Some(WorkflowTask::Team { team }) = params.task.take() else {
+            return Err(bad_request("Missing specialist task"));
+        };
+        let Some(parent) = team
+            .origin_thread_id
+            .clone()
+            .filter(|_| team.specialist_id.is_some())
+        else {
+            return Err(bad_request("Choose a specialist and a parent conversation"));
+        };
+        let (mut run, ceiling) = self.prepare_team(params, team).await?;
+        let mut machine = Machine::new(&mut run, self.interface_language());
+        machine.begin();
+        let Some(Effect::Start {
+            step,
+            agent,
+            cwd,
+            options,
+            text,
+            guard: Some(guard),
+        }) = machine.effects.pop().filter(|_| machine.effects.is_empty())
+        else {
+            return Err(bad_request("Expected one specialist"));
+        };
+        self.recheck_origin(&run, ceiling).await?;
+        self.check_identity(&guard, &agent)?;
+        let job = Job::default();
+        let trace = team_trace(self, &step, &guard, &job);
+        let params = ThreadStartParams {
+            agent_id: agent,
+            parent_id: Some(parent),
+            cwd,
+            options,
+            content: vec![ContentBlock::Text { text }],
+            client_message_id: None,
+            recover_only: None,
+        };
+        let start = self.start_session_for(params, false, Some(&job.wake), true);
+        let start = arco_agent_api::SUBMISSION_TRACE.scope(trace, start);
+        let (summary, _) = TEAM_WRITE.scope((), start).await?;
+        Ok(summary)
     }
 }

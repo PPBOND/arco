@@ -129,11 +129,15 @@ So pairing gives a device what the user of the host has. `settings.get` returns 
 | `threads.rewindFiles` | `ThreadRewindFilesParams` | `RewindFilesResult` | Requires a resumable, idle thread and a native user-message checkpoint UUID. `dryRun: true` previews the changes. Applying restores tracked files through the agent; `skippedLinks` counts files it left alone because a link made restoring them unsafe (always 0 in a preview). Check `historyEdit.rewindFiles` and `historyEdit.previewRewindFiles` for support. |
 | `threads.raw` | `ThreadRawParams` | `ThreadRawResult` | Per-thread wire log. Send the last response's live `cursor` for an incremental page. Append entries when `append` is true, otherwise replace the buffer. Full pages report the preserved launch and handshake count as `prefixLen`. |
 | `workflows.templates` | `Empty` | `WorkflowTemplatesResult` | Saved workflow templates, newest first, from `workflows/templates` in Arco's data directory. For team launch options see [team launch policy](#team-launch-policy). |
-| `workflows.saveTemplate` | `WorkflowTemplateParams` | `WorkflowTemplateParams` | Use `updatedAt: 0` for a new template and the last saved `updatedAt` for edits. A stale save fails before overwriting a newer template or recreating a deleted one. Ids use 1 to 64 letters, digits, `-` or `_`. A template has 1 to 50 steps. Every step must be reachable from the start, `next` must be acyclic, agent steps name an installed agent, and send-back limits range from 0 to 100. Antigravity cannot run a step (see [Antigravity](agents/antigravity.md)). A team keeps its roles in `team` and leaves `steps` and `start` empty unless `team.custom` is true (see [teams](team-workflows.md)): fixed role IDs, 1 to 6 uniquely named specialists, no edges, no `arcoChildSessions` option. A save cannot turn a team into a graph or a graph into a team. |
+| `workflows.saveTemplate` | `WorkflowTemplateParams` | `WorkflowTemplateParams` | Use `updatedAt: 0` for a new template and the last saved `updatedAt` for edits. A stale save fails before overwriting a newer template or recreating a deleted one. Ids use 1 to 64 letters, digits, `-` or `_`. A template has 1 to 50 steps. Every step must be reachable from the start, `next` must be acyclic, agent steps name an installed agent, and send-back limits range from 0 to 100. [Antigravity](agents/antigravity.md) uses the installed ACP runtime. A team keeps its roles in `team` and leaves `steps` and `start` empty unless `team.custom` is true (see [teams](team-workflows.md)): fixed role IDs, 1 to 6 uniquely named specialists, no edges, no `arcoChildSessions` option. A save cannot turn a team into a graph or a graph into a team. |
 | `workflows.deleteTemplate` | `WorkflowTemplateIdParams` | `Empty` | Removes a template file. Runs keep their own copy. |
 | `workflows.start` | `WorkflowStartParams` | `WorkflowRunResult` | Starts in `cwd` from a template snapshot. Both clients pass the saved `templateUpdatedAt` revision. A mismatch rejects the request before creating worktrees or sessions. Each agent step has its own labelled session. A string `task` is shared. Use `task: {"shared":null,"steps":{"review":"Check error handling"}}` for per-run instructions addressed by agent step ID. Unknown IDs and human targets fail before launch. Only the first message to each named step includes its supplement. The run stores these in `stepTasks` separately from the template. `isolateParallel: true` creates detached worktrees for parallel branches. Sequential continuations within a branch share its files. A team starts only with `task: {"team":{"mode":"analysis","task":"…","models":{},"supplements":{},"preview":"<token>","acknowledged":[…]}}` and `templateUpdatedAt`, where `mode` is `"analysis"`, `"implementation"` or `"custom"`. The host recomputes the preview and rejects a changed token, a missing or partial acknowledgement, a blank task, notes for roles outside the preview and `isolateParallel`. An older host rejects this object. The adaptive route starts with only the coordinator. `run.team` holds the roster, the coordinator's selection, the run's recovery state and `sendBackNotes`, every send-back with its round, comments and whether the user gave it. Team runs are stored in `workflows/team-runs`, where an older core never reads them. |
+| `workflows.startSpecialist` | `WorkflowStartParams` | `ThreadResult` | Start one delegated child in the originating chat using the saved specialist. Use the same `specialistId` and custom mode in preview and start, with the preview token, acknowledgements and `task.team.originThreadId`. No workflow run is created. |
+| `workflows.delivery` | `WorkflowDeliveryParams` | `WorkflowDelivery` | Read the returnable reports for one completed team with `runId` and `runVersion` (the displayed `updatedAt`). A different revision, an incomplete run or a non-team rejects the read. No message is sent or reserved. |
+| `workflows.sendResult` | `WorkflowRunIdParams` | `WorkflowRunResult` | Submit the completed team's labelled report to its recorded origin on explicit user action. Accepts only the run ID. The host queues the message if the conversation is busy and refuses a second submission. |
+| `workflows.saveTeamV2` | `WorkflowTemplateParams` | `WorkflowTemplateParams` | Save team features that older hosts would silently drop. Browser clients must not fall back to the old save method on an unknown method error. |
 | `workflows.previewTeam` | `WorkflowTeamPreviewParams` | `WorkflowTeamPreview` | Read-only. Resolves a saved team for `cwd`, `mode` and per-launch `models` at revision `templateUpdatedAt`, with the same path authorization as `workflows.start`. Returns each role's agent, account, options, `access` (`read`, `asks`, `writable` or `unknown`), `planNote`, `needsConfirmation` and whether it runs only if selected, the limits and a `token` bound to all of these. A model must be one the role's agent offers. Clients must fail closed when a host does not know the method. |
-| `workflows.list` | `WorkflowRunsParams` | `WorkflowRunsResult` | Runs, newest first, optionally for one project. Archived runs require `includeArchived`. Supply `limit` (1–100) for pagination and pass `nextBefore` back as `beforeId` for the next page. Omit the limit for the complete list. |
+| `workflows.list` | `WorkflowRunsParams` | `WorkflowRunsResult` | Runs, newest first, optionally for one project or one exact `originThreadId`. Archived runs require `includeArchived`. Supply `limit` (1–100) for pagination and pass `nextBefore` back as `beforeId` for the next page. Omit the limit for the complete list. |
 | `workflows.get` | `WorkflowRunIdParams` | `WorkflowRunResult` | One run. |
 | `workflows.decide` | `WorkflowDecideParams` | `WorkflowRunResult` | Approves or sends back a human step, or a review whose verdict could not be read. Use `"send_back"` for all configured targets or `{"send_back_to":{"target":"step-id"}}` for one configured target. An invalid target fails without changing the run. Sending back a step without send-back targets pauses it instead of approving. `note` reaches the steps sent back after the workflow label. `runVersion` is the run's `updatedAt` that the user decided on; a different one fails without changing the run. Team runs require it, a nonblank `note` to send back, and refuse a send-back past the acceptance limit while approval stays possible. |
 | `workflows.setLimit` | `WorkflowSetLimitParams` | `WorkflowRunResult` | Changes a step's send-back limit (0–100) for this run, effective at once. Zero pauses on the first rejection. A limit below the rounds already used is refused; raising it over them resumes a run paused on the limit. |
@@ -194,15 +198,113 @@ So pairing gives a device what the user of the host has. `settings.get` returns 
 | `voice.warmup` | `Empty` | `Empty` | Preloads the configured local voice model in memory when recording begins. |
 | `voice.cleanup` | `VoiceCleanupParams` | `VoiceCleanupResult` | Sends a transcript to the chat endpoint in `voice.cleanupUrl` and returns the corrected text. Returns the input unchanged when no endpoint is set or the reply does not look like a corrected copy. Clients call it when `VoiceStatus.cleanup` is true. |
 
+### Completed team reports
+
+Request `workflows.delivery` when viewing a completed team. Keep the run ID and
+revision with the result and discard late responses. Each entry in `reports`
+has a `stepId`, `title`, `body`, `terminal`, `truncated` and `links`. Terminal
+results come first, including the upstream contributors to a final human gate.
+Other completed agent reports follow in template order. The host applies the
+same 256 KiB shared message budget as `workflows.sendResult`. The original agent
+session remains authoritative when a body is shortened.
+
+The host extracts links from the stored report before sharing the message budget.
+It indexes up to 16 destinations per report, 2 KiB per destination and 64 KiB
+in total. When sharing the budget would remove a document destination, up
+to a quarter of that report's own share can preserve it after the excerpt.
+The index can still contain links that do not fit into the sent body.
+The host does not resolve paths or fetch URLs. Clients open links only on
+user action with the step's working directory, falling back to the run directory.
+A failed read can be retried on the same page without repeating a submission.
+Older hosts may only have the display previews.
+
 ## Team launch policy
+
+For a specialist that participates in only one mode, map its local ID to
+`analysis`, `implementation` or `custom` in `team.specialistModes`. An absent entry permits all coordinated modes.
+The preview, planner, model overrides and execution use only participants.
+Consultation requires at least two eligible analysis specialists. Each runs independently in parallel before synthesis, even when the specialists use the same model. Parallel review and delegation still need at least one eligible specialist.
+
+For an existing chat, include `task.team.originThreadId` in a team start.
+The host checks the thread ID and project. Set `includeOriginContext: true` in `task.team` to attach a point-in-time snapshot of the last six exchanges, bounded to 64 KiB of user text and settled assistant messages. Omit the field to share no history. Specialist launches reject this flag. The run exposes `contextMessages` and `contextTruncated` while the host keeps the snapshot outside the run payload. A run without an origin has no return
+action. The result includes the task, project and latest completed reports under
+the same 256 KiB budget. The original draft stays in its composer. Absent
+`resultSent` means unsent, false means reserved or delivery uncertain, and true
+means submitted. Never replay a reserved message after reconnect.
+
+A standalone directory entry uses `team.profileOnly: true`, one specialist and
+empty `steps` and `start` arrays. The specialist's title is the template name.
+Hide these records from team lists. Only a preview with `specialistId` and
+`workflows.startSpecialist` can launch one. A team can reference this specialist
+using the same link mechanism as any other specialist.
+
+`team.specialistTypes` and `team.specialistAliases` map local specialist IDs to
+optional user-defined names of up to 64 characters. Linked roster roles share
+both values. `team.requiredSpecialists` lists pinned specialist IDs in this team.
+Pins apply after participation filtering. Adaptive selection includes these
+roles even if omitted by the coordinator. Delegation includes missing required
+roles in the proposal before approval and refuses proposals exceeding six tasks.
+Direct implementation includes eligible pinned roles. Custom graphs follow their
+own edges. Send empty maps or arrays to clear settings explicitly.
+
+An optional boolean `policy.consensus` overrides the saved choice for one coordinated launch. The override is bound to the preview token and is invalid for standalone specialists, direct implementation and custom runs without coordination.
+
+A launch may supply `policy.requiredSpecialists` as a replacement list of pinned
+IDs for the selected mode. Omit it to use the saved pins. An empty list removes
+all pins for this run. Consultation and parallel review always include their
+entire eligible roster. `policy.specialistLimits` maps eligible specialist IDs to
+integer automatic return limits from 0 to 100. Unspecified limits retain their
+saved values. Duplicate pins, unknown or ineligible IDs and invalid counts
+reject the preview. Neither field is accepted for direct implementation, a
+single specialist or a custom launch without coordination. These fields are
+part of the preview token and the run snapshot. They never change the template.
+
+Set `team.consensus` to true to exchange evidence at synthesis in analysis,
+or before delivery in coordinated implementation and custom runs.
+When two or more reports reach synthesis, the coordinator's agent compares
+them in the synthesis session and returns a final `arco-review` verdict.
+The host maps P1, P2 and subsequent report aliases to the selected steps.
+Specialists asked to revise receive the coordinator's question and their peers'
+reports under the usual report budget. Consultations retain blind proposal labels.
+Each specialist's `sendBackLimit` bounds automatic returns to that specialist,
+including its delegated tasks. Zero requires a human decision on the first
+disagreement. The host checks a whole round before sending feedback. A failed
+round exceeding a budget pauses with `decide`. Accept the provisional result
+or explicitly request a revision with feedback. Omitted or false preserves
+direct synthesis. Implementation review, discussion and human acceptance
+have separate counters. Only members with role `reviewer` share the implementation
+review limit. A second delegated assignment can activate discussion before the
+author starts. Feedback in one round reads the same completed report versions
+for all recipients, even when several are sent back together.
+
+To link a saved specialist into a different team, give the local role a distinct
+ID and set `team.specialistLinks[localId]` to the source's link key. For an
+unlinked source use `templateId:roleId:updatedAt`. The same link can be used on a
+custom agent step. Editing a shared name, brief, agent or options updates the
+linked templates and rotates the key. Keep the keys returned by save and refresh
+the template list. To detach, remove the entry and send the map even when empty.
+Stale edits and previews must be reopened. A run keeps its original settings.
+
+Step results in updates are display previews of up to 4 KiB. Downstream steps
+share a 256 KiB UTF-8 budget for report bodies per message. Complete short reports
+take precedence and the remaining space is shared by longer reports, with an
+explicit omission marker and the original beginning and end. When returning a
+result, reserve space for the task and report labels before distributing the
+budget. In custom mode the terminal steps determine delivery order. A human
+gate exposes the reports entering it. Include each report once, in template
+order within the terminal set, followed by the other completed reports.
 
 Custom teams keep the built-in roles and an independent graph in the same template. Set `team.custom: true` and supply 1–50 steps in `steps`, with optional roots in `start`. Graph validation and send-back rules match a fixed workflow. Step IDs must be distinct from all team roles. Give each step a title and leave human steps without an agent or options. Child sessions remain disabled. To remove a saved graph explicitly, clear both arrays and set `team.custom: false`. Omitting the flag on an existing custom team rejects the save.
 
-Use `mode: "custom"` for both preview and start. Preview members have role `"custom"`, with the step ID as `roleId`. A human step has no agent. Only agent steps accept model, effort and instruction overrides. Keep the default route and review policy. Each step has its own send-back limit. The host checks the preview token and access acknowledgements, then schedules the saved graph directly. Analysis and implementation continue to use the built-in roles.
+Use `mode: "custom"` for both preview and start. Each delivery member has role `"custom"`, with its step ID as `roleId`. A human step has no agent. Only agent steps accept model, effort and instruction overrides. Each step has its own send-back limit. The host checks the preview token and access acknowledgements.
 
-`effortPending` lists the role IDs whose selected models still need a reasoning catalogue. Request `agents.options` for that agent and project with `selected: { "model": "<id>" }` and `prepare: true` on user action, then preview again. A saved reasoning value must be verified before starting. A model override clears the previous model's reasoning choice for this launch. The user can supply a new choice in `policy.efforts`. The template remains unchanged.
+Set `team.customCoordination: true` to include the coordinator and eligible specialists in preview. Use the adaptive route or delegate with explicit dispatch approval. The coordinator runs first. All graph roots wait for the selected specialists and any consensus round. An empty selection proceeds directly to delivery. If omitted or false, custom launches start at the saved roots and require the default route. A single specialist mention always skips coordination. Analysis and implementation continue to use the built-in roles.
+
+`effortPending` lists the role IDs whose selected models still need a reasoning catalogue. Request `agents.options` for that agent and project with `selected: { "model": "<id>" }` and `prepare: true` on user action, then preview again. This menu is optional for a saved choice. The launch token binds the choice and the adapter must verify it before delivering the first message. A model override clears the previous model's reasoning choice for this launch. The user can supply a new choice in `policy.efforts`. The template remains unchanged.
 
 For Magpie's `mode=full-access`, the host sets `members[].magpieFullAccess` to true for Full Access and false for Workspace Access. Absence indicates unverified or inapplicable access. The token binds this distinction. A change requires a fresh confirmation. After an explicit mode change in a live step, `run.team.magpieGrants` records the confirmed grant for that step alongside its effective settings.
+
+An existing chat may request `policy.access` as `{"inherit":"<threadId>"}` on preview and start. The source must be the launch's `originThreadId` and have the same project. The host reads the conversation's confirmed options, maps the grant to supported native options for each recipient and binds those values to the preview token. For this launch only, the user can choose `"read"`, `"ask"`, `"edits"` or `"full"` as a ceiling. Manual ceilings require a verified mapping. Omit the field to use saved role settings. If inheritance cannot be verified, inspect the actual preview and honour `needsConfirmation`. A verified mapping needs no additional acknowledgement. Execution of host commands and worktree creation still require separate approval.
 
 Send the same optional `policy` in `workflows.previewTeam` and `workflows.start` under `task.team.policy`. Example for a development run:
 

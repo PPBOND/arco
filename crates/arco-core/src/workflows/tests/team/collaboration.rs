@@ -1,6 +1,8 @@
 use super::*;
 use crate::workflows::team as policy;
 use arco_proto::rpc::{TeamPolicy, TeamReview, TeamRoute};
+#[path = "collaboration/discussion.rs"]
+mod discussion;
 #[path = "collaboration/verification.rs"]
 mod verification;
 
@@ -33,6 +35,7 @@ impl Fixture {
         let preview = self
             .core
             .preview_team(WorkflowTeamPreviewParams {
+                specialist_id: None,
                 policy: policy.clone(),
                 mode,
                 template_id: saved.id.clone(),
@@ -43,6 +46,9 @@ impl Fixture {
             .await
             .unwrap();
         let mut task = WorkflowTeamStart {
+            include_origin_context: None,
+            specialist_id: None,
+            origin_thread_id: None,
             confirm_execution: None,
             mode,
             policy,
@@ -72,6 +78,157 @@ impl Fixture {
             task.confirm_execution = Some(true);
         }
         self.core.start_workflow(start(task)).await.unwrap()
+    }
+}
+
+#[tokio::test]
+async fn launch_pins_and_personal_limits_override_only_this_run() {
+    let f = fixture(&[
+        (
+            "Coordinator",
+            &[Some(&plan("No more specialists needed.", &[]))],
+        ),
+        ("Payment", &[Some("payment evidence")]),
+        ("Synthesis", &[Some("joined")]),
+    ]);
+    let overrides = TeamPolicy {
+        required_specialists: Some(vec!["payment".into()]),
+        specialist_limits: Some(BTreeMap::from([("payment".into(), 1)])),
+        ..Default::default()
+    };
+    policy::validate_policy(&overrides, Mode::Custom).unwrap();
+    let run = f.configured(Mode::Analysis, overrides).await;
+    let done = f.wait(&run.id, is(WorkflowRunStatus::Done)).await;
+    assert_eq!(ids(&done), ["coordinator", "payment", "synthesis"]);
+    assert_eq!(f.received("Payment").len(), 1);
+    assert!(f.received("Synthesis")[0].contains("payment evidence"));
+    assert!(done.template.team.as_ref().unwrap().required("payment"));
+    assert_eq!(engine::step_of(&done, "payment").send_back_limit, 1);
+
+    let saved = f
+        .core
+        .saved_template("team")
+        .unwrap()
+        .unwrap()
+        .team
+        .unwrap();
+    assert!(!saved.required("payment"));
+    assert_eq!(saved.specialists[0].send_back_limit, 3);
+}
+
+#[tokio::test]
+async fn launch_rejects_duplicate_pins_unknown_specialists_and_excessive_limits() {
+    let f = fixture(&[]);
+    let saved = f.save_team(team_template());
+    let preview = |pins: Vec<&str>, role: &str, limit| WorkflowTeamPreviewParams {
+        specialist_id: None,
+        policy: Some(TeamPolicy {
+            required_specialists: Some(pins.into_iter().map(str::to_owned).collect()),
+            specialist_limits: Some(BTreeMap::from([(role.into(), limit)])),
+            ..Default::default()
+        }),
+        mode: Mode::Analysis,
+        template_id: saved.id.clone(),
+        template_updated_at: saved.updated_at,
+        cwd: f.cwd(),
+        models: BTreeMap::new(),
+    };
+    f.core
+        .preview_team(preview(vec!["payment"], "payment", 100))
+        .await
+        .unwrap();
+    for invalid in [
+        preview(vec!["payment", "payment"], "payment", 1),
+        preview(vec!["unknown"], "payment", 1),
+        preview(vec!["payment"], "unknown", 1),
+        preview(vec!["payment"], "payment", 101),
+    ] {
+        assert!(f.core.preview_team(invalid).await.is_err());
+    }
+    assert_eq!(f.script.lock().unwrap().sessions, 0);
+}
+
+#[tokio::test]
+async fn consultation_counts_only_analysis_specialists_before_preview_and_dispatch() {
+    let f = fixture(&[
+        ("Payment", &[Some("ledger")]),
+        ("Tests", &[Some("coverage")]),
+        ("Synthesis", &[Some("combined")]),
+    ]);
+    let mut draft = team_template();
+    for eligible in 0..=2 {
+        let team = draft.team.as_mut().unwrap();
+        team.specialist_modes = Some(
+            team.specialists
+                .iter()
+                .skip(eligible)
+                .map(|s| (s.id.clone(), Mode::Implementation))
+                .collect(),
+        );
+        let saved = f.save_team(draft);
+        let params = |route| WorkflowTeamPreviewParams {
+            specialist_id: None,
+            policy: Some(TeamPolicy {
+                route,
+                ..Default::default()
+            }),
+            mode: Mode::Analysis,
+            template_id: saved.id.clone(),
+            template_updated_at: saved.updated_at,
+            cwd: f.cwd(),
+            models: BTreeMap::new(),
+        };
+        let preview = f.core.preview_team(params(TeamRoute::Consult)).await;
+        if eligible < 2 {
+            assert!(preview.unwrap_err().message.contains("at least two"));
+            // Bypass the picker and present an adaptive token with a consult policy.
+            let refused = f
+                .launch_with(&saved, Mode::Analysis, |start, _| {
+                    start.policy = params(TeamRoute::Consult).policy;
+                })
+                .await
+                .unwrap_err();
+            assert!(refused.message.contains("at least two"));
+            assert_eq!(f.script.lock().unwrap().sessions, 0);
+            if eligible == 1 {
+                for route in [TeamRoute::ParallelReview, TeamRoute::Delegate] {
+                    f.core.preview_team(params(route)).await.unwrap();
+                }
+            }
+        } else {
+            let preview = preview.unwrap();
+            assert_eq!(
+                preview
+                    .members
+                    .iter()
+                    .map(|m| m.role_id.as_str())
+                    .collect::<Vec<_>>(),
+                ["payment", "tests", "synthesis"]
+            );
+            let run = f
+                .launch_with(&saved, Mode::Analysis, |s, _| {
+                    s.policy = preview.policy;
+                    s.preview = preview.token;
+                    s.acknowledged = preview
+                        .members
+                        .iter()
+                        .filter(|m| m.needs_confirmation)
+                        .map(|m| m.role_id.clone())
+                        .collect();
+                })
+                .await
+                .unwrap();
+            assert_eq!(ids(&run), ["payment", "tests", "synthesis"]);
+            assert_eq!(run.steps[0].status, WorkflowStepStatus::Queued);
+            assert_eq!(run.steps[1].status, WorkflowStepStatus::Queued);
+            assert_eq!(run.steps[2].status, WorkflowStepStatus::Pending);
+            f.wait(&run.id, is(WorkflowRunStatus::Done)).await;
+            let reports = f.received("Synthesis");
+            assert_eq!(reports.len(), 1);
+            assert!(reports[0].contains("ledger") && reports[0].contains("coverage"));
+            assert!(f.received("Docs").is_empty() && f.received("Coordinator").is_empty());
+        }
+        draft = saved;
     }
 }
 
@@ -349,4 +506,132 @@ async fn one_review_waits_instead_of_automatically_revising() {
         WorkflowStepStatus::Pending
     );
     assert_eq!(waiting.team.unwrap().review_records[0].verdict, "revise");
+}
+
+#[tokio::test]
+async fn missing_pin_is_proposed_for_approval_and_all_roles_use_the_same_frozen_chat() {
+    let proposal = "Plan\n```arco-plan\n{\"assignments\":[{\"role\":\"payment\",\"task\":\"Trace refunds\"}]}\n```";
+    let f = fixture(&[
+        ("", &[Some("Use the revised refund policy")]),
+        ("Coordinator", &[Some(proposal)]),
+        ("Payment · 1", &[Some("a")]),
+        ("Docs · 2", &[Some("b")]),
+        ("Synthesis", &[Some("joined")]),
+    ]);
+    let parent = origin(&f).await;
+    let mut template = team_template();
+    template.team.as_mut().unwrap().required_specialists = Some(vec!["docs".into()]);
+    let saved = f.save_team(template);
+    let policy = TeamPolicy {
+        route: TeamRoute::Delegate,
+        ..Default::default()
+    };
+    let preview = f
+        .core
+        .preview_team(WorkflowTeamPreviewParams {
+            specialist_id: None,
+            policy: Some(policy.clone()),
+            mode: Mode::Analysis,
+            template_id: saved.id.clone(),
+            template_updated_at: saved.updated_at,
+            cwd: f.cwd(),
+            models: Default::default(),
+        })
+        .await
+        .unwrap();
+    let run = f
+        .launch_with(&saved, Mode::Analysis, |s, _| {
+            s.origin_thread_id = Some(parent);
+            s.include_origin_context = Some(true);
+            s.policy = Some(policy);
+            s.preview = preview.token;
+            s.acknowledged = preview
+                .members
+                .iter()
+                .filter(|m| m.needs_confirmation)
+                .map(|m| m.role_id.clone())
+                .collect();
+        })
+        .await
+        .unwrap();
+    let waiting = f.wait(&run.id, is(WorkflowRunStatus::NeedsAttention)).await;
+    let assignments = &waiting.team.as_ref().unwrap().assignments;
+    assert_eq!(
+        assignments
+            .iter()
+            .map(|a| a.role.as_str())
+            .collect::<Vec<_>>(),
+        ["payment", "docs"]
+    );
+    assert!(f.received("Docs · 2").is_empty());
+    f.core
+        .decide_workflow(WorkflowDecideParams {
+            run_id: run.id.clone(),
+            step_id: "coordinator".into(),
+            decision: WorkflowDecision::Dispatch,
+            note: None,
+            run_version: Some(waiting.updated_at),
+        })
+        .unwrap();
+    f.wait(&run.id, is(WorkflowRunStatus::Done)).await;
+    for role in ["Coordinator", "Payment · 1", "Docs · 2", "Synthesis"] {
+        assert_eq!(
+            f.received(role)[0]
+                .matches("Use the revised refund policy")
+                .count(),
+            1,
+            "{role}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn launch_only_exchange_in_implementation_finishes_before_author() {
+    let agree = verdict(true, &[]);
+    let f = fixture(&[
+        (
+            "Coordinator",
+            &[Some(&plan("choose", &["payment", "tests"]))],
+        ),
+        ("Payment", &[Some("report A")]),
+        ("Tests", &[Some("report B")]),
+        ("Synthesis", &[Some(&agree)]),
+        ("Author", &[Some("code")]),
+        ("Verify", &[Some("ok")]),
+        ("Review", &[Some(&agree)]),
+    ]);
+    let run = f
+        .configured(
+            Mode::Implementation,
+            TeamPolicy {
+                consensus: Some(true),
+                ..Default::default()
+            },
+        )
+        .await;
+    let done = f.wait(&run.id, accepting).await;
+    assert_eq!(
+        ids(&done),
+        [
+            "coordinator",
+            "payment",
+            "tests",
+            "synthesis",
+            "author",
+            "verify",
+            "review",
+            "accept"
+        ]
+    );
+    assert!(f.received("Author")[0].contains("Reviewed."));
+    assert_eq!(
+        f.core
+            .saved_template("team")
+            .unwrap()
+            .unwrap()
+            .team
+            .unwrap()
+            .consensus,
+        None
+    );
 }

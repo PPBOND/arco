@@ -56,6 +56,7 @@ faster-hex = { version = "0.10.1", default-features = false, features = ["alloc"
 flate2 = { version = "1.1.11", optional = true }
 toml_edit = { version = "0.25.20", default-features = false, features = ["parse"], optional = true }
 image = { version = "=0.25.10", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
+pulldown-cmark = { version = "=0.13.6", default-features = false }
 
 [dev-dependencies]
 arco-relay-client = { path = "../arco-relay-client", features = ["test-support"] }

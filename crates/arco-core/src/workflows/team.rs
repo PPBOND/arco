@@ -27,6 +27,13 @@ const FENCE: &str = "```arco-plan";
 
 /// Every role of `team` with its fixed kind, in roster order.
 pub(super) fn roles(team: &WorkflowTeam) -> Vec<(WorkflowTeamRole, &WorkflowStep)> {
+    if team.profile_only == Some(true) {
+        return team
+            .specialists
+            .iter()
+            .map(|s| (WorkflowTeamRole::Specialist, s))
+            .collect();
+    }
     let mut roles = vec![(WorkflowTeamRole::Coordinator, &team.coordinator)];
     roles.extend(
         team.specialists
@@ -76,6 +83,13 @@ pub(super) fn check_team(template: &WorkflowTemplate) -> Result<()> {
     if template.name.trim().is_empty() {
         return Err(bad_request("A workflow needs a name"));
     }
+    if template.profile_only()
+        && (team.specialists.len() != 1 || team.custom_coordination.is_some())
+    {
+        return Err(bad_request(
+            "A standalone specialist requires exactly one role",
+        ));
+    }
     if team.custom == Some(true) {
         super::check_shape(template)?;
         for step in &template.steps {
@@ -108,6 +122,53 @@ pub(super) fn check_team(template: &WorkflowTemplate) -> Result<()> {
             "Enable the custom team graph before saving steps",
         ));
     }
+    let mut pins = BTreeSet::new();
+    if team
+        .required_specialists
+        .iter()
+        .flatten()
+        .any(|id| !team.specialists.iter().any(|s| s.id == *id) || !pins.insert(id))
+    {
+        return Err(bad_request("Pin each existing specialist at most once"));
+    }
+    if team
+        .specialist_types
+        .iter()
+        .chain(&team.specialist_aliases)
+        .flatten()
+        .any(|(id, name)| {
+            name.trim().is_empty()
+                || name.chars().count() > 64
+                || name.chars().any(char::is_control)
+                || !team.specialists.iter().any(|s| s.id == *id)
+        })
+    {
+        return Err(bad_request(
+            "Choose a category or alias of up to 64 characters for an existing specialist",
+        ));
+    }
+    if team
+        .specialist_modes
+        .iter()
+        .flatten()
+        .any(|(id, _)| !team.specialists.iter().any(|s| s.id == *id))
+    {
+        return Err(bad_request("Choose a mode for an existing specialist"));
+    }
+    let mut keys = BTreeSet::new();
+    for (id, key) in team.specialist_links.iter().flatten() {
+        if key.is_empty()
+            || key.len() > 160
+            || !keys.insert(key)
+            || !team.specialists.iter().chain(&template.steps).any(|s| {
+                s.id == *id && s.kind == WorkflowStepKind::Agent && !s.prompt.trim().is_empty()
+            })
+        {
+            return Err(bad_request(
+                "Each shared specialist needs a separate role and a responsibility",
+            ));
+        }
+    }
     if team.specialists.is_empty() || team.specialists.len() > MAX_TEAM_SPECIALISTS {
         return Err(bad_request(format!(
             "A team has 1 to {MAX_TEAM_SPECIALISTS} specialists"
@@ -127,6 +188,9 @@ pub(super) fn check_team(template: &WorkflowTemplate) -> Result<()> {
         }
     }
     let mut ids = BTreeSet::new();
+    if template.profile_only() {
+        ids.extend(fixed.iter().map(|(_, id)| *id));
+    }
     for (role, step) in roles(team) {
         store::check_id(&step.id)?;
         if !ids.insert(step.id.as_str()) {
@@ -258,6 +322,92 @@ pub(super) fn reader_options(
     (!options.is_empty()).then_some(options)
 }
 
+/// Inheritance needs a confirmed value for this conversation, never an agent default.
+pub(super) fn origin_level(agent: &str, options: &[ConfigOption]) -> Option<Access> {
+    if options.is_empty() {
+        return None;
+    }
+    let harness = harness_of(agent);
+    if harness == "magpie"
+        && options
+            .iter()
+            .any(|o| o.id == "mode" && o.current_value == "full-access")
+    {
+        crate::access::magpie_full_choice(options)?;
+    }
+    if harness == "pi"
+        && !options
+            .iter()
+            .any(|o| o.id == arco_proto::ACCESS_OPTION && !o.current_value.is_empty())
+    {
+        return None;
+    }
+    Access::of(agent, options)
+}
+
+/// Resolve only native values actually offered for this project and model.
+/// Unlike ordinary child defaults, a missing catalogue is not evidence of a grant.
+pub(super) fn launch_access(
+    level: Access,
+    agent: &str,
+    offered: &[ConfigOption],
+    options: &mut BTreeMap<String, String>,
+) -> bool {
+    if !Access::knows(agent) || offered.is_empty() {
+        return false;
+    }
+    // Access::options can fall back to asking. A team read ceiling needs the
+    // actual read sandbox and its no-escalation policy together.
+    let chosen = if level == Access::Read {
+        reader_options(agent, offered)
+    } else if level == Access::Edits
+        && harness_of(agent) == "magpie"
+        && crate::access::magpie_full_choice(offered) == Some(false)
+    {
+        Some(BTreeMap::from([("mode".into(), "full-access".into())]))
+    } else {
+        level.options(agent, offered)
+    };
+    let Some(chosen) = chosen else { return false };
+    if chosen.is_empty()
+        || !chosen
+            .iter()
+            .all(|(id, value)| offers_choice(offered, id, value))
+    {
+        return false;
+    }
+    let mut effective = offered.to_vec();
+    for o in &mut effective {
+        if let Some(value) = chosen.get(&o.id) {
+            o.current_value.clone_from(value);
+        }
+    }
+    if harness_of(agent) == "magpie"
+        && chosen.get("mode").is_some_and(|v| v == "full-access")
+        && crate::access::magpie_full_choice(offered).is_none()
+    {
+        return false;
+    }
+    if harness_of(agent) == "codex" {
+        effective.retain(|o| {
+            o.id != "mode" && (o.id != "sandbox" || !chosen.contains_key("permissions"))
+        });
+    }
+    if !Access::at_most(agent, &effective).is_some_and(|actual| actual <= level) {
+        return false;
+    }
+    if level == Access::Read && classify(agent, &chosen, offered) != (WorkflowAccess::Read, false) {
+        return false;
+    }
+    if harness_of(agent) == "codex" {
+        options.remove("permissions");
+        options.remove("sandbox");
+        options.remove("approvalPolicy");
+    }
+    options.extend(chosen);
+    true
+}
+
 /// The access option values the agent itself reports now, so that a writer's snapshot names them.
 pub(super) fn provider_access(offered: &[ConfigOption]) -> BTreeMap<String, String> {
     offered
@@ -380,6 +530,15 @@ pub(super) fn validate_policy(policy: &TeamPolicy, mode: WorkflowTeamMode) -> Re
     if mode == WorkflowTeamMode::Custom
         && *policy
             != (TeamPolicy {
+                route: if policy.route == TeamRoute::Delegate {
+                    TeamRoute::Delegate
+                } else {
+                    TeamRoute::Adaptive
+                },
+                consensus: policy.consensus,
+                required_specialists: policy.required_specialists.clone(),
+                specialist_limits: policy.specialist_limits.clone(),
+                access: policy.access.clone(),
                 efforts: policy.efforts.clone(),
                 ..Default::default()
             })
@@ -623,6 +782,7 @@ pub(super) fn authorize_assignments(
         .as_mut()
         .ok_or_else(|| bad_request("Missing roster"))?;
     let mut reserved: BTreeSet<_> = roles(saved).iter().map(|(_, s)| s.id.clone()).collect();
+    reserved.extend(run.template.steps.iter().map(|s| s.id.clone()));
     let mut selected = Vec::new();
     let mut tasks = Vec::new();
     let mut members = state.members.clone();
@@ -719,12 +879,22 @@ pub(super) fn step_for(def: &WorkflowStep, member: &WorkflowTeamMember) -> Workf
     }
 }
 
+/// The second report can arrive through a later assignment. Keep the same
+/// proposal order and preserve any explicit run limit on subsequent additions.
+pub(super) fn enable_consensus(synthesis: &mut WorkflowStep, reports: Vec<String>) {
+    if synthesis.send_back.is_empty() {
+        synthesis.send_back_limit = MAX_LIMIT;
+    }
+    synthesis.send_back = reports;
+}
+
 /// The steps that a plan adds after the coordinator, already linked, and the analysis result.
 pub(super) fn expansion(
     team: &WorkflowTeam,
     members: &[WorkflowTeamMember],
     mode: WorkflowTeamMode,
     selected: &[String],
+    roots: &[String],
 ) -> (Vec<String>, Vec<WorkflowStep>, Option<String>) {
     let member = |id: &str| members.iter().find(|m| m.role_id == id);
     let mut added = Vec::new();
@@ -735,29 +905,42 @@ pub(super) fn expansion(
             added.push(step_for(def, m));
         }
     }
-    let join = match mode {
-        WorkflowTeamMode::Custom => unreachable!("custom graphs do not expand"),
-        WorkflowTeamMode::Analysis if selected.is_empty() => {
-            return (Vec::new(), Vec::new(), Some(TEAM_COORDINATOR.into()));
-        }
-        WorkflowTeamMode::Analysis => TEAM_SYNTHESIS,
-        WorkflowTeamMode::Implementation => TEAM_AUTHOR,
+    if mode == WorkflowTeamMode::Analysis && selected.is_empty() {
+        return (vec![], vec![], Some(TEAM_COORDINATOR.into()));
+    }
+    let delivery = match mode {
+        WorkflowTeamMode::Custom => roots.to_vec(),
+        WorkflowTeamMode::Implementation => vec![TEAM_AUTHOR.to_owned()],
+        WorkflowTeamMode::Analysis => Vec::new(),
+    };
+    let fixed = |def: &WorkflowStep| member(&def.id).map(|m| step_for(def, m));
+    let discuss =
+        team.consensus == Some(true) && added.len() >= 2 && member(TEAM_SYNTHESIS).is_some();
+    let join = if mode == WorkflowTeamMode::Analysis || discuss {
+        vec![TEAM_SYNTHESIS.to_owned()]
+    } else {
+        delivery.clone()
     };
     for step in &mut added {
-        step.next = vec![join.into()];
+        step.next.clone_from(&join);
     }
     let first = if selected.is_empty() {
-        vec![join.to_owned()]
+        join
     } else {
         selected.to_vec()
     };
-    let fixed = |def: &WorkflowStep| member(&def.id).map(|m| step_for(def, m));
-    match mode {
-        WorkflowTeamMode::Custom => unreachable!("custom graphs do not expand"),
-        WorkflowTeamMode::Analysis => {
-            added.extend(fixed(&team.synthesis));
-            (first, added, Some(TEAM_SYNTHESIS.into()))
+    if (mode == WorkflowTeamMode::Analysis || discuss)
+        && let Some(mut synthesis) = fixed(&team.synthesis)
+    {
+        if discuss {
+            enable_consensus(&mut synthesis, added.iter().map(|s| s.id.clone()).collect());
         }
+        synthesis.next = delivery;
+        added.push(synthesis);
+    }
+    match mode {
+        WorkflowTeamMode::Custom => (first, added, None),
+        WorkflowTeamMode::Analysis => (first, added, Some(TEAM_SYNTHESIS.into())),
         WorkflowTeamMode::Implementation => {
             let mut author = fixed(&team.author);
             let mut verify = fixed(&team.verifier);

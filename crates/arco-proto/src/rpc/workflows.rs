@@ -107,14 +107,47 @@ pub const MAX_TEAM_SPECIALISTS: usize = 6;
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct WorkflowTeam {
+    /// A standalone directory entry with one callable specialist and no runnable team.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub profile_only: Option<bool>,
+    /// If enabled, the coordinator dispatches specialists before the custom delivery graph.
+    /// Missing on older saved graphs, which start directly at their own roots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub custom_coordination: Option<bool>,
+    /// Let the coordinator compare specialist reports and request bounded revisions before synthesis.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub consensus: Option<bool>,
     /// The template's graph is available for custom launches, independently of the fixed roles.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub custom: Option<bool>,
     /// Chooses specialists or proposes assignments for the user to confirm.
     pub coordinator: WorkflowStep,
-    /// 1 to 6 optional specialists in roster order.
+    /// 1 to 6 specialists in roster order.
     pub specialists: Vec<WorkflowStep>,
+    /// Pinned roles participate whenever their mode is active. Pins belong to this team.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub required_specialists: Option<Vec<String>>,
+    /// Alternative names for mentions. IDs and canonical titles stay unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub specialist_aliases: Option<BTreeMap<String, String>>,
+    /// User-defined directory categories, keyed by local specialist ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub specialist_types: Option<BTreeMap<String, String>>,
+    /// Per-specialist participation. Missing entries participate in all coordinated modes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub specialist_modes: Option<BTreeMap<String, WorkflowTeamMode>>,
+    /// Local role IDs mapped to shared definitions. Omitted for teams without links.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub specialist_links: Option<BTreeMap<String, String>>,
     /// The brief of the analysis synthesis. It runs with the coordinator's agent and options.
     pub synthesis: WorkflowStep,
     pub author: WorkflowStep,
@@ -123,6 +156,71 @@ pub struct WorkflowTeam {
     pub reviewer: WorkflowStep,
     /// A human step. Its `sendBackLimit` bounds the manual send-backs.
     pub acceptance: WorkflowStep,
+}
+
+impl WorkflowTemplate {
+    pub fn profile_only(&self) -> bool {
+        self.team
+            .as_ref()
+            .is_some_and(|t| t.profile_only == Some(true))
+    }
+
+    /// Project a saved role onto a single independent step without changing its definition.
+    pub fn focus_specialist(&mut self, id: &str) -> bool {
+        let Some(team) = &mut self.team else {
+            return false;
+        };
+        let Some(mut step) = team.specialists.iter().find(|s| s.id == id).cloned() else {
+            return false;
+        };
+        step.id = "solo".into();
+        while team.specialists.iter().any(|s| s.id == step.id) {
+            step.id.push('_');
+        }
+        self.name = step.title.clone();
+        team.custom = Some(true);
+        team.custom_coordination = None;
+        team.specialist_links = None;
+        self.start = vec![step.id.clone()];
+        self.steps = vec![step];
+        true
+    }
+}
+
+impl WorkflowTeam {
+    pub fn coordinates_custom(&self) -> bool {
+        self.custom_coordination == Some(true) && self.profile_only != Some(true)
+    }
+
+    pub fn required(&self, id: &str) -> bool {
+        self.required_specialists
+            .as_ref()
+            .is_some_and(|ids| ids.iter().any(|s| s == id))
+    }
+    /// Consultation compares independent specialist roles, even when they use the same model.
+    pub fn can_consult(&self) -> bool {
+        self.specialists
+            .iter()
+            .filter(|s| self.participates(&s.id, WorkflowTeamMode::Analysis))
+            .nth(1)
+            .is_some()
+    }
+
+    pub fn participates(&self, id: &str, mode: WorkflowTeamMode) -> bool {
+        self.specialist_modes
+            .as_ref()
+            .and_then(|m| m.get(id))
+            .is_none_or(|&m| m == mode)
+    }
+
+    /// A first link names a particular saved role and revision. Titles are never identifiers.
+    pub fn specialist_key(&self, template: &WorkflowTemplate, id: &str) -> String {
+        self.specialist_links
+            .as_ref()
+            .and_then(|m| m.get(id))
+            .cloned()
+            .unwrap_or_else(|| format!("{}:{}:{}", template.id, id, template.updated_at))
+    }
 }
 
 /// Chosen for each run. Only implementation runs an author.
@@ -169,10 +267,37 @@ impl TeamReview {
     }
 }
 
+/// A launch-only access ceiling. The host resolves inheritance against the named conversation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum TeamLaunchAccess {
+    Inherit(String),
+    Read,
+    Ask,
+    Edits,
+    Full,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
 pub struct TeamPolicy {
+    /// Replace the eligible pinned specialists for this run. An empty list clears the pins.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub required_specialists: Option<Vec<String>>,
+    /// Override individual automatic returns for this run only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub specialist_limits: Option<BTreeMap<String, u32>>,
+    /// Override the saved discussion setting for this launch only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub consensus: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub access: Option<TeamLaunchAccess>,
     /// Per-launch reasoning choices keyed by participating role, never arbitrary agent options.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
@@ -270,6 +395,10 @@ pub struct WorkflowTeamMember {
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct WorkflowTeamPreviewParams {
+    /// Select a single saved specialist for a delegated child session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub specialist_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub policy: Option<TeamPolicy>,
@@ -317,6 +446,18 @@ pub struct WorkflowTeamPreview {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
 pub struct WorkflowTeamStart {
+    /// User-visible choice to share the initiating chat's text with this team.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub include_origin_context: Option<bool>,
+    /// The conversation that launched this task. Never inferred from a project path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub origin_thread_id: Option<String>,
+    /// Select a single saved specialist for a delegated child session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub specialist_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub confirm_execution: Option<bool>,
@@ -355,6 +496,21 @@ pub struct WorkflowSettingDrift {
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct WorkflowRunTeam {
+    /// The text snapshot is stored once on the host, outside status events.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub context_messages: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub context_truncated: Option<bool>,
+    /// The conversation that launched this task. Never inferred from a project path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub origin_thread_id: Option<String>,
+    /// True after the user explicitly submitted the report to the origin.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub result_sent: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub evidence: Option<TeamEvidence>,
@@ -393,7 +549,7 @@ pub struct WorkflowRunTeam {
     /// Steps whose message waits in their session's queue.
     #[serde(default)]
     pub queued: Vec<String>,
-    /// Steps whose last result was cut to 4 KiB.
+    /// Steps with a condensed display preview. Downstream reports have a separate budget.
     #[serde(default)]
     pub truncated: Vec<String>,
     /// The reason the review reported an external blockage, until Continue.
@@ -515,7 +671,7 @@ pub struct WorkflowStepState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub pending_message: Option<String>,
-    /// The last answer of the step's session, cut to 4 KiB. Later steps receive it.
+    /// A display preview of the last answer, up to 4 KiB. The host forwards longer reports separately.
     pub result: Option<String>,
 }
 
@@ -547,6 +703,56 @@ pub struct WorkflowRun {
     pub created_at: i64,
     #[ts(type = "number")]
     pub updated_at: i64,
+}
+
+impl WorkflowRun {
+    /// Return the report producers for every terminal branch in stable template order.
+    /// A human approval contributes its upstream reports. Ignore review back-edges.
+    pub fn delivery_steps(&self) -> Vec<&WorkflowStep> {
+        let steps = &self.template.steps;
+        if let Some(team) = &self.team {
+            let result = team
+                .result_step
+                .as_deref()
+                .or_else(|| (team.mode == WorkflowTeamMode::Implementation).then_some(TEAM_AUTHOR));
+            if let Some(id) = result {
+                return steps.iter().find(|s| s.id == id).into_iter().collect();
+            }
+            if team.mode != WorkflowTeamMode::Custom {
+                return Vec::new();
+            }
+        }
+        let mut incoming = std::collections::HashMap::<&str, Vec<usize>>::new();
+        let mut stack = Vec::new();
+        for (index, step) in steps.iter().enumerate() {
+            if step.next.is_empty() {
+                stack.push(index);
+            }
+            for child in &step.next {
+                incoming.entry(child).or_default().push(index);
+            }
+        }
+        let mut seen = vec![false; steps.len()];
+        while let Some(index) = stack.pop() {
+            if std::mem::replace(&mut seen[index], true) {
+                continue;
+            }
+            if steps[index].kind == WorkflowStepKind::Human
+                && let Some(parents) = incoming.get(steps[index].id.as_str())
+            {
+                stack.extend(parents.iter().copied());
+            }
+        }
+        steps
+            .iter()
+            .zip(seen)
+            .filter_map(|(s, end)| {
+                (end && s.kind == WorkflowStepKind::Agent
+                    && (self.team.is_none() || s.id != TEAM_COORDINATOR))
+                    .then_some(s)
+            })
+            .collect()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
@@ -605,6 +811,10 @@ pub struct WorkflowStartParams {
 #[serde(rename_all = "camelCase")]
 #[ts(export, optional_fields)]
 pub struct WorkflowRunsParams {
+    /// The conversation that launched this task. Never inferred from a project path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub origin_thread_id: Option<String>,
     pub project_path: Option<String>,
     pub include_archived: Option<bool>,
     pub before_id: Option<String>,
@@ -634,6 +844,40 @@ pub struct WorkflowRunResult {
 #[ts(export)]
 pub struct WorkflowRunIdParams {
     pub run_id: String,
+}
+
+/// Fetch only the completed revision whose results the user is viewing.
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export)]
+pub struct WorkflowDeliveryParams {
+    pub run_id: String,
+    #[ts(type = "number")]
+    pub run_version: i64,
+}
+
+/// The same ordered report bodies as the return to the original chat.
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct WorkflowDelivery {
+    pub run_id: String,
+    #[ts(type = "number")]
+    pub run_version: i64,
+    pub reports: Vec<WorkflowDeliveryReport>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct WorkflowDeliveryReport {
+    pub step_id: String,
+    pub title: String,
+    pub body: String,
+    pub truncated: bool,
+    pub terminal: bool,
+    /// Bounded document references from the saved report before the shared return budget.
+    pub links: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]

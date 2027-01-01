@@ -123,6 +123,11 @@ impl Agent for ScriptAgent {
     async fn info(&self) -> AgentInfo {
         let mut info = crate::registry::disabled_info(self.id());
         info.installed = true;
+        if arco_proto::harness_of(self.id()) == "antigravity" {
+            info.auth.state = arco_proto::AuthState::Ok;
+            info.auth.email = Some("script@example.test".into());
+            info.auth.account = Some("Google AI Pro".into());
+        }
         info
     }
     async fn authenticate(&self, _: &str) -> Result<arco_agent_api::SignIn> {
@@ -199,16 +204,6 @@ impl Agent for ScriptAgent {
         Ok(Transcript::default())
     }
     async fn start(&self, request: StartRequest, sink: EventSink) -> Result<Arc<dyn Session>> {
-        if self.id() == "antigravity" {
-            assert_eq!(
-                request.options,
-                BTreeMap::from([
-                    ("model".into(), "gemini-4-neon".into()),
-                    ("thought_level".into(), "xhigh".into()),
-                    ("mode".into(), "plan".into()),
-                ])
-            );
-        }
         let native = {
             let mut script = self.0.lock().unwrap();
             script.sessions += 1;
@@ -1634,10 +1629,9 @@ fn templates_are_checked_before_they_are_saved() {
     let mut unreachable = parallel_review(3);
     unreachable.start = vec!["code".into()];
     assert!(f.core.save_workflow_template(unreachable).is_err());
-    let mut policy = parallel_review(3);
-    policy.steps[1].agent_id = Some("antigravity".into());
-    let refused = f.core.save_workflow_template(policy).unwrap_err();
-    assert!(refused.message.contains("docs/agents/antigravity.md"));
+    let mut missing = parallel_review(3);
+    missing.steps[1].agent_id = Some("unregistered".into());
+    assert!(f.core.save_workflow_template(missing).is_err());
     let mut path = parallel_review(3);
     path.id = "../escape".into();
     assert!(f.core.save_workflow_template(path).is_err());
@@ -1874,6 +1868,7 @@ async fn history_pages_and_restart_use_the_run_file() {
     let page = |before_id| {
         f.core
             .workflow_runs(WorkflowRunsParams {
+                origin_thread_id: None,
                 limit: Some(1),
                 before_id,
                 ..Default::default()

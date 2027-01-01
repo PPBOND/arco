@@ -299,7 +299,11 @@ impl Response {
 // A full buffer here must not look like a rejection before the operation ran.
 fn needs_relay_receipt(method: &str, params: &Value) -> bool {
     match method {
-        "threads.start" | "threads.send" | "threads.rollback" => true,
+        "workflows.startSpecialist"
+        | "workflows.sendResult"
+        | "threads.start"
+        | "threads.send"
+        | "threads.rollback" => true,
         "threads.rewindFiles" => params["dryRun"] != true,
         _ => false,
     }

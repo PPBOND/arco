@@ -4,6 +4,7 @@ use super::*;
 #[serde(untagged)]
 enum Reply {
     Run(WorkflowRunResult),
+    Delivery(WorkflowDelivery),
     Runs(WorkflowRunsResult),
     Templates(WorkflowTemplatesResult),
     Saved(WorkflowTemplateParams),
@@ -28,6 +29,22 @@ impl RpcCall<'_> {
                 .map_err(internal)??;
             return output(WorkflowRunResult { run });
         }
+        if method == "workflows.startSpecialist" {
+            let params: WorkflowStartParams = parse(params)?;
+            let core = core.clone();
+            let thread = tokio::spawn(async move { core.start_specialist(params).await })
+                .await
+                .map_err(internal)??;
+            return output(ThreadResult { thread });
+        }
+        if method == "workflows.sendResult" {
+            let params: WorkflowRunIdParams = parse(params)?;
+            let core = core.clone();
+            let run = tokio::spawn(async move { core.send_team_result(params.run_id).await })
+                .await
+                .map_err(internal)??;
+            return output(WorkflowRunResult { run });
+        }
         if method == "workflows.previewTeam" {
             // Read-only: it reads agent settings and writes nothing.
             let params: WorkflowTeamPreviewParams = parse(params)?;
@@ -39,7 +56,7 @@ impl RpcCall<'_> {
         let reply = tokio::task::spawn_blocking(move || -> Result<Reply> {
             let value = match method.as_str() {
                 "workflows.templates" => Reply::Templates(core.workflow_templates()?),
-                "workflows.saveTemplate" => {
+                "workflows.saveTemplate" | "workflows.saveTeamV2" => {
                     let params: WorkflowTemplateParams = parse(params)?;
                     let template = core.save_workflow_template(params.template)?;
                     Reply::Saved(WorkflowTemplateParams { template })
@@ -53,6 +70,7 @@ impl RpcCall<'_> {
                     let params: WorkflowRunsParams = parse(params)?;
                     Reply::Runs(core.workflow_runs(params)?)
                 }
+                "workflows.delivery" => Reply::Delivery(core.workflow_delivery(parse(params)?)?),
                 "workflows.get" => {
                     let params: WorkflowRunIdParams = parse(params)?;
                     let run = core.workflow_run(&params.run_id)?;

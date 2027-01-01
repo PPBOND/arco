@@ -2,6 +2,7 @@
 //! run and lists the session actions to perform. It does no I/O, so tests drive it directly.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::fmt::Write;
 
 use arco_agent_api::Result;
 use arco_proto::rpc::{TEAM_ACCEPTANCE, TEAM_SYNTHESIS, TeamReview, TeamReviewRecord, TeamRoute};
@@ -13,7 +14,7 @@ use arco_proto::rpc::{
 };
 
 use super::{
-    team,
+    reports, team,
     texts::{self, Lang, Verdict},
 };
 use crate::bad_request;
@@ -51,12 +52,12 @@ pub(super) struct Guard {
 /// A team run keeps this many past send-backs with their reasons.
 const SEND_BACK_NOTES: usize = 50;
 
-/// Results longer than this are cut before they are stored and passed on.
-const RESULT_BYTES: usize = 4096;
+const PREVIEW_BYTES: usize = reports::PREVIEW;
 
 pub(super) struct Machine<'a> {
     pub(super) run: &'a mut WorkflowRun,
     lang: Lang,
+    home: Option<&'a crate::home::Home>,
     pub(super) effects: Vec<Effect>,
     /// The send-back under way was decided by the user.
     manual: bool,
@@ -69,9 +70,15 @@ impl<'a> Machine<'a> {
         Self {
             run,
             lang,
+            home: None,
             effects: Vec::new(),
             manual: false,
         }
+    }
+
+    pub(super) fn with_reports(mut self, home: &'a crate::home::Home) -> Self {
+        self.home = Some(home);
+        self
     }
 
     pub(super) fn begin(&mut self) {
@@ -380,23 +387,16 @@ impl<'a> Machine<'a> {
             // A chat the user continued after the step was done, or a stopped step.
             return;
         }
-        state.result = Some(if step == TEAM_VERIFIER && answer.len() > RESULT_BYTES {
-            let tail = answer.ceil_char_boundary(answer.len() - RESULT_BYTES / 2);
-            format!(
-                "{}\n…\n{}",
-                &answer[..answer.floor_char_boundary(RESULT_BYTES / 2 - 6)],
-                &answer[tail..]
-            )
-        } else {
-            cut(answer, RESULT_BYTES)
-        });
+        let summary = reports::record(self.home, &self.run.id, self.state_ref(step), answer);
+        let state = self.state(step);
+        state.result = Some(summary);
         state.pending_message = None;
         if let Some(team) = &mut self.run.team {
             // A completed turn had its message.
             team.queued.retain(|s| s != step);
             team.unknown_delivery.retain(|s| s != step);
             team.truncated.retain(|s| s != step);
-            if answer.len() > RESULT_BYTES {
+            if answer.len() > PREVIEW_BYTES {
                 team.truncated.push(step.into());
             }
             if step == TEAM_COORDINATOR && team.selection.is_none() {
@@ -412,7 +412,36 @@ impl<'a> Machine<'a> {
             return self.finish(step);
         }
         let blocking = self.is_review(step);
-        let verdict = texts::parse_verdict_with(answer, &targets, blocking);
+        let consensus = self.consensus(step);
+        let verdict = if consensus {
+            let aliases: Vec<_> = (0..targets.len()).map(|i| format!("P{}", i + 1)).collect();
+            let mut parsed = texts::parse_verdict_with(answer, &aliases, false);
+            if let Verdict::Fail(groups) = &mut parsed {
+                for (id, _) in groups {
+                    let index = aliases
+                        .iter()
+                        .position(|alias| alias == id)
+                        .expect("validated review target");
+                    id.clone_from(&targets[index]);
+                }
+            }
+            if !matches!(parsed, Verdict::Unreadable) {
+                let body = answer
+                    .rsplit_once("```arco-review")
+                    .map_or(answer, |(s, _)| s)
+                    .trim();
+                if body.is_empty() {
+                    parsed = Verdict::Unreadable;
+                } else {
+                    let clean =
+                        reports::record(self.home, &self.run.id, self.state_ref(step), body);
+                    self.state(step).result = Some(clean);
+                }
+            }
+            parsed
+        } else {
+            texts::parse_verdict_with(answer, &targets, blocking)
+        };
         if blocking {
             self.record_review(
                 match &verdict {
@@ -441,6 +470,9 @@ impl<'a> Machine<'a> {
                         texts::once_failed(self.lang),
                     );
                 }
+                if consensus && let Some(reason) = self.consensus_limit(&groups) {
+                    return self.attention(step, WorkflowRemedy::Decide, reason);
+                }
                 self.reject(step, groups, false)
             }
             Verdict::Blocked(reason) => {
@@ -465,6 +497,70 @@ impl<'a> Machine<'a> {
                 self.attention(step, WorkflowRemedy::Decide, reason);
             }
         }
+    }
+
+    fn consensus(&self, step: &str) -> bool {
+        step == TEAM_SYNTHESIS
+            && self.run.team.is_some()
+            && self
+                .run
+                .template
+                .team
+                .as_ref()
+                .is_some_and(|t| t.consensus == Some(true))
+            && !self.step(step).send_back.is_empty()
+    }
+
+    // Several delegated tasks may share one specialist. Check all targets
+    // before issuing any work, so an exhausted budget pauses the whole round.
+    fn consensus_limit(&self, groups: &[(String, Vec<String>)]) -> Option<String> {
+        let team = self.run.team.as_ref()?;
+        let keys = team.selection.as_ref()?;
+        let mut totals = BTreeMap::<&str, (u32, u32)>::new();
+        let mut disputes = Vec::with_capacity(groups.len());
+        for (at, id) in keys.iter().enumerate() {
+            let role = team
+                .assignments
+                .get(at)
+                .map_or(id.as_str(), |a| a.role.as_str());
+            let (spent, proposed) = totals.entry(role).or_default();
+            *spent += self.state_ref(id).sent_back;
+            if let Some((_, comments)) = groups.iter().find(|(key, _)| key == id) {
+                *proposed += 1;
+                disputes.push((at + 1, role, self.step(id), comments));
+            }
+        }
+        if !disputes.iter().any(|&(_, role, step, _)| {
+            let (spent, proposed) = totals[role];
+            spent + proposed > step.send_back_limit
+        }) {
+            return None;
+        }
+        // The round has not been dispatched. Show every objection here and
+        // leave the send-back history and counters untouched.
+        let mut reason = String::from(match self.lang {
+            Lang::Zh => "本轮超出自动退回上限，尚未派发。请接受当前结论或手动指定专员继续修改。",
+            Lang::En => {
+                "This round exceeds the automatic return budget. No revisions were sent. Accept the current conclusion or request a manual revision."
+            }
+        });
+        for (number, role, step, comments) in disputes {
+            let (spent, proposed) = totals[role];
+            let limit = step.send_back_limit;
+            let name = &step.title;
+            let note = cut(&comments.join(" "), 512);
+            let _ = match self.lang {
+                Lang::Zh => write!(
+                    reason,
+                    "\nP{number}「{name}」已退回 {spent}/{limit} 次，本轮需 {proposed} 次。分歧：{note}"
+                ),
+                Lang::En => write!(
+                    reason,
+                    "\nP{number} {name} ({spent}/{limit} used, {proposed} requested): {note}"
+                ),
+            };
+        }
+        Some(reason)
     }
 
     fn is_review(&self, step: &str) -> bool {
@@ -621,8 +717,32 @@ impl<'a> Machine<'a> {
             .as_ref()
             .and_then(|t| t.policy.as_ref())
             .is_some_and(|p| p.route == TeamRoute::Delegate);
+        let required = |id: &str| {
+            self.run
+                .template
+                .team
+                .as_ref()
+                .is_some_and(|t| t.required(id))
+        };
         let parsed = if delegate {
-            match team::assignments(answer, &roster, mode) {
+            match team::assignments(answer, &roster, mode).and_then(|mut tasks| {
+                for id in roster.iter().filter(|id| required(id)) {
+                    if !tasks.iter().any(|a| a.role == *id) {
+                        let task = match self.lang {
+                            Lang::Zh => "按已保存的专员职责独立完成原任务中的相关部分。",
+                            Lang::En => "Apply the saved specialist brief to the relevant part of the original task.",
+                        };
+                        tasks.push(arco_proto::rpc::TeamAssignment {
+                            role: id.clone(),
+                            task: task.into(),
+                        });
+                    }
+                }
+                if tasks.len() > arco_proto::rpc::MAX_TEAM_SPECIALISTS {
+                    return Err("Include all pinned specialists within six tasks".into());
+                }
+                Ok(tasks)
+            }) {
                 Ok(tasks) if !tasks.is_empty() => {
                     self.run.team.as_mut().unwrap().assignments = tasks;
                     return self.attention(
@@ -637,7 +757,13 @@ impl<'a> Machine<'a> {
                 Err(reason) => Err(reason),
             }
         } else {
-            team::parse_plan(answer, &roster, mode)
+            team::parse_plan(answer, &roster, mode).map(|p| team::Plan {
+                specialists: roster
+                    .iter()
+                    .filter(|id| required(id) || p.specialists.contains(id))
+                    .cloned()
+                    .collect(),
+            })
         };
         let plan = match parsed {
             Ok(plan) => plan,
@@ -658,10 +784,11 @@ impl<'a> Machine<'a> {
         };
         if plan.specialists.is_empty() && mode == arco_proto::rpc::WorkflowTeamMode::Analysis {
             let direct = team::without_plans(answer);
-            self.state(step).result = Some(cut(&direct, RESULT_BYTES));
+            let summary = reports::record(self.home, &self.run.id, self.state_ref(step), &direct);
+            self.state(step).result = Some(summary);
             if let Some(team) = &mut self.run.team {
                 team.truncated.retain(|id| id != step);
-                if direct.len() > RESULT_BYTES {
+                if direct.len() > PREVIEW_BYTES {
                     team.truncated.push(step.to_owned());
                 }
             }
@@ -680,12 +807,14 @@ impl<'a> Machine<'a> {
             let text = texts::plan_rejected(self.lang, "the run has no team");
             return self.attention(step, WorkflowRemedy::Continue, text);
         };
-        let (first, added, result) = team::expansion(&saved, &members, mode, &selection);
+        let (first, added, result) =
+            team::expansion(&saved, &members, mode, &selection, &self.step(step).next);
         self.step_mut(step).next = first;
-        for def in added {
-            self.run.steps.push(new_state(&def.id));
-            self.run.template.steps.push(def);
-        }
+        // Custom runs already contain delivery steps. Keep both arrays in execution order.
+        self.run
+            .steps
+            .splice(1..1, added.iter().map(|s| new_state(&s.id)));
+        self.run.template.steps.splice(1..1, added);
         if let Some(team) = &mut self.run.team {
             team.selection = Some(selection);
             team.result_step = result;
@@ -743,13 +872,19 @@ impl<'a> Machine<'a> {
             .selection
             .as_ref()
             .ok_or_else(|| bad_request("Wait for dispatch"))?;
-        let join = if team.mode == arco_proto::rpc::WorkflowTeamMode::Analysis {
+        let current_join = if self
+            .run
+            .template
+            .steps
+            .iter()
+            .any(|s| s.id == TEAM_SYNTHESIS)
+        {
             TEAM_SYNTHESIS
         } else {
             TEAM_AUTHOR
         };
-        if step != join
-            || self.state_ref(join).status != S::Pending
+        if step != current_join
+            || self.state_ref(step).status != S::Pending
             || selected.is_empty()
             || selected.len() >= 12
             || task.trim().is_empty()
@@ -790,6 +925,20 @@ impl<'a> Machine<'a> {
                 "Choose the original specialist in a delegated run",
             ));
         }
+        // Implementation initially skips synthesis for a single assignment.
+        // A second report needs the same confirmed session as an initial pair.
+        let discuss = saved.consensus == Some(true);
+        let synthesis = if discuss && current_join == TEAM_AUTHOR {
+            let confirmed = self
+                .member(TEAM_SYNTHESIS)
+                .filter(|m| m.role == WorkflowTeamRole::Synthesis && m.agent_id.is_some())
+                .ok_or_else(|| bad_request("No confirmed synthesis role for discussion"))?;
+            let mut synthesis = team::step_for(&saved.synthesis, confirmed);
+            synthesis.next.push(TEAM_AUTHOR.into());
+            Some(synthesis)
+        } else {
+            None
+        };
         let mut def = team::step_for(source, &member);
         let mut id = format!("extra-{}", selected.len() + 1);
         while self.member(&id).is_some() {
@@ -800,7 +949,29 @@ impl<'a> Machine<'a> {
         def.prompt
             .push_str("\n\n[Additional assignment from the user]\n");
         def.prompt.push_str(task);
-        def.next = vec![join.into()];
+        def.next.push(
+            if discuss {
+                TEAM_SYNTHESIS
+            } else {
+                current_join
+            }
+            .into(),
+        );
+        let at = self
+            .run
+            .steps
+            .iter()
+            .position(|s| s.step_id == current_join)
+            .expect("validated join");
+        if let Some(synthesis) = synthesis {
+            for job in &mut self.run.template.steps[..at] {
+                if selected.contains(&job.id) {
+                    job.next.clone_from(&def.next);
+                }
+            }
+            self.run.steps.insert(at, new_state(TEAM_SYNTHESIS));
+            self.run.template.steps.insert(at, synthesis);
+        }
         if let Some(notes) = &mut self.run.step_tasks
             && let Some(note) = notes.get(role).cloned()
         {
@@ -810,6 +981,10 @@ impl<'a> Machine<'a> {
         member.title = def.title.clone();
         let state = self.run.team.as_mut().unwrap();
         state.members.push(member);
+        state.assignments.push(arco_proto::rpc::TeamAssignment {
+            role: role.to_owned(),
+            task: task.to_owned(),
+        });
         state.selection.as_mut().unwrap().push(id.clone());
         self.run
             .template
@@ -819,14 +994,12 @@ impl<'a> Machine<'a> {
             .specialists
             .push(def.clone());
         self.step_mut(TEAM_COORDINATOR).next.push(id.clone());
-        let at = self
-            .run
-            .steps
-            .iter()
-            .position(|s| s.step_id == join)
-            .unwrap();
         self.run.steps.insert(at, new_state(&id));
         self.run.template.steps.insert(at, def);
+        if discuss {
+            let targets = predecessors(self.run, TEAM_SYNTHESIS);
+            team::enable_consensus(self.step_mut(TEAM_SYNTHESIS), targets);
+        }
         self.schedule(&id);
         Ok(())
     }
@@ -1025,9 +1198,21 @@ impl Machine<'_> {
                 "The limit cannot be lower than the send-backs already used",
             ));
         }
-        if self.is_review(step) {
-            for def in &mut self.run.template.steps {
-                if def.kind == WorkflowStepKind::Agent && !def.send_back.is_empty() {
+        let reviewer = self.is_review(step);
+        if reviewer && let Some(team) = &self.run.team {
+            // Only review topics share credit. Synthesis also has send-back edges.
+            for member in team
+                .members
+                .iter()
+                .filter(|m| m.role == WorkflowTeamRole::Reviewer)
+            {
+                if let Some(def) = self
+                    .run
+                    .template
+                    .steps
+                    .iter_mut()
+                    .find(|s| s.id == member.role_id)
+                {
                     def.send_back_limit = limit;
                 }
             }
@@ -1042,8 +1227,7 @@ impl Machine<'_> {
                 .iter()
                 .find(|a| {
                     a.remedy == WorkflowRemedy::RaiseLimit
-                        && (a.step_id == step
-                            || (self.is_review(step) && self.is_review(&a.step_id)))
+                        && (a.step_id == step || (reviewer && self.is_review(&a.step_id)))
                 })
                 .map(|a| a.step_id.clone());
             if let Some(id) = waiting {
@@ -1348,10 +1532,10 @@ impl Machine<'_> {
             return;
         }
         let guard = self.guard(step);
-        // A confirmed retry of a team start sends exactly the text it had.
+        // Reuse a prepared discussion message or the exact text of a confirmed retry.
         let retained = guard
             .as_ref()
-            .and_then(|_| self.state_ref(step).pending_message.clone());
+            .and_then(|_| self.state(step).pending_message.take());
         let text = retained.unwrap_or_else(|| self.message(&def));
         self.consume_feedback(step);
         let cwd = self
@@ -1414,7 +1598,16 @@ impl Machine<'_> {
     /// reads both the author's and the verification's report.
     fn team_upstream(&self, team: &WorkflowRunTeam, def: &WorkflowStep) -> Vec<(String, String)> {
         // The edge between topics orders checks. Never send another reviewer's conclusions.
-        let from = if self.is_review(&def.id) {
+        // A disputed report gets the peer evidence as well as the coordinator's question.
+        // Preserve the proposal numbers in blind consultations.
+        let exchange = self
+            .state_ref(&def.id)
+            .feedback
+            .iter()
+            .any(|f| self.consensus(&f.from_step));
+        let from = if exchange {
+            predecessors(self.run, TEAM_SYNTHESIS)
+        } else if self.is_review(&def.id) {
             vec![TEAM_AUTHOR.into(), TEAM_VERIFIER.into()]
         } else {
             predecessors(self.run, &def.id)
@@ -1423,9 +1616,14 @@ impl Machine<'_> {
             .filter(|id| id != TEAM_COORDINATOR)
             .enumerate()
             .filter_map(|(index, id)| {
-                let result = self.state_ref(&id).result.clone()?;
-                let truncated = team.truncated.iter().any(|s| *s == id);
-                let title = if def.id == TEAM_SYNTHESIS
+                if id == def.id {
+                    return None;
+                }
+                let (result, missing) =
+                    reports::read(self.home, &self.run.id, self.state_ref(&id))?;
+                let truncated =
+                    missing || (result.len() <= PREVIEW_BYTES + 3 && team.truncated.contains(&id));
+                let title = if (def.id == TEAM_SYNTHESIS || exchange)
                     && team
                         .policy
                         .as_ref()
@@ -1449,17 +1647,51 @@ impl Machine<'_> {
             .member(&def.id)
             .map_or(WorkflowTeamRole::Specialist, |m| m.role);
         let upstream = self.team_upstream(team, def);
+        let review: Vec<(String, String)> = if self.consensus(&def.id) {
+            def.send_back
+                .iter()
+                .enumerate()
+                .map(|(i, id)| {
+                    let title = if team
+                        .policy
+                        .as_ref()
+                        .is_some_and(|p| p.route == TeamRoute::Consult)
+                    {
+                        format!("Proposal {}", (b'A' + i as u8) as char)
+                    } else {
+                        self.step(id).title.clone()
+                    };
+                    (format!("P{}", i + 1), title)
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         let context = texts::Context {
             workflow: &self.run.template.name,
             step: &def.title,
             upstream: &upstream,
-            review: &[],
+            review: &review,
         };
         let specialists: Vec<(String, String, String)> = match (&self.run.template.team, role) {
             (Some(saved), WorkflowTeamRole::Coordinator) => saved
                 .specialists
                 .iter()
-                .map(|s| (s.id.clone(), s.title.clone(), s.prompt.clone()))
+                .map(|s| {
+                    let title = if saved.required(&s.id) {
+                        format!(
+                            "{} ({})",
+                            s.title,
+                            match self.lang {
+                                Lang::Zh => "必参加",
+                                Lang::En => "required",
+                            }
+                        )
+                    } else {
+                        s.title.clone()
+                    };
+                    (s.id.clone(), title, s.prompt.clone())
+                })
                 .collect(),
             _ => Vec::new(),
         };
@@ -1516,8 +1748,18 @@ impl Machine<'_> {
                     let from = self.step(&f.from_step);
                     texts::FeedbackText {
                         from: source,
-                        round: f.round,
-                        limit: from.send_back_limit,
+                        round: if self.consensus(&from.id) {
+                            state.sent_back
+                        } else if self.is_review(&from.id) {
+                            self.used_limit(&from.id)
+                        } else {
+                            f.round
+                        },
+                        limit: if self.consensus(&from.id) {
+                            def.send_back_limit
+                        } else {
+                            from.send_back_limit
+                        },
                         comments: from.carry_feedback.then_some(&f.comments[..]),
                     }
                 })
@@ -1531,16 +1773,23 @@ impl Machine<'_> {
     /// The labelled message for the step's next round.
     fn message(&self, def: &WorkflowStep) -> String {
         if let Some(team) = &self.run.team
-            && team.mode != arco_proto::rpc::WorkflowTeamMode::Custom
+            && (team.mode != arco_proto::rpc::WorkflowTeamMode::Custom
+                || self
+                    .member(&def.id)
+                    .is_some_and(|m| m.role != WorkflowTeamRole::Custom))
         {
             return self.team_message(team, def);
         }
         let state = self.state_ref(&def.id);
         let upstream: Vec<(String, String)> = predecessors(self.run, &def.id)
             .into_iter()
+            .filter(|id| self.run.team.is_none() || id != TEAM_COORDINATOR)
             .filter_map(|id| {
                 let previous = self.state_ref(&id);
-                let mut result = previous.result.clone()?;
+                let (mut result, cut) = reports::read(self.home, &self.run.id, previous)?;
+                if cut {
+                    result.push_str(texts::omitted(self.lang));
+                }
                 if let Some(path) = &previous.cwd
                     && previous.cwd != state.cwd
                 {
@@ -1655,6 +1904,16 @@ impl Machine<'_> {
             state.sent_back += 1;
             if state.status == S::Done {
                 state.status = S::Pending;
+            }
+        }
+        // Preparing one specialist's next turn advances its round. Build the
+        // whole batch against the completed rounds while report checks still match.
+        if targets.len() > 1 && self.consensus(step) {
+            for target in &targets {
+                if self.state_ref(target).pending_message.is_none() {
+                    let message = self.message(self.step(target));
+                    self.state(target).pending_message = Some(message);
+                }
             }
         }
         for target in &targets {

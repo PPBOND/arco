@@ -98,6 +98,10 @@ fn path(home: &Home, kind: &str, id: &str) -> Result<PathBuf> {
 #[derive(Deserialize, Serialize)]
 #[serde(untagged)]
 enum TemplateFile<T> {
+    Roster {
+        #[serde(rename = "rosterTeam")]
+        template: T,
+    },
     Custom {
         #[serde(rename = "customTeam")]
         template: T,
@@ -107,7 +111,24 @@ enum TemplateFile<T> {
 }
 
 pub(super) fn save_template(home: &Home, template: &WorkflowTemplate) -> Result<()> {
-    let file = if template.team.as_ref().and_then(|t| t.custom) == Some(true) {
+    let file = if template.team.as_ref().is_some_and(|t| {
+        t.profile_only == Some(true)
+            || t.custom_coordination.is_some()
+            || t.consensus == Some(true)
+            || t.specialist_links.as_ref().is_some_and(|m| !m.is_empty())
+            || t.required_specialists
+                .as_ref()
+                .is_some_and(|m| !m.is_empty())
+            || t.specialist_aliases.as_ref().is_some_and(|m| !m.is_empty())
+            || t.specialist_types.as_ref().is_some_and(|m| !m.is_empty())
+            || t.specialist_modes.as_ref().is_some_and(|m| !m.is_empty())
+    }) {
+        TemplateFile::Roster { template }
+    } else if template
+        .team
+        .as_ref()
+        .is_some_and(|t| t.custom == Some(true))
+    {
         TemplateFile::Custom { template }
     } else {
         TemplateFile::Plain(template)
@@ -121,7 +142,9 @@ fn read<T: DeserializeOwned>(file: &Path, kind: &str) -> Result<Option<T>> {
     }
     Ok(
         Home::read_json::<TemplateFile<T>>(file)?.map(|value| match value {
-            TemplateFile::Custom { template } | TemplateFile::Plain(template) => template,
+            TemplateFile::Roster { template }
+            | TemplateFile::Custom { template }
+            | TemplateFile::Plain(template) => template,
         }),
     )
 }

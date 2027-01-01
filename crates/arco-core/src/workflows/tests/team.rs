@@ -41,7 +41,15 @@ fn team_for(agent: &str) -> WorkflowTemplate {
         steps: Vec::new(),
         updated_at: 0,
         team: Some(WorkflowTeam {
+            profile_only: None,
+            custom_coordination: None,
             custom: None,
+            consensus: None,
+            required_specialists: None,
+            specialist_aliases: None,
+            specialist_types: None,
+            specialist_modes: None,
+            specialist_links: None,
             coordinator: role("coordinator", "Coordinator", a),
             specialists: vec![
                 role("payment", "Payment", a),
@@ -79,6 +87,7 @@ impl Fixture {
     async fn preview(&self, saved: &WorkflowTemplate, mode: Mode) -> Result<WorkflowTeamPreview> {
         self.core
             .preview_team(WorkflowTeamPreviewParams {
+                specialist_id: None,
                 policy: None,
                 template_id: saved.id.clone(),
                 template_updated_at: saved.updated_at,
@@ -97,6 +106,9 @@ impl Fixture {
     ) -> Result<WorkflowRun> {
         let preview = self.preview(saved, mode).await?;
         let mut start = WorkflowTeamStart {
+            include_origin_context: None,
+            specialist_id: None,
+            origin_thread_id: None,
             confirm_execution: None,
             policy: None,
             mode,
@@ -190,7 +202,7 @@ async fn custom_template_storage_hides_the_graph_from_old_hosts_and_reads_early_
 }
 
 #[tokio::test]
-async fn team_preview_requires_only_participating_agents_but_enforces_policy_everywhere() {
+async fn team_preview_requires_only_participating_agents() {
     let f = fixture(&[]);
     let mut saved = f.save_team(custom_template());
     // Simulate a removed ACP agent without changing the fixture registry.
@@ -201,9 +213,6 @@ async fn team_preview_requires_only_participating_agents_but_enforces_policy_eve
     assert!(f.preview(&saved, Mode::Implementation).await.is_ok());
     assert!(f.preview(&saved, Mode::Custom).await.is_err());
 
-    saved.steps[0].agent_id = Some(POLICY_AGENT.into());
-    store::save_template(&f.core.home, &saved).unwrap();
-    assert!(f.preview(&saved, Mode::Analysis).await.is_err());
     saved.steps[0].agent_id = Some(AGENT.into());
     saved.team.as_mut().unwrap().coordinator.agent_id = Some("removed".into());
     store::save_template(&f.core.home, &saved).unwrap();
@@ -218,10 +227,283 @@ async fn team_preview_requires_only_participating_agents_but_enforces_policy_eve
             .check_template_for_mode(&saved, Mode::Analysis, TeamRoute::Consult)
             .is_err()
     );
-    saved.team.as_mut().unwrap().coordinator.agent_id = Some(POLICY_AGENT.into());
-    store::save_template(&f.core.home, &saved).unwrap();
-    assert!(f.preview(&saved, Mode::Custom).await.is_err());
     assert_eq!(f.script.lock().unwrap().sessions, 0);
+}
+
+#[tokio::test]
+async fn antigravity_runs_fixed_steps_without_inventing_turbo_and_keeps_explicit_settings() {
+    let f = fixture_for(
+        "antigravity",
+        &[("Inspect", &[Some("report")]), ("Verify", &[Some("ok")])],
+    );
+    let mut template = parallel_review(3);
+    let mut first = role("one", "Inspect", Some("antigravity"));
+    first.next.push("two".into());
+    let mut next = role("two", "Verify", Some("antigravity"));
+    next.options = BTreeMap::from([
+        ("mode".into(), "plan".into()),
+        ("model".into(), "gemini-4-neon".into()),
+        ("thought_level".into(), "xhigh".into()),
+    ]);
+    let explicit = next.options.clone();
+    template.steps = vec![first, next];
+    let run = f.start(template).await;
+    f.wait(&run.id, is(WorkflowRunStatus::Done)).await;
+    let script = f.script.lock().unwrap();
+    assert_eq!(script.started_with.len(), 2);
+    assert!(!script.started_with[0].contains_key("mode"));
+    for (k, v) in explicit {
+        assert_eq!(script.started_with[1].get(&k), Some(&v));
+    }
+}
+
+#[tokio::test]
+async fn antigravity_team_roles_require_confirmation_and_keep_their_account() {
+    for id in ["antigravity", "antigravity-0123456789abcdef"] {
+        let f = fixture_for(id, &[("Draft", &[Some("ok")])]);
+        f.script.lock().unwrap().reports = Some(mode_option("plan"));
+        let mut template = team_for(id);
+        template.team.as_mut().unwrap().custom = Some(true);
+        let mut step = role("draft", "Draft", Some(id));
+        step.options.insert("mode".into(), "plan".into());
+        template.steps.push(step);
+        let saved = f.save_team(template);
+        for mode in [Mode::Custom, Mode::Analysis, Mode::Implementation] {
+            let preview = f.preview(&saved, mode).await.unwrap();
+            let lead = &preview.members[0];
+            assert_eq!(lead.agent_id.as_deref(), Some(id));
+            assert!(lead.needs_confirmation);
+            assert!(
+                f.launch_with(&saved, mode, |s, _| s.acknowledged.clear())
+                    .await
+                    .is_err()
+            );
+        }
+        assert_eq!(f.script.lock().unwrap().sessions, 0);
+        let run = f
+            .launch_with(&saved, Mode::Custom, |_, _| {})
+            .await
+            .unwrap();
+        f.wait(&run.id, is(WorkflowRunStatus::Done)).await;
+        let script = f.script.lock().unwrap();
+        assert_eq!(script.started_with.len(), 1);
+        assert_eq!(script.started_with[0]["mode"], "plan");
+    }
+}
+
+#[tokio::test]
+async fn shared_specialists_update_both_ways_but_keep_local_modes_and_ids() {
+    let f = fixture(&[]);
+    let mut a = team_template();
+    a.team.as_mut().unwrap().specialist_modes =
+        Some(BTreeMap::from([("payment".into(), Mode::Analysis)]));
+    let a = f.save_team(a);
+    let prior = f.preview(&a, Mode::Analysis).await.unwrap();
+    let read = |id: &str| {
+        f.core
+            .workflow_templates()
+            .unwrap()
+            .templates
+            .into_iter()
+            .find(|t| t.id == id)
+            .unwrap()
+    };
+    let mut b = team_template();
+    b.id = "second".into();
+    let key = a.team.as_ref().unwrap().specialist_key(&a, "payment");
+    let team = b.team.as_mut().unwrap();
+    team.specialists[0].id = "other".into();
+    team.specialist_links = Some(BTreeMap::from([("other".into(), key)]));
+    team.specialist_modes = Some(BTreeMap::from([("other".into(), Mode::Implementation)]));
+    let mut b = f.save_team(b);
+    let stale = read("team");
+    assert!(f.preview(&a, Mode::Analysis).await.is_err());
+    let role = &mut b.team.as_mut().unwrap().specialists[0];
+    role.title = "Billing".into();
+    role.prompt = "Only examine invoices".into();
+    role.options.insert("mode".into(), "plan".into());
+    b.team.as_mut().unwrap().specialist_aliases =
+        Some(BTreeMap::from([("other".into(), "Auditor".into())]));
+    b.team.as_mut().unwrap().specialist_types =
+        Some(BTreeMap::from([("other".into(), "Billing QA".into())]));
+    let b = f.save_team(b);
+    let mut a = read("team");
+    assert_eq!(
+        a.team
+            .as_ref()
+            .unwrap()
+            .specialist_aliases
+            .as_ref()
+            .unwrap()["payment"],
+        "Auditor"
+    );
+    assert_eq!(
+        a.team.as_ref().unwrap().specialist_types.as_ref().unwrap()["payment"],
+        "Billing QA"
+    );
+    assert!(f.core.save_workflow_template(stale).is_err());
+    assert_eq!(
+        a.team.as_ref().unwrap().specialists[0].prompt,
+        "Only examine invoices"
+    );
+    assert_eq!(
+        a.team.as_ref().unwrap().specialists[0].options["mode"],
+        "plan"
+    );
+    assert!(
+        !f.preview(&a, Mode::Implementation)
+            .await
+            .unwrap()
+            .members
+            .iter()
+            .any(|m| m.role_id == "payment")
+    );
+    assert!(
+        !f.preview(&b, Mode::Analysis)
+            .await
+            .unwrap()
+            .members
+            .iter()
+            .any(|m| m.role_id == "other")
+    );
+    assert!(
+        f.preview(&b, Mode::Implementation)
+            .await
+            .unwrap()
+            .members
+            .iter()
+            .any(|m| m.role_id == "other")
+    );
+    a.team.as_mut().unwrap().specialists[0].title = "Invoices".into();
+    f.save_team(a);
+    assert_eq!(
+        prior
+            .members
+            .iter()
+            .find(|m| m.role_id == "payment")
+            .unwrap()
+            .title,
+        "Payment"
+    );
+    let mut b = read("second");
+    assert_eq!(b.team.as_ref().unwrap().specialists[0].title, "Invoices");
+    b.team.as_mut().unwrap().specialist_links = Some(BTreeMap::new());
+    b.team.as_mut().unwrap().specialists[0].title = "Local only".into();
+    f.save_team(b);
+    assert_eq!(read("team").team.unwrap().specialists[0].title, "Invoices");
+}
+
+#[test]
+fn ux_audit_stale_new_link() {
+    let f = fixture(&[]);
+    let a = f.save_team(team_template());
+    let key = a.team.as_ref().unwrap().specialist_key(&a, "payment");
+    let draft = |id: &str| {
+        let mut t = team_template();
+        t.id = id.into();
+        t.team.as_mut().unwrap().specialist_links =
+            Some(BTreeMap::from([("payment".into(), key.clone())]));
+        t
+    };
+    let mut b = f.save_team(draft("second"));
+    let c = draft("third");
+    b.team.as_mut().unwrap().specialist_links = Some(BTreeMap::new());
+    f.save_team(b);
+
+    let read = || f.core.saved_template("team").unwrap().unwrap();
+    let mut a = read();
+    a.team.as_mut().unwrap().specialists[0].send_back_limit = 1;
+    let mut a = f.save_team(a);
+    assert_eq!(a.team.as_ref().unwrap().specialist_key(&a, "payment"), key);
+    a.team.as_mut().unwrap().specialists[0].prompt = "Updated role".into();
+    let a = f.save_team(a);
+    assert_ne!(a.team.as_ref().unwrap().specialist_key(&a, "payment"), key);
+    assert_eq!(read().team.unwrap().specialists[0].prompt, "Updated role");
+    let error = f.core.save_workflow_template(c).unwrap_err();
+    assert!(error.message.contains("shared specialist changed"));
+    assert_eq!(read(), a);
+    assert!(f.core.saved_template("third").unwrap().is_none());
+}
+
+#[test]
+fn first_link_reads_directory_fields_even_when_the_picker_used_a_custom_step() {
+    for (source, delivery) in [("aaa", "zzz"), ("zzz", "aaa")] {
+        let f = fixture(&[]);
+        let mut a = team_template();
+        a.id = source.into();
+        let team = a.team.as_mut().unwrap();
+        team.specialists[0].title = "Billing".into();
+        team.specialists[0].prompt = "Check invoices".into();
+        team.specialists[0]
+            .options
+            .insert("model".into(), "fast".into());
+        team.specialist_aliases = Some(BTreeMap::from([("payment".into(), "Auditor".into())]));
+        team.specialist_types = Some(BTreeMap::from([("payment".into(), "Finance".into())]));
+        let a = f.save_team(a);
+        let key = a.team.as_ref().unwrap().specialist_key(&a, "payment");
+
+        let mut b = custom_template();
+        b.id = delivery.into();
+        b.team.as_mut().unwrap().specialist_links =
+            Some(BTreeMap::from([("draft".into(), key.clone())]));
+        let b = f.save_team(b);
+        assert_eq!(b.steps[0].title, "Billing");
+        assert!(b.team.as_ref().unwrap().specialist_types.is_none());
+        let read = |id| f.core.saved_template(id).unwrap().unwrap();
+        let owner = read(source);
+
+        let mut c = team_template();
+        let team = c.team.as_mut().unwrap();
+        team.specialists[0].id = "local".into();
+        team.specialists[0].send_back_limit = 1;
+        team.specialist_links = Some(BTreeMap::from([(
+            "local".into(),
+            b.team.as_ref().unwrap().specialist_key(&b, "draft"),
+        )]));
+        let mut c = f.save_team(c);
+        assert_eq!(read(source), owner);
+        assert_eq!(read(delivery), b);
+        let team = c.team.as_mut().unwrap();
+        assert_eq!(team.specialists[0].prompt, "Check invoices");
+        assert_eq!(team.specialists[0].options["model"], "fast");
+        assert_eq!(team.specialists[0].send_back_limit, 1);
+        assert_eq!(
+            team.specialist_aliases.as_ref().unwrap()["local"],
+            "Auditor"
+        );
+        assert_eq!(team.specialist_types.as_ref().unwrap()["local"], "Finance");
+
+        team.specialist_aliases = Some(BTreeMap::new());
+        team.specialist_types = Some(BTreeMap::new());
+        let c = f.save_team(c);
+        let fresh = c.team.as_ref().unwrap().specialist_key(&c, "local");
+        assert_ne!(fresh, key);
+        let owner = read(source).team.unwrap();
+        assert!(owner.specialist_aliases.unwrap().is_empty());
+        assert!(owner.specialist_types.unwrap().is_empty());
+        assert_eq!(owner.specialist_links.unwrap()["payment"], fresh);
+        let b = read(delivery);
+        assert_eq!(b.team.as_ref().unwrap().specialist_key(&b, "draft"), fresh);
+    }
+}
+
+#[test]
+fn an_interrupted_shared_save_finishes_before_the_next_read() {
+    let f = fixture(&[]);
+    let mut a = team_template();
+    a.updated_at = 42;
+    let mut b = a.clone();
+    b.id = "peer".into();
+    store::save(
+        &f.core.home,
+        "template-updates",
+        "pending",
+        &[a.clone(), b.clone()],
+    )
+    .unwrap();
+    store::save_template(&f.core.home, &a).unwrap();
+    assert_eq!(f.core.saved_template("peer").unwrap(), Some(b));
+    assert_eq!(f.core.workflow_templates().unwrap().templates.len(), 2);
 }
 
 #[tokio::test]
@@ -357,6 +639,97 @@ async fn an_analysis_with_no_specialist_ends_on_the_direct_answer() {
     assert_eq!(f.script.lock().unwrap().sessions, 1);
     let first = &f.received("Coordinator")[0];
     assert!(first.contains("payment: Payment") && first.contains("arco-plan"));
+}
+
+#[tokio::test]
+async fn synthesis_receives_complete_utf8_and_a_label_only_for_cut_reports() {
+    let selected = plan("", &["payment", "tests"]);
+    let prefix = "证".repeat(1365); // 4095 bytes, with room for one ASCII byte.
+    let exact = format!("{prefix}!");
+    let longer = format!("{prefix}据末尾");
+    let f = fixture(&[
+        ("Coordinator", &[Some(&selected)]),
+        ("Payment", &[Some(&exact)]),
+        ("Tests", &[Some(&longer)]),
+        ("Synthesis", &[Some("summary")]),
+    ]);
+    let run = f.launch(Mode::Analysis).await;
+    let done = f.wait(&run.id, is(WorkflowRunStatus::Done)).await;
+    assert_eq!(done.team.unwrap().truncated, ["tests"]);
+    let message = &f.received("Synthesis")[0];
+    assert!(message.contains(&exact));
+    assert!(message.contains(&longer));
+    assert!(!message.contains("incomplete report"));
+}
+
+#[tokio::test]
+async fn synthesis_keeps_utf8_report_ends_and_short_reports_under_a_shared_budget() {
+    let selected = plan("", &["payment", "tests", "docs"]);
+    let first = format!("START_A{}END_A", "说明".repeat(60000));
+    let second = format!("START_B{}END_B", "审查".repeat(35000));
+    let short = "结论".repeat(1600);
+    let f = fixture(&[
+        ("Coordinator", &[Some(&selected)]),
+        ("Payment", &[Some(&first)]),
+        ("Tests", &[Some(&second)]),
+        ("Docs", &[Some(&short)]),
+        ("Synthesis", &[Some("ok")]),
+    ]);
+    let run = f.launch(Mode::Analysis).await;
+    let done = f.wait(&run.id, is(WorkflowRunStatus::Done)).await;
+    let msg = &f.received("Synthesis")[0];
+    for marker in [
+        "START_A",
+        "END_A",
+        "START_B",
+        "END_B",
+        short.as_str(),
+        "middle omitted",
+    ] {
+        assert!(msg.contains(marker));
+    }
+    assert!(msg.len() <= reports::BUDGET + 4096);
+    assert!(state(&done, "payment").result.as_ref().unwrap().len() <= 4096);
+}
+
+#[tokio::test]
+async fn a_custom_handoff_reads_the_full_report_after_reopening_the_run() {
+    let body = format!(
+        "{}MIDDLE EVIDENCE{}FINAL",
+        "前".repeat(9000),
+        "后".repeat(9000)
+    );
+    let f = fixture(&[("Draft", &[Some(&body)]), ("Next", &[Some("ok")])]);
+    let mut t = custom_template();
+    t.start = vec!["draft".into(), "gate".into()];
+    t.steps[0].next.push("next".into());
+    let mut gate = role("gate", "Gate", None);
+    gate.next.push("next".into());
+    t.steps.extend([gate, role("next", "Next", Some(AGENT))]);
+    let saved = f.save_team(t);
+    let run = f
+        .launch_with(&saved, Mode::Custom, |_, _| {})
+        .await
+        .unwrap();
+    let waiting = f
+        .wait(&run.id, |r| {
+            state(r, "draft").status == WorkflowStepStatus::Done
+        })
+        .await;
+    let mut book = f.core.workflows.book.lock().unwrap();
+    book.runs.remove(&run.id);
+    drop(book);
+    f.core
+        .decide_workflow(WorkflowDecideParams {
+            run_id: run.id.clone(),
+            step_id: "gate".into(),
+            decision: WorkflowDecision::Approve,
+            note: None,
+            run_version: Some(waiting.updated_at),
+        })
+        .unwrap();
+    f.wait(&run.id, is(WorkflowRunStatus::Done)).await;
+    assert!(f.received("Next")[0].contains(&body));
 }
 
 #[tokio::test]
@@ -665,6 +1038,7 @@ async fn a_start_needs_the_exact_preview_and_every_confirmation() {
     // A model must be one the role's agent offers, for a role in this launch.
     for (role, model) in [("nobody", "m"), ("coordinator", "fast"), ("author", "fast")] {
         let params = WorkflowTeamPreviewParams {
+            specialist_id: None,
             policy: None,
             template_id: saved.id.clone(),
             template_updated_at: saved.updated_at,
@@ -680,6 +1054,9 @@ async fn a_start_needs_the_exact_preview_and_every_confirmation() {
         cwd: f.cwd(),
         task: Some(WorkflowTask::Team {
             team: WorkflowTeamStart {
+                include_origin_context: None,
+                specialist_id: None,
+                origin_thread_id: None,
                 confirm_execution: None,
                 policy: None,
                 mode: Mode::Implementation,
@@ -1497,6 +1874,7 @@ async fn launch_model_override_drops_only_dependent_reasoning_and_validates_save
     let preview = f
         .core
         .preview_team(WorkflowTeamPreviewParams {
+            specialist_id: None,
             policy: None,
             template_id: saved.id.clone(),
             template_updated_at: saved.updated_at,
@@ -1531,7 +1909,8 @@ async fn launch_model_override_drops_only_dependent_reasoning_and_validates_save
 
 #[tokio::test]
 async fn magpie_preview_binds_the_meaning_of_full_access_and_distinguishes_pending_effort() {
-    let f = fixture_for("magpie", &[]);
+    let answer = plan("done", &[]);
+    let f = fixture_for("magpie", &[("Coordinator", &[Some(&answer)])]);
     f.script.lock().unwrap().model_menus = true;
     let mut template = team_for("magpie");
     template.team.as_mut().unwrap().coordinator.options = BTreeMap::from([
@@ -1558,10 +1937,28 @@ async fn magpie_preview_binds_the_meaning_of_full_access_and_distinguishes_pendi
     let lead = &mut template.team.as_mut().unwrap().coordinator;
     lead.options.insert("thinking_level".into(), "high".into());
     let saved = f.save_team(template);
+    let pending = f.preview(&saved, Mode::Analysis).await.unwrap();
+    assert!(pending.effort_pending.is_some());
     assert!(
-        f.launch_with(&saved, Mode::Analysis, |_, _| {})
+        f.launch_with(&saved, Mode::Analysis, |s, _| s.acknowledged.clear())
             .await
             .is_err()
+    );
+    assert_eq!(f.script.lock().unwrap().sessions, 0);
+    let live=serde_json::from_value(serde_json::json!([
+        {"id":"mode","name":"Permissions","category":"mode","currentValue":"full-access","choices":[{"value":"full-access","name":"Full Access"}]},
+        {"id":"model","name":"Model","category":"model","currentValue":"fable","choices":[]},
+        {"id":"thinking_level","name":"Effort","category":"thought_level","currentValue":"high","choices":[]}
+    ])).unwrap();
+    f.script.lock().unwrap().reports = Some(live);
+    let run = f
+        .launch_with(&saved, Mode::Analysis, |_, _| {})
+        .await
+        .unwrap();
+    f.wait(&run.id, is(WorkflowRunStatus::Done)).await;
+    assert_eq!(
+        f.script.lock().unwrap().started_with[0]["thinking_level"],
+        "high"
     );
     let mut template = saved;
     template
@@ -1573,7 +1970,7 @@ async fn magpie_preview_binds_the_meaning_of_full_access_and_distinguishes_pendi
         .insert("model".into(), "basic".into());
     let saved = f.save_team(template);
     assert!(f.preview(&saved, Mode::Analysis).await.is_err());
-    assert_eq!(f.script.lock().unwrap().sessions, 0);
+    assert_eq!(f.script.lock().unwrap().sessions, 1);
 }
 
 #[tokio::test]
@@ -1593,6 +1990,7 @@ async fn team_effort_is_model_scoped_preview_bound_and_reaches_only_its_recipien
     let preview = f.preview(&saved, Mode::Analysis).await.unwrap();
     assert_eq!(preview.members[0].options["thinking_budget"], "medium");
     let params = |role: &str, value: &str| WorkflowTeamPreviewParams {
+        specialist_id: None,
         mode: Mode::Analysis,
         template_id: saved.id.clone(),
         template_updated_at: saved.updated_at,
@@ -1637,6 +2035,9 @@ async fn team_effort_is_model_scoped_preview_bound_and_reaches_only_its_recipien
         isolate_parallel: None,
         task: Some(WorkflowTask::Team {
             team: WorkflowTeamStart {
+                include_origin_context: None,
+                specialist_id: None,
+                origin_thread_id: None,
                 confirm_execution: None,
                 policy,
                 mode: p.mode,
@@ -2040,6 +2441,10 @@ fn plan_text(body: &str) -> String {
 #[test]
 fn absent_team_fields_are_left_out_rather_than_null() {
     let team = WorkflowRunTeam {
+        context_messages: None,
+        context_truncated: None,
+        result_sent: None,
+        origin_thread_id: None,
         evidence: None,
         policy: None,
         assignments: vec![],
@@ -2065,4 +2470,731 @@ fn absent_team_fields_are_left_out_rather_than_null() {
     }
     let back: WorkflowRunTeam = serde_json::from_value(json).unwrap();
     assert_eq!(back, team);
+}
+
+async fn origin(f: &Fixture) -> String {
+    let (summary, actor) = f
+        .core
+        .start(ThreadStartParams {
+            parent_id: None,
+            agent_id: AGENT.into(),
+            cwd: f.cwd(),
+            content: vec![ContentBlock::Text {
+                text: "Original question".into(),
+            }],
+            options: Default::default(),
+            client_message_id: None,
+            recover_only: None,
+        })
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while actor.header().thread.status != ThreadStatus::Idle {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    summary.id
+}
+
+#[tokio::test]
+async fn explicit_return_uses_only_the_bound_conversation_and_preserves_the_report() {
+    let answer = format!(
+        "Conclusion\n{}\n[design](docs/plan.md)\n{}\nhttps://example.org/result",
+        "文".repeat(3000),
+        "述".repeat(3000)
+    );
+    let f = fixture(&[
+        ("", &[Some("Ready")]),
+        ("Coordinator", &[Some(&plan(&answer, &[]))]),
+    ]);
+    let parent = origin(&f).await;
+    let saved = f.save_team(team_template());
+    let run = f
+        .launch_with(&saved, Mode::Analysis, |s, _| {
+            s.include_origin_context = Some(true);
+            s.origin_thread_id = Some(parent.clone())
+        })
+        .await
+        .unwrap();
+    let run = f
+        .wait(&run.id, |r| r.status == WorkflowRunStatus::Done)
+        .await;
+    let list = |id| {
+        f.core
+            .workflow_runs(WorkflowRunsParams {
+                origin_thread_id: Some(id),
+                ..Default::default()
+            })
+            .unwrap()
+            .runs
+    };
+    assert!(
+        run.team
+            .as_ref()
+            .unwrap()
+            .context_messages
+            .is_some_and(|n| n > 0)
+    );
+    assert!(f.received("Coordinator")[0].contains("Ready"));
+    let view = |version| {
+        f.core
+            .workflow_delivery(arco_proto::rpc::WorkflowDeliveryParams {
+                run_id: run.id.clone(),
+                run_version: version,
+            })
+    };
+    assert!(view(run.updated_at - 1).is_err());
+    let report = view(run.updated_at).unwrap();
+    assert_eq!(report.reports.len(), 1);
+    let first = &report.reports[0];
+    assert!(first.terminal && !first.truncated);
+    assert!(first.body.contains("docs/plan.md"));
+    assert_eq!(first.links, ["docs/plan.md", "https://example.org/result"]);
+    assert!(
+        !state(&run, "coordinator")
+            .result
+            .as_ref()
+            .unwrap()
+            .contains("docs/plan.md")
+    );
+    assert_eq!(list(parent.clone())[0].id, run.id);
+    assert!(list("another".into()).is_empty());
+    assert_eq!(f.script.lock().unwrap().sent.len(), 2);
+    let (a, b) = tokio::join!(
+        f.core.send_team_result(run.id.clone()),
+        f.core.send_team_result(run.id.clone())
+    );
+    assert_ne!(a.is_ok(), b.is_ok(), "{a:?} {b:?}");
+    assert_eq!(
+        list(parent)[0].team.as_ref().unwrap().result_sent,
+        Some(true)
+    );
+    let script = f.script.lock().unwrap();
+    assert_eq!(script.sent.len(), 3);
+    assert!(script.sent[2].contains(TASK) && script.sent[2].contains(&answer));
+    assert!(!script.sent[2].contains("arco-plan"));
+}
+
+#[tokio::test]
+async fn ux_audit_return_short_report() {
+    let summary = format!("START_L{}END_L", "证".repeat(54_996));
+    let evidence = format!(
+        "START_R{}\n\n[Checklist](docs/critical.md)\n\n{}END_R",
+        "据".repeat(27_498),
+        "据".repeat(27_498)
+    );
+    let f = fixture(&[
+        ("", &[Some("Ready")]),
+        (
+            "Coordinator",
+            &[Some(&plan("Choose", &["payment", "tests"]))],
+        ),
+        ("Payment", &[Some("TINY_RISK")]),
+        ("Tests", &[Some(&evidence)]),
+        ("Synthesis", &[Some(&summary)]),
+    ]);
+    let parent = origin(&f).await;
+    let saved = f.save_team(team_template());
+    let run = f
+        .launch_with(&saved, Mode::Analysis, |s, _| {
+            s.origin_thread_id = Some(parent)
+        })
+        .await
+        .unwrap();
+    f.wait(&run.id, is(WorkflowRunStatus::Done)).await;
+    assert!(f.received("Synthesis")[0].contains("TINY_RISK"));
+    let details = f
+        .core
+        .workflow_delivery(arco_proto::rpc::WorkflowDeliveryParams {
+            run_id: run.id.clone(),
+            run_version: f.core.workflow_run(&run.id).unwrap().updated_at,
+        })
+        .unwrap();
+    assert_eq!(
+        details
+            .reports
+            .iter()
+            .map(|r| r.truncated)
+            .collect::<Vec<_>>(),
+        [true, false, true]
+    );
+    f.core.send_team_result(run.id).await.unwrap();
+    let script = f.script.lock().unwrap();
+    let result = script.sent.last().unwrap();
+    assert!(result.len() <= reports::BUDGET);
+    assert_eq!(result.matches("middle omitted").count(), 2);
+    assert!(result.contains("docs/critical.md"));
+    assert_eq!(details.reports[2].links, ["docs/critical.md"]);
+    for row in &details.reports {
+        assert!(result.contains(&row.body));
+    }
+    assert!(!result.contains("arco-plan"));
+    let mut rest = result.as_str();
+    for marker in [TASK, "START_L", "END_L", "TINY_RISK", "START_R", "END_R"] {
+        rest = rest
+            .split_once(marker)
+            .unwrap_or_else(|| panic!("Missing {marker}"))
+            .1;
+    }
+}
+
+#[tokio::test]
+async fn custom_return_lists_all_delivery_reports_in_order_before_intermediate_reports() {
+    let f = fixture(&[
+        ("", &[Some("Ready")]),
+        ("Draft", &[Some("SOURCE_REPORT")]),
+        ("First", &[Some("APPROVED_REPORT")]),
+        ("Second", &[Some("OTHER_REPORT")]),
+    ]);
+    let parent = origin(&f).await;
+    let mut t = custom_template();
+    t.steps[0].next = vec!["first".into(), "second".into()];
+    let mut first = role("first", "First", Some(AGENT));
+    first.next.push("gate".into());
+    t.steps.extend([
+        first,
+        role("second", "Second", Some(AGENT)),
+        role("gate", "Gate", None),
+    ]);
+    let saved = f.save_team(t);
+    let run = f
+        .launch_with(&saved, Mode::Custom, |s, _| {
+            s.origin_thread_id = Some(parent)
+        })
+        .await
+        .unwrap();
+    let waiting = f
+        .wait(&run.id, |r| {
+            state(r, "gate").status == WorkflowStepStatus::AwaitingDecision
+                && state(r, "second").status == WorkflowStepStatus::Done
+        })
+        .await;
+    let view = |version| {
+        f.core
+            .workflow_delivery(arco_proto::rpc::WorkflowDeliveryParams {
+                run_id: run.id.clone(),
+                run_version: version,
+            })
+    };
+    assert!(view(waiting.updated_at).is_err());
+    f.core
+        .decide_workflow(WorkflowDecideParams {
+            run_id: run.id.clone(),
+            step_id: "gate".into(),
+            decision: WorkflowDecision::Approve,
+            note: None,
+            run_version: Some(waiting.updated_at),
+        })
+        .unwrap();
+    let done = f.wait(&run.id, is(WorkflowRunStatus::Done)).await;
+    let details = view(done.updated_at).unwrap();
+    assert_eq!(
+        details
+            .reports
+            .iter()
+            .map(|r| (r.step_id.as_str(), r.terminal))
+            .collect::<Vec<_>>(),
+        [("first", true), ("second", true), ("draft", false)]
+    );
+    f.core.send_team_result(run.id).await.unwrap();
+    let script = f.script.lock().unwrap();
+    let result = script.sent.last().unwrap();
+    let reports: Vec<_> = result
+        .lines()
+        .filter(|line| line.ends_with("_REPORT"))
+        .collect();
+    assert_eq!(
+        reports,
+        ["APPROVED_REPORT", "OTHER_REPORT", "SOURCE_REPORT"]
+    );
+}
+
+#[tokio::test]
+async fn specialist_mention_starts_a_guarded_child_without_a_team_run() {
+    let f = fixture(&[("", &[Some("Ready")]), ("Payment", &[Some("Done")])]);
+    let parent = origin(&f).await;
+    let saved = f.save_team(team_template());
+    let mut p = WorkflowTeamPreviewParams {
+        specialist_id: Some("unknown".into()),
+        template_id: saved.id.clone(),
+        template_updated_at: saved.updated_at,
+        cwd: f.cwd(),
+        mode: Mode::Custom,
+        models: Default::default(),
+        policy: None,
+    };
+    assert!(f.core.preview_team(p.clone()).await.is_err());
+    p.specialist_id = Some("payment".into());
+    let preview = f.core.preview_team(p).await.unwrap();
+    assert_eq!(preview.members.len(), 1);
+    let mut params = WorkflowStartParams {
+        template_id: saved.id,
+        template_updated_at: Some(saved.updated_at),
+        cwd: f.cwd(),
+        isolate_parallel: None,
+        task: Some(WorkflowTask::Team {
+            team: WorkflowTeamStart {
+                include_origin_context: None,
+                origin_thread_id: Some(parent.clone()),
+                specialist_id: Some("payment".into()),
+                mode: Mode::Custom,
+                task: TASK.into(),
+                models: Default::default(),
+                supplements: Default::default(),
+                policy: None,
+                confirm_execution: None,
+                preview: "stale".into(),
+                acknowledged: preview
+                    .members
+                    .iter()
+                    .filter(|m| m.needs_confirmation)
+                    .map(|m| m.role_id.clone())
+                    .collect(),
+            },
+        }),
+    };
+    assert!(f.core.start_specialist(params.clone()).await.is_err());
+    if let Some(WorkflowTask::Team { team }) = &mut params.task {
+        team.preview = preview.token;
+    }
+    assert!(f.core.start_workflow(params.clone()).await.is_err());
+    let child = f.core.start_specialist(params).await.unwrap();
+    let link = child.parent.unwrap();
+    assert!(link.delegated);
+    assert_eq!(link.thread_id, parent);
+    let sent = f.script.lock().unwrap().sent.clone();
+    assert_eq!(sent.len(), 2);
+    assert!(
+        sent[1].contains("Brief of Payment")
+            && sent[1].contains(TASK)
+            && !sent[1].contains("Original question")
+    );
+    assert!(
+        f.core
+            .workflow_runs(Default::default())
+            .unwrap()
+            .runs
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn pinned_specialists_cannot_be_skipped_or_cross_modes() {
+    let f = fixture(&[
+        ("Coordinator", &[Some(&plan("Direct answer", &[]))]),
+        ("Docs", &[Some("Report")]),
+        ("Synthesis", &[Some("Summary")]),
+    ]);
+    let mut template = team_template();
+    let team = template.team.as_mut().unwrap();
+    team.required_specialists = Some(vec!["docs".into(), "payment".into()]);
+    team.specialist_modes = Some(BTreeMap::from([("payment".into(), Mode::Implementation)]));
+    let saved = f.save_team(template);
+    let run = f
+        .launch_with(&saved, Mode::Analysis, |_, p| {
+            assert!(
+                !p.members
+                    .iter()
+                    .find(|m| m.role_id == "docs")
+                    .unwrap()
+                    .conditional
+            );
+            assert!(!p.members.iter().any(|m| m.role_id == "payment"));
+        })
+        .await
+        .unwrap();
+    let run = f
+        .wait(&run.id, |r| r.status == WorkflowRunStatus::Done)
+        .await;
+    assert_eq!(ids(&run), vec!["coordinator", "docs", "synthesis"]);
+    assert!(f.received("Synthesis")[0].contains("Report"));
+}
+
+#[test]
+fn recent_origin_text_pairs_prompts_with_answers_and_bounds_utf8() {
+    let mut items = Vec::new();
+    let mut add = |kind| {
+        items.push(arco_proto::Item {
+            id: String::new(),
+            ordinal: 0,
+            ts: None,
+            turn_id: None,
+            kind,
+        })
+    };
+    for n in 0..9 {
+        add(ItemKind::user(vec![ContentBlock::Text {
+            text: format!("question-{n}"),
+        }]));
+        add(ItemKind::AgentMessage {
+            text: format!("answer-{n}"),
+            streaming: false,
+        });
+    }
+    add(ItemKind::Reasoning {
+        text: "not-shared".into(),
+        streaming: false,
+    });
+    add(ItemKind::AgentMessage {
+        text: "in-progress".into(),
+        streaming: true,
+    });
+    let (body, n, cut) = reports::conversation(&items, Lang::En);
+    assert_eq!(n, 12);
+    assert!(cut && body.contains("question-3") && body.ends_with("answer-8"));
+    assert!(
+        !body.contains("answer-2") && !body.contains("not-shared") && !body.contains("in-progress")
+    );
+    items.push(arco_proto::Item {
+        id: String::new(),
+        ordinal: 0,
+        ts: None,
+        turn_id: None,
+        kind: ItemKind::AgentMessage {
+            text: format!("Start {} End", "中".repeat(31000)),
+            streaming: false,
+        },
+    });
+    let (body, _, cut) = reports::conversation(&items, Lang::Zh);
+    assert!(
+        cut && body.len() <= 65536
+            && body.contains("question-8")
+            && body.contains("Start")
+            && body.ends_with("End")
+            && body.contains("省略")
+    );
+}
+
+#[tokio::test]
+async fn inherited_team_permissions_are_bound_to_the_origin_and_rechecked_on_start() {
+    let f = fixture_for(
+        "codex",
+        &[
+            ("", &[Some("Ready")]),
+            ("Coordinator", &[Some(&plan("done", &[]))]),
+        ],
+    );
+    let mut live = f
+        .core
+        .registry()
+        .get("codex")
+        .unwrap()
+        .options(None, &BTreeMap::new())
+        .await
+        .unwrap()
+        .options;
+    let saved = f.save_team(team_for("codex"));
+    for o in &mut live {
+        o.current_value = if o.id == "permissions" {
+            ":danger-full-access"
+        } else {
+            "never"
+        }
+        .into();
+    }
+    f.script.lock().unwrap().reports = Some(live.clone());
+    let (parent, _) = f
+        .core
+        .start(ThreadStartParams {
+            agent_id: "codex".into(),
+            parent_id: None,
+            cwd: f.cwd(),
+            content: vec![ContentBlock::Text {
+                text: "Question".into(),
+            }],
+            options: Default::default(),
+            client_message_id: None,
+            recover_only: None,
+        })
+        .await
+        .unwrap();
+    let preview = |access| WorkflowTeamPreviewParams {
+        specialist_id: None,
+        template_id: saved.id.clone(),
+        template_updated_at: saved.updated_at,
+        mode: Mode::Analysis,
+        cwd: f.cwd(),
+        models: Default::default(),
+        policy: Some(TeamPolicy {
+            access: Some(access),
+            ..Default::default()
+        }),
+    };
+    let inherited = preview(TeamLaunchAccess::Inherit(parent.id.clone()));
+    let grant = f.core.preview_team(inherited.clone()).await.unwrap();
+    assert!(grant.members.iter().all(|m| !m.needs_confirmation
+        && m.options["permissions"] == ":danger-full-access"
+        && m.options["approvalPolicy"] == "never"));
+    let narrow = f
+        .core
+        .preview_team(preview(TeamLaunchAccess::Read))
+        .await
+        .unwrap();
+    assert!(
+        narrow
+            .members
+            .iter()
+            .all(|m| !m.needs_confirmation && m.options["permissions"] == ":read-only")
+    );
+    let start = |origin: String, p: &WorkflowTeamPreview| WorkflowStartParams {
+        template_id: saved.id.clone(),
+        template_updated_at: Some(saved.updated_at),
+        cwd: f.cwd(),
+        isolate_parallel: None,
+        task: Some(WorkflowTask::Team {
+            team: WorkflowTeamStart {
+                include_origin_context: None,
+                specialist_id: None,
+                origin_thread_id: Some(origin),
+                policy: p.policy.clone(),
+                mode: Mode::Analysis,
+                task: TASK.into(),
+                models: Default::default(),
+                supplements: Default::default(),
+                preview: p.token.clone(),
+                acknowledged: vec![],
+                confirm_execution: None,
+            },
+        }),
+    };
+    assert!(
+        f.core
+            .start_workflow(start("other".into(), &grant))
+            .await
+            .is_err()
+    );
+    live.iter_mut()
+        .find(|o| o.id == "permissions")
+        .unwrap()
+        .current_value = ":read-only".into();
+    f.script.lock().unwrap().reports = Some(live);
+    assert!(
+        f.core
+            .start_workflow(start(parent.id.clone(), &grant))
+            .await
+            .is_err()
+    );
+    let updated = f.core.preview_team(inherited).await.unwrap();
+    let run = f
+        .core
+        .start_workflow(start(parent.id, &updated))
+        .await
+        .unwrap();
+    f.wait(&run.id, |r| r.status == WorkflowRunStatus::Done)
+        .await;
+    assert_eq!(
+        f.script.lock().unwrap().started_with.last().unwrap()["permissions"],
+        ":read-only"
+    );
+}
+
+#[tokio::test]
+async fn coordinator_mediates_only_disputed_reports_and_obeys_individual_caps() {
+    for limit in [0, 1, 2] {
+        let disagree = verdict(
+            false,
+            &[("P2", "Payment found a retry. Check the missing case.")],
+        );
+        let agree = verdict(true, &[]);
+        let f = fixture(&[
+            (
+                "Coordinator",
+                &[Some(&plan("Compare", &["payment", "tests"]))],
+            ),
+            ("Payment", &[Some("one charge")]),
+            (
+                "Tests",
+                &[Some("no tests"), Some("retry tested"), Some("confirmed")],
+            ),
+            (
+                "Synthesis",
+                &[Some(&disagree), Some(&disagree), Some(&agree)],
+            ),
+        ]);
+        let mut template = team_template();
+        let team = template.team.as_mut().unwrap();
+        team.consensus = Some(true);
+        team.specialists[0].send_back_limit = 0;
+        team.specialists[1].send_back_limit = limit;
+        let saved = f.save_team(template);
+        let run = f
+            .launch_with(&saved, Mode::Analysis, |_, _| {})
+            .await
+            .unwrap();
+        let run = f
+            .wait(&run.id, |r| {
+                matches!(
+                    r.status,
+                    WorkflowRunStatus::Done | WorkflowRunStatus::NeedsAttention
+                )
+            })
+            .await;
+        assert_eq!(f.received("Payment").len(), 1);
+        assert_eq!(state(&run, "tests").sent_back, limit);
+        assert_eq!(f.received("Tests").len(), limit as usize + 1);
+        assert!(f.received("Synthesis")[0].contains("P2: Tests"));
+        if limit > 0 {
+            assert!(f.received("Tests")[1].contains("Check the missing case"));
+            assert!(f.received("Synthesis")[1].contains("retry tested"));
+        }
+        if limit == 2 {
+            assert_eq!(run.status, WorkflowRunStatus::Done);
+            assert_eq!(
+                state(&run, "synthesis").result.as_deref(),
+                Some("Reviewed.")
+            );
+        } else {
+            assert_eq!(run.attention[0].remedy, WorkflowRemedy::Decide);
+            let done = f
+                .core
+                .decide_workflow(WorkflowDecideParams {
+                    run_id: run.id,
+                    step_id: "synthesis".into(),
+                    decision: WorkflowDecision::Approve,
+                    note: None,
+                    run_version: Some(run.updated_at),
+                })
+                .unwrap();
+            assert_eq!(done.status, WorkflowRunStatus::Done);
+        }
+    }
+}
+
+#[test]
+fn unrecognized_permissions_cannot_imply_an_inherited_grant() {
+    let option = |id: &str, value: &str, label: &str| {
+        serde_json::from_value::<ConfigOption>(serde_json::json!({
+        "id":id,"name":id,"category":"mode","currentValue":value,"choices":[{"value":value,"name":label}]
+    })).unwrap()
+    };
+    let unknown = option("mode", "full-access", "Unrecognized");
+    assert!(super::super::team::origin_level("magpie", &[unknown.clone()]).is_none());
+    assert!(super::super::team::origin_level("pi", &[unknown]).is_none());
+    assert!(!super::super::team::launch_access(
+        crate::access::Access::Read,
+        "claude",
+        &[option("mode", "plan", "Plan")],
+        &mut BTreeMap::new()
+    ));
+}
+
+#[tokio::test]
+async fn coordinated_custom_delivery_waits_for_peer_evidence_and_revised_consensus() {
+    let disagree = verdict(false, &[("P2", "Reconcile the duplicate charges")]);
+    let agree = verdict(true, &[]);
+    let f = fixture(&[
+        ("Coordinator", &[Some(&plan("Plan", &["tests"]))]),
+        ("Payment", &[Some("unique payment evidence")]),
+        ("Tests", &[Some("missing case"), Some("verified revision")]),
+        ("Synthesis", &[Some(&disagree), Some(&agree)]),
+        ("Draft", &[Some("finished")]),
+        ("Other", &[Some("delivered")]),
+    ]);
+    let mut t = custom_template();
+    t.start.clear();
+    t.steps.push(role("other", "Other", Some(AGENT)));
+    let team = t.team.as_mut().unwrap();
+    team.custom_coordination = Some(true);
+    team.consensus = Some(true);
+    team.required_specialists = Some(vec!["payment".into()]);
+    team.specialist_modes = Some(
+        [
+            ("payment".into(), Mode::Custom),
+            ("docs".into(), Mode::Analysis),
+        ]
+        .into(),
+    );
+    let saved = f.save_team(t);
+    let preview = f.preview(&saved, Mode::Custom).await.unwrap();
+    assert_eq!(
+        preview
+            .members
+            .iter()
+            .map(|m| m.role_id.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "coordinator",
+            "payment",
+            "tests",
+            "synthesis",
+            "draft",
+            "other"
+        ]
+    );
+    let run = f
+        .launch_with(&saved, Mode::Custom, |_, _| {})
+        .await
+        .unwrap();
+    let run = f
+        .wait(&run.id, |r| r.status == WorkflowRunStatus::Done)
+        .await;
+    assert_eq!(
+        ids(&run),
+        [
+            "coordinator",
+            "payment",
+            "tests",
+            "synthesis",
+            "draft",
+            "other"
+        ]
+    );
+    assert!(f.received("Tests")[1].contains("unique payment evidence"));
+    assert!(f.received("Synthesis")[1].contains("verified revision"));
+    for title in ["Draft", "Other"] {
+        assert_eq!(f.received(title).len(), 1);
+        assert!(f.received(title)[0].contains("Reviewed."));
+    }
+}
+
+#[tokio::test]
+async fn empty_custom_plan_starts_delivery_without_forwarding_planning_json() {
+    let f = fixture(&[
+        ("Coordinator", &[Some(&plan("Plan", &[]))]),
+        ("Draft", &[Some("done")]),
+    ]);
+    let mut t = custom_template();
+    t.team.as_mut().unwrap().custom_coordination = Some(true);
+    let saved = f.save_team(t);
+    let run = f
+        .launch_with(&saved, Mode::Custom, |_, _| {})
+        .await
+        .unwrap();
+    let run = f
+        .wait(&run.id, |r| r.status == WorkflowRunStatus::Done)
+        .await;
+    assert_eq!(ids(&run), ["coordinator", "draft"]);
+    assert!(!f.received("Draft")[0].contains("arco-plan"));
+}
+
+#[tokio::test]
+async fn standalone_directory_profile_is_only_callable_by_role() {
+    let f = fixture(&[]);
+    let mut t = team_template();
+    let team = t.team.as_mut().unwrap();
+    team.profile_only = Some(true);
+    team.specialists.truncate(1);
+    team.specialist_types = Some([("payment".into(), "Audit".into())].into());
+    let saved = f.save_team(t);
+    assert_eq!(saved.name, "Payment");
+    assert!(f.preview(&saved, Mode::Analysis).await.is_err());
+    let preview = f
+        .core
+        .preview_team(WorkflowTeamPreviewParams {
+            specialist_id: Some("payment".into()),
+            template_id: saved.id.clone(),
+            template_updated_at: saved.updated_at,
+            cwd: f.cwd(),
+            mode: Mode::Custom,
+            models: Default::default(),
+            policy: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(preview.members.len(), 1);
+    let mut invalid = saved;
+    invalid.team.as_mut().unwrap().profile_only = None;
+    assert!(f.core.save_workflow_template(invalid).is_err());
 }

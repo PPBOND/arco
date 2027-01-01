@@ -456,6 +456,11 @@ impl Core {
     ) -> Result<()> {
         self.check_agent_enabled(id)?;
         let harness = arco_proto::harness_of(id);
+        // A fixed workflow has no team access preview. Keep the native ACP default
+        // unless the user explicitly chose a mode, including Arco's optional Turbo.
+        if harness == "antigravity" {
+            return Ok(());
+        }
         let offered = if matches!(harness, "codex" | "magpie" | "dario") {
             let complete = if harness == "codex" {
                 chosen.contains_key("approvalPolicy")
@@ -639,10 +644,47 @@ impl Core {
     }
 
     pub(crate) fn target_account(&self, id: &str) -> Option<Option<String>> {
+        // The session's final destination check runs in the team write scope.
+        // Ordinary model switches still round-trip the account label shown by the client.
+        self.account_for_target(id, crate::workflows::team_write())
+    }
+
+    pub(crate) fn team_target_account(&self, id: &str) -> Option<Option<String>> {
+        self.account_for_target(id, true)
+    }
+
+    fn account_for_target(&self, id: &str, team: bool) -> Option<Option<String>> {
         let detection = self.detection.read().unwrap();
-        let agent = detection.known(id).filter(|a| {
-            a.installed && a.error.is_none() && a.auth.state != arco_proto::AuthState::Required
-        })?;
+        let agent = detection
+            .known(id)
+            .filter(|a| a.installed && a.error.is_none() && a.auth.state != AuthState::Required)?;
+        if team && arco_proto::harness_of(id) == "antigravity" {
+            // The plan in auth.account is shared by unrelated sign-ins. Bind the preview
+            // and every dispatch to the same profile and sign-in without copying the
+            // address into the roster, saved run, or submission trace.
+            use sha2::{Digest, Sha256};
+            let email = agent.auth.email.as_deref()?.trim();
+            let (user, domain) = email.split_once('@')?;
+            if agent.auth.state != AuthState::Ok
+                || user.is_empty()
+                || domain.is_empty()
+                || domain.contains('@')
+                || email.contains(char::is_whitespace)
+                || email.contains(char::is_control)
+            {
+                return None;
+            }
+            let digest = Sha256::new()
+                .chain_update(b"arco/team/account/v1\0")
+                .chain_update(id.as_bytes())
+                .chain_update(b"\0")
+                .chain_update(email.to_ascii_lowercase())
+                .finalize();
+            return Some(Some(format!(
+                "AGY · {}",
+                faster_hex::hex_string(&digest[..16])
+            )));
+        }
         Some(agent.auth.account.clone())
     }
 

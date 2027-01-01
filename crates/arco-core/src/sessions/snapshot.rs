@@ -105,6 +105,11 @@ impl Thread {
         self.state.lock().unwrap().history_reload_needed
     }
 
+    /// The caller materializes this conversation before freezing its submitted history.
+    pub(crate) fn workflow_history(&self) -> Arc<Vec<arco_proto::Item>> {
+        self.state.lock().unwrap().items.clone()
+    }
+
     pub(crate) fn workflow_cursor(&self) -> arco_agent_api::Result<usize> {
         let state = self.state.lock().unwrap();
         let queued = !state.queue.is_empty() && !state.queue_rests;

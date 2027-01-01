@@ -38,6 +38,12 @@ impl Antigravity {
         }
     }
 
+    fn with_store_capabilities(&self, mut info: AgentInfo) -> AgentInfo {
+        info.capabilities.mention_targets = true;
+        info.capabilities.list_sessions |= self.roots.iter().any(|path| path.is_dir());
+        info
+    }
+
     async fn acp_list(&self) -> Result<Option<Vec<SessionRecord>>> {
         let mut sessions = Vec::new();
         let mut cursor = None;
@@ -174,17 +180,15 @@ impl Agent for Antigravity {
     }
 
     fn snapshot(&self) -> Option<AgentInfo> {
-        let mut info = self.acp.snapshot()?;
-        info.capabilities.mention_targets = true;
-        info.capabilities.list_sessions |= self.roots.iter().any(|path| path.is_dir());
-        Some(info)
+        Some(self.with_store_capabilities(self.acp.snapshot()?))
     }
 
     async fn info(&self) -> AgentInfo {
-        let mut info = self.acp.info().await;
-        info.capabilities.mention_targets = true;
-        info.capabilities.list_sessions |= self.roots.iter().any(|path| path.is_dir());
-        info
+        self.with_store_capabilities(self.acp.info().await)
+    }
+
+    async fn refresh_info(&self) -> AgentInfo {
+        self.with_store_capabilities(self.acp.refresh_info().await)
     }
 
     async fn mentions(&self, _cwd: &Path) -> Result<Vec<arco_proto::MentionTarget>> {

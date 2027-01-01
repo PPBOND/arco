@@ -95,6 +95,186 @@ async fn scratch_switches_list_and_validate_the_prepared_account_only() {
 }
 
 #[tokio::test]
+async fn antigravity_teams_require_a_current_identity_even_with_a_plan() {
+    let root = tempfile::tempdir().unwrap();
+    let home = Home::open(root.path().join("arco"), root.path().into()).unwrap();
+    let core = Core::new(home, Registry::default());
+    let mut identities = Vec::new();
+    for id in ["antigravity", "antigravity-0123456789abcdef"] {
+        let mut info = crate::registry::disabled_info(id);
+        info.installed = true;
+        info.auth.account = Some("Google AI Pro".into());
+        let detect = |state, email: Option<&str>| {
+            let mut info = info.clone();
+            info.auth.state = state;
+            info.auth.email = email.map(str::to_owned);
+            core.detection
+                .write()
+                .unwrap()
+                .ready
+                .insert(id.into(), info);
+            core.team_target_account(id)
+        };
+        for email in [None, Some("  "), Some("unknown")] {
+            assert_eq!(detect(AuthState::Ok, email), None);
+        }
+        let email = Some("one@example.test");
+        assert_eq!(detect(AuthState::Required, email), None);
+        assert_eq!(detect(AuthState::Unknown, email), None);
+        let identity = detect(AuthState::Ok, email).unwrap().unwrap();
+        assert_eq!(core.target_account(id), Some(info.auth.account.clone()));
+        assert!(!identity.contains('@') && !identity.contains("Google AI Pro"));
+        identities.push(identity);
+    }
+    assert_ne!(identities[0], identities[1]);
+}
+
+#[tokio::test]
+async fn antigravity_same_plan_switch_rejects_the_preview_and_next_dispatch() {
+    let root = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let home = Home::open(root.path().join("arco"), root.path().into()).unwrap();
+    let id = "antigravity-0123456789abcdef";
+    let agent = Arc::new(CatalogueAgent {
+        id,
+        replies: Default::default(),
+        entered: tokio::sync::Semaphore::new(0),
+        release: tokio::sync::Semaphore::new(0),
+    });
+    let core = Core::new(
+        home,
+        Registry::new([agent.clone() as Arc<dyn arco_agent_api::Agent>]).unwrap(),
+    );
+    let detect = |email: &str, plan: &str| {
+        let mut info = crate::registry::disabled_info(id);
+        info.installed = true;
+        info.auth.state = AuthState::Ok;
+        info.auth.email = Some(email.into());
+        info.auth.account = Some(plan.into());
+        core.detection.write().unwrap().agents = Some(vec![info]);
+    };
+    let role = |name: &str| {
+        json!({
+            "id": name, "title": name, "kind": "agent", "prompt": "Inspect", "agentId": id
+        })
+    };
+    let template = serde_json::from_value(json!({
+        "id": "team", "name": "Team", "team": {
+            "custom": true, "coordinator": role("coordinator"), "specialists": [role("reader")],
+            "synthesis": {"id": "synthesis", "title": "Summary", "kind": "agent", "prompt": "Summarize"},
+            "author": role("author"), "verifier": role("verify"), "reviewer": role("review"),
+            "acceptance": {"id": "accept", "title": "Accept", "kind": "human", "prompt": "Accept?"}
+        },
+        "steps": [
+            {"id": "gate", "title": "Gate", "kind": "human", "prompt": "Start?", "next": ["inspect"]},
+            role("inspect")
+        ]
+    })).unwrap();
+    let saved = core.save_workflow_template(template).unwrap();
+    let params = WorkflowTeamPreviewParams {
+        template_id: saved.id,
+        template_updated_at: saved.updated_at,
+        cwd: project.path().to_string_lossy().into_owned(),
+        mode: WorkflowTeamMode::Custom,
+        models: BTreeMap::new(),
+        policy: None,
+        specialist_id: None,
+    };
+    let plan = "Google AI Pro";
+    detect("one@example.test", plan);
+    let preview = core.preview_team(params.clone()).await.unwrap();
+    assert!(!json!(preview).to_string().contains("example.test"));
+    detect(" ONE@example.test ", "Google AI Ultra · 20x");
+    assert_eq!(
+        core.preview_team(params.clone()).await.unwrap().token,
+        preview.token
+    );
+    detect("one@example.test", plan);
+    let start = WorkflowStartParams {
+        template_id: params.template_id.clone(),
+        template_updated_at: Some(params.template_updated_at),
+        cwd: params.cwd.clone(),
+        task: Some(WorkflowTask::Team {
+            team: WorkflowTeamStart {
+                mode: params.mode,
+                task: "Check the project".into(),
+                preview: preview.token.clone(),
+                acknowledged: preview
+                    .members
+                    .iter()
+                    .filter(|m| m.needs_confirmation)
+                    .map(|m| m.role_id.clone())
+                    .collect(),
+                models: BTreeMap::new(),
+                supplements: BTreeMap::new(),
+                policy: None,
+                specialist_id: None,
+                origin_thread_id: None,
+                include_origin_context: None,
+                confirm_execution: None,
+            },
+        }),
+        isolate_parallel: None,
+    };
+    let waiting = core.start_workflow(start.clone()).await.unwrap();
+    assert_eq!(
+        waiting.steps[0].status,
+        WorkflowStepStatus::AwaitingDecision
+    );
+    detect("two@example.test", plan);
+    assert_ne!(
+        core.preview_team(params).await.unwrap().token,
+        preview.token
+    );
+    let stale = core.start_workflow(start.clone()).await.unwrap_err();
+    assert!(stale.message.contains("effective settings changed"));
+
+    let approve = async |run: &WorkflowRun, during_start: bool| {
+        let mut events = core.events.subscribe();
+        core.decide_workflow(WorkflowDecideParams {
+            run_id: run.id.clone(),
+            step_id: "gate".into(),
+            decision: WorkflowDecision::Approve,
+            run_version: Some(run.updated_at),
+            note: None,
+        })
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            if during_start {
+                agent.entered.acquire().await.unwrap().forget();
+                detect("two@example.test", plan);
+                agent.release.add_permits(1);
+            }
+            loop {
+                let event = events.recv().await.unwrap();
+                if let ServerEvent::WorkflowUpdated { run: updated } = &*event
+                    && updated.id == run.id
+                    && let Some(stop) = updated.attention.iter().find(|a| a.step_id == "inspect")
+                {
+                    assert!(stop.reason.contains("account"));
+                    assert!(updated.steps[1].thread_id.is_none());
+                    assert!(
+                        !serde_json::to_string(updated)
+                            .unwrap()
+                            .contains("example.test")
+                    );
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+    };
+    // An already changed account stops before start. A switch during start must
+    // still be caught by the rule carried to the adapter, even without a model.
+    approve(&waiting, false).await;
+    assert_eq!(agent.entered.available_permits(), 0);
+    detect("one@example.test", plan);
+    let waiting = core.start_workflow(start).await.unwrap();
+    approve(&waiting, true).await;
+}
+
+#[tokio::test]
 async fn dario_finished_probe_exposes_its_own_workspace_before_other_probes_finish() {
     let root = tempfile::tempdir().unwrap();
     let home = Home::open(root.path().join("arco"), root.path().into()).unwrap();
@@ -414,7 +594,15 @@ impl arco_agent_api::Agent for CatalogueAgent {
         _: arco_agent_api::StartRequest,
         _: arco_agent_api::EventSink,
     ) -> Result<Arc<dyn arco_agent_api::Session>> {
-        unreachable!()
+        assert_eq!(arco_proto::harness_of(self.id), "antigravity");
+        let rule =
+            arco_agent_api::SUBMISSION_TRACE.with(|trace| trace.access.get().unwrap().clone());
+        assert!(rule(&[]).is_none());
+        self.entered.add_permits(1);
+        self.release.acquire().await.unwrap().forget();
+        let refusal = rule(&[]).expect("the sign-in changed during startup");
+        assert!(refusal.change.is_empty());
+        Err(crate::bad_request(refusal.what))
     }
     async fn attach(
         &self,

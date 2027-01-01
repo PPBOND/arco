@@ -14,6 +14,8 @@ use arco_proto::{
 use sha2::{Digest, Sha256};
 
 use super::*;
+use crate::access::Access;
+use arco_proto::rpc::TeamLaunchAccess;
 
 /// Previews read agent catalogues, which can start a process. A few at a time are enough.
 pub(super) struct Previews(tokio::sync::Semaphore);
@@ -60,10 +62,41 @@ impl Core {
         Ok(self.team_preview(params).await?.0)
     }
 
+    async fn origin_access(self: &Arc<Self>, id: &str, cwd: &str) -> Result<Option<Access>> {
+        let thread = self.team_origin(id, cwd).await?;
+        let core = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let summary = thread.header().thread;
+            let reported = thread.live_options().unwrap_or_default();
+            let options = core.known_access(&summary, reported)?;
+            team::origin_level(&summary.agent_id, &options)
+        })
+        .await
+        .map_err(internal)
+    }
+
+    pub(super) async fn recheck_origin(
+        self: &Arc<Self>,
+        run: &WorkflowRun,
+        expected: Option<Access>,
+    ) -> Result<()> {
+        if let Some(TeamLaunchAccess::Inherit(id)) = run
+            .team
+            .as_ref()
+            .and_then(|t| t.policy.as_ref()?.access.as_ref())
+            && self.origin_access(id, &run.cwd).await? != expected
+        {
+            return Err(bad_request(
+                "Conversation permissions changed. Review the launch again.",
+            ));
+        }
+        Ok(())
+    }
+
     async fn team_preview(
         self: &Arc<Self>,
         params: WorkflowTeamPreviewParams,
-    ) -> Result<(WorkflowTeamPreview, WorkflowTemplate)> {
+    ) -> Result<(WorkflowTeamPreview, WorkflowTemplate, Option<Access>)> {
         let _permit = self
             .workflows
             .previews
@@ -75,10 +108,12 @@ impl Core {
         let id = params.template_id.clone();
         let revision = params.template_updated_at;
         let path = params.cwd.clone();
+        let solo = params.specialist_id.clone();
         let policy = params.policy.clone().unwrap_or_default();
         team::validate_policy(&policy, params.mode)?;
         let (template, cwd) = tokio::task::spawn_blocking(move || {
-            let template: WorkflowTemplate = store::load(&core.home, store::TEMPLATES, &id)?
+            let mut template: WorkflowTemplate = core
+                .saved_template(&id)?
                 .ok_or_else(|| not_found("Unknown workflow template"))?;
             if template.updated_at != revision {
                 return Err(bad_request(
@@ -88,32 +123,128 @@ impl Core {
             if template.team.is_none() {
                 return Err(bad_request("This workflow is not a team"));
             }
+            if template.profile_only() && solo.is_none() {
+                return Err(bad_request("Choose the standalone specialist"));
+            }
+            if let Some(id) = solo {
+                if params.mode != WorkflowTeamMode::Custom || !template.focus_specialist(&id) {
+                    return Err(bad_request("Unknown specialist or invalid launch mode"));
+                }
+            }
             core.check_template_for_mode(&template, params.mode, policy.route)?;
+            if let Some(team) = &mut template.team {
+                if let Some(on) = policy.consensus {
+                    if policy.route == TeamRoute::Direct
+                        || (params.mode == WorkflowTeamMode::Custom && !team.coordinates_custom())
+                    {
+                        return Err(bad_request("Discussion needs a coordinated team run"));
+                    }
+                    team.consensus = Some(on);
+                }
+                // Filter the run snapshot once, before preview, planning and expansion.
+                if params.mode == WorkflowTeamMode::Custom
+                    && !team.coordinates_custom()
+                    && policy.route != TeamRoute::Adaptive
+                {
+                    return Err(bad_request("Enable coordination before delegating custom work"));
+                }
+                if params.mode != WorkflowTeamMode::Custom || team.coordinates_custom() {
+                    if policy.route == TeamRoute::Consult && !team.can_consult() {
+                        return Err(bad_request(
+                            "Consultation requires at least two specialists participating in analysis",
+                        ));
+                    }
+                    let allowed = team.specialist_modes.take().unwrap_or_default();
+                    team.specialists
+                        .retain(|s| allowed.get(&s.id).is_none_or(|&mode| mode == params.mode));
+                    if let Some(pins) = &mut team.required_specialists {
+                        pins.retain(|id| team.specialists.iter().any(|s| s.id == *id));
+                    }
+                    if team.specialists.is_empty()
+                        && matches!(
+                            policy.route,
+                            TeamRoute::ParallelReview | TeamRoute::Delegate
+                        )
+                    {
+                        return Err(bad_request("Select at least one specialist for this route"));
+                    }
+                }
+                if policy.required_specialists.is_some() || policy.specialist_limits.is_some() {
+                    if policy.route == TeamRoute::Direct
+                        || (params.mode == WorkflowTeamMode::Custom && !team.coordinates_custom())
+                    {
+                        return Err(bad_request("This launch has no coordinated specialist roster"));
+                    }
+                    if let Some(ids) = &policy.required_specialists {
+                        let mut seen = BTreeSet::new();
+                        if ids.iter().any(|id| !seen.insert(id) || !team.specialists.iter().any(|s| s.id == *id)) {
+                            return Err(bad_request("Pin each eligible specialist at most once"));
+                        }
+                        team.required_specialists=Some(ids.clone());
+                    }
+                    for (id, limit) in policy.specialist_limits.iter().flatten() {
+                        let role=team.specialists.iter_mut().find(|s|s.id==*id)
+                            .ok_or_else(||bad_request("Choose an eligible specialist for this limit"))?;
+                        if *limit > arco_proto::rpc::MAX_SEND_BACK_LIMIT {
+                            return Err(bad_request("A specialist may be sent back at most 100 times"));
+                        }
+                        role.send_back_limit=*limit;
+                    }
+                }
+                team.specialist_aliases = None;
+                team.specialist_types = None;
+                team.specialist_links = None;
+            }
             // The same path authorization as workflows.start.
             let cwd = files::directory(Path::new(&path))?;
             Ok((template, cwd.to_string_lossy().into_owned()))
         })
         .await
         .map_err(internal)??;
+        // Recomputed for start as well. The preview token includes the effective
+        // role options, so changes to the origin cannot silently change a launch.
+        let ceiling = match &policy.access {
+            Some(TeamLaunchAccess::Inherit(id)) => self.origin_access(id, &cwd).await?,
+            Some(TeamLaunchAccess::Read) => Some(Access::Read),
+            Some(TeamLaunchAccess::Ask) => Some(Access::Ask),
+            Some(TeamLaunchAccess::Edits) => Some(Access::Edits),
+            Some(TeamLaunchAccess::Full) => Some(Access::Everything),
+            None => None,
+        };
         let team = template.team.as_ref().expect("checked");
         let custom = params.mode == WorkflowTeamMode::Custom;
-        let roles = if custom {
+        let mut roles = if custom {
             if team.custom != Some(true) {
                 return Err(bad_request("Save custom steps before starting this mode"));
             }
-            template
-                .steps
-                .iter()
-                .map(|s| (WorkflowTeamRole::Custom, s))
-                .collect::<Vec<_>>()
+            if team.coordinates_custom() {
+                team::roles(team)
+                    .into_iter()
+                    .filter(|(role, _)| team::in_mode(*role, params.mode))
+                    .collect::<Vec<_>>()
+            } else {
+                Vec::new()
+            }
         } else {
             team::roles(team)
                 .into_iter()
-                .filter(|(role, _)| {
-                    team::participates(*role, policy.route) && team::in_mode(*role, params.mode)
+                .filter(|(role, step)| {
+                    (team::participates(*role, policy.route) || team.required(&step.id))
+                        && team::in_mode(*role, params.mode)
                 })
                 .collect()
         };
+        if params.mode != WorkflowTeamMode::Analysis
+            && team.consensus == Some(true)
+            && policy.route != TeamRoute::Direct
+            && (!custom || team.coordinates_custom())
+            && (team.specialists.len() >= 2 || policy.route == TeamRoute::Delegate)
+        {
+            roles.push((WorkflowTeamRole::Synthesis, &team.synthesis));
+        }
+        if custom {
+            roles.extend(template.steps.iter().map(|s| (WorkflowTeamRole::Custom, s)));
+        }
         let efforts = policy.efforts.as_ref();
         for role in params
             .models
@@ -138,7 +269,8 @@ impl Core {
         let mut effort_pending = Vec::new();
         let mut members = Vec::new();
         for (role, step) in roles {
-            let conditional = matches!(policy.route, TeamRoute::Adaptive | TeamRoute::Delegate)
+            let conditional = !team.required(&step.id)
+                && matches!(policy.route, TeamRoute::Adaptive | TeamRoute::Delegate)
                 && matches!(
                     role,
                     WorkflowTeamRole::Specialist | WorkflowTeamRole::Synthesis
@@ -281,7 +413,7 @@ impl Core {
             // Choosing a wider sandbox does not choose its approval policy.
             let explicit_scope =
                 harness_of(&agent) == "codex" && team::covers(&agent, &options, "permissions");
-            let fill = if team::reads(role) && !explicit_scope {
+            let fill = if (params.specialist_id.is_some() || team::reads(role)) && !explicit_scope {
                 team::reader_options(&agent, choices)
                     .unwrap_or_else(|| team::provider_access(choices))
             } else {
@@ -291,6 +423,24 @@ impl Core {
                 if !team::covers(&agent, &options, &id) {
                     options.insert(id, value);
                 }
+            }
+            let applied = ceiling
+                .is_some_and(|level| team::launch_access(level, &agent, choices, &mut options));
+            if !applied
+                && matches!(
+                    policy.access,
+                    Some(
+                        TeamLaunchAccess::Read
+                            | TeamLaunchAccess::Ask
+                            | TeamLaunchAccess::Edits
+                            | TeamLaunchAccess::Full
+                    )
+                )
+            {
+                return Err(bad_request(format!(
+                    "{} cannot verify this access level. Choose role settings instead.",
+                    step.title
+                )));
             }
             options.remove(CHILD_SESSIONS_OPTION);
             let (access, plan_note) = team::classify(&agent, &options, choices);
@@ -304,7 +454,8 @@ impl Core {
                 options,
                 access,
                 plan_note,
-                needs_confirmation: team::needs_confirmation(role, access, plan_note),
+                needs_confirmation: (!applied || access == WorkflowAccess::Unknown)
+                    && team::needs_confirmation(role, access, plan_note),
                 conditional,
             });
         }
@@ -325,13 +476,23 @@ impl Core {
             params.mode,
             &params.models,
             &members,
-            &effort_pending,
             send_back_limit,
             acceptance_limit,
         );
-        let token = match &params.policy {
-            None => token(&base)?,
-            Some(policy) => token(&(base, policy))?,
+        let token = if policy.access.is_some() {
+            token(&(
+                base,
+                &params.policy,
+                &params.specialist_id,
+                ceiling.map(|a| a as u8),
+            ))?
+        } else if let Some(id) = &params.specialist_id {
+            token(&(base, &params.policy, id))?
+        } else {
+            match &params.policy {
+                None => token(&base)?,
+                Some(policy) => token(&(base, policy))?,
+            }
         };
         let preview = WorkflowTeamPreview {
             effort_pending: (!effort_pending.is_empty()).then_some(effort_pending),
@@ -347,16 +508,16 @@ impl Core {
             acceptance_limit,
             token,
         };
-        Ok((preview, template))
+        Ok((preview, template, ceiling))
     }
 
     /// Never infer an account: an agent that is not signed in cannot be part of a launch.
     async fn team_account(&self, agent: &str) -> Result<Option<String>> {
         // The agents are looked for a moment after Arco starts.
-        if self.target_account(agent).is_none() {
+        if self.team_target_account(agent).is_none() {
             self.agents(false).await;
         }
-        self.target_account(agent).ok_or_else(|| {
+        self.team_target_account(agent).ok_or_else(|| {
             bad_request(format!(
                 "{agent} is not available or needs to sign in before it can run in a team"
             ))
@@ -427,11 +588,11 @@ impl Core {
         }
     }
 
-    pub(super) async fn start_team(
+    pub(super) async fn prepare_team(
         self: &Arc<Self>,
         params: WorkflowStartParams,
         start: WorkflowTeamStart,
-    ) -> Result<WorkflowRun> {
+    ) -> Result<(WorkflowRun, Option<Access>)> {
         if params.isolate_parallel.unwrap_or(false) {
             return Err(bad_request(
                 "Team runs share the project and cannot isolate parallel steps",
@@ -453,8 +614,17 @@ impl Core {
                 "Confirm the host command and worktrees for this run",
             ));
         }
-        let (preview, template) = self
+        if let Some(TeamLaunchAccess::Inherit(id)) =
+            start.policy.as_ref().and_then(|p| p.access.as_ref())
+            && start.origin_thread_id.as_ref() != Some(id)
+        {
+            return Err(bad_request(
+                "The access source must be the initiating conversation",
+            ));
+        }
+        let (preview, template, ceiling) = self
             .team_preview(WorkflowTeamPreviewParams {
+                specialist_id: start.specialist_id.clone(),
                 policy: start.policy,
                 template_id: params.template_id.clone(),
                 template_updated_at: revision,
@@ -468,19 +638,8 @@ impl Core {
                 "The team's effective settings changed. Review them again before starting.",
             ));
         }
-        if let Some(pending) = &preview.effort_pending
-            && let Some(member) = preview.members.iter().find(|m| {
-                pending.contains(&m.role_id)
-                    && m.options
-                        .keys()
-                        .any(|id| arco_proto::rpc::workflow_effort_id(id))
-            })
-        {
-            return Err(bad_request(format!(
-                "Load the saved reasoning options for {} before starting",
-                member.title
-            )));
-        }
+        // A missing optional menu does not invalidate saved settings. The preview binds
+        // every saved value, and ACP verifies its live application before sending text.
         let needed: BTreeSet<&str> = preview
             .members
             .iter()
@@ -503,7 +662,47 @@ impl Core {
                 supplements.insert(role, text);
             }
         }
+        let include = start.include_origin_context == Some(true);
+        if include && (start.specialist_id.is_some() || start.origin_thread_id.is_none()) {
+            return Err(bad_request(
+                "Only a team launched from a chat can include that chat's history",
+            ));
+        }
         let mut run = new_team_run(template, preview, start.task, supplements)?;
+        if let Some(origin) = start.origin_thread_id {
+            let thread = self.team_origin(&origin, &run.cwd).await?;
+            let team = run.team.as_mut().expect("team launch");
+            team.origin_thread_id = Some(origin);
+            if include {
+                let core = self.clone();
+                let id = run.id.clone();
+                let (count, clipped) = tokio::task::spawn_blocking(move || {
+                    reports::freeze_context(
+                        &core.home,
+                        &id,
+                        &thread.workflow_history(),
+                        core.interface_language(),
+                    )
+                })
+                .await
+                .map_err(internal)??;
+                team.context_messages = Some(count);
+                team.context_truncated = Some(clipped);
+            }
+        }
+        self.recheck_origin(&run, ceiling).await?;
+        Ok((run, ceiling))
+    }
+
+    pub(super) async fn start_team(
+        self: &Arc<Self>,
+        params: WorkflowStartParams,
+        start: WorkflowTeamStart,
+    ) -> Result<WorkflowRun> {
+        if start.specialist_id.is_some() {
+            return Err(bad_request("Start a specialist as a child conversation"));
+        }
+        let (mut run, ceiling) = self.prepare_team(params, start).await?;
         if let Some(writers) = run
             .team
             .as_ref()
@@ -511,6 +710,7 @@ impl Core {
             .and_then(|p| p.writers.clone())
         {
             self.prepare_writers(&mut run, writers).await?;
+            self.recheck_origin(&run, ceiling).await?;
         }
         let core = self.clone();
         tokio::task::spawn_blocking(move || {
@@ -519,6 +719,7 @@ impl Core {
             machine.refresh();
             let effects = machine.effects;
             let mut book = core.workflows.book.lock().unwrap();
+            reports::index_origin(&core.home, &run)?;
             core.commit_run(&mut book, run, effects)
                 .map(PublishedRun::reply)
         })
@@ -572,6 +773,9 @@ impl Core {
             created.push(tree.path.clone());
             let mut branch = author.clone();
             branch.id = format!("writer-{}", index + 1);
+            while run.template.steps.iter().any(|s| s.id == branch.id) {
+                branch.id.push('_');
+            }
             branch.title = format!("{} · {}", author.title, index + 1);
             branch.next = vec![TEAM_AUTHOR.into()];
             branch.prompt = format!(
@@ -669,8 +873,14 @@ fn new_team_run(
         .as_ref()
         .map_or(TeamRoute::Adaptive, |p| p.route);
     let selection = match route {
-        _ if custom => Some(Vec::new()),
-        TeamRoute::Direct => Some(Vec::new()),
+        _ if custom && !team.coordinates_custom() => Some(Vec::new()),
+        TeamRoute::Direct => Some(
+            team.specialists
+                .iter()
+                .filter(|s| team.required(&s.id))
+                .map(|s| s.id.clone())
+                .collect(),
+        ),
         TeamRoute::Consult | TeamRoute::ParallelReview => {
             Some(team.specialists.iter().map(|s| s.id.clone()).collect())
         }
@@ -678,12 +888,32 @@ fn new_team_run(
     };
     let (steps, result_step) = if custom {
         let mut steps = template.steps;
-        for (step, member) in steps.iter_mut().zip(&preview.members) {
+        for step in &mut steps {
+            let member = preview
+                .members
+                .iter()
+                .find(|m| m.role_id == step.id)
+                .ok_or_else(|| bad_request("Missing custom step preview"))?;
             step.options.clone_from(&member.options);
+        }
+        if team.coordinates_custom() {
+            let member = preview
+                .members
+                .iter()
+                .find(|m| m.role_id == TEAM_COORDINATOR)
+                .ok_or_else(|| bad_request("Missing coordinator preview"))?;
+            let mut coordinator = team::step_for(&team.coordinator, member);
+            coordinator.next = steps
+                .iter()
+                .filter(|s| !steps.iter().any(|p| p.next.contains(&s.id)))
+                .map(|s| s.id.clone())
+                .collect();
+            steps.insert(0, coordinator);
         }
         (steps, None)
     } else if let Some(selected) = &selection {
-        let (_, steps, result) = team::expansion(&team, &preview.members, preview.mode, selected);
+        let (_, steps, result) =
+            team::expansion(&team, &preview.members, preview.mode, selected, &[]);
         (steps, result)
     } else {
         let coordinator = preview
@@ -711,7 +941,13 @@ fn new_team_run(
         template: WorkflowTemplate {
             id: template.id,
             name: template.name,
-            start: if custom { template.start } else { Vec::new() },
+            start: if custom && team.coordinates_custom() {
+                vec![TEAM_COORDINATOR.into()]
+            } else if custom {
+                template.start
+            } else {
+                Vec::new()
+            },
             steps,
             updated_at: template.updated_at,
             team: Some(team),
@@ -722,6 +958,10 @@ fn new_team_run(
         status: WorkflowRunStatus::Running,
         steps: states,
         team: Some(WorkflowRunTeam {
+            context_messages: None,
+            context_truncated: None,
+            origin_thread_id: None,
+            result_sent: None,
             evidence: None,
             policy: preview.policy,
             assignments: Vec::new(),

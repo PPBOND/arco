@@ -10,8 +10,10 @@ mod driver;
 mod engine;
 mod evidence;
 mod launch;
+mod reports;
 #[cfg(windows)]
 mod review_watch;
+mod specialists;
 mod store;
 mod team;
 #[cfg(test)]
@@ -53,7 +55,6 @@ const MAX_STEPS: usize = 50;
 use arco_proto::rpc::MAX_SEND_BACK_LIMIT as MAX_LIMIT;
 /// How long a session may sit idle without a completed turn before its step needs attention.
 const IDLE_CHECK: Duration = Duration::from_secs(3);
-const POLICY_AGENT: &str = "antigravity";
 
 #[derive(Default)]
 pub(crate) struct Workflows {
@@ -108,6 +109,7 @@ fn active(s: WorkflowStepStatus) -> bool {
 
 impl Core {
     pub(crate) fn workflow_templates(&self) -> Result<WorkflowTemplatesResult> {
+        let _guard = self.lock_templates()?;
         let mut templates: Vec<WorkflowTemplate> = store::load_all(&self.home, store::TEMPLATES)?;
         templates.sort_by_key(|t| std::cmp::Reverse(t.updated_at));
         Ok(WorkflowTemplatesResult { templates })
@@ -117,8 +119,20 @@ impl Core {
         &self,
         mut template: WorkflowTemplate,
     ) -> Result<WorkflowTemplate> {
+        if template.profile_only()
+            && let Some(team) = template.team.as_ref()
+        {
+            if team.custom == Some(true) {
+                return Err(bad_request(
+                    "A standalone specialist cannot have delivery steps",
+                ));
+            }
+            if let Some(role) = team.specialists.first() {
+                template.name.clone_from(&role.title);
+            }
+        }
         self.check_template(&template)?;
-        let _guard = self.workflows.templates.lock().unwrap();
+        let _guard = self.lock_templates()?;
         let previous: Option<WorkflowTemplate> =
             store::load(&self.home, store::TEMPLATES, &template.id)?;
         if template.updated_at != previous.as_ref().map_or(0, |t| t.updated_at) {
@@ -127,10 +141,10 @@ impl Core {
             ));
         }
         // An older client that drops `team` cannot turn a team into a graph, nor the reverse.
-        if previous
-            .as_ref()
-            .is_some_and(|p| p.team.is_some() != template.team.is_some())
-        {
+        if previous.as_ref().is_some_and(|p| {
+            p.team.is_some() != template.team.is_some()
+                || p.profile_only() != template.profile_only()
+        }) {
             return Err(bad_request(
                 "A team stays a team and a workflow stays a workflow. Create a new one instead.",
             ));
@@ -142,14 +156,15 @@ impl Core {
                 "Reopen this team in a client that supports custom steps",
             ));
         }
+        let updates = specialists::linked_updates(&self.home, &mut template, previous.as_ref())?;
         template.updated_at =
             previous.map_or_else(now, |t| now().max(t.updated_at.saturating_add(1)));
-        store::save_template(&self.home, &template)?;
+        specialists::commit(&self.home, &template, updates)?;
         Ok(template)
     }
 
     pub(crate) fn delete_workflow_template(&self, id: &str) -> Result<()> {
-        let _guard = self.workflows.templates.lock().unwrap();
+        let _guard = self.lock_templates()?;
         store::remove(&self.home, store::TEMPLATES, id)
     }
 
@@ -163,7 +178,11 @@ impl Core {
             .map_or(usize::MAX, |n| n.clamp(1, 100) as usize);
         let mut runs = Vec::new();
         let mut next_before = None;
-        for id in store::run_ids(&self.home)? {
+        let ids = match &params.origin_thread_id {
+            Some(id) => reports::origin_runs(&self.home, id)?,
+            None => store::run_ids(&self.home)?,
+        };
+        for id in ids {
             if params
                 .before_id
                 .as_ref()
@@ -179,7 +198,9 @@ impl Core {
                     continue;
                 }
             };
-            if (run.archived && !params.include_archived.unwrap_or(false))
+            if params.origin_thread_id.as_ref().is_some_and(|id| {
+                run.team.as_ref().and_then(|t| t.origin_thread_id.as_ref()) != Some(id)
+            }) || (run.archived && !params.include_archived.unwrap_or(false))
                 || project.as_ref().is_some_and(|p| p != Path::new(&run.cwd))
             {
                 continue;
@@ -203,7 +224,25 @@ impl Core {
         }
         let (mut run, team_file): (WorkflowRun, bool) =
             store::load_run(&self.home, id)?.ok_or_else(|| not_found("Unknown workflow run"))?;
-        check_shape(&run.template)?;
+        let extra = run
+            .team
+            .as_ref()
+            .filter(|t| {
+                t.mode == WorkflowTeamMode::Custom
+                    && run
+                        .template
+                        .team
+                        .as_ref()
+                        .is_some_and(|team| team.coordinates_custom())
+            })
+            .map_or(0, |t| {
+                t.members
+                    .iter()
+                    .filter(|m| m.role != arco_proto::rpc::WorkflowTeamRole::Custom)
+                    .count()
+                    .min(14)
+            });
+        check_shape_with_limit(&run.template, MAX_STEPS + extra)?;
         // A team run outside its own folder is not one this core wrote.
         if run.team.is_some() != team_file
             || run.id != id
@@ -218,7 +257,7 @@ impl Core {
             return Err(bad_request("Invalid workflow snapshot"));
         }
         if run.steps.iter().any(|s| active(s.status)) {
-            let mut m = Machine::new(&mut run, self.interface_language());
+            let mut m = Machine::new(&mut run, self.interface_language()).with_reports(&self.home);
             m.restore();
             m.refresh();
             run.updated_at = now().max(run.updated_at.saturating_add(1));
@@ -261,9 +300,9 @@ impl Core {
         }
         let core = self.clone();
         let mut run = tokio::task::spawn_blocking(move || {
-            let template: WorkflowTemplate =
-                store::load(&core.home, store::TEMPLATES, &params.template_id)?
-                    .ok_or_else(|| not_found("Unknown workflow template"))?;
+            let template: WorkflowTemplate = core
+                .saved_template(&params.template_id)?
+                .ok_or_else(|| not_found("Unknown workflow template"))?;
             if params
                 .template_updated_at
                 .is_some_and(|ts| ts != template.updated_at)
@@ -453,7 +492,8 @@ impl Core {
     ) -> Result<WorkflowRun> {
         let mut book = self.workflows.book.lock().unwrap();
         let mut run = self.read_run(&book, run_id)?;
-        let mut machine = Machine::new(&mut run, self.interface_language());
+        let mut machine =
+            Machine::new(&mut run, self.interface_language()).with_reports(&self.home);
         change(&mut machine)?;
         machine.refresh();
         let effects = machine.effects;
@@ -596,37 +636,28 @@ impl Core {
         self.validate_template(template, Some((mode, route)))
     }
 
-    // Save validates the whole roster. A launch still enforces the automation
-    // policy everywhere, but only needs installed agents for this route.
+    // Save validates the whole roster. Launch needs only the agents on this route.
     fn validate_template(
         &self,
         template: &WorkflowTemplate,
         launch: Option<(WorkflowTeamMode, TeamRoute)>,
     ) -> Result<()> {
         let registry = self.registry();
-        let check_agent = |agent: &str, required: bool| -> Result<()> {
-            if harness_of(agent) == POLICY_AGENT {
-                return Err(AgentError::new(
-                    ErrorCode::BadRequest,
-                    "Antigravity cannot run workflow steps: Google does not allow orchestrators to dispatch tasks to it under consumer sign-in (see docs/agents/antigravity.md)",
-                ));
-            }
-            if required {
-                registry.get(agent)?;
-            }
-            Ok(())
-        };
         if let Some(team) = &template.team {
             team::check_team(template)?;
             for (role, step) in team::roles(team) {
                 // Synthesis can use the coordinator's agent without scheduling the coordinator.
                 if let Some(agent) = team::agent_of(team, role, step) {
                     let required = launch.is_none_or(|(mode, route)| {
-                        mode != WorkflowTeamMode::Custom
+                        (mode != WorkflowTeamMode::Custom || team.coordinates_custom())
                             && team::in_mode(role, mode)
-                            && team::participates(role, route)
+                            && (team::participates(role, route) || team.required(&step.id))
+                            && (role != arco_proto::rpc::WorkflowTeamRole::Specialist
+                                || team.participates(&step.id, mode))
                     });
-                    check_agent(agent, required)?;
+                    if required {
+                        registry.get(agent)?;
+                    }
                 }
             }
         } else {
@@ -634,10 +665,11 @@ impl Core {
         }
         let required = launch.is_none_or(|(mode, _)| mode == WorkflowTeamMode::Custom);
         for step in &template.steps {
-            if step.kind == WorkflowStepKind::Agent
+            if required
+                && step.kind == WorkflowStepKind::Agent
                 && let Some(agent) = step.agent_id.as_deref()
             {
-                check_agent(agent, required)?;
+                registry.get(agent)?;
             }
         }
         Ok(())
@@ -722,12 +754,15 @@ fn parallel_steps(run: &WorkflowRun) -> Vec<String> {
 
 /// Ids, references, an acyclic forward graph and every step reachable from the start.
 fn check_shape(template: &WorkflowTemplate) -> Result<()> {
+    check_shape_with_limit(template, MAX_STEPS)
+}
+fn check_shape_with_limit(template: &WorkflowTemplate, limit: usize) -> Result<()> {
     store::check_id(&template.id)?;
     if template.name.trim().is_empty() {
         return Err(bad_request("A workflow needs a name"));
     }
     let steps = &template.steps;
-    if steps.is_empty() || steps.len() > MAX_STEPS {
+    if steps.is_empty() || steps.len() > limit {
         return Err(bad_request("A workflow has 1 to 50 steps"));
     }
     let mut index = HashMap::new();
