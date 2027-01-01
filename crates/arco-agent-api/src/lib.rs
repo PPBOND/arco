@@ -534,6 +534,10 @@ pub trait Agent: Send + Sync + 'static {
         None
     }
     async fn info(&self) -> AgentInfo;
+    /// An explicit refresh reads official quota again when the agent can report it.
+    async fn refresh_info(&self) -> AgentInfo {
+        self.info().await
+    }
     /// Runs one of the agent's own sign-in methods (`AgentInfo.auth.methods`).
     async fn authenticate(&self, method_id: &str) -> Result<SignIn>;
     /// Removes the agent's sign-in, or the one of `method_id` when it keeps several. The answer is

@@ -223,6 +223,13 @@ pub(super) async fn native_quota_command() {
     assert!(plain.info().await.rate_limits.is_empty());
     plain.shutdown().await;
 
+    let folder = tempfile::tempdir().unwrap();
+    let remaining = folder.path().join("remaining");
+    std::fs::write(&remaining, "0.25").unwrap();
+    spec.env.insert(
+        "ARCO_FAKE_QUOTA_REMAINING_FILE".into(),
+        remaining.as_os_str().to_owned(),
+    );
     let agent = AcpAgent::new("quota", "Quota ACP", spec).with_quota(QuotaCommand::ANTIGRAVITY);
     let info = agent.info().await;
     let labels: Vec<_> = info
@@ -232,6 +239,10 @@ pub(super) async fn native_quota_command() {
         .collect();
     assert_eq!(labels, [("Fake Models (5h)", 75), ("Fake Models (7d)", 10)]);
     assert!(info.rate_limits_updated_at.is_some());
+    std::fs::write(&remaining, "0.5").unwrap();
+    assert_eq!(agent.info().await.rate_limits, info.rate_limits);
+    let refreshed = agent.refresh_info().await;
+    assert_eq!(refreshed.rate_limits[0].used_percent, 50.);
 
     let (sink, mut events) = mpsc::unbounded_channel();
     let session = agent.start(request(vec![text("hi")]), sink).await.unwrap();
@@ -247,7 +258,7 @@ pub(super) async fn native_quota_command() {
     })
     .await
     .unwrap();
-    assert_eq!(usage.rate_limits, info.rate_limits);
+    assert_eq!(usage.rate_limits, refreshed.rate_limits);
     session.detach().await;
     agent.shutdown().await;
 }

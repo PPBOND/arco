@@ -197,7 +197,11 @@ impl Core {
             let agent = agent.clone();
             batch.tasks.spawn(async move {
                 let _guard = guard;
-                agent.info().await
+                if refresh {
+                    agent.refresh_info().await
+                } else {
+                    agent.info().await
+                }
             });
         }
         batch

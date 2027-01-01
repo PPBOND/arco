@@ -514,6 +514,37 @@ fn short_window(window: &Window<'_>, zh: bool) -> String {
     format!("{} · {scope}", span_name(window.span, zh))
 }
 
+fn plan_label(agent: &arco_proto::AgentInfo) -> Option<&str> {
+    agent
+        .auth
+        .account
+        .as_deref()
+        .map(str::trim)
+        .filter(|label| agent.auth.state != arco_proto::AuthState::Required && !label.is_empty())
+}
+
+fn plan_badge(ui: &mut Ui<'_>, plan: &str) {
+    let theme = ui.theme();
+    ui.row()
+        .max_w(136. * theme.text_scale)
+        .px(5)
+        .rounded(5)
+        .bg(theme.foreground.alpha(0.06))
+        .children(|ui| {
+            ui.text(plan)
+                .text_size(10.5)
+                .line_height(14)
+                .font_medium()
+                .truncate()
+                .tooltip(plan);
+        });
+}
+
+enum QuotaAction {
+    Open(String),
+    Rename { id: String, name: String },
+}
+
 fn limit_tile(
     ui: &mut Ui<'_>,
     agent: &arco_proto::AgentInfo,
@@ -521,8 +552,10 @@ fn limit_tile(
     remaining: bool,
     now: i64,
     zh: bool,
-) -> bool {
+    can_rename: bool,
+) -> Option<QuotaAction> {
     let theme = ui.theme();
+    let plan = plan_label(agent);
     // Keep each window readable to assistive technology outside the heading button.
     let (heading, row) = ui
         .column()
@@ -534,17 +567,28 @@ fn limit_tile(
         .hover(|style| style.bg(theme.accent.alpha(0.08)))
         .border(1, theme.foreground.alpha(0.07))
         .children_with_response(|ui| {
-            let heading = ui.action_row(&agent.name, None, |ui, _| {
-                ui.row().w_fill().items_center().gap(5).children(|ui| {
-                    let icon =
-                        assets::icon_color_at(ui, account_mark(agent), true, theme.foreground, 14.);
-                    ui.image(&icon).size(14, 14);
-                    ui.text(&agent.name)
-                        .text_size(12.)
-                        .font_medium()
-                        .truncate()
-                        .w_fill();
+            let heading = ui.row().w_fill().items_center().gap(5).children(|ui| {
+                let heading = ui.action_row(&agent.name, None, |ui, _| {
+                    ui.row().w_fill().items_center().gap(5).children(|ui| {
+                        let icon = assets::icon_color_at(
+                            ui,
+                            account_mark(agent),
+                            true,
+                            theme.foreground,
+                            14.,
+                        );
+                        ui.image(&icon).size(14, 14);
+                        ui.text(&agent.name)
+                            .text_size(12.)
+                            .font_medium()
+                            .truncate()
+                            .w_fill();
+                    });
                 });
+                if let Some(plan) = plan {
+                    plan_badge(ui, plan);
+                }
+                heading
             });
             ui.row().w_fill().items_center().gap(9).children(|ui| {
                 rings(ui, None, windows, remaining);
@@ -576,6 +620,9 @@ fn limit_tile(
     }
     if row.hovered() || heading.hovered() || heading.focused() {
         let mut lines = vec![agent.name.clone()];
+        if let Some(plan) = plan {
+            lines.push(plan.to_owned());
+        }
         for window in windows {
             let reset = crate::settings::agents::limit_reset(window.limit.resets_at, now);
             lines.push(
@@ -600,7 +647,23 @@ fn limit_tile(
             lines.join("\n"),
         );
     }
-    row.clicked() || heading.clicked()
+    if can_rename
+        && ui
+            .pointer_menu(
+                ("quota-account", &agent.id),
+                heading.secondary_clicked() || row.secondary_clicked(),
+            )
+            .children(|ui| {
+                assets::context_action(ui, "pencil", assets::t("thread.rename"), true, false)
+            })
+            == Some(true)
+    {
+        return Some(QuotaAction::Rename {
+            id: agent.id.clone(),
+            name: agent.name.clone(),
+        });
+    }
+    (row.clicked() || heading.clicked()).then(|| QuotaAction::Open(agent.id.clone()))
 }
 
 fn limit_tiles(
@@ -609,7 +672,8 @@ fn limit_tiles(
     remaining: bool,
     zh: bool,
     width: f32,
-) -> Option<String> {
+    can_rename: bool,
+) -> Option<QuotaAction> {
     let now = crate::wall_time::now_ms();
     let mut cards = agents
         .iter()
@@ -619,7 +683,7 @@ fn limit_tiles(
     if cards.peek().is_none() {
         no_limits(ui, zh);
     }
-    let mut jump = None;
+    let mut action = None;
     let short = |windows: &[Window<'_>]| windows.iter().all(|w| w.scope.is_empty());
     while let Some((agent, windows)) = cards.next() {
         let pair = width >= 310. * ui.theme().text_scale
@@ -629,8 +693,10 @@ fn limit_tiles(
             let mut tile =
                 |ui: &mut Ui<'_>, agent: &arco_proto::AgentInfo, windows: &[Window<'_>]| {
                     ui.key(&agent.id, |ui| {
-                        if limit_tile(ui, agent, windows, remaining, now, zh) {
-                            jump = Some(agent.id.clone());
+                        if let Some(chosen) =
+                            limit_tile(ui, agent, windows, remaining, now, zh, can_rename)
+                        {
+                            action = Some(chosen);
                         }
                     });
                 };
@@ -640,7 +706,7 @@ fn limit_tiles(
             }
         });
     }
-    jump
+    action
 }
 
 fn no_limits(ui: &mut Ui<'_>, zh: bool) {
@@ -736,6 +802,7 @@ fn account(
 ) {
     let theme = ui.theme();
     let windows = limit_windows(agent, now);
+    let plan = plan_label(agent);
     ui.row()
         .w_fill()
         .items_center()
@@ -747,7 +814,8 @@ fn account(
         .children(|ui| {
             rings(ui, Some(account_mark(agent)), &windows, remaining);
             ui.column().w_fill().gap(3).children(|ui| {
-                let inline = ui.available_width() >= 360. * theme.text_scale;
+                let inline = ui.available_width()
+                    >= (if plan.is_some() { 470. } else { 360. }) * theme.text_scale;
                 ui.row().w_fill().items_center().gap(8).children(|ui| {
                     ui.text(&agent.name)
                         .font_semibold()
@@ -755,6 +823,9 @@ fn account(
                         .w_fill()
                         .truncate()
                         .tooltip(&agent.name);
+                    if let Some(plan) = plan {
+                        plan_badge(ui, plan);
+                    }
                     // The foot has the newest reading. An account that lags behind says so.
                     if let Some(at) = agent.rate_limits_updated_at
                         && now.saturating_sub(at) > HOUR
@@ -913,10 +984,8 @@ impl Conversation {
         let label = if zh { "套餐限额" } else { "Plan limits" };
         let now = crate::wall_time::now_ms();
         let top = self
-            .product
-            .agents
+            .display_limits()
             .iter()
-            .flat_map(|a| a.rate_limits.iter())
             .map(|l| used_now(l, now))
             .max_by(f64::total_cmp);
         let mut trigger = None;
@@ -949,6 +1018,7 @@ impl Conversation {
         let mut selected = None;
         let height = (ui.window_size().1 - 150.).clamp(112., 320.);
         let width = (ui.window_size().0 - 28.).clamp(228., 356.);
+        let can_rename = self.product.connected && !self.settings_read_only();
         let board = &mut self.product.usage_board;
         ui.popover(&trigger)
             .open(&mut open)
@@ -971,8 +1041,14 @@ impl Conversation {
                         .rounded(10)
                         .bg(well)
                         .children(|ui| {
-                            selected =
-                                limit_tiles(ui, &self.product.agents, board.remaining, zh, width);
+                            selected = limit_tiles(
+                                ui,
+                                &self.product.agents,
+                                board.remaining,
+                                zh,
+                                width,
+                                can_rename,
+                            );
                         });
                     ui.row().w_fill().pl(4).gap(8).children(|ui| {
                         let read = self
@@ -1007,8 +1083,14 @@ impl Conversation {
                 });
             });
         board.popup = open;
-        if jump || selected.is_some() {
-            self.show_usage(selected);
+        match selected {
+            Some(QuotaAction::Open(id)) => self.show_usage(Some(id)),
+            Some(QuotaAction::Rename { id, name }) => {
+                board.popup = false;
+                self.begin_rename(ui, "agent", &id, &name);
+            }
+            None if jump => self.show_usage(None),
+            None => {}
         }
     }
 
@@ -1560,6 +1642,40 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn the_sidebar_ring_follows_the_selected_threads_account() {
+        struct Footer(Conversation);
+        impl cpui::App for Footer {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                assets::set_current(&self.0.product.prefs, ui.theme().is_dark());
+                self.0.quota_button(ui);
+            }
+        }
+
+        let mut app = crate::render_tests::conversation_fixture();
+        let first = app.selected.clone();
+        let account = "codex-0123456789abcdef";
+        let second = format!("{account}:fixture");
+        let mut thread = app.product.thread.clone().unwrap();
+        thread.id.clone_from(&second);
+        thread.agent_id = account.into();
+        app.upsert(vec![thread]);
+        app.product.agents = vec![agent("codex", "Codex", &[("5h", 15., None)])];
+        let mut d = crate::test_driver::Driver::new(Footer(app));
+        let first_ring = d.r.snapshot().pixels.clone();
+        let second_account = agent(account, "Second account", &[("5h", 90., None)]);
+        d.app.0.product.agents.push(second_account);
+        d.frame();
+        assert!(d.r.snapshot().pixels == first_ring);
+        d.app.0.open(second);
+        d.frame();
+        assert!(d.r.snapshot().pixels != first_ring);
+        d.app.0.open(first);
+        d.frame();
+        assert!(d.r.snapshot().pixels == first_ring);
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn quota_and_dashboard_preview() {
         struct Page(Conversation);
         impl cpui::App for Page {
@@ -1600,7 +1716,9 @@ mod tests {
             ),
         ];
         agents[0].rate_limits_updated_at = Some(now - 3 * HOUR);
+        agents[0].auth.account = Some("Google AI Ultra · 20x".into());
         agents[1].rate_limits_updated_at = Some(now);
+        agents[1].auth.account = Some("ChatGPT Pro".into());
         let preview = |width, height, dark, zoom, name: &str, accounts| {
             let mut app = crate::render_tests::conversation_fixture();
             app.product.prefs = json!({"language":"zh"});
@@ -1629,6 +1747,14 @@ mod tests {
                     .flatten()
                     .any(|s| s.contains("订阅到期") || s.contains("2027-03-15"))
             }));
+            for text in ["ChatGPT Pro", "Google AI Ultra · 20x"] {
+                assert!(
+                    d.nodes().iter().any(|(_, node)| {
+                        node.label() == Some(text) || node.value() == Some(text)
+                    }),
+                    "missing {text}"
+                );
+            }
             let button = d
                 .node(cpui::accesskit::Role::Button, "在用量页打开")
                 .bounds()
@@ -1649,6 +1775,15 @@ mod tests {
             ),
         );
         let mut popup = preview(460., 540., false, 1., "plan-popup-four", four);
+        popup.click(cpui::accesskit::Role::RadioButton, "剩余");
+        popup.frame();
+        assert!(
+            popup
+                .nodes()
+                .iter()
+                .any(|(_, node)| { node.label() == Some("14%") || node.value() == Some("14%") })
+        );
+        crate::render_tests::save(&popup.r, "plan-popup-four-remaining");
         let first = popup
             .node(cpui::accesskit::Role::Button, "Codex")
             .bounds()
@@ -1657,8 +1792,16 @@ mod tests {
             .node(cpui::accesskit::Role::Button, "Codex · Second account")
             .bounds()
             .unwrap();
-        assert_eq!(first.y0, second.y0);
-        assert!(first.x1 <= second.x0);
+        let antigravity = popup
+            .node(cpui::accesskit::Role::Button, "Antigravity")
+            .bounds()
+            .unwrap();
+        let magpie = popup
+            .node(cpui::accesskit::Role::Button, "Magpie")
+            .bounds()
+            .unwrap();
+        assert!((first.y0 - second.y0).abs() < 1. && first.x1 <= second.x0);
+        assert!(antigravity.y1 < first.y0 && first.y1 < magpie.y0);
         // The ring and the numbers below the heading also open this account.
         popup.click_at((first.x0 as f32 + 16., first.y1 as f32 + 22.));
         for _ in 0..4 {
@@ -1685,7 +1828,15 @@ mod tests {
                 ("Review (7d)", 64., later),
             ],
         ));
-        let many = preview(420., 840., true, 1.1, "plan-popup-many", agents);
+        let mut many = preview(420., 840., true, 1.25, "plan-popup-many", agents);
+        let foot = many
+            .node(cpui::accesskit::Role::Button, "在用量页打开")
+            .bounds()
+            .unwrap();
+        many.ctx.input.pointer = Some((foot.x0 as f32, foot.y0 as f32 - 40.));
+        many.ctx.input.scroll = 2000.;
+        many.frame();
+        many.frame();
         let nodes = many.nodes();
         let percent = |text: &str| {
             nodes
@@ -1700,10 +1851,6 @@ mod tests {
             (last.height() - previous.height()).abs() < 1.,
             "{last:?} {previous:?}"
         );
-        let foot = many
-            .node(cpui::accesskit::Role::Button, "在用量页打开")
-            .bounds()
-            .unwrap();
         assert!(last.y1 < foot.y0 && last.x1 <= foot.x1, "{last:?} {foot:?}");
         d.click(cpui::accesskit::Role::Button, "在用量页打开");
         for _ in 0..4 {
@@ -1711,6 +1858,29 @@ mod tests {
         }
         assert!(d.app.0.product.usage_board.open);
         crate::render_tests::save(&d.r, "usage-board");
+        use crate::backend::{Backend, Command};
+        let (backend, mut sent) = Backend::recording();
+        d.app.0.backend = Some(backend);
+        d.app.0.product.connected = true;
+        d.click(cpui::accesskit::Role::Button, "刷新");
+        let Command::Rpc(refresh_id, "agents.refresh", _) = sent.try_recv().unwrap() else {
+            panic!("expected an agent refresh");
+        };
+        assert!(matches!(
+            sent.try_recv(),
+            Ok(Command::Rpc(_, "usage.summary", _))
+        ));
+        let mut refreshed_agents = d.app.0.product.agents.clone();
+        refreshed_agents[1].rate_limits[0].used_percent = 61.;
+        d.app
+            .0
+            .receive_reply(refresh_id, json!({"agents":refreshed_agents,"signIns":[]}));
+        d.frame();
+        assert!(
+            d.nodes()
+                .iter()
+                .any(|(_, node)| { node.label() == Some("61%") || node.value() == Some("61%") })
+        );
         let quota = d
             .node(cpui::accesskit::Role::RadioButton, "剩余")
             .bounds()

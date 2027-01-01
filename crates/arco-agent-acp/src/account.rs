@@ -66,8 +66,26 @@ pub(crate) fn state_of(status: &Value) -> AuthState {
     }
 }
 
+pub(crate) fn antigravity_plan(answer: &Value) -> Option<String> {
+    let tier = &answer["_meta"]["antigravity"]["tier"];
+    let name = tier["name"].as_str()?.trim();
+    if name.is_empty() || name.len() > 128 || name.contains(|c: char| c.is_control() || c == '@') {
+        return None;
+    }
+    let multiple = match tier["id"].as_str() {
+        Some("g1-ultra-lite-tier") => "5x",
+        Some("g1-ultra-tier") => "20x",
+        _ => return Some(name.to_owned()),
+    };
+    if name.contains(multiple) {
+        Some(name.to_owned())
+    } else {
+        Some(format!("{name} · {multiple}"))
+    }
+}
+
 /// The accounts of an `auth/status` answer. They are for display and are never logged.
-fn describe(status: &Value, auth: &mut AgentAuth) {
+fn describe(status: &Value, auth: &mut AgentAuth, dialect: Dialect) {
     let accounts: Vec<_> = array(&status["accounts"]).collect();
     let active = |account: &&&Value| account["active"] == true;
     let mut used: Vec<_> = accounts.iter().filter(active).copied().collect();
@@ -78,7 +96,26 @@ fn describe(status: &Value, auth: &mut AgentAuth) {
     if !labels.is_empty() {
         auth.account = Some(labels.join(" · "));
     }
-    auth.email = used.iter().find_map(|account| string(account, "email"));
+    if dialect == Dialect::Antigravity {
+        // A label-only status must not erase the current login --status result.
+        // Conflicting reports cannot identify the account for a team write.
+        let mut emails = used.iter().filter_map(|account| {
+            account["email"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        });
+        if let Some(email) = emails.next() {
+            let conflicts = |other: &str| !other.eq_ignore_ascii_case(email);
+            if auth.email.as_deref().is_some_and(conflicts) || emails.any(conflicts) {
+                auth.email = None;
+            } else if used.len() == 1 && used[0]["active"] != false {
+                auth.email = Some(email.to_owned());
+            }
+        }
+    } else {
+        auth.email = used.iter().find_map(|account| string(account, "email"));
+    }
 }
 
 impl AcpAgent {
@@ -173,9 +210,12 @@ impl AcpAgent {
         }
     }
 
-    /// The command that names the account fails now and then. The one who was signed in still is,
-    /// as long as the agent has a sign-in.
+    /// Antigravity teams bind writes to the currently reported identity. A successful
+    /// session/list alone cannot confirm that a previous sign-in is still in use.
     pub(super) fn remember_email(&self, auth: &mut AgentAuth) {
+        if self.dialect == Dialect::Antigravity {
+            return;
+        }
         let mut known = self.email.lock().unwrap();
         if auth.state != AuthState::Ok {
             *known = None;
@@ -224,20 +264,23 @@ impl AcpAgent {
             let status = runtime.connection.call("auth/status", json!({}));
             if let Ok(Ok(status)) = tokio::time::timeout(Duration::from_secs(5), status).await {
                 runtime.connection.set_auth(state_of(&status));
-                describe(&status, auth);
+                describe(&status, auth, self.dialect);
             }
         }
     }
 }
 
-/// The first word that is an email address.
+/// A status that names different addresses cannot confirm which sign-in is active.
 fn email_in(text: &str) -> Option<String> {
-    let mut words = text.split_whitespace();
-    words.find_map(|word| {
+    let mut emails = text.split_whitespace().filter_map(|word| {
         let word = word.trim_matches(|c: char| !c.is_alphanumeric());
         let (user, domain) = word.split_once('@')?;
-        (!user.is_empty() && domain.contains('.')).then(|| word.to_owned())
-    })
+        (!user.is_empty() && domain.contains('.') && !domain.contains('@')).then_some(word)
+    });
+    let email = emails.next()?;
+    emails
+        .all(|other| other.eq_ignore_ascii_case(email))
+        .then(|| email.to_owned())
 }
 
 #[cfg(test)]
@@ -293,9 +336,11 @@ mod tests {
             auth.email
         };
         assert_eq!(seen(AuthState::Ok, None), None);
-        for said in [Some("a@b.test"), None] {
-            assert_eq!(seen(AuthState::Ok, said).as_deref(), Some("a@b.test"));
-        }
+        assert_eq!(
+            seen(AuthState::Ok, Some("a@b.test")).as_deref(),
+            Some("a@b.test")
+        );
+        assert_eq!(seen(AuthState::Ok, None), None);
         assert_eq!(seen(AuthState::Required, None), None);
         assert_eq!(seen(AuthState::Ok, None), None);
         assert!(own.log_out().await.is_err());
@@ -327,13 +372,49 @@ mod tests {
     }
 
     #[test]
+    fn antigravity_plans_do_not_repeat_the_multiplier_or_include_an_address() {
+        let plan = |name: &str| {
+            antigravity_plan(&json!({"_meta": {"antigravity": {
+                "tier": {"name": name, "id": "g1-ultra-lite-tier"}
+            }}}))
+        };
+        for name in ["Google AI Ultra", "Google AI Ultra · 5x"] {
+            assert_eq!(plan(name).as_deref(), Some("Google AI Ultra · 5x"));
+        }
+        assert_eq!(plan("Google AI Pro · one@example.test"), None);
+    }
+
+    #[test]
+    fn antigravity_keeps_a_current_login_but_refuses_conflicting_accounts() {
+        assert_eq!(email_in("one@example.test or two@example.test"), None);
+        let mut auth = AgentAuth {
+            email: Some("one@example.test".into()),
+            ..AgentAuth::default()
+        };
+        let status = json!({"accounts": [{"active": true, "label": "Google AI Pro"}]});
+        describe(&status, &mut auth, Dialect::Antigravity);
+        assert_eq!(auth.email.as_deref(), Some("one@example.test"));
+        let other = json!({"accounts": [{"active": true, "email": "two@example.test"}]});
+        describe(&other, &mut auth, Dialect::Antigravity);
+        assert_eq!(auth.email, None);
+        describe(&other, &mut auth, Dialect::Antigravity);
+        assert_eq!(auth.email.as_deref(), Some("two@example.test"));
+        let ambiguous = json!({"accounts": [
+            {"active": true, "email": "one@example.test"},
+            {"active": true, "email": "two@example.test"}
+        ]});
+        describe(&ambiguous, &mut auth, Dialect::Antigravity);
+        assert_eq!(auth.email, None);
+    }
+
+    #[test]
     fn the_accounts_in_use_are_shown() {
         let status = json!({"state": "authenticated", "accounts": [
             {"label": "Vertex AI"},
             {"label": "Pro", "active": true, "email": "me@example.test"},
         ]});
         let mut auth = AgentAuth::default();
-        describe(&status, &mut auth);
+        describe(&status, &mut auth, Dialect::Standard);
         assert_eq!(auth.account.as_deref(), Some("Pro"));
         assert_eq!(auth.email.as_deref(), Some("me@example.test"));
         assert_eq!(state_of(&status), AuthState::Ok);

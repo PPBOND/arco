@@ -55,66 +55,11 @@ impl Agent for AcpAgent {
     }
 
     async fn info(&self) -> AgentInfo {
-        let spec = self.resolved_spec();
-        let installed = spec.is_ok();
-        let path = spec
-            .as_ref()
-            .ok()
-            .map(|spec| spec.program.to_string_lossy().into_owned());
-        let version = self.installed_version(spec.as_ref().ok());
-        let probes = async {
-            let auth = match &spec {
-                Ok(spec) if self.dialect.signs_in_per_process() => devin_auth_status(spec).await,
-                _ => (AuthState::Unknown, None),
-            };
-            let quota = async {
-                match (&self.quota, &spec) {
-                    (Some(reader), Ok(spec)) => {
-                        reader.read(&self.command(spec), QUOTA_MAX_AGE).await
-                    }
-                    _ => None,
-                }
-            };
-            let identity = self.read_identity(spec.as_ref().ok());
-            let (runtime, quota, identity) = tokio::join!(self.runtime(None), quota, identity);
-            let auth = AgentAuth {
-                state: identity.as_ref().map_or(auth.0, |(state, _)| *state),
-                account: auth.1,
-                email: identity.and_then(|(_, email)| email),
-                ..AgentAuth::default()
-            };
-            (auth, runtime, quota)
-        };
-        let (version, (auth, runtime, quota)) = if self.handshake_version_only {
-            let result = probes.await;
-            (self.version.get().cloned().flatten(), result)
-        } else if self.dialect.handshake_version() {
-            let result = probes.await;
-            (version.await, result)
-        } else {
-            tokio::join!(version, probes)
-        };
-        let (rate_limits, rate_limits_updated_at) =
-            quota.map_or((Vec::new(), None), |(limits, at)| (limits, Some(at)));
-        let info = AgentInfo {
-            id: self.id.clone(),
-            name: self.name.clone(),
-            kind: AgentKind::Acp,
-            installed,
-            path,
-            folder: self.shown_folder(),
-            version,
-            auth,
-            capabilities: AgentCapabilities::default(),
-            error: None,
-            rate_limits,
-            rate_limits_updated_at,
-            rate_limits_source: None,
-            rate_limits_external: false,
-        };
-        let mut info = self.provider_info(runtime, info).await;
-        self.remember_email(&mut info.auth);
-        info
+        self.probe_info(QUOTA_MAX_AGE).await
+    }
+
+    async fn refresh_info(&self) -> AgentInfo {
+        self.probe_info(Duration::ZERO).await
     }
 
     async fn authenticate(&self, method_id: &str) -> Result<arco_agent_api::SignIn> {
@@ -640,6 +585,69 @@ impl AcpAgent {
 }
 
 impl AcpAgent {
+    async fn probe_info(&self, quota_max_age: Duration) -> AgentInfo {
+        let spec = self.resolved_spec();
+        let installed = spec.is_ok();
+        let path = spec
+            .as_ref()
+            .ok()
+            .map(|spec| spec.program.to_string_lossy().into_owned());
+        let version = self.installed_version(spec.as_ref().ok());
+        let probes = async {
+            let auth = match &spec {
+                Ok(spec) if self.dialect.signs_in_per_process() => devin_auth_status(spec).await,
+                _ => (AuthState::Unknown, None),
+            };
+            let quota = async {
+                match (&self.quota, &spec) {
+                    (Some(reader), Ok(spec)) => {
+                        reader.read(&self.command(spec), quota_max_age).await
+                    }
+                    _ => None,
+                }
+            };
+            let identity = self.read_identity(spec.as_ref().ok());
+            let (runtime, quota, identity) = tokio::join!(self.runtime(None), quota, identity);
+            let auth = AgentAuth {
+                state: identity.as_ref().map_or(auth.0, |(state, _)| *state),
+                account: auth.1,
+                email: identity.and_then(|(_, email)| email),
+                ..AgentAuth::default()
+            };
+            (auth, runtime, quota)
+        };
+        let (version, (auth, runtime, quota)) = if self.handshake_version_only {
+            let result = probes.await;
+            (self.version.get().cloned().flatten(), result)
+        } else if self.dialect.handshake_version() {
+            let result = probes.await;
+            (version.await, result)
+        } else {
+            tokio::join!(version, probes)
+        };
+        let (rate_limits, rate_limits_updated_at) =
+            quota.map_or((Vec::new(), None), |(limits, at)| (limits, Some(at)));
+        let info = AgentInfo {
+            id: self.id.clone(),
+            name: self.name.clone(),
+            kind: AgentKind::Acp,
+            installed,
+            path,
+            folder: self.shown_folder(),
+            version,
+            auth,
+            capabilities: AgentCapabilities::default(),
+            error: None,
+            rate_limits,
+            rate_limits_updated_at,
+            rate_limits_source: None,
+            rate_limits_external: false,
+        };
+        let mut info = self.provider_info(runtime, info).await;
+        self.remember_email(&mut info.auth);
+        info
+    }
+
     async fn provider_info(&self, runtime: Result<Arc<Runtime>>, mut info: AgentInfo) -> AgentInfo {
         match runtime {
             Ok(runtime) => {
@@ -678,8 +686,21 @@ impl AcpAgent {
                         .await;
                 }
                 let process_auth = runtime.connection.auth_state();
-                if process_auth != AuthState::Unknown {
+                if process_auth != AuthState::Unknown
+                    && !(self.dialect == Dialect::Antigravity
+                        && info.auth.state == AuthState::Required)
+                {
                     info.auth.state = process_auth;
+                }
+                if self.dialect == Dialect::Antigravity {
+                    if info.auth.state == AuthState::Required {
+                        info.auth.email = None;
+                        info.auth.account = None;
+                    } else if let Some(plan) = runtime.connection.account_plan() {
+                        // The quota card uses this label. Only the separate email identifies
+                        // the current sign-in for team launches.
+                        info.auth.account = Some(plan);
+                    }
                 }
                 info.auth.can_sign_out = caps.logout && info.auth.state == AuthState::Ok;
             }

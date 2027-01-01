@@ -138,7 +138,11 @@ impl Runtime<'_> {
                     &json!({"methodId": if self.scenario == "devin" { "devin-browser" } else { "test" }})
                 );
                 self.authenticated = true;
-                json!({})
+                if self.scenario == "handshake-version" {
+                    json!({"_meta":{"antigravity":{"tier":{"name":"Google AI Ultra","id":"g1-ultra-tier"}}}})
+                } else {
+                    json!({})
+                }
             }
             Some("session/new")
                 if matches!(self.scenario, "auth" | "devin") && !self.authenticated =>
@@ -195,6 +199,8 @@ impl Runtime<'_> {
         }
         if self.scenario == "handshake-version" {
             result["agentInfo"] = json!({"name":"agy", "version":"1.5.30"});
+            result["_meta"]["antigravity"] =
+                json!({"tier":{"name":"Google AI Pro","id":"g1-pro-tier"}});
         }
         if self.scenario == "kiro-native-options" {
             result["agentCapabilities"]["_meta"] = json!({

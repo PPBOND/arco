@@ -36,11 +36,19 @@ fn main() {
                 env::var("AGY_CLI_DISABLE_AUTO_UPDATE").as_deref(),
                 Ok("true")
             );
+            let remaining = env::var_os("ARCO_FAKE_QUOTA_REMAINING_FILE")
+                .map(|path| {
+                    std::fs::read_to_string(path)
+                        .unwrap()
+                        .parse::<f64>()
+                        .unwrap()
+                })
+                .unwrap_or(0.25);
             println!(
                 "{}",
                 json!({"status": "SUCCESS", "command": {"name": "usage", "data": {"groups": [
                 {"name": "Fake Models", "buckets": [
-                    {"window": "5h", "remaining_fraction": 0.25, "reset_time": "2030-01-01T00:00:00Z"},
+                    {"window": "5h", "remaining_fraction": remaining, "reset_time": "2030-01-01T00:00:00Z"},
                     {"window": "weekly", "remaining_fraction": 0.9, "reset_time": "2030-01-05T00:00:00Z"}
                 ]}
                 ]}}})

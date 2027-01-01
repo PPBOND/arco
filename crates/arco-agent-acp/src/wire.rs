@@ -38,6 +38,7 @@ pub(crate) struct Connection {
     dispatch: Mutex<Dispatch>,
     pub lifecycle: AsyncMutex<()>,
     auth: AtomicCell<AuthState>,
+    account_plan: Mutex<Option<String>>,
     previous_method: Option<Arc<Mutex<Option<String>>>>,
     attempted_auth: AsyncMutex<bool>,
     signed_in: AtomicBool,
@@ -64,6 +65,7 @@ impl Connection {
             dispatch: Mutex::new(Dispatch::default()),
             lifecycle: AsyncMutex::new(()),
             auth: AtomicCell::new(AuthState::Unknown),
+            account_plan: Mutex::new(None),
             previous_method,
             attempted_auth: AsyncMutex::new(false),
             signed_in: AtomicBool::new(false),
@@ -299,6 +301,13 @@ impl Connection {
 
     pub fn set_auth(&self, state: AuthState) {
         self.auth.store(state);
+        if self.dialect == Dialect::Antigravity && state != AuthState::Ok {
+            self.account_plan.lock().unwrap().take();
+        }
+    }
+
+    pub fn account_plan(&self) -> Option<String> {
+        self.account_plan.lock().unwrap().clone()
     }
 
     /// No conversation is open here.
@@ -312,6 +321,21 @@ impl Connection {
 
     pub fn observe_auth(&self, method: &str, reply: &Reply) {
         record_auth(&self.auth, self.previous_method.is_some(), method, reply);
+        if self.dialect != Dialect::Antigravity {
+            return;
+        }
+        if self.auth_state() == AuthState::Required {
+            self.account_plan.lock().unwrap().take();
+        } else if matches!(
+            method,
+            "initialize" | "authenticate" | "session/new" | "session/load" | "session/resume"
+        ) && let Ok(answer) = reply
+        {
+            let plan = crate::account::antigravity_plan(answer);
+            if plan.is_some() || method == "authenticate" {
+                *self.account_plan.lock().unwrap() = plan;
+            }
+        }
     }
 
     pub async fn authenticate(&self, method: &str) -> Result<()> {

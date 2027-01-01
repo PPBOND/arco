@@ -135,6 +135,7 @@ impl AcpAgent {
                 }),
             )
             .await;
+        connection.observe_auth("initialize", &initial);
         let initial = match initial {
             Ok(initial) => initial,
             Err(error) => return Err(connection.startup_error(error).await),

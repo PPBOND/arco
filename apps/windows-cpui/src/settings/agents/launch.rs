@@ -231,7 +231,7 @@ impl Conversation {
         self.save_agent_config(id, patch);
     }
 
-    pub(in crate::settings) fn save_agent_config(&mut self, id: &str, mut patch: Value) {
+    pub(crate) fn save_agent_config(&mut self, id: &str, mut patch: Value) {
         let current = &mut self.product.settings["agents"][id];
         // An absent agent is enabled, but AgentSettings defaults a missing flag to false.
         if current.is_null() && patch.get("enabled").is_none() {

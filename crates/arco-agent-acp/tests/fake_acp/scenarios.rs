@@ -381,6 +381,7 @@ async fn handshake_versions() {
         assert!(one.error.is_none());
         assert_eq!(one.version.as_deref(), expected);
         assert_eq!(two.version, one.version);
+        assert!(one.auth.account.is_none());
         wrapped.shutdown().await;
     }
     for (scenario, expected) in [("handshake-version", "1.5.30"), ("auth", "fake-acp 1.0")] {
@@ -391,6 +392,21 @@ async fn handshake_versions() {
         assert_eq!(one.version.as_deref(), Some(expected));
         assert_eq!(two.version, one.version);
         assert_eq!(one.auth.email.as_deref(), Some("me@example.test"));
+        if scenario == "handshake-version" {
+            assert_eq!(one.auth.account.as_deref(), Some("Google AI Pro"));
+            agy.authenticate("test").await.unwrap();
+            let info = agy.info().await;
+            assert_eq!(info.auth.account.as_deref(), Some("Google AI Ultra · 20x"));
+            assert_eq!(info.auth.email, one.auth.email);
+            let log = agy.wire_log().await.unwrap();
+            assert!(
+                log.snapshot()
+                    .iter()
+                    .all(|entry| !entry.text.contains("me@example.test"))
+            );
+        } else {
+            assert!(one.auth.account.is_none());
+        }
         agy.shutdown().await;
     }
 }
