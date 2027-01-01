@@ -1,18 +1,19 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import type { WorkflowDeliveryReport } from "~/api/bindings/WorkflowDeliveryReport";
 import type { WorkflowRun } from "~/api/bindings/WorkflowRun";
 import type { WorkflowSendBackNote } from "~/api/bindings/WorkflowSendBackNote";
 import { CheckIcon, ChevronRightIcon, CircleAlertIcon, CircleCheckIcon, CircleDashedIcon, FileTextIcon, LayersIcon, SearchIcon, XIcon } from "~/components/icons";
 import { Spinner } from "~/components/ui/primitives";
 import type { MessageKey, Translate } from "~/i18n";
-import { effectiveStep, isActive, isWaiting, teamStages } from "./team";
-import { optionLabels } from "./WorkflowCanvas";
+import { deliveryFor, discussionBudgets, discussionState, effectiveStep, isActive, isWaiting, reviewUsed, sendBackUsed, specialistRoster, TEAM, teamReports, teamStages, verificationState } from "./team";
+import { Markdown, ReportLink } from "../chat/Markdown";
+import { ThreadCwdContext } from "../chat/threadContext";
+import { optionLabels, WorkflowMark } from "./WorkflowCanvas";
 import { Button } from "~/components/ui/button";
 import { useT } from "~/i18n";
 import { cn } from "~/lib/utils";
 import { useStore } from "~/state/store";
-import { workflowActions } from "~/state/workflows";
-import { TEAM } from "./team";
-import { WorkflowMark } from "./WorkflowCanvas";
+import { useWorkflows, workflowActions } from "~/state/workflows";
 
 /** The first thing a team run shows: where it is, who works, what waits for the user. */
 export function TeamStatus({ run, onOpen, extra }: { run: WorkflowRun; onOpen: (stepId: string) => void; extra: (stepId: string) => React.ReactNode }) {
@@ -31,7 +32,6 @@ export function TeamStatus({ run, onOpen, extra }: { run: WorkflowRun; onOpen: (
   const waiting = run.status === "done" ? []
     : run.steps.filter((s) => run.attention.some((a) => a.stepId === s.stepId)
       || (!ended && (s.status === "awaiting_decision" || s.status === "awaiting_input")));
-  const result = team.resultStep && run.steps.find((s) => s.stepId === team.resultStep)?.status === "done" ? team.resultStep : null;
   // The run keeps every send-back with its reason and source, also after its step took it.
   const feedback = team.sendBackNotes.at(-1);
   const review = team.policy?.review;
@@ -48,8 +48,6 @@ export function TeamStatus({ run, onOpen, extra }: { run: WorkflowRun; onOpen: (
           {t(team.mode === "analysis" ? "team.analysis" : "team.implementation")}
         </span>
         {at >= 0 ? <span className="text-xs text-muted-foreground">{t("team.stage", { n: at + 1, total: live.length })} · {live[at]!.label}</span> : null}
-        <span className="flex-1" />
-        {result ? <Button size="xs" onClick={() => onOpen(result)}><FileTextIcon />{t("team.openResult")}</Button> : null}
       </header>
       {run.task ? <p className="team-task" title={run.task}>{run.task}</p> : null}
       <ol className="team-track">
@@ -60,6 +58,7 @@ export function TeamStatus({ run, onOpen, extra }: { run: WorkflowRun; onOpen: (
           </li>
         ))}
       </ol>
+      <TeamDiscussion run={run} onOpen={onOpen} />
       {waiting.length ? (
         <div className="team-block team-needs">
           <h3><CircleAlertIcon className="size-4" />{t("team.needsYou")}</h3>
@@ -86,10 +85,10 @@ export function TeamStatus({ run, onOpen, extra }: { run: WorkflowRun; onOpen: (
           </div>
         )) : <p className="text-sm text-muted-foreground">{t("team.nothingRunning")}</p>}
       </div> : null}
-      {team.evidence && <Evidence run={run} />}
+      {run.status !== "done" && team.evidence && <Evidence run={run} />}
       {!ended && team.policy?.route === "delegate" && team.selection && team.selection.length < 12 &&
         working.some(s => team.selection!.includes(s.stepId)) && <AddTask key={run.id} run={run} />}
-      {(team.policy || team.reviewRecords?.length) && team.mode === "implementation" && (
+      {(team.policy || !!team.reviewRecords?.length) && team.mode === "implementation" && (
         <details className="team-checks">
           <summary>{t("team.checks")} · {t("team.required")} {team.passedReviews ?? 0}/{required}</summary>
           {team.reviewRecords?.map((r,i) => <div key={i} className="border-t py-2 whitespace-pre-wrap break-words">
@@ -99,7 +98,7 @@ export function TeamStatus({ run, onOpen, extra }: { run: WorkflowRun; onOpen: (
           </div>)}
         </details>
       )}
-      {feedback ? (
+      {feedback && feedback.fromStep !== TEAM.synthesis ? (
         <div className="team-block">
           <h3>{t("team.latestNotes")} · {noteSource(run, feedback, t)} → {def(feedback.toStep)?.title} · {t("workflow.round", { n: feedback.round })}</h3>
           <ul className="team-feedback">{feedback.comments.map((c, i) => <li key={i}>{c}</li>)}</ul>
@@ -109,13 +108,175 @@ export function TeamStatus({ run, onOpen, extra }: { run: WorkflowRun; onOpen: (
   );
 }
 
+export function TeamDiscussion({ run, onOpen }: { run: WorkflowRun; onOpen: (stepId: string) => void }) {
+  const t = useT();
+  const compare = useMemo(() => discussionState(run), [run]);
+  const discussion = useMemo(() => compare || run.status === "done" ? null : discussionBudgets(run), [compare, run]);
+  const implementation = run.team?.mode === "implementation";
+  if (!discussion?.size && !implementation && !compare) return null;
+  const limit = (id: string) => run.template.steps.find(s => s.id === id)?.sendBackLimit;
+  const review = limit(TEAM.reviewer) ?? run.template.team?.reviewer.sendBackLimit;
+  const manual = limit(TEAM.acceptance) ?? run.template.team?.acceptance.sendBackLimit;
+  return <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs break-words text-muted-foreground tabular-nums">
+    {compare && (compare.skipped ? <span>{t("team.noDiscussion")}</span> :
+      <details key={compare.synthesis.rounds + "/" + compare.deciding} className="team-discussion"
+        open={compare.deciding || compare.synthesis.status === "awaiting_fix"}>
+        <summary className="cursor-pointer font-medium text-foreground">
+          {t("team.compareEvidence")} · {t("workflow.round", {n: compare.synthesis.rounds})}
+        </summary>
+        {compare.synthesis.result && run.status !== "done" &&
+          <p className="my-2 max-h-32 overflow-auto whitespace-pre-wrap text-foreground">{compare.synthesis.result}</p>}
+        <div className="mt-2 grid gap-2 [grid-template-columns:repeat(auto-fit,minmax(min(100%,14rem),1fr))]">
+          {compare.rows.map(({id, title, state, feedback, budget}) =>
+            <article key={id} className={cn("min-w-0 space-y-2 rounded-xl border bg-background p-3", feedback && "border-warning/50")}>
+              <h4 className="font-semibold text-foreground">{title}</h4>
+              {budget && <span className="block">{t("team.automatic", {used:budget.used,limit:budget.limit})}</span>}
+              {state && state.status !== "done" && <span className="block">{t(`workflow.status.${state.status}` as MessageKey)}</span>}
+              {feedback?.comments.map((c,i) => <p key={i} className="whitespace-pre-wrap text-warning-foreground">{c}</p>)}
+              {state?.result && <p className="max-h-36 overflow-auto whitespace-pre-wrap text-foreground">
+                {state.status !== "done" && <span className="team-tag me-2">{t("team.staleReport")}</span>}
+                {state.result}
+              </p>}
+              {state?.threadId && <Button size="xs" variant="outline" onClick={() => onOpen(id)}>{t("team.openSession")}</Button>}
+            </article>)}
+        </div>
+      </details>)}
+    {!!discussion?.size && <span className="basis-full">{t("team.exchange")} · {
+      [...discussion.values()].map(b => `${b.title} ${b.used}/${b.limit}`).join(" · ")
+    }</span>}
+    {implementation && review != null && <span>{t("team.role.reviewer")} · {t("team.automatic", { used: reviewUsed(run), limit: review })}</span>}
+    {implementation && manual != null && <span>{t("team.role.acceptance")} · {sendBackUsed(run, TEAM.acceptance)}/{manual}</span>}
+  </div>;
+}
+
+/** Only the host sends full reports. A lost receipt triggers a status read, never another send. */
+export function TeamDelivery({ run, onOpen }: { run: WorkflowRun; onOpen: (id: string) => void }) {
+  const t = useT();
+  const connected = useStore(s => s.connection === "open");
+  const key = "workflows.sendResult:" + run.id;
+  const sending = useWorkflows(s => s.sending.has(key));
+  const [unknown, setUnknown] = useState(false);
+  const team = run.team!;
+  const reports = useMemo(() => teamReports(run), [run]);
+  const [attempt, retry] = useState(0);
+  const [archive, setArchive] = useState<{ runId: string; version: number; attempt: number; rows: WorkflowDeliveryReport[] | null }>();
+  const current = archive?.runId === run.id && archive.version === run.updatedAt && archive.attempt === attempt;
+  const full = current ? archive.rows : null;
+  const files = useMemo(() => {
+    const unique = new Map<string, { cwd: string; href: string }>();
+    full?.forEach((row, index) => {
+      const cwd = reports[index]?.state.cwd ?? run.cwd;
+      for (const href of row.links) {
+        const link = /^https?:\/\//i.test(href) ? href : JSON.stringify([cwd, href]);
+        unique.set(link, { cwd, href });
+      }
+    });
+    return [...unique];
+  }, [full, reports, run.cwd]);
+  useEffect(() => {
+    // Only the completed run page requests a delivery. The list and chat cards use the snapshot.
+    if (!connected || run.status !== "done" || !run.team || current) return;
+    let active = true;
+    void workflowActions.delivery(run.id, run.updatedAt).then(result => {
+      if (active) setArchive({ runId: run.id, version: run.updatedAt, attempt, rows: deliveryFor(run, result) });
+    });
+    return () => { active = false; };
+  }, [run, attempt, connected, current]);
+  const refresh = async () => {
+    const next = await workflowActions.get(run.id);
+    setUnknown(!next);
+  };
+  const send = () => workflowActions.whileSending(key, async () => {
+    const latest = useWorkflows.getState().runs[run.id];
+    if (latest?.updatedAt !== run.updatedAt || latest.team?.resultSent != null) return;
+    if (!await workflowActions.sendResult(run.id)) await refresh();
+  });
+  const verify = verificationState(run);
+  const unavailable = !full && (current || !connected);
+  const pending = team.resultSent == null && !unknown;
+  const primaryCount = reports.filter(r => r.delivery).length;
+  const primary = reports.map(({step, state, delivery, truncated}, i) => {
+    const row = full?.[i];
+    return <ReportRow key={step.id} title={row?.title ?? step.title}
+      body={row?.body ?? state.result ?? ""} complete={!!row} cwd={state.cwd ?? run.cwd}
+      primary={delivery} clipped={row?.truncated ?? truncated}
+      onOpen={state.threadId ? () => onOpen(step.id) : undefined} />;
+  });
+  return <section className="team-status">
+    <header>
+      <FileTextIcon className="size-4" />
+      <h3 className="flex-1 text-sm font-semibold">{t("team.delivery")}</h3>
+      <span className={cn("team-tag", verify === "passed" && "text-success", verify === "failed" && "text-destructive-foreground")}>
+        {t(verify === "passed" ? "team.hostPassed" : verify === "failed" ? "team.hostFailed" : "team.hostNotRun")}
+      </span>
+      {team.originThreadId && <span className="text-xs text-muted-foreground">
+        {t(team.resultSent ? "team.sent" : pending ? "team.notSent" : "team.checkOrigin")}
+      </span>}
+    </header>
+    {unavailable ? <div className="flex flex-wrap items-center justify-between gap-1 text-xs text-warning-foreground" role="status">
+      {t("team.reportUnavailable")}
+      <Button size="xs" variant="outline" disabled={!connected} onClick={() => retry(n => n + 1)}>{t("common.retry")}</Button>
+    </div> : !current && <p className="flex items-center gap-2 text-xs text-muted-foreground" role="status">
+      <Spinner className="size-3" />{t("common.loading")}
+    </p>}
+    {!reports.length && <p className="text-xs text-muted-foreground">{t("team.noReport")}</p>}
+    <div className="grid min-w-0 gap-2">{primary.slice(0, primaryCount)}</div>
+    {files.length > 0 && <div>
+      <h4 className="mb-1 text-xs font-medium">{t("files.title")} · {files.length}</h4>
+      <ul className="max-h-32 space-y-1 overflow-auto">
+        {files.map(([id, {href, cwd}]) => <li key={id} className="flex items-center gap-1 text-xs break-all text-primary">
+          <FileTextIcon className="size-3.5 shrink-0" />
+          <ThreadCwdContext value={cwd}><ReportLink href={href} /></ThreadCwdContext>
+        </li>)}
+      </ul>
+    </div>}
+    {primaryCount < reports.length && <details open={!primaryCount}>
+      <summary className="cursor-pointer text-xs text-muted-foreground">{t("sidebar.showMore", {n:reports.length-primaryCount})}</summary>
+      <div className="mt-2 grid min-w-0 gap-2">{primary.slice(primaryCount)}</div>
+    </details>}
+    {team.originThreadId && <footer className="flex flex-wrap items-center justify-between gap-2 border-t pt-3">
+      <p className="min-w-0 flex-1 basis-56 text-xs text-muted-foreground">{t("team.deliveryHint")}</p>
+      {pending && reports.length > 0 && <Button size="sm" disabled={!connected || sending} onClick={() => void send()}>
+        {sending && <Spinner className="size-3" />}{t("team.sendResult")}
+      </Button>}
+      {!pending && !team.resultSent && <Button size="xs" variant="outline" disabled={!connected || sending}
+        onClick={() => void workflowActions.whileSending(key, refresh)}>{t("raw.refresh")}</Button>}
+    </footer>}
+  </section>;
+}
+
+/** Render long Markdown only when requested. Links include paths beyond the 4 KiB display preview. */
+function ReportRow({ title, body, primary, clipped, cwd, complete, onOpen }: {
+  title: string; body: string; primary: boolean; clipped: boolean; cwd: string; complete: boolean; onOpen?: () => void;
+}) {
+  const t = useT();
+  const [open, setOpen] = useState(false);
+  return <ThreadCwdContext value={cwd}>
+    <article className={cn("min-w-0 rounded-xl border p-2.5", primary && "bg-muted/40")}>
+      <div className="flex flex-wrap items-center gap-2">
+        {primary && <span className="team-tag">{t("team.result")}</span>}
+        <button type="button" aria-expanded={open} className="flex min-w-0 flex-1 cursor-pointer items-center gap-1 text-start text-[13px] font-medium"
+          onClick={() => setOpen(!open)}>
+          <ChevronRightIcon className={cn("size-4 shrink-0", open && "rotate-90")} />
+          <span className="truncate" title={title}>{title}</span>
+        </button>
+        {onOpen && <Button size="xs" variant="ghost-muted" aria-label={t("team.openSession") + " · " + title}
+          onClick={onOpen}>{t("team.openSession")}</Button>}
+      </div>
+      {open ? <div className="mt-2 max-h-[42dvh] overflow-auto px-1 text-[13px]"><Markdown text={body} /></div> :
+        primary && <p className="mt-1 line-clamp-3 whitespace-pre-wrap text-[13px] break-words">{body.slice(0, 600)}</p>}
+      {clipped && <p className="mt-1 text-xs text-warning-foreground">{t(complete ? "team.reportClipped" : "team.truncated")}</p>}
+    </article>
+  </ThreadCwdContext>;
+}
+
 function Evidence({ run }: { run: WorkflowRun }) {
   const t = useT();
   const evidence = run.team?.evidence;
   return <div className="team-block text-xs break-all">
     {evidence?.fingerprint && <strong>{t("team.snapshot")} {evidence.fingerprint.slice(0, 12)} · {evidence.topics.join(", ")}</strong>}
     {evidence?.failure ? <p className="text-destructive">{evidence.failure}</p> :
-      evidence?.exitCode === 0 ? <p className="text-success">{run.team?.policy?.check} · exit 0 · {evidence.elapsedMs} ms</p> :
+      evidence?.exitCode != null ? <p className={evidence.exitCode === 0 ? "text-success" : "text-destructive"}>{run.team?.policy?.check} · exit {evidence.exitCode} · {evidence.elapsedMs} ms</p> :
         <p className="team-unverified">{t("team.reportOnly")}</p>}
   </div>;
 }
@@ -134,7 +295,8 @@ function AddTask({ run }: { run: WorkflowRun }) {
     if (busy || !connected || !task.trim()) return;
     setBusy(true);
     try {
-      if (await workflowActions.decide(run, team.mode === "analysis" ? TEAM.synthesis : TEAM.author,
+      const join = run.template.steps.some(s => s.id === TEAM.synthesis) ? TEAM.synthesis : TEAM.author;
+      if (await workflowActions.decide(run, join,
         { add_task: { role: role || roles[0]!.roleId, task } })) write("");
     } finally { setBusy(false); }
   }}>
@@ -151,8 +313,17 @@ export function TeamProcess({ run, onOpen }: { run: WorkflowRun; onOpen: (stepId
   const t = useT();
   const team = run.team!;
   const saved = run.template.team;
-  const skipped = team.selection && team.policy?.route !== "delegate" && team.policy?.route !== "direct" ? (saved?.specialists ?? []).filter((s) => !team.selection!.includes(s.id)) : [];
-  const slowest = run.steps.filter(s => s.metrics).sort((a,b) => b.metrics!.elapsedMs - a.metrics!.elapsedMs)[0];
+  const skipped = saved && team.selection && team.policy?.route !== "delegate" && team.policy?.route !== "direct"
+    ? specialistRoster(saved, team.mode).filter(s => !team.selection!.includes(s.id)) : [];
+  const { slowest, states } = useMemo(() => {
+    const states = new Map<string, WorkflowRun["steps"][number]>();
+    let slowest: WorkflowRun["steps"][number] | undefined;
+    for (const state of run.steps) {
+      states.set(state.stepId, state);
+      if (state.metrics && (!slowest || state.metrics.elapsedMs > slowest.metrics!.elapsedMs)) slowest = state;
+    }
+    return {slowest, states};
+  }, [run.steps]);
   const steps = run.template.steps;
   return (
     <section className="team-process" aria-label={t("team.process")}>
@@ -160,7 +331,7 @@ export function TeamProcess({ run, onOpen }: { run: WorkflowRun; onOpen: (stepId
       {slowest && <p className="text-xs text-muted-foreground">{t("team.slowest")} · {steps.find(s => s.id === slowest.stepId)?.title} · {slowest.metrics!.elapsedMs} ms</p>}
       <ol>
         {steps.map((step) => {
-          const state = run.steps.find((s) => s.stepId === step.id);
+          const state = states.get(step.id);
           const status = state?.status ?? "pending";
           // Only a finished round has a line to show: a step that runs again, or waits to, would
           // otherwise show its earlier round as if it were current.

@@ -702,6 +702,8 @@ export class MockTransport implements Transport {
   }
 
   private workflows = new MockWorkflows({
+    specialist: params => this.startThread(params),
+    submit: params => { void this.handlers["threads.send"](params); },
     emit: (event) => this.emit(event),
     startThread: (agentId, cwd, text, options, link) => {
       const { id } = this.startThread({ agentId, cwd, content: [{ type: "text", text }], options }).thread;

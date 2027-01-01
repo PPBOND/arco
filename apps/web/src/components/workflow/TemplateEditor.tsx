@@ -26,8 +26,6 @@ import { blankTeam } from "./team";
 import { TeamEditor } from "./TeamEditor";
 import { TeamStartPanel } from "./TeamStart";
 
-/** Google does not allow orchestrators to dispatch tasks to Antigravity under consumer sign-in. */
-const POLICY_AGENT = "antigravity";
 type Panel = "settings" | "model" | "prompt";
 
 function newId(prefix: string) {
@@ -73,7 +71,7 @@ function ancestors(steps: WorkflowStep[], id: string) {
 
 export function TemplateEditor({ initial }: { initial: WorkflowTemplate }) {
   const t = useT();
-  const agents = useStore((s) => s.agents).filter((a) => a.installed && harnessOf(a.id) !== POLICY_AGENT);
+  const agents = useStore((s) => s.agents).filter((a) => a.installed);
   const [template, setTemplate] = useState(initial);
   const [removed, setRemoved] = useState<{ id: string; template: WorkflowTemplate } | null>(null);
   const [selected, setSelected] = useState<string | null>(initial.steps[0]?.id ?? null);
@@ -322,8 +320,6 @@ function StepInspector({
   }, [step.agentId, step.kind, panel, attempt]);
   const others = steps.filter((s) => s.id !== step.id);
   const earlier = useMemo(() => ancestors(steps, step.id), [steps, step.id]);
-  // Antigravity is excluded from the list; explain why only to people who have it installed.
-  const policyAgent = useStore((s) => s.agents.some((a) => a.installed && harnessOf(a.id) === POLICY_AGENT));
   const titleRef = useRef<HTMLInputElement>(null);
   const [draft, setDraft] = useState<string | null>(panel === "prompt" ? step.prompt : null);
   const dismissPrompt = () => { setDraft(null); if (panel === "prompt") close(); };
@@ -444,7 +440,6 @@ function StepInspector({
               {t(load === "retry" ? "common.retry" : "composer.loadOptions")}
             </Button>}
           </div>
-          {policyAgent && <p className="mt-2 text-[11px] leading-relaxed text-muted-foreground">{t("workflow.antigravityNote")}</p>}
         </section>
       )}
       {panel !== "model" && <section>
@@ -534,12 +529,15 @@ function parallelTitles(steps: WorkflowStep[]) {
 }
 
 type StartProps = {
+  originThreadId?: string;
+  specialistId?: string;
   initialRoute?: import("~/api/bindings/TeamRoute").TeamRoute;
   initialMode?: import("~/api/bindings/WorkflowTeamMode").WorkflowTeamMode;
   draftText?: string;
   template: WorkflowTemplate;
   save?: (navigate: boolean) => Promise<WorkflowTemplate | null>;
   initialCwd?: string | null;
+  pinned?: boolean;
   onClose: () => void;
 };
 
@@ -548,11 +546,11 @@ export function StartPanel(props: StartProps) {
   return props.template.team ? <TeamStartPanel {...props} /> : <GraphStartPanel {...props} />;
 }
 
-function GraphStartPanel({ template, save, initialCwd, onClose }: StartProps) {
+function GraphStartPanel({ template, save, initialCwd, pinned, onClose }: StartProps) {
   const t = useT();
   const projects = useStore((s) => s.projects).filter((p) => p.exists && !p.hidden);
   const isolates = useFullAccess();
-  const [cwd, setCwd] = useState(() => projects.find((p) => p.path === initialCwd)?.path ?? projects[0]?.path ?? "");
+  const [cwd, setCwd] = useState(() => pinned && initialCwd ? initialCwd : projects.find((p) => p.path === initialCwd)?.path ?? projects[0]?.path ?? "");
   const agents = template.steps.filter((s) => s.kind === "agent");
   const [scope, setScope] = useState(agents[0]?.id ?? "");
   const [drafts, setDrafts] = useState<Map<string,string>>(() => new Map());
@@ -585,7 +583,7 @@ function GraphStartPanel({ template, save, initialCwd, onClose }: StartProps) {
       <DialogPopup className="max-w-[30rem]">
         <div className="flex max-h-[85dvh] flex-col gap-4 overflow-auto p-5 text-start text-sm">
           <DialogTitle className="truncate pe-8">{template.name}</DialogTitle>
-          <Label className="flex flex-col gap-1.5">
+          {!pinned && <Label className="flex flex-col gap-1.5">
             {t("workflow.project")}
             <select className="h-9 w-full rounded-lg border bg-popover px-2" value={cwd} disabled={busy} onChange={(e) => setCwd(e.target.value)}>
               {!projects.some((p) => p.path === cwd) && <option disabled value={cwd}>{projects.length ? t("workflow.project") : t("sidebar.noProjects")}</option>}
@@ -594,7 +592,7 @@ function GraphStartPanel({ template, save, initialCwd, onClose }: StartProps) {
               ))}
             </select>
             {cwd && <span dir="auto" title={cwd} className="truncate text-xs font-normal text-muted-foreground">{cwd}</span>}
-          </Label>
+          </Label>}
           {agents.length > 0 && <div className="flex flex-col gap-2">
             <label className="text-xs font-medium" htmlFor="step-scope">{t("workflow.runTask")}</label>
             <div className="flex flex-wrap gap-1.5">
@@ -620,7 +618,7 @@ function GraphStartPanel({ template, save, initialCwd, onClose }: StartProps) {
           ) : null}
           <div className="flex justify-end gap-2">
             <Button size="sm" variant="ghost" disabled={busy} onClick={onClose}>{t("common.cancel")}</Button>
-            <Button size="sm" disabled={!cwd || !projects.some((p) => p.path === cwd) || busy} onClick={() => void start()}><PlayIcon />{t("workflow.run")}</Button>
+            <Button size="sm" disabled={!cwd || (!pinned && !projects.some((p) => p.path === cwd)) || busy} onClick={() => void start()}><PlayIcon />{t("workflow.run")}</Button>
           </div>
         </div>
       </DialogPopup>

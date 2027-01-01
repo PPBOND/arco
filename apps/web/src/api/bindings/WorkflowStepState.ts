@@ -33,6 +33,6 @@ feedback: Array<WorkflowFeedback>,
  */
 pendingMessage?: string,
 /**
- * The last answer of the step's session, cut to 4 KiB. Later steps receive it.
+ * A display preview of the last answer, up to 4 KiB. The host forwards longer reports separately.
  */
 result: string | null, };

@@ -109,8 +109,20 @@ export const workflowActions = {
 
   async saveTemplate(template: WorkflowTemplate) {
     try {
-      const saved = await client().request("workflows.saveTemplate", { template });
+      const team=template.team;
+      const enhanced = team && (team.consensus!=null || team.specialistLinks || team.specialistTypes || team.specialistAliases || team.specialistModes || team.requiredSpecialists);
+      const saved = await client().request(enhanced ? "workflows.saveTeamV2" : "workflows.saveTemplate", { template });
       upsertTemplate(saved.template);
+      if (saved.template.team?.specialistLinks) {
+        // Other teams can acquire a new revision in the same save.
+        try {
+          const refreshed = await client().request("workflows.templates", {});
+          for (const item of refreshed.templates) {
+            const old = get().templates.find(t => t.id === item.id);
+            if (old && old.updatedAt < item.updatedAt) upsertTemplate(item);
+          }
+        } catch (error) { toast.error(errorMessage(error)); }
+      }
       return saved.template;
     } catch (error) {
       toast.error(errorMessage(error));
@@ -149,6 +161,32 @@ export const workflowActions = {
       const upgrade = error instanceof RpcFailure && /^Unknown (workflow method|RPC|method)/.test(error.message);
       return { error: errorMessage(error), upgrade };
     }
+  },
+  async loadOrigin(originThreadId: string) {
+    if (!isOnline()) return;
+    try {
+      const page = await client().request("workflows.list", { originThreadId, includeArchived:true, limit: 20 });
+      for (const run of page.runs) if (run.team?.originThreadId === originThreadId) upsertRun(run);
+    } catch (error) { toast.error(errorMessage(error)); }
+  },
+  sendResult(runId: string) {
+    return withRun(() => client().request("workflows.sendResult", { runId }));
+  },
+  // Full reports are scoped to the visible delivery. Never cache them on every chat card.
+  async delivery(runId: string, runVersion: number) {
+    if (!isOnline()) return null;
+    try {
+      return await client().request("workflows.delivery", { runId, runVersion });
+    } catch {
+      // The delivery panel keeps its existing previews and owns the retry control.
+      return null;
+    }
+  },
+  async startSpecialist(template: WorkflowTemplate, cwd: string, team: WorkflowTeamStart) {
+    if (!isOnline()) return null;
+    try {
+      return await client().request("workflows.startSpecialist", { templateId: template.id, templateUpdatedAt: template.updatedAt, cwd, task: { team } });
+    } catch (error) { toast.error(errorMessage(error)); return null; }
   },
   startTeam(template: WorkflowTemplate, cwd: string, team: WorkflowTeamStart) {
     return withRun(() => client().request("workflows.start", { templateId: template.id, templateUpdatedAt: template.updatedAt, cwd, task: { team } }));

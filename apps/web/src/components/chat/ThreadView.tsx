@@ -1,3 +1,4 @@
+import { TeamCards } from "./TeamCards";
 import {
   ArchiveIcon,
   ArchiveRestoreIcon,
@@ -642,6 +643,7 @@ function ThreadComposer({ thread, succeeded }: { thread: OpenThread; succeeded: 
   return (
     <>
     {needsSignIn ? <SignInCard agent={agent} onDone={() => setSignIn(false)} /> : null}
+    <TeamCards threadId={summary.id} />
     <RefusedNote thread={summary} className="mx-auto mb-2 w-full max-w-(--chat-content-max-width)" />
     {ownChild ? (
       <section className="mx-auto mb-4 flex w-full max-w-(--chat-content-max-width) flex-col gap-2.5 rounded-xl bg-muted p-3.5">

@@ -9,9 +9,9 @@ import { cn } from "~/lib/utils";
 import { actions, useStore } from "~/state/store";
 import { workflowActions } from "~/state/workflows";
 import { StepSession } from "./StepSession";
-import { effectiveStep, sendBackUsed, TEAM, usesTeamRoute } from "./team";
+import { deliverySteps, effectiveStep, sendBackUsed, TEAM, usesTeamRoute } from "./team";
 import { TeamRoute } from "./TeamRoute";
-import { TeamAcceptance, TeamHistory, TeamProcess, TeamStatus, UnknownDelivery } from "./TeamRun";
+import { TeamAcceptance, TeamDiscussion, TeamDelivery, TeamHistory, TeamProcess, TeamStatus, UnknownDelivery } from "./TeamRun";
 import { WorkflowCanvas } from "./WorkflowCanvas";
 
 const ACTIVE = new Set(["queued", "running", "awaiting_input"]);
@@ -41,11 +41,14 @@ export function RunView({ run }: { run: WorkflowRun }) {
   const live = run.status === "running" || run.status === "needs_attention";
   const activeTitles = steps.filter((s) => ACTIVE.has(run.steps.find((x) => x.stepId === s.id)?.status ?? "")).map((s) => s.title);
   const team = run.team;
-  const result = team?.resultStep && run.steps.find((s) => s.stepId === team.resultStep)?.status === "done" ? team.resultStep : null;
+  const results = useMemo(() => new Map(team && run.status === "done"
+    ? deliverySteps(run).map(s => [s.id, s.title] as const) : []), [team, run]);
   const accepting = !!team && run.steps.some((s) => s.stepId === TEAM.acceptance && s.status === "awaiting_decision");
-  // A finished analysis opens on its result, also when it is opened again later. The acceptance
-  // opens with its reports while it waits.
-  const landing = result ?? (accepting ? TEAM.acceptance : null);
+  // A completed run opens at delivery. Only a pending acceptance needs the side panel.
+  const landing = accepting ? TEAM.acceptance : null;
+  const [detailsId, setDetailsId] = useState<string | null>(null);
+  const delivered = !!team && run.status === "done";
+  const details = !delivered || detailsId === run.id;
   const [landed, setLanded] = useState<string | null>(null);
   const [mapOpen, setMapOpen] = useState(() => typeof window === "undefined" || window.innerWidth >= 1180);
   const connected = useStore((s) => s.connection === "open");
@@ -80,7 +83,7 @@ export function RunView({ run }: { run: WorkflowRun }) {
         </div>
       );
     }
-    if (team && stepId === result) {
+    if (results.has(stepId)) {
       return <Button size="xs" variant="outline" className="self-start" onClick={(e) => { e.stopPropagation(); select(stepId); }}>{t("team.result")} ›</Button>;
     }
     if (live && team && stepId === TEAM.acceptance && deciding) {
@@ -120,6 +123,9 @@ export function RunView({ run }: { run: WorkflowRun }) {
     // new round of an unreadable review, starts empty.
     const key = JSON.stringify([run.id, stepId, state?.rounds, state?.sendBackUsed]);
     const target = targets[key];
+    // An exhausted discussion pauses the whole batch. Do not default a manual
+    // follow-up to every participant when the user only meant to ask one of them.
+    const chooseTarget = stepId === TEAM.synthesis && !!run.template.team?.consensus && back.length > 1;
     const used = sendBackUsed(run, stepId);
     const exhausted = attention?.remedy === "raise_limit" && used >= MAX_SEND_BACK_LIMIT;
     const note = notes[key] ?? "";
@@ -127,22 +133,24 @@ export function RunView({ run }: { run: WorkflowRun }) {
       (steps.find(s => s.id === TEAM.acceptance)?.sendBackLimit ?? 0) > (run.steps.find(s => s.stepId === TEAM.acceptance)?.sendBackUsed ?? 0);
     // A team needs a reason to send back, and a send-back left; approval stays possible.
     const left = (steps.find((s) => s.id === stepId)?.sendBackLimit ?? 0) > used;
-    const sendable = !team || (left && !!note.trim());
+    const sendable = !team || (left && !!note.trim() && (!chooseTarget || target !== undefined));
     return (
       <div className="flex flex-col gap-1.5" onClick={(event) => event.stopPropagation()}>
-        {attention ? <div className="max-h-14 overflow-auto rounded-lg bg-destructive/8 px-2 py-1 text-[11px] break-words text-destructive-foreground">{attention.reason}</div> : null}
+        {attention ? <div className={cn("overflow-auto rounded-lg bg-destructive/8 px-2 py-1 text-xs whitespace-pre-wrap break-words text-destructive-foreground", chooseTarget ? "max-h-48" : "max-h-14")}>{attention.reason}</div> : null}
         {deciding && back.length > 1 ? (
           <select className="h-7 w-full rounded border bg-background px-2 text-xs" aria-label={t("workflow.sendBackTargets")}
-            value={target ?? ""} onChange={(e) => setTargets({ ...targets, [key]: e.target.value })}>
-            <option value="">{t("workflow.sendBackTargets")} · {t("mcp.all")}</option>
-            {back.map((id) => <option key={id} value={id}>{steps.find((s) => s.id === id)?.title ?? id}</option>)}
+            value={target ? "role-" + target : chooseTarget && target === undefined ? "" : "all"}
+            onChange={(e) => setTargets({ ...targets, [key]: e.target.value === "all" ? "" : e.target.value.slice(5) })}>
+            {chooseTarget && <option value="" disabled>{t("workflow.sendBackTargets")}</option>}
+            {back.map((id) => <option key={id} value={"role-" + id}>{steps.find((s) => s.id === id)?.title ?? id}</option>)}
+            <option value="all">{t("workflow.sendBackTargets")} · {t("mcp.all")}</option>
           </select>
         ) : null}
         {(deciding && allowReturn) || failed ? (
           <input className="h-7 w-full rounded border bg-background px-2 text-xs" aria-label={t("review.add")} placeholder={t("review.add")}
             value={note} onChange={(e) => setNotes({ ...notes, [key]: e.target.value })} />
         ) : null}
-        <div className="flex gap-1.5">
+        <div className="flex flex-wrap gap-1.5">
           {failed && <Button size="xs" variant="outline" disabled={!connected || !note.trim()} onClick={() => void workflowActions.decide(run, stepId, "send_back", note)}>{t("workflow.sendBack")}</Button>}
           {deciding ? (
             <>
@@ -175,7 +183,7 @@ export function RunView({ run }: { run: WorkflowRun }) {
           <i />
           <span className="min-w-0 text-xs" title={run.cwd}>
             {run.task && <span className="block truncate">{run.task}</span>}
-            <span className="block truncate text-[11px] text-muted-foreground">{run.cwd}</span>
+            <span className="block truncate text-[11px] text-muted-foreground">{team?.contextMessages != null && t(team.contextTruncated ? "team.contextCut" : "team.contextCount",{n:team.contextMessages})+" · "}{run.cwd}</span>
           </span>
           <span className="flex-1" />
           <Button size="xs" variant="ghost-muted" onClick={() => void workflowActions.archive(run.id, !run.archived)}>
@@ -184,7 +192,16 @@ export function RunView({ run }: { run: WorkflowRun }) {
           </Button>
         </div>
         <div ref={canvasRef} className="relative min-h-0 flex-1 overflow-auto">
-          {team && run.template.team && usesTeamRoute(run) ? (
+          {delivered && (
+            <div className="mx-auto grid max-w-4xl gap-2 px-3 py-4">
+              <TeamDelivery key={run.id} run={run} onOpen={select} />
+              <Button className="justify-self-start" size="xs" variant="ghost-muted" aria-expanded={details}
+                onClick={() => setDetailsId(details ? null : run.id)}>
+                {t(details ? "item.showLess" : "team.runDetails")}
+              </Button>
+            </div>
+          )}
+          {details && (team && run.template.team && usesTeamRoute(run) ? (
             // A step's panel takes the side; the route map then folds below the progress.
             <div className={cn("team-run", sidePanel && "team-run-single")}>
               <div className="team-run-main">
@@ -201,6 +218,9 @@ export function RunView({ run }: { run: WorkflowRun }) {
             </div>
           ) : (
             <>
+              {team?.mode === "custom" && <div className="sticky start-0 mx-auto max-w-3xl space-y-2 p-2">
+                <TeamDiscussion run={run} onOpen={select} />
+              </div>}
               <WorkflowCanvas
                 steps={steps}
                 run={run}
@@ -211,7 +231,7 @@ export function RunView({ run }: { run: WorkflowRun }) {
               />
               {team?.mode === "custom" && <TeamHistory run={run} onOpen={select} />}
             </>
-          )}
+          ))}
         </div>
         <RunBar run={run} live={live} connected={connected} activeTitles={activeTitles} onLocate={(id) => {
           select(id);
@@ -219,7 +239,7 @@ export function RunView({ run }: { run: WorkflowRun }) {
         }} />
       </div>
       {step?.kind === "agent" && state ? (
-        <StepSession key={step.id} run={run} step={step} state={state} onClose={() => select()} />
+        <StepSession key={step.id} run={run} step={step} state={state} results={results} onOpen={select} onClose={() => select()} />
       ) : team && step?.id === TEAM.acceptance ? (
         // A new round of the acceptance starts with an empty note, in every window.
         <TeamAcceptance key={`${acceptance?.sendBackUsed}:${authorRounds}`} run={run} onClose={() => select()} />

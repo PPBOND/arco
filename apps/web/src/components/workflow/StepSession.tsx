@@ -29,10 +29,12 @@ interface Props {
   run: WorkflowRun;
   step: WorkflowStep;
   state: WorkflowStepState;
+  results: ReadonlyMap<string, string>;
+  onOpen: (id: string) => void;
   onClose: () => void;
 }
 
-export function StepSession({ run, step, state, onClose }: Props) {
+export function StepSession({ run, step, state, results, onOpen, onClose }: Props) {
   const t = useT();
   const [full, setFull] = useState(false);
   const popup = useRef<HTMLDivElement>(null);
@@ -68,7 +70,7 @@ export function StepSession({ run, step, state, onClose }: Props) {
                 <div className="min-w-0 flex-1">
                   <div className="flex items-center gap-2">
                     <Dialog.Title className={cn("truncate text-[15px] font-semibold", full && "sm:text-[17px]")} title={step.title}>{step.title}</Dialog.Title>
-                    {run.team?.resultStep === step.id && state.status === "done" ? (
+                    {results.has(step.id) ? (
                       <span className="shrink-0 rounded-full bg-primary/10 px-2 py-0.5 text-[11px] font-semibold text-primary">{t("team.result")}</span>
                     ) : null}
                     <span className={cn("flex shrink-0 items-center gap-1.5 rounded-full px-2 py-0.5 text-[11px] font-medium", tone)}>
@@ -91,6 +93,14 @@ export function StepSession({ run, step, state, onClose }: Props) {
                   <Button variant="ghost-muted" size="icon-sm" aria-label={t("common.close")} onClick={onClose}><XIcon /></Button>
                 </div>
               </div>
+              {results.size > 1 && <label className="mt-2 flex items-center gap-2 text-xs">
+                {t("team.delivery")}
+                <select className="min-w-0 flex-1 truncate rounded-lg border bg-popover p-1"
+                  value={results.has(step.id) ? step.id : ""} onChange={e => onOpen(e.target.value)}>
+                  <option value="" disabled>{t("team.openResult")}</option>
+                  {[...results].map(([id, title], i) => <option key={id} value={id}>{i + 1} · {title}</option>)}
+                </select>
+              </label>}
             </div>
             {state.threadId ? (
               <SessionBody key={state.threadId} run={run} state={state} threadId={state.threadId} />
@@ -102,7 +112,7 @@ export function StepSession({ run, step, state, onClose }: Props) {
                     <p className="mb-2 text-xs font-medium text-muted-foreground">{t("team.result")}</p>
                     <p className="whitespace-pre-wrap">{state.result}</p>
                   </>
-                ) : (
+                ) : state.status === "done" ? <p>{t("team.noReport")}</p> : (
                   <>
                     <p className="whitespace-pre-wrap">{step.prompt}</p>
                     <p className="mt-3 text-muted-foreground">{t("workflow.notStarted")}</p>

@@ -6,7 +6,7 @@ import type { WorkflowTeamMode } from "~/api/bindings/WorkflowTeamMode";
 import { CheckIcon, GitBranchIcon } from "~/components/icons";
 import { type MessageKey, useT } from "~/i18n";
 import { cn } from "~/lib/utils";
-import { currentReview, reviewUsed, TEAM } from "./team";
+import { currentReview, deliverySteps, reviewUsed, sendBackUsed, specialistRoster, TEAM } from "./team";
 import { optionLabels, WorkflowMark } from "./WorkflowCanvas";
 
 /** Height of a node and of the arrow between two nodes; the return loops are drawn from them. */
@@ -30,6 +30,7 @@ export function TeamRoute({ team, mode, run, selectedId, onSelect }: {
 }) {
   const t = useT();
   const selection = run?.team?.selection;
+  const results = run?.status === "done" ? deliverySteps(run) : [];
   const member = (id: string) => run?.team?.members.find((m) => m.roleId === id);
   const node = (step: WorkflowStep, extra: Partial<Node> = {}): Node => {
     const state = run?.steps.find((s) => s.stepId === step.id);
@@ -39,17 +40,24 @@ export function TeamRoute({ team, mode, run, selectedId, onSelect }: {
     const live = run?.template.steps.find((s) => s.id === step.id);
     const options = run?.team?.settings[step.id] ?? own?.options;
     const shown = own ? { ...step, agentId: own.agentId, options: options ?? step.options, sendBackLimit: live?.sendBackLimit ?? step.sendBackLimit } : step;
-    const node: Node = { step: shown, status: state?.status, rounds: state?.rounds, result: run?.team?.resultStep === step.id && state?.status === "done", ...extra };
+    const node: Node = { step: shown, status: state?.status, rounds: state?.rounds, result: results.some(s => s.id === step.id), ...extra };
     if (run && !state) node.inert = node.skipped ? t("team.skippedNode") : t("team.notExpanded");
     return node;
   };
   const synthesis = { ...team.synthesis, agentId: team.coordinator.agentId, options: team.coordinator.options };
   const writers = run?.team?.policy?.writers;
-  const specialists = writers && run ? run.template.steps.filter((_,i) => run.steps[i]?.cwd).map(s => node(s)) :
-    team.specialists.filter(s => !selection || run?.team?.policy?.route !== "delegate" || selection.includes(s.id)).map((s) => node(s, {
-    optional: selection == null,
-    skipped: selection != null && !selection.includes(s.id),
-  }));
+  const required = new Set(run?.team?.policy?.requiredSpecialists ?? team.requiredSpecialists);
+  const delegated = run?.team?.policy?.route === "delegate";
+  const specialists = writers && run ? run.template.steps.filter((s,i) => run.steps[i]?.cwd || required.has(s.id)).map(s => node(s)) :
+    specialistRoster(team, mode).filter(s => !selection || !delegated || selection.includes(s.id)).map(s => {
+      const index = selection?.indexOf(s.id) ?? -1;
+      const role = delegated ? run?.team?.assignments[index]?.role ?? s.id : s.id;
+      const pinned = required.has(role);
+      return node(pinned ? { ...s, title: s.title + " · " + t("team.mustJoin") } : s, {
+        optional: selection == null && !pinned,
+        skipped: selection != null && index < 0,
+      });
+    });
   const noneChosen = selection != null && selection.length === 0;
   const delivery = mode === "analysis"
     ? [node(synthesis, { skipped: noneChosen })]
@@ -57,27 +65,30 @@ export function TeamRoute({ team, mode, run, selectedId, onSelect }: {
   const draw = (n: Node) => <RouteNode key={n.step.id} node={n} selected={selectedId === n.step.id} onSelect={onSelect} />;
   const limit = (step: WorkflowStep) => run?.template.steps.find((s) => s.id === step.id)?.sendBackLimit ?? step.sendBackLimit;
   // Without a specialist the coordinator answers itself, and the synthesis never runs.
-  const direct = mode === "analysis" && (selection == null || noneChosen);
+  const direct = !specialists.some(n => required.has(n.step.id)) && mode === "analysis" && (selection == null || noneChosen);
+  const discussion = mode !== "analysis" && (run ? run.template.steps.some(s => s.id === TEAM.synthesis) : team.consensus && specialists.length >= 2);
   return (
     <div className="tr" role="group" aria-label={t("team.route")}>
       {(!run || member(TEAM.coordinator)) && <>
-      {draw(node(team.coordinator, { result: run?.team?.resultStep === TEAM.coordinator && noneChosen && run.steps[0]?.status === "done" }))}
+      {draw(node(team.coordinator))}
       {direct ? <p className={cn("tr-direct", noneChosen && "tr-direct-taken")}>{t("team.directAnswer")}</p> : null}
       <Arrow />
       </>}
-      {(writers || run?.team?.policy?.route !== "direct") && <>
+      {(writers || !!selection?.length || run?.team?.policy?.route !== "direct") && <>
       <div className="tr-group">
         <div className="tr-group-label">
           <GitBranchIcon className="size-3.5" />
-          <span>{t(writers ? "team.parallelOptions" : "team.specialists")}</span>
+          <span>{t(writers ? "team.parallelOptions" : "team.role.specialist")}</span>
           <span className="tr-dot" />
-          <span>{selection == null ? t("team.ifSelected") : noneChosen && !writers ? t("team.noneSelected") : t("team.selected")}</span>
+          <span>{selection == null ? t("team.stagePlan") : noneChosen && !writers ? t("team.noneSelected") : t("team.selected")}</span>
         </div>
         <div className="tr-row">{specialists.map(draw)}</div>
       </div>
       <Arrow label={mode === "analysis" ? t("team.joinIfAny") : t("team.join")} />
       </>}
-      {mode === "analysis" ? draw(delivery[0]!) : (
+      {discussion && <>{draw(node({ ...synthesis, title: t("team.exchange") }))}<Arrow /></>}
+      {mode === "custom" ? <span className="team-tag">{t("team.custom")} · {t("team.delivery")}</span> :
+        mode === "analysis" ? draw(delivery[0]!) : (
         <div className="tr-chain">
           {delivery.map((n, i) => (
             <div key={n.step.id} className="contents">
@@ -86,7 +97,7 @@ export function TeamRoute({ team, mode, run, selectedId, onSelect }: {
             </div>
           ))}
           <Loops review={limit(team.reviewer)} accept={limit(team.acceptance)}
-            used={[run ? reviewUsed(run) : 0, run?.sendBacks[`${TEAM.acceptance}>${TEAM.author}`] ?? 0]} />
+            used={[run ? reviewUsed(run) : 0, run ? sendBackUsed(run, TEAM.acceptance) : 0]} />
         </div>
       )}
     </div>

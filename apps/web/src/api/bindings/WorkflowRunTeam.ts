@@ -12,7 +12,19 @@ import type { WorkflowTeamMode } from "./WorkflowTeamMode";
  * The team part of a run. The graph in `template` holds only the coordinator until the plan is
  * accepted, then exactly the selected roles.
  */
-export type WorkflowRunTeam = { evidence?: TeamEvidence, policy?: TeamPolicy,
+export type WorkflowRunTeam = {
+/**
+ * The text snapshot is stored once on the host, outside status events.
+ */
+contextMessages?: number, contextTruncated?: boolean,
+/**
+ * The conversation that launched this task. Never inferred from a project path.
+ */
+originThreadId?: string,
+/**
+ * True after the user explicitly submitted the report to the origin.
+ */
+resultSent?: boolean, evidence?: TeamEvidence, policy?: TeamPolicy,
 /**
  * Proposed tasks wait for an explicit, versioned dispatch before becoming steps.
  */
@@ -46,7 +58,7 @@ unknownDelivery: Array<string>,
  */
 queued: Array<string>,
 /**
- * Steps whose last result was cut to 4 KiB.
+ * Steps with a condensed display preview. Downstream reports have a separate budget.
  */
 truncated: Array<string>,
 /**

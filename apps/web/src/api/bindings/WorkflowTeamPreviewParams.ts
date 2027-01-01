@@ -2,7 +2,11 @@
 import type { TeamPolicy } from "./TeamPolicy";
 import type { WorkflowTeamMode } from "./WorkflowTeamMode";
 
-export type WorkflowTeamPreviewParams = { policy?: TeamPolicy, templateId: string, templateUpdatedAt: number, cwd: string, mode: WorkflowTeamMode,
+export type WorkflowTeamPreviewParams = {
+/**
+ * Select a single saved specialist for a delegated child session.
+ */
+specialistId?: string, policy?: TeamPolicy, templateId: string, templateUpdatedAt: number, cwd: string, mode: WorkflowTeamMode,
 /**
  * Role ID to a model the role's agent offers, for this launch only.
  */

@@ -23,7 +23,7 @@ export function WorkflowView({ runId, templateId }: { runId: string | null; temp
   const loaded = useWorkflowsLoaded();
   const run = useWorkflows((s) => (runId ? s.runs[runId] : undefined));
   const fresh = useMemo(() => blankTemplate(t("workflow.untitled")), [templateId, t]);
-  const firstAgent = useStore((s) => s.agents.find((a) => a.installed && a.id !== "antigravity")?.id ?? null);
+  const firstAgent = useStore((s) => s.agents.find((a) => a.installed)?.id ?? null);
   const team = useMemo(() => blankTeam(t, firstAgent), [templateId, t, firstAgent]);
   useEffect(() => {
     if (runId && loaded && !run) void workflowActions.get(runId);
@@ -68,7 +68,7 @@ function EntryCards({ onTeam, onFlow }: { onTeam: () => void; onFlow: () => void
 
 function TemplateList() {
   const t = useT();
-  const templates = useWorkflows((s) => s.templates);
+  const templates = useWorkflows((s) => s.templates).filter(t=>!t.team?.profileOnly);
   const { runs, before, loading } = useWorkflows();
   const history = Object.values(runs).sort((a, b) => b.createdAt - a.createdAt);
   const create = () => actions.navigate({ view: "workflow", runId: null, templateId: NEW_FLOW_ROUTE });

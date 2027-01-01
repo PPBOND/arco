@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type { ConfigOption } from "~/api/bindings/ConfigOption";
 import type { WorkflowStep } from "~/api/bindings/WorkflowStep";
 import type { WorkflowTeam } from "~/api/bindings/WorkflowTeam";
@@ -10,24 +10,21 @@ import { ArrowLeftIcon, ChevronDownIcon, CircleCheckIcon, LayersIcon, PlayIcon, 
 import { Button } from "~/components/ui/button";
 import { Segmented } from "~/components/ui/segmented";
 import { useT } from "~/i18n";
-import { harnessOf } from "~/lib/agents";
 import { cn } from "~/lib/utils";
 import { actions, useStore } from "~/state/store";
-import { workflowActions } from "~/state/workflows";
+import { useWorkflows, workflowActions } from "~/state/workflows";
 import { useAgentOptions } from "./agentOptions";
 import { MAX_SEND_BACK_LIMIT } from "~/api/protocol";
-import { adoptedTeams, MAX_SPECIALISTS, newSpecialist, parseTeam, shareTeam } from "./team";
+import { accountKey, adoptedTeams, MAX_SPECIALISTS, newSpecialist, parseTeam, shareTeam, specialistKey, specialistRoster, specialistSources } from "./team";
 import { TeamRoute } from "./TeamRoute";
 import { TeamStartPanel } from "./TeamStart";
 import { WorkflowMark } from "./WorkflowCanvas";
-
-const POLICY_AGENT = "antigravity";
 
 type Slot = "coordinator" | "synthesis" | "author" | "verifier" | "reviewer" | "acceptance";
 
 export function TeamEditor({ initial }: { initial: WorkflowTemplate }) {
   const t = useT();
-  const agents = useStore((s) => s.agents).filter((a) => a.installed && harnessOf(a.id) !== POLICY_AGENT);
+  const agents = useStore((s) => s.agents).filter((a) => a.installed);
   const [template, setTemplate] = useState(initial);
   const [mode, setMode] = useState<WorkflowTeamMode>("analysis");
   const [selected, setSelected] = useState<string | null>(null);
@@ -39,10 +36,41 @@ export function TeamEditor({ initial }: { initial: WorkflowTemplate }) {
   // launching it here, and else for none: each launch confirms them for its own project.
   const [launchCwd, setLaunchCwd] = useState<string | null>(null);
   const team = template.team!;
+  const templates = useWorkflows(s => s.templates);
+  const sources = useMemo(() => specialistSources(templates, template.id), [templates, template.id]);
+  const linked = new Set(Object.values(team.specialistLinks ?? {}));
+  const available = [...sources].filter(([key]) => !linked.has(key));
+  const active = specialistRoster(team, mode);
+  const inactive = team.specialists.filter(s => !active.includes(s));
+  const pinned = active.some(s => team.requiredSpecialists?.includes(s.id));
   const current = useRef(template);
   useEffect(() => { current.current = template; }, [template]);
   const setTeam = (change: (team: WorkflowTeam) => WorkflowTeam) =>
     setTemplate((tpl) => ({ ...tpl, team: change(tpl.team!) }));
+  const addSpecialist = (key?: string) => {
+    const added = newSpecialist(t, team.coordinator.agentId ?? agents[0]?.id ?? null, team.specialists.length + 1);
+    const alias = key && sources.get(key)?.alias;
+    const category = key && sources.get(key)?.category;
+    const source = key && sources.get(key)?.step;
+    if (source) Object.assign(added, { title: source.title, prompt: source.prompt, agentId: source.agentId, options: { ...source.options } });
+    setTeam(tm => ({ ...tm, specialists: [...tm.specialists, added],
+      ...(alias && {specialistAliases:{...tm.specialistAliases,[added.id]:alias}}),
+      ...(category && {specialistTypes:{...tm.specialistTypes,[added.id]:category}}),
+      specialistModes: { ...tm.specialistModes, [added.id]: mode },
+      ...(key && { specialistLinks: { ...tm.specialistLinks, [added.id]: key } }) }));
+    setSelected(added.id);
+  };
+  const unlink = (id: string, remove: boolean) => setTeam(tm => {
+    const specialistLinks = { ...tm.specialistLinks };
+    const specialistModes = { ...tm.specialistModes };
+    delete specialistLinks[id];
+    const specialistTypes = {...tm.specialistTypes};
+    const specialistAliases = {...tm.specialistAliases};
+    if (remove) { delete specialistModes[id]; delete specialistTypes[id]; delete specialistAliases[id]; }
+    return { ...tm, specialistLinks, specialistModes, specialistTypes, specialistAliases,
+      requiredSpecialists: remove ? tm.requiredSpecialists?.filter(k=>k!==id) : tm.requiredSpecialists,
+      specialists: remove ? tm.specialists.filter(s => s.id !== id) : tm.specialists };
+  });
   const patchSlot = (slot: Slot, fields: Partial<WorkflowStep>) =>
     setTeam((tm) => ({ ...tm, [slot]: { ...tm[slot], ...fields } }));
   const patchSpecialist = (id: string, fields: Partial<WorkflowStep>) =>
@@ -69,7 +97,20 @@ export function TeamEditor({ initial }: { initial: WorkflowTemplate }) {
       if (!saved) return null;
       const unchanged = current.current === sent;
       setBaseline(saved);
-      setTemplate((draft) => (draft.id !== saved.id ? draft : unchanged ? saved : { ...draft, updatedAt: saved.updatedAt }));
+      setTemplate(draft => {
+        if(draft.id !== saved.id) return draft;
+        if(unchanged) return saved;
+        let team = draft.team;
+        if(team?.specialistLinks && saved.team?.specialistLinks) {
+          const links = {...team.specialistLinks};
+          for(const [id,value] of Object.entries(links)) {
+            const next=saved.team.specialistLinks[id];
+            if(value===sent.team?.specialistLinks?.[id] && next) links[id]=next;
+          }
+          team={...team,specialistLinks:links};
+        }
+        return {...draft,team,updatedAt:saved.updatedAt};
+      });
       if (fresh.current) {
         fresh.current = false;
         // Only the editor still open on this draft follows it, and stays mounted on its new route.
@@ -95,7 +136,7 @@ export function TeamEditor({ initial }: { initial: WorkflowTemplate }) {
   };
   const roleCard = (slot: Slot | null, step: WorkflowStep, extra?: { remove?: () => void; inherits?: boolean }) => (
     <RoleCard key={step.id} step={step} agents={agents} cwd={launchCwd} selected={selected === step.id} inherits={extra?.inherits}
-      reader={slot !== "author" && slot !== "verifier"} limit={slot === "reviewer" || slot === "acceptance"}
+      reader={slot !== "author" && slot !== "verifier"} limit={slot === "reviewer" || slot === "acceptance" || (slot === null && active.includes(step) && !!team.consensus)}
       onFocus={() => setSelected(step.id)}
       patch={(fields) => (slot ? patchSlot(slot, fields) : patchSpecialist(step.id, fields))}
       remove={extra?.remove} />
@@ -118,12 +159,13 @@ export function TeamEditor({ initial }: { initial: WorkflowTemplate }) {
           <header>
             <div className="team-route-title">
               <h2>{t("team.route")}</h2>
-              <p>{t(mode === "analysis" ? "team.routeAnalysis" : "team.routeImplementation")}</p>
+              <p>{t(mode === "custom" ? "team.resultCustom" : mode === "implementation" ? "team.routeImplementation" : pinned ? "team.routePinned" : "team.routeAnalysis")}</p>
             </div>
             <Segmented label={t("team.route")} value={mode} onChange={setMode} className="shrink-0"
               options={[
                 { value: "analysis", label: t("team.analysis"), icon: SearchIcon },
                 { value: "implementation", label: t("team.implementation"), icon: CircleCheckIcon },
+                ...(team.custom && team.customCoordination && template.steps.length ? [{ value: "custom" as const, label: t("team.custom") }] : []),
               ]} />
           </header>
           <div className="team-route-canvas">
@@ -149,6 +191,7 @@ export function TeamEditor({ initial }: { initial: WorkflowTemplate }) {
                 const result = parseTeam(shared, t, agents[0]?.id ?? null);
                 if (!result) { setInvalid(true); return; }
                 setTemplate({ ...template, ...result });
+                setMode("analysis");
                 setSelected(null);
                 setShared(null);
               }}>{t("team.applyJson")}</Button>}
@@ -157,18 +200,82 @@ export function TeamEditor({ initial }: { initial: WorkflowTemplate }) {
           </div>
           <Group title={t("team.coordination")}>
             {roleCard("coordinator", team.coordinator)}
+            <label className="flex items-center gap-2 text-sm"><input type="checkbox" checked={!!team.consensus}
+              onChange={e=>{const consensus=e.target.checked;setTeam(tm=>({...tm,consensus}));}}/>{t("team.consensus")}</label>
+            <p className="text-xs text-muted-foreground">{t("team.consensusHint")}</p>
           </Group>
-          <Group title={t("team.specialists")} count={`${team.specialists.length}/${MAX_SPECIALISTS}`} hint={t("team.specialistsHint")}>
+          <Group title={t("team.role.specialist")} count={`${team.specialists.length}/${MAX_SPECIALISTS}`} hint={t("team.pinHint")}>
             <div className="team-grid">
-              {team.specialists.map((s) => roleCard(null, s, {
-                remove: team.specialists.length > 1 ? () => setTeam((tm) => ({ ...tm, specialists: tm.specialists.filter((x) => x.id !== s.id) })) : undefined,
-              }))}
+              <datalist id="team-types">
+                {[...new Set([t("team.kindDesign"),t("team.kindDevelopment"),t("team.kindTesting"),t("team.kindDiagnosis"),...templates.flatMap(t=>Object.values(t.team?.specialistTypes??{}))])].map(name=><option value={name} key={name}/>)}
+              </datalist>
+              <h4 className="text-xs font-medium">{t(`team.${mode}`)} · {t("team.roles", { n: active.length })}</h4>
+              {[...active, ...inactive].map((s, index) => {
+                const source = sources.get(specialistKey(template, s.id));
+                const eligible = index < active.length;
+                const required = eligible && !!team.requiredSpecialists?.includes(s.id);
+                return <div className="flex min-w-0 flex-col gap-1" key={s.id}>
+                  {index === active.length && <h4 className="mb-1 border-t pt-3 text-xs font-medium text-muted-foreground">{t("team.skippedNode")}</h4>}
+                  {roleCard(null,s,{remove:team.specialists.length > 1 ? () => unlink(s.id,true) : undefined})}
+                  <div className="flex flex-wrap items-center gap-2 text-xs">
+                    <Button size="xs" variant={required ? "default" : "outline"} disabled={!eligible}
+                      title={eligible ? t("team.pinHint") : t("team.participation")}
+                      aria-pressed={required} onClick={()=>setTeam(tm=>{
+                        const required = new Set(tm.requiredSpecialists);
+                        if(!required.delete(s.id)) required.add(s.id);
+                        return {...tm,requiredSpecialists:[...required]};
+                      })}>{t(required ? "team.mustJoin" : "team.pin")}</Button>
+                    <label>{t("team.alias")} <input className="team-chip" maxLength={64}
+                      placeholder={t("team.aliasHint")} value={team.specialistAliases?.[s.id] ?? ""} onChange={e=>{
+                        const value=e.target.value.trimStart().replace(/^@+/,"");
+                        setTeam(tm=>{
+                          const specialistAliases={...tm.specialistAliases};
+                          if(value.trim()) specialistAliases[s.id]=value;
+                          else delete specialistAliases[s.id];
+                          return {...tm,specialistAliases};
+                        });
+                      }} /></label>
+                    <label>{t("team.specialistType")} <input className="team-chip" list="team-types" maxLength={64}
+                      placeholder={t("team.newType")} value={team.specialistTypes?.[s.id] ?? ""} onChange={e=>{
+                        const value=e.target.value;
+                        setTeam(tm=>{
+                          const specialistTypes={...tm.specialistTypes};
+                          if(value.trim()) specialistTypes[s.id]=value;
+                          else delete specialistTypes[s.id];
+                          return {...tm,specialistTypes};
+                        });
+                      }} /></label>
+                  </div>
+                  <label className="flex items-center gap-2 text-xs text-muted-foreground">{t("team.participation")}
+                    <select className="team-chip" value={team.specialistModes?.[s.id] ?? ""} onChange={e => {
+                      const value=e.target.value;
+                      setTeam(tm => {
+                        const specialistModes={...tm.specialistModes};
+                        if(value === "analysis" || value === "implementation" || value === "custom") specialistModes[s.id]=value;
+                        else delete specialistModes[s.id];
+                        return {...tm,specialistModes};
+                      });
+                    }}>
+                      <option value="">{t("team.bothModes")}</option>
+                      <option value="analysis">{t("team.analysis")}</option>
+                      <option value="implementation">{t("team.implementation")}</option>
+                      <option value="custom">{t("team.custom")}</option>
+                    </select>
+                  </label>
+                  {source && <div className="flex items-center gap-1 text-xs text-primary">
+                    <span className="break-words">{t("team.sync",{names:source.names.join(" · ")})}</span>
+                    <Button size="xs" variant="ghost" onClick={()=>unlink(s.id,false)}>{t("team.unlink")}</Button>
+                  </div>}
+                </div>;
+              })}
+              {available.length > 0 && team.specialists.length < MAX_SPECIALISTS && <select className="team-chip max-w-full" value="" aria-label={t("team.reuse")} onChange={e=>{if(e.target.value) addSpecialist(e.target.value);}}>
+                <option value="">{t("team.reuse")}</option>
+                {available.map(([key,{step,names,alias,category}])=><option key={key} value={key}>
+                  {[step.title, alias && "@" + alias, category, ...names].filter(Boolean).join(" · ")}
+                </option>)}
+              </select>}
               {team.specialists.length < MAX_SPECIALISTS && (
-                <button type="button" className="team-add" onClick={() => {
-                  const added = newSpecialist(t, team.coordinator.agentId ?? agents[0]?.id ?? null, team.specialists.length + 1);
-                  setTeam((tm) => ({ ...tm, specialists: [...tm.specialists, added] }));
-                  setSelected(added.id);
-                }}>
+                <button type="button" className="team-add" onClick={()=>addSpecialist()}>
                   <PlusIcon className="size-4" />{t("team.addSpecialist")}
                 </button>
               )}
@@ -225,7 +332,10 @@ function RoleCard({ step, agents, cwd, selected, inherits, reader, limit, onFocu
   // Settings stay folded; the card says who runs the role in one line.
   const [open, setOpen] = useState(false);
   // Another account of the same agent may offer other models: its menus are read again.
-  const account = useStore((s) => s.agents.find((a) => a.id === step.agentId)?.auth.account ?? null);
+  const account = useStore(s => {
+    const agent = s.agents.find(a => a.id === step.agentId);
+    return agent ? accountKey(agent) : null;
+  });
   const options = useAgentOptions(human || inherits ? null : step.agentId, cwd, account);
   const model = options.find((o) => o.category === "model");
   // Every access control the agent offers, as a sandbox and an approval policy for Codex.

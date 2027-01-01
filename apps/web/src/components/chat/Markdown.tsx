@@ -338,6 +338,13 @@ function LocalLink({ href, text, children }: { href: string; text: string; child
   );
 }
 
+/** A link extracted from an archived report follows the same checks as an inline chat link. */
+export function ReportLink({ href }: { href: string }) {
+  return /^https?:\/\//i.test(href)
+    ? <WebLink href={href}>{href}</WebLink>
+    : <LocalLink href={href} text={href}>{href}</LocalLink>;
+}
+
 function WorkspaceImage({ cwd, path, alt }: { cwd: string; path: string; alt: string }) {
   const source = useMemo(() => ({ cwd, path, tool: false }), [cwd, path]);
   const { anchor, image } = useImage<HTMLSpanElement>(source, "shown");

@@ -7,10 +7,12 @@ import type { WorkflowTeamMember } from "~/api/bindings/WorkflowTeamMember";
 import type { WorkflowTeamMode } from "~/api/bindings/WorkflowTeamMode";
 import type { WorkflowTeamPreview } from "~/api/bindings/WorkflowTeamPreview";
 import { MAX_SEND_BACK_LIMIT, type Params, type Result, RpcFailure } from "~/api/protocol";
-import { TEAM, teamRoute, reviewUsed } from "~/components/workflow/team";
+import { TEAM, canConsult, canCoordinate, sendBackUsed, specialistRoster, teamReports, teamRoute } from "~/components/workflow/team";
 
 /** What the workflow mock needs from the mock core. */
 export interface MockHost {
+  specialist(params: Params<"threads.start">): Result<"threads.start">;
+  submit(params: Params<"threads.send">): void;
   emit(event: ServerEvent): void;
   /** Starts a mock session for a step, listed under its run like the core does, and returns its id. */
   startThread(agentId: string, cwd: string, text: string, options: WorkflowStep["options"], link: { runId: string; stepId: string; title: string }): string;
@@ -85,9 +87,8 @@ const custom: WorkflowTemplate = {
 };
 
 /** The graph the host builds once the coordinator selected `chosen`. */
-function expand(saved: WorkflowTeam, mode: WorkflowTeamMode, chosen: string[], team?: WorkflowRun["team"]): WorkflowStep[] {
-  if (mode === "analysis" && !chosen.length) return [{ ...saved.coordinator, next: [] }];
-  const steps = teamRoute({ ...saved, specialists: saved.specialists.filter((s) => chosen.includes(s.id)) }, mode);
+function expand(saved: WorkflowTeam, mode: WorkflowTeamMode, chosen: string[], team?: WorkflowRun["team"], custom?: WorkflowStep[]): WorkflowStep[] {
+  const steps = teamRoute({ ...saved, specialists: saved.specialists.filter((s) => chosen.includes(s.id)) }, mode, custom);
   const review = team?.policy?.review;
   if (team && typeof review === "object" && "dimensions" in review) {
     const reviewer = team.members.find((m) => m.role === "reviewer")!;
@@ -104,14 +105,58 @@ function expand(saved: WorkflowTeam, mode: WorkflowTeamMode, chosen: string[], t
   return steps;
 }
 
+function pending(stepId: string): WorkflowRun["steps"][number] {
+  return { stepId, status: "pending", threadId: null, cwd: null, rounds: 0, sentBack: 0, sendBackUsed: 0, feedback: [], result: null };
+}
+
+function expandSelection(run: WorkflowRun, chosen: string[]) {
+  const team = run.team!;
+  team.selection = chosen;
+  const custom = team.mode === "custom" ? run.template.steps.slice(1) : undefined;
+  const steps = expand(run.template.team!, team.mode, chosen, team, custom);
+  run.template.steps = steps;
+  run.steps.splice(1, 0, ...steps.slice(1, steps.length - (custom?.length ?? 0)).map(s => pending(s.id)));
+  if (team.mode === "analysis") team.resultStep = chosen.length ? TEAM.synthesis : TEAM.coordinator;
+}
+
+function launchTeam(saved: WorkflowTeam, { mode, policy, specialistId }: Pick<Params<"workflows.previewTeam">, "mode" | "policy" | "specialistId">): WorkflowTeam {
+  const route = policy?.route ?? "adaptive";
+  const coordinated = canCoordinate(saved, mode, route, specialistId);
+  const pins = policy?.requiredSpecialists;
+  const limits = policy?.specialistLimits;
+  if (!coordinated && (pins || limits || policy?.consensus != null || route === "delegate")) {
+    throw new RpcFailure("bad_request", "No coordinated specialist roster");
+  }
+  const specialists = specialistRoster(saved, mode);
+  const eligible = new Set(specialists.map(s => s.id));
+  if (pins && (new Set(pins).size !== pins.length || pins.some(id => !eligible.has(id)))) {
+    throw new RpcFailure("bad_request", "Invalid required specialists");
+  }
+  for (const [id, limit] of Object.entries(limits ?? {})) {
+    if (!eligible.has(id) || !Number.isInteger(limit) || limit < 0 || limit > MAX_SEND_BACK_LIMIT) {
+      throw new RpcFailure("bad_request", "Invalid specialist limit");
+    }
+  }
+  if (!specialists.length && (route === "delegate" || route === "parallel_review")) {
+    throw new RpcFailure("bad_request", "Select at least one specialist for this route");
+  }
+  return {
+    ...saved,
+    consensus: coordinated && (policy?.consensus ?? saved.consensus),
+    requiredSpecialists: pins ?? saved.requiredSpecialists?.filter(id => eligible.has(id)),
+    specialists: specialists.map(s => limits && Object.hasOwn(limits, s.id) ? { ...s, sendBackLimit: limits[s.id]! } : s),
+  };
+}
+
 /** Codex readers get a read-only sandbox; Claude's plan mode only asks before it edits. */
-function members(saved: WorkflowTeam, mode: WorkflowTeamMode, models: Record<string, string>): WorkflowTeamMember[] {
+function members(saved: WorkflowTeam, mode: WorkflowTeamMode, models: Record<string, string>, delegated = false): WorkflowTeamMember[] {
   const all: [WorkflowTeamMember["role"], WorkflowStep][] = [
     ["coordinator", saved.coordinator],
-    ...saved.specialists.map((s) => ["specialist", s] as [WorkflowTeamMember["role"], WorkflowStep]),
-    ...(mode === "analysis"
+    ...specialistRoster(saved,mode).map((s) => ["specialist", s] as [WorkflowTeamMember["role"], WorkflowStep]),
+    ...(mode !== "implementation" ? [] : ([["author", saved.author], ["verifier", saved.verifier], ["reviewer", saved.reviewer], ["acceptance", saved.acceptance]] as [WorkflowTeamMember["role"], WorkflowStep][])),
+    ...(mode === "analysis" || (saved.consensus && (saved.specialists.length >= 2 || delegated))
       ? [["synthesis", saved.synthesis] as [WorkflowTeamMember["role"], WorkflowStep]]
-      : ([["author", saved.author], ["verifier", saved.verifier], ["reviewer", saved.reviewer], ["acceptance", saved.acceptance]] as [WorkflowTeamMember["role"], WorkflowStep][])),
+      : []),
   ];
   return all.map(([kind, def]) => {
     const agentId = kind === "synthesis" ? saved.coordinator.agentId : kind === "acceptance" ? null : def.agentId;
@@ -126,7 +171,7 @@ function members(saved: WorkflowTeam, mode: WorkflowTeamMode, models: Record<str
     return {
       roleId: def.id, role: kind, title: def.title, agentId, account: agentId ? "dev@example.com" : null, options, access,
       planNote: claude && !writer, needsConfirmation: !!agentId && (access !== "read" || writer || claude),
-      conditional: kind === "specialist" || kind === "synthesis",
+      conditional: (kind === "specialist" && !saved.requiredSpecialists?.includes(def.id)) || kind === "synthesis",
     } satisfies WorkflowTeamMember;
   });
 }
@@ -154,7 +199,7 @@ function seededRuns(now: number): WorkflowRun[] {
       state("coordinator", "done", "The ledger and the tests explain this; support history adds nothing."),
       state("ledger", "done", "The gateway timed out after capturing. The retry reused no idempotency key, so the capture ran twice (payments/capture.rs:88)."),
       state("tests", "done", "No test covers a timeout after capture. tests/capture_retry.rs reproduces it in 3 lines."),
-      state("synthesis", "done", "**Cause.** A retry after a gateway timeout captured the payment again because the retry had no idempotency key.\n\n**Evidence.** payments/capture.rs:88 and a reproduction in tests/capture_retry.rs.\n\n**Open question.** Whether other gateways retry the same way."),
+      state("synthesis", "done", "**Cause.** A retry after a gateway timeout captured the payment again because the retry had no idempotency key.\n\n**Evidence.** payments/capture.rs:88 and a reproduction in tests/capture_retry.rs. See [payment retry notes](docs/payment-retry.md).\n\n**Open question.** Whether other gateways retry the same way."),
     ],
     team: runTeam("analysis", ["ledger", "tests"], { resultStep: "synthesis" }),
   };
@@ -238,8 +283,12 @@ type Handlers = {
   [M in
     | "workflows.previewTeam"
     | "workflows.templates"
+    | "workflows.saveTeamV2"
     | "workflows.saveTemplate"
     | "workflows.deleteTemplate"
+    | "workflows.startSpecialist"
+    | "workflows.sendResult"
+    | "workflows.delivery"
     | "workflows.start"
     | "workflows.list"
     | "workflows.get"
@@ -264,20 +313,29 @@ export class MockWorkflows {
     if (template.updatedAt !== params.templateUpdatedAt) throw new RpcFailure("bad_request", "Workflow changed. Review the team before starting.");
     const models = params.models ?? {};
     const route = params.policy?.route;
-    if (params.mode === "custom" && !template.team.custom) throw new RpcFailure("bad_request", "No custom graph");
-    const roster: WorkflowTeamMember[] = params.mode === "custom" ? template.steps.map(s => ({
+    if (route === "consult" && !canConsult(template.team)) {
+      throw new RpcFailure("bad_request", "Consultation requires at least two analysis specialists");
+    }
+    const solo = params.specialistId && template.team.specialists.find(s=>s.id===params.specialistId);
+    if (params.specialistId && (!solo || params.mode !== "custom")) throw new RpcFailure("bad_request","Unknown specialist");
+    if (template.team.profileOnly && !solo) throw new RpcFailure("bad_request", "Choose a standalone specialist");
+    if (!solo && params.mode === "custom" && !template.team.custom) throw new RpcFailure("bad_request", "No custom graph");
+    const saved = launchTeam(template.team, params);
+    const roster: WorkflowTeamMember[] = params.mode === "custom" && (solo || !saved.customCoordination) ? [] :
+      members(saved, params.mode, models, route === "delegate").filter(m =>
+        route === "direct" ? saved.requiredSpecialists?.includes(m.roleId) || !["coordinator","specialist"].includes(m.role) :
+          route === "consult" || route === "parallel_review" ? m.role !== "coordinator" : true);
+    if (params.mode === "custom") for (const s of solo ? [{ ...solo, id: "solo" }] : template.steps) roster.push({
       role: "custom", roleId: s.id, title: s.title, agentId: s.agentId, account: null,
-      options: { ...s.options, ...(Object.hasOwn(models, s.id) && { model: models[s.id] }) },
+      options: { ...s.options, ...(Object.hasOwn(models, s.id) && { model: models[s.id]! }) },
       access: s.agentId ? "unknown" : "read", planNote: false, needsConfirmation: !!s.agentId, conditional: false,
-    })) : members(template.team, params.mode, models).filter((m) =>
-      route === "direct" ? !["coordinator","specialist"].includes(m.role) :
-        route === "consult" || route === "parallel_review" ? m.role !== "coordinator" : true);
+    });
     if (route === "consult" || route === "parallel_review") for (const m of roster) m.conditional = false;
     return {
       templateId: template.id, templateUpdatedAt: template.updatedAt, cwd: params.cwd, mode: params.mode, models, members: roster,
       policy: params.policy,
       sendBackLimit: params.policy?.maxRevisions ?? template.team.reviewer.sendBackLimit, acceptanceLimit: template.team.acceptance.sendBackLimit,
-      token: JSON.stringify([template.id, template.updatedAt, params.cwd, params.mode, models, params.policy]),
+      token: JSON.stringify([template.id, template.updatedAt, params.cwd, params.mode, models, params.policy, params.specialistId]),
     };
   }
 
@@ -285,6 +343,7 @@ export class MockWorkflows {
     return {
       "workflows.previewTeam": (params) => this.preview(params),
       "workflows.templates": () => ({ templates: this.templates }),
+      "workflows.saveTeamV2": params=>this.handlers()["workflows.saveTemplate"](params),
       "workflows.saveTemplate": ({ template }) => {
         if (template.steps.some((step) => !Number.isInteger(step.sendBackLimit) || step.sendBackLimit < 0 || step.sendBackLimit > MAX_SEND_BACK_LIMIT)) {
           throw new RpcFailure("bad_request", "Invalid send-back limit");
@@ -301,9 +360,38 @@ export class MockWorkflows {
         this.templates = this.templates.filter((t) => t.id !== templateId);
         return {};
       },
+      "workflows.startSpecialist": params => {
+        const start = typeof params.task === "object" && params.task && "team" in params.task ? params.task.team : null;
+        if (!start?.specialistId || !start.originThreadId || !start.task.trim()) throw new RpcFailure("bad_request","Missing parent or specialist");
+        const p=this.preview({...params,...start,templateUpdatedAt:params.templateUpdatedAt!});
+        const member=p.members[0];
+        if (!member?.agentId || p.token!==start.preview || (member.needsConfirmation && !start.acknowledged.includes(member.roleId))) throw new RpcFailure("bad_request","Review specialist access");
+        const brief=this.templates.find(t=>t.id===params.templateId)?.team?.specialists.find(s=>s.id===start.specialistId)?.prompt;
+        return this.host.specialist({agentId:member.agentId, cwd:params.cwd,parentId:start.originThreadId,options:member.options,content:[{type:"text",text:[member.title,start.task,brief,start.supplements[member.roleId]].filter(Boolean).join("\n\n")}]});
+      },
+      "workflows.delivery": ({runId, runVersion}) => {
+        const run = this.run(runId);
+        if (!run.team || run.status !== "done" || run.updatedAt !== runVersion) {
+          throw new RpcFailure("bad_request", "Open the current completed team result");
+        }
+        const reports = teamReports(run).map(({step, state, delivery, truncated}) => {
+          const body = state.result ?? "";
+          const links = [...body.matchAll(/\]\(([^\n)]+)\)/g)].map(match => match[1]!);
+          return {stepId: step.id, title: step.title, body, truncated, terminal: delivery, links};
+        });
+        return {runId, runVersion, reports};
+      },
+      "workflows.sendResult": ({runId}) => this.change(runId,run=>{
+        if (!run.team?.originThreadId || run.team.resultSent!=null || run.status!=="done") throw new RpcFailure("bad_request","No completed result");
+        const reports = teamReports(run);
+        if (!reports.length) throw new RpcFailure("bad_request", "No completed agent report");
+        const text = [run.template.name, run.cwd, run.task, ...reports.map(({step, state}) => [step.title, state.result].join("\n"))].join("\n\n");
+        this.host.submit({threadId:run.team.originThreadId,mode:"queue",content:[{type:"text",text}]});
+        run.team.resultSent=true;
+      }),
       "workflows.start": (params) => ({ run: this.start(params) }),
-      "workflows.list": ({ beforeId, limit, includeArchived }) => {
-        const runs = [...this.runs.values()].filter((r) => (includeArchived || !r.archived) && (!beforeId || r.id < beforeId))
+      "workflows.list": ({ beforeId, limit, includeArchived, originThreadId }) => {
+        const runs = [...this.runs.values()].filter((r) => (!originThreadId || r.team?.originThreadId===originThreadId) && (includeArchived || !r.archived) && (!beforeId || r.id < beforeId))
           .sort((a, b) => b.id.localeCompare(a.id));
         const page = runs.slice(0, limit);
         return { runs: structuredClone(page), nextBefore: runs.length > page.length ? page.at(-1)?.id : undefined };
@@ -329,10 +417,7 @@ export class MockWorkflows {
                 return { ...step, title, id, prompt: step.prompt + "\n" + a.task };
               });
               saved.specialists.push(...specialists);
-              run.team.selection = specialists.map((s) => s.id);
-              run.template.steps = expand(saved, run.team.mode, run.team.selection, run.team);
-              run.steps.push(...run.template.steps.slice(1).map((s) => ({stepId:s.id,status:"pending" as const,threadId:null,cwd:null,rounds:0,sentBack:0,sendBackUsed:0,feedback:[],result:null})));
-              if (run.team.mode === "analysis") run.team.resultStep = TEAM.synthesis;
+              expandSelection(run, specialists.map(s => s.id));
               state.status = "done";
               run.attention = [];
               return;
@@ -345,19 +430,32 @@ export class MockWorkflows {
               const id = "extra-" + (run.team.selection.length + 1);
               const title = source.title + " · " + (run.team.selection.length + 1);
               const at = run.steps.indexOf(state);
+              run.team.assignments.push({ role, task });
               run.team.selection.push(id);
               run.team.members.push({...run.team.members.find(m => m.roleId === role)!,roleId:id,title});
-              const extra = {...source, id, title, prompt:source.prompt + "\n" + task, next:[stepId]};
+              const discuss = run.template.team!.consensus;
+              if (discuss && stepId === TEAM.author) {
+                const { synthesis, coordinator } = run.template.team!;
+                for (const step of run.template.steps) if (run.team.selection.includes(step.id)) step.next = [TEAM.synthesis];
+                run.template.steps.splice(at, 0, { ...synthesis, agentId: coordinator.agentId, next: [stepId] });
+                run.steps.splice(at, 0, pending(TEAM.synthesis));
+              }
+              if (discuss) {
+                const join = this.def(run, TEAM.synthesis);
+                if (!join.sendBack.length) join.sendBackLimit = MAX_SEND_BACK_LIMIT;
+                join.sendBack = [...run.team.selection];
+              }
+              const extra = {...source, id, title, prompt:source.prompt + "\n" + task, next:[discuss ? TEAM.synthesis : stepId]};
               run.template.team!.specialists.push(extra);
               run.template.steps.splice(at, 0, extra);
-              run.steps.splice(at,0,{stepId:id,status:"pending",threadId:null,cwd:null,rounds:0,sentBack:0,sendBackUsed:0,feedback:[],result:null});
+              run.steps.splice(at, 0, pending(id));
               this.def(run,TEAM.coordinator).next.push(id);
               return;
             }
             if (decision === "approve" && stepId === TEAM.acceptance) throw new RpcFailure("bad_request", "Accept the report explicitly");
             if (decision !== "approve" && decision !== "accept_report") {
               if (!note?.trim()) throw new RpcFailure("bad_request", "Say what should change before sending the work back");
-              if (state.sendBackUsed >= this.def(run, stepId).sendBackLimit) throw new RpcFailure("bad_request", "No send-backs are left. Approve the work or stop the run.");
+              if (sendBackUsed(run, stepId) >= this.def(run, stepId).sendBackLimit) throw new RpcFailure("bad_request", "No send-backs are left. Approve the work or stop the run.");
             }
           }
           run.attention = run.attention.filter((a) => a.stepId !== stepId);
@@ -422,16 +520,24 @@ export class MockWorkflows {
       const needed = preview.members.filter((m) => m.needsConfirmation).map((m) => m.roleId).sort();
       if (JSON.stringify(needed) !== JSON.stringify([...start.acknowledged].sort())) throw new RpcFailure("bad_request", "Confirm the access of every role that may do more than read before starting");
       if (!start.task.trim()) throw new RpcFailure("bad_request", "Describe the task for the team");
-      if (start.mode !== "custom") graph = { ...graph, start: [], steps: [{ ...template.team.coordinator, next: [] }] };
-      runTeam = { mode: start.mode, members: preview.members, preview: preview.token, settings: {}, unknownDelivery: [], queued: [], truncated: [], drift: [], sendBackNotes: [],
+      const saved = launchTeam(graph.team!, start);
+      graph.team = saved;
+      runTeam = { originThreadId:start.originThreadId, mode: start.mode, members: preview.members, preview: preview.token, settings: {}, unknownDelivery: [], queued: [], truncated: [], drift: [], sendBackNotes: [],
         policy:start.policy, assignments:[], reviewRecords:[], passedReviews:0 };
-      graph.team!.reviewer.sendBackLimit = preview.sendBackLimit;
+      saved.reviewer.sendBackLimit = preview.sendBackLimit;
       if (start.mode === "custom") {
-        runTeam.selection = [];
-        graph.steps.forEach((s, i) => { s.options = preview.members[i]!.options; });
-      } else if (start.policy && !["adaptive","delegate"].includes(start.policy.route)) {
+        for (const s of graph.steps) s.options = preview.members.find(m => m.roleId === s.id)!.options;
+        if (saved.customCoordination) {
+          graph.start = [TEAM.coordinator];
+          graph.steps = teamRoute({ ...saved, specialists: [] }, "custom", graph.steps);
+        } else runTeam.selection = [];
+      } else {
+        graph.start = [];
+        graph.steps = [{ ...saved.coordinator, next: [] }];
+      }
+      if (start.mode !== "custom" && start.policy && !["adaptive","delegate"].includes(start.policy.route)) {
         const direct = start.policy.route === "direct";
-        runTeam.selection = direct ? [] : graph.team!.specialists.map((s) => s.id);
+        runTeam.selection = direct ? graph.team!.specialists.filter(s=>graph.team!.requiredSpecialists?.includes(s.id)).map(s=>s.id) : graph.team!.specialists.map((s) => s.id);
         graph.steps = expand(graph.team!, start.mode, runTeam.selection, runTeam).slice(1);
         if (!direct) runTeam.resultStep = TEAM.synthesis;
       }
@@ -447,7 +553,7 @@ export class MockWorkflows {
       stepTasks: start ? start.supplements : scoped?.steps,
       status: "running",
       team: runTeam,
-      steps: graph.steps.map((s) => ({ stepId: s.id, status: "pending", threadId: null, cwd: null, rounds: 0, sentBack: 0, sendBackUsed: 0, feedback: [], result: null })),
+      steps: graph.steps.map(s => pending(s.id)),
       sendBacks: {},
       attention: [],
       archived: false,
@@ -469,18 +575,19 @@ export class MockWorkflows {
       if (state.status !== "running") continue;
       const def = this.def(run, state.stepId);
       if (run.team?.policy?.route === "delegate" && def.id === TEAM.coordinator && !run.team.selection) {
-        run.team.assignments = run.template.team!.specialists.slice(0, 2).map((s) => ({ role:s.id, task:s.prompt }));
+        run.team.assignments = run.template.team!.specialists.filter((s,i)=>i<2 || run.template.team!.requiredSpecialists?.includes(s.id)).map((s) => ({ role:s.id, task:s.prompt }));
         this.attention(run, def.id, "Review the proposed tasks", "decide");
         continue;
       }
-      if (run.team?.policy && def.kind === "agent" && def.sendBack.length) {
+      const reviewer = run.team?.members.some(m => m.roleId === def.id && m.role === "reviewer");
+      if (run.team?.policy && reviewer) {
         const { review } = run.team.policy;
         const count = typeof review === "string" ? 1 : "fixed" in review ? review.fixed : review.dimensions.length;
         run.team.reviewRecords.push({turn: run.team.reviewRecords.length + 1, passIndex: ++run.team.passedReviews, verdict:"pass", summary:"Review complete"});
         if (typeof review === "object" && "fixed" in review && run.team.passedReviews < count) { state.status = "pending"; continue; }
       }
       // A review fails its first round and sends both of its targets back.
-      if (!run.team?.policy && def.sendBack.length && state.sendBackUsed === 0) {
+      if (!run.team?.policy && (!run.team || reviewer || run.team.mode === "custom" && def.id !== TEAM.synthesis) && def.sendBack.length && state.sendBackUsed === 0) {
         this.sendBack(run, def.id);
         continue;
       }
@@ -489,14 +596,8 @@ export class MockWorkflows {
       state.feedback = [];
       // The coordinator's plan expands the graph once: two specialists to analyse, one to implement.
       if (run.team && run.template.team && def.id === TEAM.coordinator && !run.team.selection) {
-        const chosen = run.template.team.specialists.slice(0, run.team.mode === "analysis" ? 2 : 1).map((s) => s.id);
-        run.team.selection = chosen;
-        const steps = expand(run.template.team, run.team.mode, chosen, run.team);
-        run.template.steps = steps;
-        for (const s of steps.slice(1)) {
-          run.steps.push({ stepId: s.id, status: "pending", threadId: null, cwd: null, rounds: 0, sentBack: 0, sendBackUsed: 0, feedback: [], result: null });
-        }
-        if (run.team.mode === "analysis") run.team.resultStep = chosen.length ? TEAM.synthesis : TEAM.coordinator;
+        const chosen = run.template.team.specialists.filter((s,i)=>i<(run.team!.mode === "analysis" ? 2 : 1) || run.template.team!.requiredSpecialists?.includes(s.id)).map((s) => s.id);
+        expandSelection(run, chosen);
       }
     }
     for (const state of run.steps) {
@@ -525,7 +626,7 @@ export class MockWorkflows {
   private setLimit(run: WorkflowRun, stepId: string, limit: number) {
     const shared = run.team?.members.some(m => m.roleId === stepId && m.role === "reviewer");
     const applies = (id: string) => id === stepId || (shared && run.team!.members.some(m => m.roleId === id && m.role === "reviewer"));
-    const used = shared ? reviewUsed(run) : this.state(run, stepId).sendBackUsed;
+    const used = sendBackUsed(run, stepId);
     if (run.status === "done" || run.status === "stopped" || !Number.isInteger(limit) || limit < used || limit > MAX_SEND_BACK_LIMIT) {
       throw new RpcFailure("bad_request", "Invalid limit for this run");
     }
@@ -549,8 +650,9 @@ export class MockWorkflows {
         state.feedback.push({ fromStep: from, comments: [note ?? `Fix the edge cases in ${this.def(run, target).title}`], round });
       }
     }
-    if ((run.team && def.kind === "agent" ? reviewUsed(run) + 1 : round) > def.sendBackLimit) {
-      return this.attention(run, from, `Sent back ${reviewer.sendBackUsed}/${def.sendBackLimit} times and still not passed`, "raise_limit");
+    const used = sendBackUsed(run, from);
+    if (used + 1 > def.sendBackLimit) {
+      return this.attention(run, from, `Sent back ${used}/${def.sendBackLimit} times and still not passed`, "raise_limit");
     }
     reviewer.sendBackUsed = round;
     if (run.team) run.team.passedReviews = 0;

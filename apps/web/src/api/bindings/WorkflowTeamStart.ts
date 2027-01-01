@@ -2,7 +2,19 @@
 import type { TeamPolicy } from "./TeamPolicy";
 import type { WorkflowTeamMode } from "./WorkflowTeamMode";
 
-export type WorkflowTeamStart = { confirmExecution?: boolean, policy?: TeamPolicy, mode: WorkflowTeamMode,
+export type WorkflowTeamStart = {
+/**
+ * User-visible choice to share the initiating chat's text with this team.
+ */
+includeOriginContext?: boolean,
+/**
+ * The conversation that launched this task. Never inferred from a project path.
+ */
+originThreadId?: string,
+/**
+ * Select a single saved specialist for a delegated child session.
+ */
+specialistId?: string, confirmExecution?: boolean, policy?: TeamPolicy, mode: WorkflowTeamMode,
 /**
  * The shared task. Every role receives it.
  */
