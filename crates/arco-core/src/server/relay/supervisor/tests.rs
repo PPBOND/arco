@@ -127,12 +127,8 @@ async fn relay_saved_settings_and_rotation_preserve_identity() -> Result<()> {
 async fn configured_relay_resumes_at_each_launch_until_stopped() -> Result<()> {
     let (dir, mut server, _, _) = fixture().await?;
     let state = &server.state;
-    state
-        .core
-        .update_settings(arco_proto::rpc::SettingsUpdateParams {
-            patch: json!({"remoteResume":true}),
-        })
-        .await?;
+    assert!(!state.core.home.settings().remote_resume);
+    assert_eq!(state.core.home.settings().relay_resume, None);
     state
         .auth
         .change(
@@ -146,6 +142,8 @@ async fn configured_relay_resumes_at_each_launch_until_stopped() -> Result<()> {
         let registry =
             crate::registry::Registry::new(Vec::<Arc<dyn arco_agent_api::Agent>>::new())?;
         let server = Server::bind(crate::Core::new(home, registry), Some(0)).await?;
+        assert!(!server.state.core.home.settings().remote_resume);
+        assert_eq!(server.state.core.home.settings().relay_resume, Some(true));
         server.state.auth.resume(&server.state).await;
         Ok(server)
     };
@@ -162,6 +160,69 @@ async fn configured_relay_resumes_at_each_launch_until_stopped() -> Result<()> {
         .await?;
     drop(server);
     let server = launch().await?;
+    assert!(!server.state.auth.relay.active());
+    Ok(())
+}
+
+#[tokio::test]
+async fn serving_a_reopened_home_contacts_the_relay_without_a_client() -> Result<()> {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let (dir, server, _, _) = fixture().await?;
+    let state = &server.state;
+    state.auth.relay.configure(
+        state,
+        ConfigureRelayParams {
+            profile_id: "loopback".into(),
+            origin: format!("https://{}", listener.local_addr()?),
+            slot: random::<16>()?,
+            secret: random::<32>()?,
+        },
+    )?;
+    state
+        .auth
+        .change(
+            state,
+            serde_json::from_value(json!({"enabled":true,"relayProfileId":"loopback"}))?,
+        )
+        .await?;
+    drop(server);
+    let home = crate::home::Home::open(dir.path().join(".arco"), dir.path().into())?;
+    let registry = crate::registry::Registry::new(Vec::<Arc<dyn arco_agent_api::Agent>>::new())?;
+    let server = Server::bind(crate::Core::new(home, registry), Some(0)).await?;
+    // Only the real startup task can initiate this connection.
+    let (stop, shutdown) = tokio::sync::oneshot::channel();
+    let serving = tokio::spawn(server.serve(async {
+        let _ = shutdown.await;
+    }));
+    let attempted = timeout(Duration::from_secs(10), listener.accept()).await;
+    let _ = stop.send(());
+    serving.await??;
+    attempted??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn explicit_relay_opt_out_survives_connect_and_global_resume() -> Result<()> {
+    let (dir, server, _, _) = fixture().await?;
+    let state = &server.state;
+    state
+        .core
+        .update_settings(arco_proto::rpc::SettingsUpdateParams {
+            patch: json!({"remoteResume":true, "relayResume":false}),
+        })
+        .await?;
+    state
+        .auth
+        .change(
+            state,
+            serde_json::from_value(json!({"enabled":true,"relayProfileId":"fixture"}))?,
+        )
+        .await?;
+    drop(server);
+    let home = crate::home::Home::open(dir.path().join(".arco"), dir.path().into())?;
+    let registry = crate::registry::Registry::new(Vec::<Arc<dyn arco_agent_api::Agent>>::new())?;
+    let server = Server::bind(crate::Core::new(home, registry), Some(0)).await?;
+    server.state.auth.resume(&server.state).await;
     assert!(!server.state.auth.relay.active());
     Ok(())
 }

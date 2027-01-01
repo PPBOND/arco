@@ -5,36 +5,40 @@ import type { CustomAcpAgent } from "./CustomAcpAgent";
 import type { NotificationSettings } from "./NotificationSettings";
 import type { VoiceSettings } from "./VoiceSettings";
 
-export type Settings = { 
+export type Settings = {
 /**
  * Keyed by agent id. Missing entries mean defaults (enabled, auto-detected binary).
  */
-agents: { [key in string]: AgentSettings }, customAcpAgents: Array<CustomAcpAgent>, 
+agents: { [key in string]: AgentSettings }, customAcpAgents: Array<CustomAcpAgent>,
 /**
  * Stop an idle agent process after this many minutes; the session is resumed on demand. 0 disables.
  */
-idleReleaseMinutes: number, 
+idleReleaseMinutes: number,
 /**
  * Whether agents may give tasks to child sessions of other agents, in conversations for which
  * the user has not chosen it.
  */
-childSessions: boolean, childLimits: ChildLimits, 
+childSessions: boolean, childLimits: ChildLimits,
 /**
  * Keep running in the tray when the window is closed.
  */
-closeToTray: boolean, 
+closeToTray: boolean,
 /**
  * Fixed port for the local server. 0 picks a free port.
  */
-port: number, 
+port: number,
 /**
  * Turn remote access back on at launch when it was on as Arco last quit.
  */
-remoteResume: boolean, 
+remoteResume: boolean,
+/**
+ * Resume an explicitly connected relay. Older profiles inherit remoteResume until Connect.
+ */
+relayResume?: boolean,
 /**
  * Preferred external editor (`auto` / None, `cursor`, `code`, `zed`, `system`, or a command).
  */
-externalEditor: string | null, 
+externalEditor: string | null,
 /**
  * Show native desktop notifications when background threads need input or finish.
  */

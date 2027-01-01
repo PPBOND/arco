@@ -34,9 +34,11 @@ device paired there is accepted only there, because its session crossed the
 network unencrypted. Protected HTTP requests use a bearer token. RPC clients
 supply a session in `app.hello`. Arco sets no authentication cookies.
 
-Arco restores remote access only if it was active at shutdown and the user enabled
-**Resume remote access at launch**. Local network access resumes only at its
-previous address.
+Arco restores remote access only when the user previously enabled the method
+and its startup switch is on. **Connect** on the relay card offers automatic
+reconnection by default. Stopping the relay clears the active selection even
+when the key is saved. Other methods use **Resume remote access at launch**.
+Local network access resumes only at its previous address.
 
 Voice input stays on the machine unless the user sets a transcription or
 cleanup endpoint under Settings → Voice; Arco then sends the recording or the

@@ -244,6 +244,38 @@ fn relay_device_list_displays_platforms_and_keeps_actions_bound_to_the_right_dev
 
 #[cfg(windows)]
 #[test]
+fn saved_relay_connect_offers_automatic_reconnection_without_changing_lan() {
+    use crate::backend::{Backend, Command};
+    use cpui::accesskit::{Role, Toggled};
+    let mut app = app("zh", false, 1.25);
+    app.product.settings_page = Some("remote".into());
+    app.product.host.remote = json!({"relaySavedId":"studio","relayOrigin":"https://relay.example.org:50000","devices":[]});
+    app.product.settings["remoteResume"] = json!(false);
+    let (backend, mut commands) = Backend::recording();
+    app.backend = Some(backend);
+    let mut d = crate::test_driver::Driver::with_size(Gallery { app, open: vec![] }, 1152., 780.);
+    for _ in 0..5 {
+        d.frame();
+    }
+    let label = "启动时自动连接中继";
+    assert_eq!(d.node(Role::Switch, label).toggled(), Some(Toggled::True));
+    d.click(Role::Switch, label);
+    d.frame();
+    assert_eq!(d.node(Role::Switch, label).toggled(), Some(Toggled::False));
+    assert!(std::iter::from_fn(|| commands.try_recv().ok()).any(|cmd| {
+        matches!(cmd, Command::Rpc(_, "settings.update", params)
+            if params == json!({"patch":{"relayResume":false}}))
+    }));
+    d.click(Role::Button, "连接");
+    assert!(std::iter::from_fn(|| commands.try_recv().ok()).any(|cmd| {
+        matches!(cmd, Command::Rpc(_, "remote.set", params)
+            if params == json!({"enabled":true,"relayProfileId":"studio"}))
+    }));
+    assert_eq!(d.app.app.product.settings["remoteResume"], false);
+}
+
+#[cfg(windows)]
+#[test]
 fn relay_offscreen_local_host_and_controller() {
     use arco_mobile::{Entry, View};
     let deadline = std::time::SystemTime::now()
@@ -268,6 +300,7 @@ fn relay_offscreen_local_host_and_controller() {
     shoot(&mut gallery, 1024., 760., "relay-confirm");
     gallery.app.cancel_relay_setup();
     gallery.app.product.host.remote = active;
+    gallery.app.product.settings["relayResume"] = json!(true);
     let claim = gallery.app.product.host.remote["relayPairing"].take();
     shoot(&mut gallery, 1024., 760., "relay-online");
     gallery.app.relay.sample_edit_key("relay.example.org:50000");

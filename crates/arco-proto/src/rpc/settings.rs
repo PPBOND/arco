@@ -549,6 +549,10 @@ pub struct Settings {
     pub port: u16,
     /// Turn remote access back on at launch when it was on as Arco last quit.
     pub remote_resume: bool,
+    /// Resume an explicitly connected relay. Older profiles inherit remoteResume until Connect.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub relay_resume: Option<bool>,
     /// Preferred external editor (`auto` / None, `cursor`, `code`, `zed`, `system`, or a command).
     pub external_editor: Option<String>,
     /// Show native desktop notifications when background threads need input or finish.
@@ -569,6 +573,7 @@ impl Default for Settings {
             close_to_tray: false,
             port: 0,
             remote_resume: false,
+            relay_resume: None,
             external_editor: None,
             notifications_enabled: true,
             notifications: NotificationSettings::default(),

@@ -476,7 +476,7 @@ function CommitText({
   );
 }
 
-function RemoteResumeSetting({ error }: { error: string | null }) {
+function RemoteResumeSetting({ error, relay }: { error: string | null; relay: boolean }) {
   const t = useT();
   const { settings, update } = useSettings();
   const [pending, setPending] = useState<boolean | null>(null);
@@ -491,11 +491,11 @@ function RemoteResumeSetting({ error }: { error: string | null }) {
     >
       <Switch
         aria-label={label}
-        checked={pending ?? settings?.remoteResume ?? false}
+        checked={pending ?? (relay ? settings?.relayResume : undefined) ?? settings?.remoteResume ?? false}
         disabled={!settings || pending !== null}
         onCheckedChange={(remoteResume) => {
           setPending(remoteResume);
-          void update({ remoteResume }).finally(() => setPending(null));
+          void update(relay ? { relayResume: remoteResume } : { remoteResume }).finally(() => setPending(null));
         }}
       />
     </Row>
@@ -734,7 +734,7 @@ function RemoteSection() {
           </form> : null}
         </Group>
         <Group className="mt-4">
-          <RemoteResumeSetting error={remote.resumeError} />
+          <RemoteResumeSetting error={remote.resumeError} relay={!!remote.relayProfileId} />
         </Group>
       </div> : null}
 

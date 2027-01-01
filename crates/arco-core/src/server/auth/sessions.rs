@@ -120,6 +120,7 @@ impl Auth {
     pub(crate) async fn change(&self, state: &HttpState, params: RemoteSetParams) -> Result<()> {
         let _transition = self.transition.lock().await;
         self.set(state, params.clone(), None).await?;
+        let relay = params.enabled && params.relay_profile_id.is_some();
         let lan_address = self
             .remote
             .read()
@@ -138,7 +139,18 @@ impl Auth {
             }
             home.remote = params.enabled.then_some(params);
             home.lan_address = lan_address;
-        })
+        })?;
+        if relay {
+            let home = &state.core.home;
+            let settings = home.settings_snapshot();
+            // Only a successful Connect opts in. A saved key alone is not consent.
+            if settings.relay_resume.is_none() {
+                let mut next = (*settings).clone();
+                next.relay_resume = Some(true);
+                home.commit_settings(&settings, &next)?;
+            }
+        }
+        Ok(())
     }
 
     /// `lan_address` pins local network access to the address it was turned on at.
@@ -265,10 +277,18 @@ impl Auth {
                 .core
                 .home
                 .read_state(|home| (home.remote.clone(), home.lan_address.clone()));
-            let resumes = |_: &_| returns || state.core.home.settings_snapshot().remote_resume;
-            let Some(params) = params.filter(resumes) else {
+            let Some(params) = params else {
                 return;
             };
+            let settings = home.settings_snapshot();
+            let resume = if params.relay_profile_id.is_some() {
+                settings.relay_resume.unwrap_or(settings.remote_resume)
+            } else {
+                settings.remote_resume
+            };
+            if !returns && !resume {
+                return;
+            }
             if self.remote.read().unwrap().enabled() || self.relay.active() {
                 return;
             }

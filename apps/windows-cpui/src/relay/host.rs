@@ -282,6 +282,13 @@ impl Conversation {
         let status = &self.product.host.remote;
         let mut request = None;
         let mut connect_other = false;
+        let initial_resume = self.product.settings["relayResume"]
+            .as_bool()
+            .unwrap_or_else(|| {
+                !status["relayProfileId"].is_string()
+                    || self.product.settings["remoteResume"] == true
+            });
+        let mut resume = initial_resume;
         let surface = ui.theme().surface;
         ui.column()
             .w_fill()
@@ -300,7 +307,7 @@ impl Conversation {
                 } else {
                     panel.invitation(Value::Null);
                 }
-                request = panel.setup.form(ui, status, saved, width);
+                request = panel.setup.form(ui, status, saved, width, &mut resume);
             });
         if let Some(id) = status["relayProfileId"].as_str()
             && self.relay.setup.pending.is_none()
@@ -311,6 +318,9 @@ impl Conversation {
                     .relay
                     .active(ui, id, status, creating, answering, width, own);
             });
+        }
+        if resume != initial_resume {
+            self.setting("relayResume", json!(resume));
         }
         if connect_other {
             self.leave_add_device();
@@ -332,6 +342,7 @@ impl Setup {
         status: &Value,
         saved: Option<&str>,
         width: f32,
+        resume: &mut bool,
     ) -> Option<Request> {
         let active = status["relayProfileId"].is_string();
         let online = status["relayOnline"] == true;
@@ -488,9 +499,6 @@ impl Setup {
                 });
             });
         }
-        if !editing && active {
-            return None;
-        }
         if self.failed {
             ui.text(tr(
                 "连接失败，请检查中继地址和访问密钥。",
@@ -509,33 +517,36 @@ impl Setup {
             .w_fill();
         }
         let ready = !editing || (!self.address.trim().is_empty() && !self.key.trim().is_empty());
-        ui.row()
-            .w_fill()
-            .gap(8)
-            .justify_end()
-            .items_center()
-            .children(|ui| {
-                let cancellable = self
-                    .pending
-                    .as_ref()
-                    .map_or(self.edit.is_some(), |p| p.params.is_some());
-                if cancellable && ui.button(tr("取消", "Cancel")).ghost().small().clicked() {
-                    *self = Self::default();
-                    connect = false;
-                    return;
-                }
-                let action = if pending {
-                    tr("正在连接…", "Connecting…")
-                } else {
-                    tr("连接", "Connect")
-                };
-                connect |= ui
-                    .button(action)
-                    .primary()
-                    .small()
-                    .disabled(!ready || pending)
-                    .clicked();
-            });
+        let edge = ui.theme().border;
+        ui.row().w_fill().h(1).bg(edge).children(|_| {});
+        ui.row().w_fill().gap(12).items_center().children(|ui| {
+            let label = tr("启动时自动连接中继", "Connect to the relay at launch");
+            ui.switch(resume, "").size(34, 20).aria_label(label);
+            ui.text(label).text_size(13.).w_fill();
+            if active && !editing {
+                return;
+            }
+            let cancellable = self
+                .pending
+                .as_ref()
+                .map_or(self.edit.is_some(), |p| p.params.is_some());
+            if cancellable && ui.button(tr("取消", "Cancel")).ghost().small().clicked() {
+                *self = Self::default();
+                connect = false;
+                return;
+            }
+            let action = if pending {
+                tr("正在连接…", "Connecting…")
+            } else {
+                tr("连接", "Connect")
+            };
+            connect |= ui
+                .button(action)
+                .primary()
+                .small()
+                .disabled(!ready || pending)
+                .clicked();
+        });
         if !connect || !ready || pending {
             return None;
         }

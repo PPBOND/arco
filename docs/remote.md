@@ -12,7 +12,7 @@ An update of the host asks its question on the device that starts it, because no
 - **Persistent vs. one-tab pairing:** leave **Remember this browser** checked to reconnect from new tabs, or uncheck it on a shared device to keep the session in the current tab only. Give each device its own pairing so you can revoke one without affecting others.
 - **Disconnect resilience:** drafts, file mentions, and pending send receipts stay intact across page reloads; images remain in the current page. If a send cannot be confirmed after a host restart or drop, Arco avoids duplicate sends and offers **Send anyway**.
 - **Background host:** in the desktop app, under **Settings → General**, enable **Keep running when the window closes** so closing the window keeps the core online for paired devices, and **Start at sign-in** to have Arco waiting in the tray after the computer starts. Use **Quit** in the tray or menu bar to shut down.
-- **Resume at launch:** remote access starts turned off. Turn on **Resume remote access at launch** under Settings → Remote access to have Arco restart it the same way when it was on as Arco last quit. Right after sign-in Arco retries for about a minute while Tailscale or Wi-Fi comes up; if it still fails, the reason appears under the switch. Stopping remote access yourself means it stays off next time.
+- **Resume at launch:** remote access starts turned off. The relay has its own reconnect switch. For LAN, Tailscale and reverse proxies, turn on **Resume remote access at launch** under Settings → Remote access. Right after sign-in Arco retries for about a minute while Tailscale or Wi-Fi comes up. Stopping remote access yourself keeps it off next time.
 
 ## Relay
 
@@ -23,7 +23,9 @@ On the Windows computer running the agents, open **Settings → Remote access** 
 1. Enter the **Relay address**, for example `relay.example.org:50000`. Arco uses HTTPS automatically. You can also enter `https://relay.example.org:50000`.
 2. Paste the full Arco **Access key** and choose **Connect**. Keep the key on the host. Give other devices only the temporary invitation described below.
 
-Arco remembers this relay after you stop access. Choose **Connect** to use it again. To rotate the key, choose **Change…** beside **Access key**. Existing paired devices can reconnect to the same address. If you change the address, provide the key for the new relay and pair devices again. Arco never forwards a saved key to a different address.
+The relay card offers automatic reconnection by default when you choose **Connect**. You can turn it off on that computer before or after connecting. Earlier installations keep their previous startup policy until you choose **Connect** or change the relay switch. **Stop relay** keeps the address and key but prevents reconnection until you choose **Connect** again.
+
+To rotate the key, choose **Change…** beside **Access key**. Existing paired devices can reconnect to the same address. If you change the address, provide the key for the new relay and pair devices again. Arco never forwards a saved key to a different address.
 
 When the host shows **Connected**, choose **Add device**. The QR code and countdown appear in place. Use one of these methods on the device you are adding.
 

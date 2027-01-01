@@ -41,12 +41,12 @@ impl Conversation {
                 sub_title(ui, if zh { "中继" } else { "Relay" }, true);
                 let width = content_width(ui, 0.);
                 self.relay_settings(ui, width);
+                self.resume_error(ui);
                 if self.relay_setup_pending() {
                     return;
                 }
                 if self.product.host.remote["relayProfileId"].is_string() {
                     self.device_list(ui);
-                    self.resume_setting(ui);
                     return;
                 }
                 let label = if zh {
@@ -74,7 +74,6 @@ impl Conversation {
                 }
                 if !self.relay.show_other {
                     self.device_list(ui);
-                    self.resume_setting(ui);
                     return;
                 }
             }
@@ -223,22 +222,27 @@ impl Conversation {
             if switch_row(ui, "settings.remoteResume", None, &mut resume) {
                 self.setting("remoteResume", json!(resume));
             }
-            if let Some(error) = self.product.host.remote["resumeError"]
-                .as_str()
-                .filter(|e| !e.is_empty())
-            {
-                let color = assets::color(&assets::current_palette()["errorForeground"]);
-                let text = assets::t("settings.remoteResumeFailed").replace("{error}", error);
-                ui.column().w_fill().px(16).pb(12).children(|ui| {
-                    ui.text(text)
-                        .text_size(12.)
-                        .line_height(16)
-                        .text_color(color)
-                        .w_fill()
-                        .selectable();
-                });
+            if !cfg!(windows) || remote_url(&self.product.host.remote).is_some() {
+                self.resume_error(ui);
             }
         });
+    }
+    fn resume_error(&self, ui: &mut Ui<'_>) {
+        if let Some(error) = self.product.host.remote["resumeError"]
+            .as_str()
+            .filter(|e| !e.is_empty())
+        {
+            let color = assets::color(&assets::current_palette()["errorForeground"]);
+            let text = assets::t("settings.remoteResumeFailed").replace("{error}", error);
+            ui.column().w_fill().px(16).pb(12).children(|ui| {
+                ui.text(text)
+                    .text_size(12.)
+                    .line_height(16)
+                    .text_color(color)
+                    .w_fill()
+                    .selectable();
+            });
+        }
     }
     fn pair_device(&mut self, ui: &mut Ui<'_>) {
         sub_title(ui, assets::t("settings.pairDevice"), false);
